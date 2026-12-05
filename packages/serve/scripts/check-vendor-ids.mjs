@@ -1,9 +1,11 @@
 // Serve knows no computer vendor: the computer package's descriptors say what each provider takes (its keys and the
 // option each fills, its settings, a ledger, a local host, prepareImage), and serve reads them, never a provider's id.
 // This finds every string literal in serve/src that is a provider id of the computer package (its built-ins), read by
-// TypeScript's parser, so a comment or a word in a longer string is never one. Two things are not:
+// TypeScript's parser, so a comment or a word in a longer string is never one. Three things are not:
 //  - the command a child process runs (the first argument of execFile, execFileSync, spawn or spawnSync): `docker` the
 //    CLI, not the provider;
+//  - an id that is also a mount kind (countedIds): `archil` is Archil's sandbox provider and the run folder's Archil
+//    mount kind, which serve names wherever it makes a folder, and a literal can't say which it means;
 //  - the literals BASELINE counts in a file today: the old stacks a named sprint item removes (S6 is CP-4: the browser
 //    tool and sign-ins on pi-browser; S7 is DEL-03: the old box stack), and named false positives. Never a
 //    whole file: a file that gains one more of an id than its baseline fails, and one with fewer fails too, asking for
@@ -12,7 +14,12 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MOUNT_KINDS } from "@parcha/agentrun-computer";
 import ts from "typescript";
+
+/** The provider ids among `ids` the scan counts: each but one that is also a mount kind (MOUNT_KINDS), which serve names
+ *  as the kind of a run's folder. */
+export const countedIds = (ids) => ids.filter((id) => !MOUNT_KINDS.includes(id));
 
 /**
  * The provider id literals each file under src/ holds today, by id, and why: the sprint item that removes them, or why
@@ -64,15 +71,17 @@ export function scan(source, file, ids) {
 	return found;
 }
 
-/** Every provider id literal in the .ts files under `root` (serve's src/); paths relative to `root`. */
+/** Every literal of a counted provider id (countedIds) in the .ts files under `root` (serve's src/); paths relative to
+ *  `root`. */
 export async function vendorIdLiterals(root, ids) {
+	const counted = countedIds(ids);
 	const found = [];
 	const walk = async (dir) => {
 		for (const entry of await readdir(dir, { withFileTypes: true })) {
 			const path = join(dir, entry.name);
 			if (entry.isDirectory()) await walk(path);
 			else if (entry.isFile() && /\.tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
-				found.push(...scan(await readFile(path, "utf8"), relative(root, path).split(sep).join("/"), ids));
+				found.push(...scan(await readFile(path, "utf8"), relative(root, path).split(sep).join("/"), counted));
 			}
 		}
 	};

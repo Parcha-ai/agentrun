@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { EXA_CANARY, exaPage, keyedServer } from "./fixtures/fake-keyed.mjs";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { network } from "./fixtures/fake-network.mjs";

@@ -2,7 +2,8 @@
 // lists no older computer of the run, so the one fact the later claim has is the run's journal, where the earlier claim's
 // pass recorded the computer it made (agentrun.computer.made). The resumed claim's ready line says it's a new sandbox,
 // and the model's first request after the resume carries the server's note once, in the sandbox's words; the first claim
-// gets neither. A park keeps the sandbox 10 minutes (computer-kept.ts): a resume within them goes on on the same one, what
+// gets neither. Each claim's sandbox starts at its first tool call that uses it, so each script opens with one. A park keeps
+// the sandbox 10 minutes (computer-kept.ts): a resume within them goes on on the same one, what
 // it holds outside the run's folder still there, never called new; one after them is told as after a stop. Through the runner, its store and the spec builder pi really uses (adapter-run-spec.ts); the
 // sandbox is a loopback stand-in for Docker's (the kind registry is workspace-kinds-fixture.mjs), and the model a script.
 import assert from "node:assert/strict";
@@ -36,6 +37,9 @@ const NOTES = /AgentRun server note: your computer was replaced[^<]*/g;
 const READY = "The sandbox is ready: Linux (amd64), from Docker.";
 const NEW_ONE = `${READY} It's a new sandbox: the one before is gone, with what was on it.`;
 const ROW = "AgentRun: Your computer was replaced. The earlier one is gone, with its files and processes. Check its files again before relying on them.";
+/** A run's sandbox starts at its first tool call that uses it: a bash, or a read of the run's folder. */
+const BASH = { call: "bash", args: { command: "true" } };
+const READ = { call: "read", args: { path: "notes.md" } };
 
 const until = async (done, what, ms = 60_000) => {
   const end = Date.now() + ms;
@@ -160,14 +164,16 @@ const serverRows = (said) => {
 };
 
 test("a server's clean stop mid-request, then a restart: the resumed sandbox run's ready line says it's a new sandbox, and its first request carries the sandbox's note once; the first claim gets neither", { timeout: 120_000 }, async (t) => {
-  const run = await opened(t);
-  // The first runner's request is in flight until the stop cuts it.
+  const run = await opened(t, { tools: ["bash"] });
+  // The first runner's first request asks for a bash, which makes its sandbox; its next is in flight until the stop cuts it.
   const before = [];
   let inFlight;
   const asked = new Promise((resolve) => (inFlight = resolve));
   const cuts = [];
-  const hanging = async (_url, init = {}) => {
+  const opening = scriptedOrigin([BASH]);
+  const hanging = async (url, init = {}) => {
     before.push(JSON.parse(String(init.body ?? "{}")));
+    if (before.length === 1) return opening(url, init);
     inFlight();
     return await new Promise((_resolve, reject) => {
       const cut = () => reject(Object.assign(new Error("the server stopped"), { name: "AbortError" }));
@@ -184,11 +190,12 @@ test("a server's clean stop mid-request, then a restart: the resumed sandbox run
   assert.equal(run.docker.held.size, 0, "the stop deleted it: the provider lists none of the run's");
 
   const after = [];
-  await run.start("runner-b", scriptedOrigin([{ say: "done" }], after));
+  // The resume goes on at the model's second turn: a bash, which makes its sandbox, then its answer.
+  await run.start("runner-b", scriptedOrigin([BASH, BASH, { say: "done" }], after));
   const row = await run.settled(["ended"]);
   assert.equal(row.state, "ended");
   assert.deepEqual(run.docker.made, ["c1", "c2"], "a fresh sandbox for the resume");
-  assert.deepEqual(before.map((body) => reminders(body).length), [0], "the first claim's request carries none");
+  assert.deepEqual(before.map((body) => reminders(body).length), [0, 0], "the first claim's requests carry none");
   assert.ok(after.length >= 1, "the resume sent a request");
   assert.deepEqual(after.map(reminders), [[NOTE], ...after.slice(1).map(() => [])], "the resume's first request carries it once, in the sandbox's words; no later one");
   const said = await run.summaries();
@@ -201,10 +208,12 @@ test("a server's clean stop mid-request, then a restart: the resumed sandbox run
 const HOLD = "The sandbox is kept for 10 minutes while you decide.";
 const SAME = `${READY} It's the same sandbox, as the wait left it.`;
 const LAPSED_NEW = `${READY} The sandbox wasn't kept: 10 minutes passed. It's a new sandbox: the one before is gone, with what was on it.`;
-const BASH_ASKS = { tools: ["bash"], toolSettings: { bash: { permission: "ask" } } };
-const CAT = [{ call: "bash", args: { command: "cat /tmp/outside-1" } }, { say: "done" }];
+const BASH_ASKS = { tools: ["bash", "read"], toolSettings: { bash: { permission: "ask" } } };
+/** A read first, which makes the run's sandbox (at its first tool call that uses it), then the bash that asks. */
+const CAT = [READ, { call: "bash", args: { command: "cat /tmp/outside-1" } }, { say: "done" }];
 
-/** A sandbox run parked on its bash's ask, a file left in the sandbox's /tmp (outside the run's folder) before it. */
+/** A sandbox run parked on its bash's ask, its sandbox made by a read before it, a file left in the sandbox's /tmp
+ *  (outside the run's folder) before the park. */
 async function parkedOnBash(t) {
   const run = await opened(t, BASH_ASKS);
   const requests = [];
@@ -282,9 +291,10 @@ test("a sandbox run approved after 10 minutes goes on on a new sandbox: the kept
 });
 
 test("an ask_person park keeps the sandbox too: the answer goes on on the same one", { timeout: 120_000 }, async (t) => {
-  const run = await opened(t, { tools: ["ask_person"] });
+  const run = await opened(t, { tools: ["ask_person", "read"] });
   const requests = [];
-  await run.start("runner-a", scriptedOrigin([{ call: "ask_person", args: { question: "Which region?" } }, { say: "done" }], requests));
+  // A read first makes the sandbox; the ask then parks the run.
+  await run.start("runner-a", scriptedOrigin([READ, { call: "ask_person", args: { question: "Which region?" } }, { say: "done" }], requests));
   await run.settled(["parked"]);
   assert.equal(run.docker.held.size, 1, "kept at the park");
   await sendCommand(run.server, RUN, { kind: "steer", body: { text: "us-west-2" } });

@@ -794,6 +794,26 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "capabilities",
+      "get-live"
+    ],
+    "operationId": "getLive",
+    "method": "GET",
+    "path": "/live",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Whether this server's process is up and its event loop turns"
+  },
+  {
+    "command": [
       "cli-learning",
       "complete"
     ],
@@ -2320,6 +2340,52 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-trigger-conversation"
+    ],
+    "operationId": "getTriggerConversation",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/conversations/{key}",
+    "pathParams": [
+      "trigger_id",
+      "key"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One conversation of a webhook trigger with `conversation`, by its key: its state and its run"
+  },
+  {
+    "command": [
+      "local",
+      "get-trigger-firing"
+    ],
+    "operationId": "getTriggerFiring",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/firings/{firing_id}",
+    "pathParams": [
+      "trigger_id",
+      "firing_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One firing of the trigger, by its key: its run once started"
+  },
+  {
+    "command": [
+      "local",
       "get-workspace-archil"
     ],
     "operationId": "getWorkspaceArchil",
@@ -3142,6 +3208,30 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "cap_pricing",
+        "type": "string",
+        "enum": [
+          "expected"
+        ],
+        "required": false,
+        "description": "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422)."
+      },
+      {
+        "name": "ceiling_usd",
+        "type": "number",
+        "required": false,
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+      },
+      {
+        "name": "raises",
+        "type": "string",
+        "enum": [
+          "never"
+        ],
+        "required": false,
+        "description": "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422)."
+      },
+      {
         "name": "model_key",
         "type": "string",
         "required": false,
@@ -3185,6 +3275,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "pane",
+        "type": "string",
+        "enum": [
+          "codex",
+          "pi",
+          "claude",
+          "agy"
+        ],
+        "required": false,
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
       }
     ],
     "hasBody": true,
@@ -3210,8 +3312,7 @@ export const COMMANDS = [
       },
       "input": {
         "content": "Research https://stripe.com and write the brief."
-      },
-      "max_cost_usd": 1
+      }
     },
     "raw": false,
     "summary": "Start a run of an agent another system owns, given inline"
@@ -3631,7 +3732,7 @@ export const COMMANDS = [
         "name": "said",
         "type": "string",
         "required": false,
-        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where `features.messages.said` is true."
+        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. 503 `unavailable`, retryable, with `retry_after_ms`, nothing written, while a runner that does not know `said` is there (a deploy that rolls the server before its runners): any runner but a release of 0.1.0-beta.64 or later or a canary of this server's own build. That runner could apply the message and end its run, and would keep the whole `content` in the run's learning. Send it again once every runner runs such a build. Offered where `features.messages.said` is true."
       },
       {
         "name": "learn",
@@ -3692,6 +3793,12 @@ export const COMMANDS = [
     "query": [],
     "headers": [],
     "bodyFlags": [
+      {
+        "name": "ceiling_usd",
+        "type": "number",
+        "required": false,
+        "description": "The ceiling the run stands under from this raise (RunCreate `ceiling_usd`), at or above the raised cap (422 `invalid` below it); it may be lower than the last one. Left out: none, the raised cap alone. Sent with a raise only: a ceiling alone raises nothing (422)."
+      },
       {
         "name": "max_cost_usd",
         "type": "number",
@@ -3839,6 +3946,36 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "revision",
+        "type": "string",
+        "required": false,
+        "description": "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started."
+      },
+      {
+        "name": "cap_pricing",
+        "type": "string",
+        "enum": [
+          "expected"
+        ],
+        "required": false,
+        "description": "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422)."
+      },
+      {
+        "name": "ceiling_usd",
+        "type": "number",
+        "required": false,
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+      },
+      {
+        "name": "raises",
+        "type": "string",
+        "enum": [
+          "never"
+        ],
+        "required": false,
+        "description": "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422)."
+      },
+      {
         "name": "model_key",
         "type": "string",
         "required": false,
@@ -3882,6 +4019,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "pane",
+        "type": "string",
+        "enum": [
+          "codex",
+          "pi",
+          "claude",
+          "agy"
+        ],
+        "required": false,
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
       }
     ],
     "hasBody": true,
@@ -3893,8 +4042,7 @@ export const COMMANDS = [
     "example": {
       "input": {
         "content": "Research https://stripe.com and write the brief."
-      },
-      "max_cost_usd": 1
+      }
     },
     "raw": false,
     "summary": "Start a run"
@@ -4810,12 +4958,11 @@ export const COMMANDS = [
         "agent_id": "due-diligence",
         "input": {
           "content": "Research https://stripe.com again and say what changed this week."
-        },
-        "max_cost_usd": 1
+        }
       }
     },
     "raw": false,
-    "summary": "Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run"
+    "summary": "Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run"
   },
   {
     "command": [
@@ -4930,7 +5077,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The triggers: schedules and signed webhooks that start an agent's capped runs or message a run"
+    "summary": "The triggers: schedules and signed webhooks that start an agent's runs or message a run"
   },
   {
     "command": [

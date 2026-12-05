@@ -18,7 +18,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { startRunnerProcess } from "../dist/runner/main.js";
+import { startRunnerProcess, watchFloor } from "../dist/runner/main.js";
+import { serveVersion } from "../dist/otel/tracer.js";
 import { LAST_UNMARKED, migrate, Unanswered, migrationsIn, openPostgresStore, openSqliteStore, RunnerBelowFloor, runnerFloorOf, runnerOn, StoreAwaitsServer } from "../dist/store/index.js";
 import { refuseBelowFloor } from "../dist/store/postgres/migrate.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
@@ -157,7 +158,7 @@ test("a breaking migration under a running runner of the earlier build: it claim
   await until(async () => (await row(sql, schema, "run-1")).runner === "runner-old", "it holds the run");
   await migrateTo(sql, schema, [later(true)]);
   const why = await Promise.race([started.outdated, new Promise((resolve) => setTimeout(() => resolve("never"), 10_000))]);
-  assert.equal(why, `the store is at schema version ${KNOWN + 1}, and its runner floor rose to ${KNOWN + 1}, above the version this runner knows (${KNOWN}): a later server changed the schema in a way this runner cannot run beside`);
+  assert.equal(why, `the store is at schema version ${KNOWN + 1}, and its runner floor rose to ${KNOWN + 1}, above the version this runner (agentrun ${serveVersion()}) knows (${KNOWN}): a later server changed the schema in a way this runner cannot run beside`);
   // The later server queues a run now. The runner has a free loop (2, holding 1) and polls every second: it claims nothing.
   await queueRaw(sql, schema, "run-2");
   await new Promise((resolve) => setTimeout(resolve, 2_500));
@@ -174,9 +175,19 @@ test("a breaking migration under a running runner of the earlier build: it claim
   await assert.rejects(runner(t, schema, { createLoop: fauxLoops().createLoop }), (error) => {
     assert.equal(error.name, "RunnerRefused");
     assert.ok(error.cause instanceof RunnerBelowFloor, String(error.cause));
-    assert.equal(error.message, `The store in the Postgres schema ${schema} is at schema version ${KNOWN + 1}, and a runner on it must know version ${KNOWN + 1} or later; this runner knows ${KNOWN}: run a runner of the server's release.`);
+    assert.equal(error.message, `The store in the Postgres schema ${schema} is at schema version ${KNOWN + 1}, and a runner on it must know version ${KNOWN + 1} or later; this runner (agentrun ${serveVersion()}) knows ${KNOWN}: run a runner of the server's release.`);
     return true;
   });
+});
+
+// What a refused runner says names its own build beside the schema versions, so whoever runs a stray runner finds which
+// release it is in their own log: the floor read's words, on either store (no database here: the floor read is the store's).
+test("a runner whose floor read finds the floor above what it knows says so, naming its agentrun version, the floor and the version it knows", async (t) => {
+  const store = { schemaState: async () => ({ version: KNOWN + 1, runnerFloor: KNOWN + 1, known: KNOWN }) };
+  const floor = watchFloor(store, KNOWN, 20);
+  t.after(() => floor.stop());
+  const why = await Promise.race([floor.outdated, new Promise((resolve) => setTimeout(() => resolve("never"), 5_000))]);
+  assert.equal(why, `the store is at schema version ${KNOWN + 1}, and its runner floor rose to ${KNOWN + 1}, above the version this runner (agentrun ${serveVersion()}) knows (${KNOWN}): a later server changed the schema in a way this runner cannot run beside`);
 });
 
 test("an idle runner of the earlier build, holding no run, reads the floor too: a breaking migration stops it", ONLY, async (t) => {
@@ -187,7 +198,7 @@ test("an idle runner of the earlier build, holding no run, reads the floor too: 
   assert.deepEqual(started.runner.held(), [], "it holds nothing");
   await migrateTo(sql, schema, [later(true)]);
   const why = await Promise.race([started.outdated, new Promise((resolve) => setTimeout(() => resolve("never"), 10_000))]);
-  assert.match(why, new RegExp(`runner floor rose to ${KNOWN + 1}, above the version this runner knows \\(${KNOWN}\\)`));
+  assert.match(why, new RegExp(`runner floor rose to ${KNOWN + 1}, above the version this runner \\(agentrun ${serveVersion().replace(/\./g, "\\.")}\\) knows \\(${KNOWN}\\)`));
 });
 
 test("a runner of a later build than the schema's waits for its server: refused, nothing written, then it runs once the server migrated", ONLY, async (t) => {
@@ -309,27 +320,85 @@ test("the learning rows' migration (0032) is breaking for runners: a schema migr
 });
 
 // The ledger's re-record mark (0034) and the imported packages' workspace keys (0036) are breaking for runners; the
-// workspace columns (0033), the hooked firing column (0035) and the runs' fetch group (0037) are additive: the floor this
-// build's Postgres store holds is 0036, so a runner of a build before the upload keys is refused, and one that knows 0036
-// still opens a store at 0037.
-test("the reopened-run ledger mark (0034) and the upload keys (0036) are breaking, the workspace columns (0033), the hooked firing column (0035) and the runs' fetch group (0037) additive: this build's floor is 36", () => {
+// workspace columns (0033) and the hooked firing column (0035) are additive: the floor this build's Postgres store holds
+// is 0036, so a runner of any earlier build is refused, and drains before this build's server starts.
+test("the reopened-run ledger mark (0034) and the upload keys (0036) are breaking, the workspace columns (0033) and the hooked firing column (0035) additive: the floor at 36 is 36", () => {
   const all = migrationsIn();
   const byName = (name) => all.find((m) => m.name === name);
   assert.deepEqual([byName("workspace")?.version, byName("workspace")?.breaking], [33, false], "0033_workspace.sql, additive");
   assert.deepEqual([byName("learning_ledger_rerecorded")?.version, byName("learning_ledger_rerecorded")?.breaking], [34, true], "0034_learning_ledger_rerecorded.sql, -- runners: breaking");
   assert.deepEqual([byName("trigger_firing_hooked")?.version, byName("trigger_firing_hooked")?.breaking], [35, false], "0035_trigger_firing_hooked.sql, additive");
   assert.deepEqual([byName("imported_templates_by_workspace")?.version, byName("imported_templates_by_workspace")?.breaking], [36, true], "0036_imported_templates_by_workspace.sql, -- runners: breaking");
-  assert.deepEqual([byName("run_fetch_group")?.version, byName("run_fetch_group")?.breaking], [37, false], "0037_run_fetch_group.sql, additive");
-  assert.deepEqual(all.slice(-3).map((m) => m.version), [35, 36, 37], "0035, 0036 then 0037, in order");
-  const latest = Math.max(...all.map((m) => m.version));
-  assert.equal(latest, 37);
-  const state = { version: latest, runnerFloor: floorAt(latest) };
+  const state = { version: 36, runnerFloor: floorAt(36) };
   assert.equal(state.runnerFloor, 36);
   assert.equal(runnerOn(state, 33), "refused", "a runner that knows the workspace columns only");
   assert.equal(runnerOn(state, 34), "refused", "a runner that knows the ledger mark but not the hooked column");
   assert.equal(runnerOn(state, 35), "refused", "a runner of the build before the upload keys");
-  assert.equal(runnerOn(state, 36), "opens", "a runner of the build before the fetch group opens it: it reads no fetch group");
+  assert.equal(runnerOn(state, 36), "opens", "a runner that knows 36 opens it");
+});
+
+// The runner floor (0037) is raised with no change to the schema: a runner of a build before it chooses a model the
+// server admits differently (a namespaced gateway id such as agent-model/fireworks/kimi-k3 is refused by its name check
+// after its sandbox starts), and such a runner still claims from the same store while it knows 36. Raising the floor is
+// the one refusal every runner since the floor's reading (beta.80) obeys: at its next floor read it claims nothing more,
+// hands its runs back and exits 3, in words that name the floor and the version it knows.
+test("the runner floor (0037) is breaking for runners and changes no table: this build's floor is 37, and a runner of any build that knows 36 is refused", () => {
+  const all = migrationsIn();
+  const floor = all.find((m) => m.version === 37);
+  assert.deepEqual([floor?.name, floor?.breaking], ["runner_floor", true], "0037_runner_floor.sql, -- runners: breaking");
+  assert.deepEqual(all.slice(35, 37).map((m) => m.version), [36, 37], "0036 then 0037, in order");
+  const statements = floor.sql.replace(/--.*$/gm, "").split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
+  assert.deepEqual(statements, ["UPDATE store_meta SET schema_version = 37 WHERE singleton = 1"], "no statement but the version store_meta keeps, as every migration sets it");
+  const state = { version: 37, runnerFloor: floorAt(37) };
+  assert.equal(state.runnerFloor, 37);
+  assert.equal(runnerOn(state, 36), "refused", "a runner of a build before the floor (every release through this one's predecessor)");
+  assert.throws(() => refuseBelowFloor("agentrun", state, 36), (error) => error instanceof RunnerBelowFloor && error.floor === 37 && error.known === 36);
   assert.equal(runnerOn(state, 37), "opens", "this build's runner opens it");
+});
+
+test("the conversation opener column (0038) is additive: the floor at 38 stays 37, and a runner that knows 38, or only 37, opens it", () => {
+  const all = migrationsIn();
+  const opener = all.find((m) => m.version === 38);
+  assert.deepEqual([opener?.name, opener?.breaking], ["trigger_conversation_opener", false], "0038_trigger_conversation_opener.sql, additive");
+  const state = { version: 38, runnerFloor: floorAt(38) };
+  assert.equal(state.runnerFloor, 37);
+  assert.equal(runnerOn(state, 36), "refused", "a runner of a build before the floor");
+  assert.equal(runnerOn(state, 37), "opens", "a runner that knows 37 opens it: it reads no conversation");
+  assert.equal(runnerOn(state, 38), "opens", "a runner that knows 38 opens it");
+});
+
+// The panes' tables (0039, EXPERIMENTAL) are breaking for runners: a runner of the build before them reads a pane run's
+// launch without its `pane` and would run it as an ordinary run, so the floor rises to 39 and that runner stops claiming.
+// Their `cli` check admits the four CLIs a pane is built for in one migration, so a later pane needs none of its own.
+test("the panes' migration (0039) is breaking for runners: the floor rises to 39, a runner that knows only 38 is refused, and its CLI check admits codex, pi, claude and agy", () => {
+  const all = migrationsIn();
+  const panes = all.find((m) => m.version === 39);
+  assert.deepEqual([panes?.name, panes?.breaking], ["agent_panes", true], "0039_agent_panes.sql says \"-- runners: breaking\" in its leading comment");
+  assert.equal(all.filter((m) => m.version === 37).length, 1, "one 0037, the runner floor");
+  assert.equal(all.filter((m) => m.version === 38).length, 1, "one 0038, the conversation opener");
+  assert.deepEqual(all.slice(37, 39).map((m) => m.version), [38, 39], "0038 then 0039, in order");
+  assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_attaches[\s\S]*CHECK \(cli IN \('codex', 'pi', 'claude', 'agy'\)\)/);
+  assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_panes/);
+  const state = { version: 39, runnerFloor: floorAt(39) };
+  assert.equal(state.runnerFloor, 39);
+  assert.equal(runnerOn(state, 38), "refused", "a runner of the build before the panes, which would run a pane run as an ordinary one");
+  assert.equal(runnerOn(state, 39), "opens", "this build's runner");
+});
+
+// The runs' fetch group (0040) is additive: the column is nullable and a runner of an earlier build neither reads nor
+// writes it, so the floor stays where the panes put it and a runner that knows 39 still opens the store.
+test("the runs' fetch group column (0040) is additive: the floor at 40 stays 39, and a runner that knows 40, or only 39, opens it", () => {
+  const all = migrationsIn();
+  const group = all.find((m) => m.version === 40);
+  assert.deepEqual([group?.name, group?.breaking], ["run_fetch_group", false], "0040_run_fetch_group.sql, additive");
+  assert.equal(all.filter((m) => m.name === "run_fetch_group").length, 1, "one fetch group migration, at 0040");
+  assert.deepEqual(all.slice(-2).map((m) => m.version), [39, 40], "0039 then 0040, in order");
+  assert.match(group.sql, /ALTER TABLE runs ADD COLUMN IF NOT EXISTS fetch_group TEXT/);
+  const state = { version: 40, runnerFloor: floorAt(40) };
+  assert.equal(state.runnerFloor, 39);
+  assert.equal(runnerOn(state, 38), "refused", "a runner of the build before the panes");
+  assert.equal(runnerOn(state, 39), "opens", "a runner that knows 39 opens it: it reads no fetch group");
+  assert.equal(runnerOn(state, 40), "opens", "this build's runner");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

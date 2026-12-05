@@ -161,6 +161,7 @@ test("the runner's metric lines: claims, hand-backs by cause, a lost claim, the 
   assert.deepEqual(fieldsOf(metricLine("r1", { type: "claim-lost", runId: "run-1", epoch: 3, why: "fenced" })), { event: "runner_hand_back", runner: "r1", run: "run-1", epoch: "3", cause: "claim_lost", why: "fenced" }, "a fenced claim had no deadline fire");
   assert.deepEqual(fieldsOf(metricLine("r1", { type: "claim-revived", runId: "run-1", epoch: 3, lateMs: 58_000 })), { event: "runner_claim_revived", runner: "r1", run: "run-1", epoch: "3", late_ms: "58000" });
   assert.deepEqual(fieldsOf(metricLine("r1", { type: "drained", ms: 1200, held: 2, left: 1 })), { event: "runner_drained", runner: "r1", ms: "1200", held: "2", left: "1" });
+  assert.deepEqual(fieldsOf(metricLine("r1", { type: "lost-too-often", runId: "run-1", epoch: 4, lost: 3 })), { event: "runner_run_lost_too_often", runner: "r1", run: "run-1", epoch: "4", lost: "3" });
   for (const event of [{ type: "started", runId: "run-1", agent: "a", kind: "agentic" }, { type: "released", runId: "run-1", epoch: 3, end: "ended" }, { type: "error", step: "poll", message: "x" }]) {
     assert.equal(metricLine("r1", event), undefined, `${event.type} has no metric line`);
   }
@@ -205,18 +206,22 @@ test("the gauge says its line on its interval until stopped", async () => {
   assert.equal(fieldsOf(lines.at(-1)).active, "2");
 });
 
-test("a runner beside a server says a lost claim's metric line as well as its trouble line, and each other event's metric beside its own line", async () => {
+test("a runner beside a server says a lost claim's metric line as well as its trouble line, and each other event's metric beside its own line, each at its level and with its run", async () => {
   const { besideLines } = await import("../dist/runner/beside.js");
   const { troubleLine } = await import("../dist/runner/main.js");
   const { runLine } = await import("../dist/print.js");
   const say = { metricLine, troubleLine, runLine };
   const lost = besideLines("r1", { type: "claim-lost", runId: "run-1", epoch: 2, why: "fenced" }, say);
-  assert.deepEqual(lost.map(({ line, error }) => [fieldsOf(line).event ?? line, error]), [["runner_hand_back", false], ["Runner r1 lost its claim on run-1 (fenced)", false]]);
+  assert.deepEqual(lost.map(({ line, error, level, run }) => [fieldsOf(line).event ?? line, error, level, run]), [["runner_hand_back", false, "info", "run-1"], ["Runner r1 lost its claim on run-1 (fenced)", false, "warn", "run-1"]]);
   assert.equal(fieldsOf(lost[0].line).cause, "claim_lost");
   const claimed = besideLines("r1", { type: "claimed", claim: { runId: "run-1", runner: "r1", epoch: 1, until: 0, from: "queued" } }, say);
   assert.deepEqual(claimed.map(({ line }) => fieldsOf(line).event), ["runner_claimed"]);
   const started = besideLines("r1", { type: "started", runId: "run-1", agent: "a", kind: "agentic" }, say);
   assert.deepEqual(started.map(({ line }) => fieldsOf(line).event), ["run_started"]);
   const failed = besideLines("r1", { type: "error", step: "poll", message: "down" }, say);
-  assert.deepEqual(failed, [{ line: "Runner r1: poll: down", error: true }]);
+  assert.deepEqual(failed, [{ line: "Runner r1: poll: down", error: true, level: "error" }]);
+  const renew = besideLines("r1", { type: "error", step: "renew", runId: "run-2", message: "the store said no" }, say);
+  assert.deepEqual(renew, [{ line: "Runner r1: renew run-2: the store said no", error: true, level: "error", run: "run-2" }]);
+  const refusing = besideLines("r1", { type: "refusing", reason: "its memory is spoken for" }, say);
+  assert.deepEqual(refusing.map(({ level, run }) => [level, run]), [["warn", undefined]]);
 });

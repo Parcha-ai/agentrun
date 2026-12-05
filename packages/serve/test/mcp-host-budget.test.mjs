@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { EffectFailure, runWorkflow } from "@parcha/agentrun-dsl";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
-import { hostOf } from "@parcha/agentrun-web";
+import { hostOf } from "@parcha/agentrun-web/server";
 import { budgetHost, FETCH_BUDGET_EVENT, fetchBudgets, forgetFetchBudgets, MCP_BUDGET_EVENT, runnerAdmit, runnerWait } from "../dist/fetch-budget.js";
 import { ADMIT_WAIT_MS, mcpGateway } from "../dist/mcp-gateway.js";
 import { bookedIn } from "../dist/paid-calls.js";

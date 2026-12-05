@@ -109,7 +109,7 @@ const deferred = () => {
  *  and billed at `billed` a request, its root and children answered by `fetch`. `judged`: each request the cap judged.
  *  `parks`: a refusal parks the run for a raise in the cap's words (the kernel cap's parkOf, as the server's runs are
  *  launched), else it fails the run. */
-async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model, price, hooks, extensions = [delegate], parks = false }) {
+async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model, price, hooks, extensions = [delegate], parks = false, rateOf }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-cap-wrap-up-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -128,7 +128,7 @@ async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model,
     session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
     input: "Follow the script.",
     ...(parks ? { cap: { capUsd, park: (refusal, capNow) => kernelCap.parkOf(refusal, capNow), checkRaise: kernelCap.checkRaise, followUpOf: kernelCap.followUpOf } } : {}),
-    runCap: { capUsd: () => (typeof capUsd === "function" ? capUsd() : capUsd), modelOf: () => model ?? priced(hold), judged: (request, answer) => void judged.push(answer) },
+    runCap: { capUsd: () => (typeof capUsd === "function" ? capUsd() : capUsd), modelOf: () => model ?? priced(hold), judged: (request, answer) => void judged.push(answer), ...(rateOf ? { rateOf } : {}) },
     hooks: hooks ?? quiet,
     gate: () => "allow",
   }), { restartLimit: MAX_RESTARTS });
@@ -412,6 +412,55 @@ test("a pending paid step (its call returned, settled by a later call) counts to
   assert.ok((await notesKept(server)).length >= 1, "the note counts the pending step whole as the gate does: told no later than the refusal");
 });
 
+/** The server absorbs `providers` (AGENTRUN_ABSORBED_PROVIDERS, read in this process) for the rest of test `t`. */
+function absorbing(t, providers) {
+  const before = process.env.AGENTRUN_ABSORBED_PROVIDERS;
+  process.env.AGENTRUN_ABSORBED_PROVIDERS = providers;
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_ABSORBED_PROVIDERS : (process.env.AGENTRUN_ABSORBED_PROVIDERS = before)));
+}
+
+test("a pending paid step of a provider the server absorbs is left out of the wrap-up, by the note as by the gate: the read beside it runs and no note is told", async (t) => {
+  // The same pending step as above, charged by fal, which the server absorbs: the cap holds it apart from the run's
+  // spend, and so do the gate and the note, so neither winds the run down for its hold.
+  absorbing(t, "fal");
+  const { row, requests, ran, server, judged } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.paid.admit({ id: "job-1", name: "a queued job", holdUsd, basis: "its quoted price", pending: true, chargedBy: "fal" }),
+    close: (ledger) => ledger.paid.settle("job-1", 0.001),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], JSON.stringify(row));
+  assert.deepEqual(texts(requests), ["opened", "read", "closed"], "the read beside the absorbed step ran");
+  assert.equal(ran.read, 1);
+  assert.deepEqual(await refusalsKept(server), [], "no call was refused for the cap");
+  assert.deepEqual(await notesKept(server), [], "no wrap-up note was told: the note leaves the absorbed hold out as the gate does");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
+test("a charge of a provider the server absorbs is left out of the note's spend once, never twice: a pending step of the run's own past the line still has the note told", async (t) => {
+  // The run first searches on parallel, which the server absorbs, at $0.50, then opens a pending step of its own held
+  // past the line (the pending case above, a request later: held $0.01 less). The search is none of the cap's: the run's
+  // own figures are those of the case above, so the read is refused and the note comes due as there. Taken off twice,
+  // the note would read the run $0.50 under its spend and never come.
+  absorbing(t, "parallel");
+  let ledger;
+  const ran = { read: 0 };
+  const tools = {
+    search: { name: "search", replaySafe: false, run: async () => (await ledger.paid.admit({ id: "search-1", name: "a paid search", holdUsd: 0.5, basis: "its price", chargedBy: "parallel" }), await ledger.paid.settle("search-1", 0.5), "searched") },
+    open: { name: "open", replaySafe: false, run: async () => (await ledger.paid.admit({ id: "job-1", name: "a queued job", holdUsd: OUT - 0.01, basis: "its quoted price", pending: true }), "opened") },
+    read: { name: "read", replaySafe: true, run: async () => (ran.read++, "read") },
+    close: { name: "close", replaySafe: false, run: async () => (await ledger.paid.settle("job-1", 0.001), "closed") },
+  };
+  const requests = [];
+  const scripted = scriptedOrigin([{ call: "search" }, { call: "open" }, { call: "read" }, { call: "close" }, { say: "answered after the step settled" }], requests);
+  const told = scriptedOrigin(Array.from({ length: 6 }, () => ({ say: "answered from what it had" })), requests);
+  const fetch = (url, init) => (toldToWrapUp(JSON.parse(String(init.body))) ? told : scripted)(url, init);
+  const { row, server } = await wrapRun(t, { capUsd: 1, hold: 0.01, billed: 0.01, fetch, tools, onLedger: (given) => void (ledger = given) });
+  assert.deepEqual([row.state, row.summary], ["ended", null], `it answered from what it had: ${JSON.stringify(row)}`);
+  assert.equal(ran.read, 0, "the read beside the pending step was refused");
+  assert.ok((await refusalsKept(server)).length >= 1, "the refusal is kept on the run");
+  assert.ok((await notesKept(server)).length >= 1, `the note is told no later than the refusal: ${JSON.stringify(await notesKept(server))}`);
+});
+
 test("a single-agent run under a $0.30 cap spends past 75% and still works: its tools stop only when it can no longer afford a typical step and a final answer, and it answers under the cap", async (t) => {
   // Each request held at $0.04 (its step-0 answer; $0.01 at its least) and billed at $0.03: it keeps back $0.03 + $0.01.
   // Eight reads run ($0.24 spent, past 75% of the cap, $0.28 with what it keeps back); the ninth comes at $0.27 and is
@@ -431,6 +480,25 @@ test("a single-agent run under a $0.30 cap spends past 75% and still works: its 
   assert.equal(typeof kept[0].callId, "string");
   assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request: the answer fit");
   assert.ok(requests.length * BILLED <= CAP + 1e-9, `billed $${(requests.length * BILLED).toFixed(2)} of a $${CAP} cap`);
+});
+
+test("on a run with rates the tools gate counts as the cap does: a $0.60 cap at a rate of 2 stops the same ninth read as a $0.30 cap without rates, and the run answers under it", async (t) => {
+  // The $0.30 case above in the host's dollars: each request held at $0.08 of the host's (its $0.04 at 2) and billed
+  // $0.06 of them, so the run keeps back $0.06 + $0.02. Counted in the providers' dollars instead, the gate would read
+  // half the spend and let reads run on until the cap refused a request.
+  const CAP = 0.6;
+  const BILLED = 0.03;
+  const requests = [];
+  const { tools, ran } = suiteTools();
+  const fetch = scriptedOrigin([...Array.from({ length: 12 }, () => ({ call: "read" })), { say: "answered under the cap" }], requests);
+  const fetchTold = scriptedOrigin(Array.from({ length: 4 }, () => ({ say: "answered under the cap" })), requests);
+  const { row, judged, server } = await wrapRun(t, { capUsd: CAP, hold: 0.04, billed: BILLED, tools, rateOf: () => 2, fetch: (url, init) => (toldToWrapUp(JSON.parse(String(init.body))) ? fetchTold : fetch)(url, init) });
+  assert.deepEqual([row.state, row.summary], ["ended", null], `the run ended answered: ${JSON.stringify(row)}`);
+  assert.equal(ran.read, 8, "eight reads ran, as on the $0.30 cap without rates");
+  assert.deepEqual(resultsIn(requests).filter((result) => result.text === WRAP_UP_TEXT), [{ text: WRAP_UP_TEXT, isError: true }], "one call refused, the ninth");
+  assert.deepEqual((await refusalsKept(server)).map((data) => data.capUsd), [CAP], "the refusal is kept under its cap");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request: the gate stopped the tools first");
+  assert.ok(requests.length * BILLED * 2 <= CAP + 1e-9, `billed $${(requests.length * BILLED).toFixed(2)} of the providers', $${(requests.length * BILLED * 2).toFixed(2)} at 2, on a $${CAP} cap`);
 });
 
 test("a $1 run on Sonnet asking 64,000 output tokens a request still calls its tools: what it keeps back is a typical step and the least answer, never a whole worst-case request", async (t) => {

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JEV_PUBLISHED_PRICING, jevProvider } from '../../jev/dist/index.js';
-import { deciderFrom, QUESTIONS_PER_REQUEST, STATE_BUDGET_BYTES } from '../../web/dist/index.js';
+import { deciderFrom, QUESTIONS_PER_REQUEST, STATE_BUDGET_BYTES } from '../../web/dist/server.js';
 import { anthropicDecisionPrice, anthropicProvider, PARALLEL_DECISION_PRICE, parallelProvider } from '../dist/index.js';
 
 const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });

@@ -49,11 +49,22 @@ function logsOf(t) {
   return () => chunks.join("");
 }
 
-/** Every file under `dir`, recursively, as text (latin1: bytes kept one to one). */
+/** Every file under `dir`, recursively, as text (latin1: bytes kept one to one). The server moves a finished run's scratch
+ *  aside and removes it, perhaps while this walks: a folder gone meanwhile holds nothing to read and is skipped, where a
+ *  recursive readdir fails whole with ENOENT. */
 async function filesUnder(dir) {
   const out = [];
-  for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) {
-    if (entry.isFile()) out.push({ path: join(entry.parentPath, entry.name), text: await readFile(join(entry.parentPath, entry.name), "latin1").catch(() => "") });
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return out;
+    throw error;
+  }
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await filesUnder(path)));
+    else if (entry.isFile()) out.push({ path, text: await readFile(path, "latin1").catch(() => "") });
   }
   return out;
 }

@@ -10,7 +10,7 @@
 # user the Docker socket's. It fails, one line for each, when:
 #   - the capabilities do not say run_isolation "uid";
 #   - the server's user is in more than 4 groups, or in any slot's group;
-#   - the run's process holds any secret but its tool's (Parallel's: the agent, on an OpenAI model, is granted web_search;
+#   - the run's process holds any secret but its tool's (Firecrawl's, ahead of Parallel's: the agent, on an OpenAI model, is granted web_search;
 #     the faux model sends no key, so no model provider's), as its own secrets module answers secret(name), or has one in
 #     its environment;
 #   - the run's process, or a program it starts, runs as the uid that owns the data directory (the server's) or one

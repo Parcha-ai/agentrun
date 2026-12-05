@@ -25,6 +25,9 @@ import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -129,7 +132,7 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
     const row = await server.runs.get(id);
     return ["ended", "failed", "stopped"].includes(row?.state) && row.runner === null && row;
   }, `run ${id} ended`);
-  const launchOf = (question, learningStart, cap) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...(learningStart ? { learning: learningStart } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) });
+  const launchOf = (question, learningStart, cap) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learningStart ? { learning: learningStart } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) });
   // The agent's earlier runs: by hand, each ended before the next starts (the newest last), no learning start.
   for (let i = 0; i < prior; i++) {
     await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
@@ -532,7 +535,7 @@ test("(a) compile_after 5, 5 own completed runs then 250 workflow-served runs, t
     learning: { proposal: async () => undefined, records: async () => [], ...Object.fromEntries(["saveOf", "newest", "itemsAt"].map((read) => [read, async () => { opened++; throw new Error("learning read: the compile is due"); }])) },
   };
   const deps = { store };
-  await askOf(deps, { runId: "now", agentId: "agent-1", outcome: "completed", refuse: [], seedWorkflows: 0 }).catch(() => undefined);
+  await askOf(deps, { runId: "now", agentId: "agent-1", outcome: "completed", refuse: [], caller: CALLER, seedWorkflows: 0 }).catch(() => undefined);
   assert.equal(opened > 0, true, "the 5 own runs are found behind the 250 served ones: the compile is due");
 });
 
@@ -565,6 +568,7 @@ const { CORRECTED_HOLD } = await import("../dist/runner/promotion.js");
 const { runLearningEnd } = await import("../dist/store-reads/learning.js");
 const { wordsOf, said } = await import("../dist/learning-words.js");
 const { correctionAppliesOf } = await import("../dist/runner/learning-end.js");
+
 const REVISE_ASK = "One more turn: revise your learned workflow `answer`";
 /** The revision the faux model drafts when a revise is asked: its node told to answer exactly, on the agent's model (an
  *  answering node on the fast tier is refused by the draft checks). */

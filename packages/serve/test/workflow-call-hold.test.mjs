@@ -3,7 +3,8 @@
 // taken over by the effect's paid request (heldBooking, reservedBooking), and given back when nothing took it. A hold given
 // back is settled marked so (RunTools.settle's givenBack): its record is never a $0 charge or an unpriced one, so the run's
 // timeline shows no row for it. A request charged by anyone but whom the hold was taken for is refused unsent: it would
-// book under the wrong name.
+// book under the wrong name. On a run its host never raises (raises "never"), a paid tool's call refused for room fails in
+// words that name no raise and parks nothing; an llm call's, a model request's, parks as ever.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -69,10 +70,12 @@ test("a paid request charged by another than whom the hold was taken for is refu
   assert.match(refused.message, /^Not sent: Exa's search is charged by exa, not parallel, whom this call's hold was taken for\.$/);
 });
 
+const SEARCH_HOLD = { usd: 0.005, name: "Parallel's search", basis: "Parallel's list price", chargedBy: "parallel" };
+
 /** The two halves with a stand-in for the driver between them: each call of the outer half is one admission, answered
  *  from `receipts` (an earlier claim's completed effects, in order) before any new one runs the admitted half. Its ledger
- *  refuses each hold with `refusals` (in order; none left: admitted). */
-function admissions({ receipts = [], refusals = [] } = {}) {
+ *  refuses each hold with `refusals` (in order; none left: admitted). `hold`: what the call holds; `raises`: the run's. */
+function admissions({ receipts = [], refusals = [], hold = SEARCH_HOLD, raises } = {}) {
   const log = [];
   const paid = {
     admit: async (request) => {
@@ -88,9 +91,10 @@ function admissions({ receipts = [], refusals = [] } = {}) {
   const controller = new AbortController();
   const cap = holdAtEffects({ effect: (fn) => fn }, {
     paid: () => paid,
-    holdOf: () => ({ usd: 0.005, name: "Parallel's search", basis: "Parallel's list price", chargedBy: "parallel" }),
+    holdOf: () => hold,
     park: (refusal) => { log.push(["park", refusal.message]); controller.abort(new Error("parked")); },
     flush: async () => void log.push(["flush"]),
+    ...(raises ? { raises } : {}),
   });
   let ordinal = 0;
   const run = cap.admittedEffect(async () => (log.push(["sent"]), "found"));
@@ -126,4 +130,30 @@ test("a hold refused for good once the driver admitted the call ends its effect 
   // No `failing` stands outside here: the failure is the outcome the driver completes the effect with.
   assert.equal(thrown, undefined);
   assert.deepEqual(log.map(([op, , value]) => [op, value]), [["refused", undefined], ["completed", { ok: false, agentrun_serve_tool_failed: 'call node "search-0": no price for it' }]], JSON.stringify(log));
+});
+
+/** A refusal for room as the kernel cap makes one for a paid call: its figures name the step. */
+const roomFor = (step) => new CapRefused(`spend_cap_reached: Not sent: ${step.name} could cost up to $${step.holdUsd}. Raise the cap to at least $0.01 to continue.`, {
+  forGood: false,
+  spentUsd: 0,
+  figures: { spentUsd: 0, heldUsd: 0, needsUsd: step.holdUsd, leastCapUsd: 0.01, step },
+});
+
+test("raises never: a paid tool's call refused for room ends failed in words that name no raise, nothing sent, never parked", async () => {
+  const { log, call } = admissions({ refusals: [roomFor({ name: "Parallel's search", holdUsd: 0.005, basis: "Parallel's list price" })], raises: "never" });
+  const thrown = await call().then(() => undefined, (error) => error);
+  assert.equal(thrown, undefined, "no park: the run goes on");
+  assert.deepEqual(log.map(([op]) => op), ["refused", "completed"], JSON.stringify(log));
+  const ended = log.find(([op]) => op === "completed")[2];
+  assert.equal(ended.ok, false);
+  assert.equal(ended.agentrun_serve_tool_failed, "call node \"search-0\": spend_cap_reached: Not sent: Parallel's search could cost up to $0.005 (Parallel's list price), more than this run has left for it. Nothing was sent or charged, and this run's budget will not be raised: go on without Parallel's search.");
+  assert.equal(Object.hasOwn(ended, "agentrun_serve_cap_held"), false, "never held for a raise");
+});
+
+test("raises never: an llm call's hold refused for room is a model request's, held and parked as ever", async () => {
+  const llm = { usd: 0.02, name: "the claude-sonnet-5-5 answer", basis: "its worst price", llm: { price: { input: 3, output: 15 } } };
+  const { log, call } = admissions({ refusals: [roomFor({ name: llm.name, holdUsd: llm.usd, basis: llm.basis })], hold: llm, raises: "never" });
+  const thrown = await call().then(() => undefined, (error) => error);
+  assert.equal(thrown?.message, "parked");
+  assert.deepEqual(log.map(([op]) => op), ["refused", "completed", "flush", "park"], JSON.stringify(log));
 });

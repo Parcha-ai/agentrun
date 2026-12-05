@@ -60,8 +60,17 @@ export function findClaudeExecutable(cwd = dirname(fileURLToPath(import.meta.url
   }
 }
 
-/** `linux-x64`, `darwin-arm64`, `linux-x64-musl`, ... as the SDK names its platform packages. */
+/** This process's platform suffix, found once: the C library a process runs on does not change under it. */
+let suffix: string | undefined;
+
+/** `linux-x64`, `darwin-arm64`, `linux-x64-musl`, ... as the SDK names its platform packages. Found once per process: on
+ *  Linux it takes a diagnostic report (glibc or musl), which costs tens of milliseconds and more in a busy server (it
+ *  lists every open handle), and a claim asks for it more than once. */
 export function platformSuffix(): string {
+  return (suffix ??= suffixNow());
+}
+
+function suffixNow(): string {
   const base = `${process.platform}-${process.arch}`;
   if (process.platform !== 'linux') return base;
   const report = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;

@@ -3,14 +3,17 @@
 // caller can show estimates and turn a budget of its own into the server's figures. Each price is a decimal string, as
 // its setting says it (never a float's rounding), with where it comes from:
 //   - `setting`: the operator's setting (AGENTRUN_COMPUTE_USD_PER_*, AGENTRUN_BROWSER_USD_PER_HOUR_*);
-//   - `list`: no setting, a price built in (a browser provider's list price, $0 for a provider that bills nothing);
+//   - `list`: no setting, a price built in (a browser provider's list price, Archil's compute list price, $0 for a
+//     provider that bills nothing);
 //   - `unpriced`: none, a setting that can't be read, or a provider whose create never says a computer's size: its time
 //     runs outside the cap, as the meters say.
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { BROWSER_PRICE_ENV, BROWSER_PRICES, browserPrice, priceEnvOf } from "./browser-cost.js";
-import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
+import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computeListRate, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
+import { FAL_TOOL } from "./fal-gateway-models.js";
 import { MODEL_KEYS } from "./model.js";
 import { SERVED_PROVIDERS } from "./model-charger.js";
+import { MONID_PROVIDER } from "./tool-names.js";
 
 export type PriceSource = "setting" | "list" | "unpriced";
 export type ComputePrice = { provider: string; resource: ComputeResource; gpu_type: string | null; unit: (typeof COMPUTE_UNITS)[ComputeResource]; usd: string | null; source: PriceSource };
@@ -37,13 +40,16 @@ export function decimalOf(usd: number): string {
 const named = (text: string) => text.toUpperCase().replace(/[^A-Z0-9]/g, "_");
 
 /** One compute resource's price for `provider`: $0 (list) for a provider that bills nothing, unpriced for one that never
- *  says a computer's size, else its setting, else unpriced. */
+ *  says a computer's size, else its setting, else its list price when no setting is given, else unpriced. */
 function computePrice(provider: string, resource: ComputeResource, gpuType: string | null, env: NodeJS.ProcessEnv): ComputePrice {
   const base = { provider, resource, gpu_type: gpuType, unit: COMPUTE_UNITS[resource] };
   if (unmetered(provider)) return { ...base, usd: "0", source: "list" };
   if (unsized(provider)) return { ...base, usd: null, source: "unpriced" };
-  const set = readable(env[computePriceEnvOf(resource, provider, gpuType)]);
-  return set === undefined ? { ...base, usd: null, source: "unpriced" } : { ...base, usd: set, source: "setting" };
+  const text = env[computePriceEnvOf(resource, provider, gpuType)];
+  const set = readable(text);
+  if (set !== undefined) return { ...base, usd: set, source: "setting" };
+  const listed = text?.trim() ? undefined : computeListRate(provider, resource);
+  return listed === undefined ? { ...base, usd: null, source: "unpriced" } : { ...base, usd: decimalOf(listed), source: "list" };
 }
 
 /** The GPU types a setting names for `provider` (AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_<PROVIDER>_<GPU_TYPE>), as the setting
@@ -85,11 +91,29 @@ export const pricesInForce = (env: NodeJS.ProcessEnv): { compute: ComputePrice[]
 
 export { absorbedProviders } from "./absorbed.js";
 
+/** The providers that charge a run for computer and browser time: what a run's time budget and their allowances pay,
+ *  never its model key (run-limits.ts modelKeyUsdOf). */
+export const timeProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => {
+  const prices = pricesInForce(env);
+  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider)]);
+};
+
+/** The paid tools whose provider a run's allowance may name (capabilities `budgets.tool_providers`), each as its calls
+ *  are charged: `fal`, whose jobs the built-in fal tool makes (fal-gateway.ts, each sent on the run's model key), and
+ *  `monid`, whose granted endpoints' calls are charged by it (runner/monid-run.ts, each sent on the server's monid key). */
+export const TOOL_PROVIDERS: readonly string[] = [FAL_TOOL, MONID_PROVIDER];
+
+/** The providers whose charges never reach the run's model key, so its budget leaves their allowances out (run-limits.ts
+ *  modelKeyUsdOf): those that charge for computer and browser time (timeProviders), and `monid`, whose calls go out on
+ *  the server's monid key. fal's jobs go out on the model key (fal-gateway.ts `onModelKey`), so its allowance is in it. */
+export const offKeyProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => new Set([...timeProviders(env), MONID_PROVIDER]);
+
 /** The providers a run's allowance may name (run-limits.ts KnownProviders): each computer and browser provider GET
- *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), and each provider a
- *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), as their charges name them. A plan's
- *  sign-in (chatgpt, claude-login) bills its owner's plan, never a run, so none names it. */
+ *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), each provider a
+ *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), and each paid tool's (TOOL_PROVIDERS:
+ *  fal, monid), as their charges name them. A plan's sign-in (chatgpt, claude-login) bills its owner's plan, never a run,
+ *  so none names it. */
 export const budgetProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => {
   const prices = pricesInForce(env);
-  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider), ...MODEL_KEYS.map((key) => key.id), ...SERVED_PROVIDERS]);
+  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider), ...MODEL_KEYS.map((key) => key.id), ...SERVED_PROVIDERS, ...TOOL_PROVIDERS]);
 };

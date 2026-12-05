@@ -1,6 +1,6 @@
 // The harnesses a server offers (harness-allow.ts): AGENTRUN_SERVE_HARNESSES, a comma list of harness ids, trimmed and
 // case-folded; unset, every harness, less the ones off on a server that serves others (serves-others.ts servesOthers):
-// opencode, goose, cursor and antigravity. A list that names them offers them there. Set to nothing it refuses the start.
+// opencode, goose, cursor, antigravity and agy. A list that names them offers them there. Set to nothing it refuses the start.
 //
 // A harness not offered is refused 409 harness_not_allowed, naming the harness and never the list, before anything is
 // queued: an agent's create and save, a template's apply and its plan, a revision made current, an inline run, a run's
@@ -39,7 +39,7 @@ const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
  *  no API-only, no public URL. */
 const RUNNER_SHAPE = { AGENTRUN_STORE_URL: "postgres://db.invalid:5432/agentrun", AGENTRUN_SUPERVISOR_ROLE: "runner", AGENTRUN_MAX_RUNS: "1" };
 /** The harnesses off by default on a server that serves others. */
-const OFF = ["opencode", "goose", "cursor", "antigravity"];
+const OFF = ["opencode", "goose", "cursor", "antigravity", "agy"];
 /** An API-only server's tokens here: a backend's, scoped to a workspace, and its operator's. No real ones. */
 const SCOPED = `fake-test-key-${"scoped"}-0123456789abcdef`;
 const OPERATOR = `fake-test-key-${"operator"}-0123456789abcdef`;
@@ -134,7 +134,7 @@ test("the list: a comma list, each id trimmed and case-folded, blanks between co
   }
 });
 
-test("the drop: unset, a server that serves others drops opencode, goose, cursor and antigravity, and one that serves its owner drops none; a list overrides the drop either way", () => {
+test("the drop: unset, a server that serves others drops opencode, goose, cursor, antigravity and agy, and one that serves its owner drops none; a list overrides the drop either way", () => {
   assert.ok(allow, "harness-allow.js exists");
   const ids = ["pi", "claude-agent", "codex", ...OFF];
   const offered = (env, servesOthers) => allow.allowedOnly(allow.harnessAllow(env, servesOthers), ids, (id) => id);
@@ -200,6 +200,60 @@ test(`a public-URL server whose list names opencode and antigravity makes agents
   const { api } = await serve(t, { publicUrl: PUBLIC, harnessRecipes: ["antigravity"], runner: false });
   for (const harness of ["opencode", "antigravity"]) assert.equal((await api("POST", "/agents", agent(`a-${harness}`, { harness }))).status, 201, harness);
   refused(await api("POST", "/agents", agent("a-goose", { harness: "goose" })), "goose");
+});
+
+/** The fields of the first harness_offers line a server started with `options` logs. */
+async function offersLine(options) {
+  const lines = [];
+  await serve(options.t, { ...options.serve, runner: false, log: (line) => lines.push(line) });
+  for (let i = 0; i < 250 && !lines.some((line) => line.includes("event=harness_offers")); i++) await sleep(20);
+  const line = lines.find((line) => line.includes("event=harness_offers"));
+  assert.ok(line, "a harness_offers line");
+  return Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+}
+
+test("the operator's log names the harnesses off for serving others and the setting that offers them, which the API's refusal never names; with the list set, or serving its owner, it names none", { timeout: 90_000 }, async (t) => {
+  withEnv(t, {}, [LIST]);
+  const off = await offersLine({ t, serve: { publicUrl: PUBLIC } });
+  assert.deepEqual(off.off_serving_others.split(","), OFF);
+  assert.equal(off.offered_by, LIST);
+  const own = await offersLine({ t, serve: {} });
+  assert.equal(own.off_serving_others, undefined, "a server of its owner drops none");
+  process.env[LIST] = `${HOSTED},agy`;
+  const listed = await offersLine({ t, serve: { publicUrl: PUBLIC } });
+  assert.equal(listed.off_serving_others, undefined, "a list replaces the drop");
+});
+
+test("a pane is its CLI's harness: on a public-URL server, the list unset, a pi agent's agy pane is refused at its start, naming agy; its pi pane is not refused for its harness; with agy listed, the agy pane passes that check", { timeout: 90_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }, [LIST, "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  const { api } = await serve(t, { publicUrl: PUBLIC, runner: false });
+  const made = await api("POST", "/agents", { definition: { id: "pi-box", version: 1, name: "pi-box", instructions: "Be brief.", harness: "pi", computer: { kind: "sandbox", provider: "e2b" } } });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const start = (pane) => api("POST", "/agents/pi-box/runs", { input: { content: "hi" }, pane });
+  const agy = await start("agy");
+  assert.equal(agy.status, 409, JSON.stringify(agy.body));
+  assert.equal(agy.body.error.code, "harness_not_allowed");
+  assert.equal(agy.body.error.message, notOffered("agy"));
+  const pi = await start("pi");
+  assert.notEqual(pi.body?.error?.code, "harness_not_allowed", JSON.stringify(pi.body));
+  process.env[LIST] = `${HOSTED},agy`;
+  const listed = await start("agy");
+  assert.notEqual(listed.body?.error?.code, "harness_not_allowed", JSON.stringify(listed.body));
+});
+
+test("a pane's claim is its CLI's harness too: where agy is off, a runner refuses an agy pane of a pi agent on both claim paths, harness_not_allowed naming agy, before anything of the run is made; listed, it passes that check", async () => {
+  const { resolveRunnerLoop } = await import(HARNESS_LOOPS);
+  const { staysInRunner } = await import("../dist/runner/run-child-host.js");
+  const serverFacts = () => ({ publicUrl: PUBLIC, runner: { placement: "beside" } });
+  const launch = { input: { content: "" }, pane: "agy" };
+  const refused = (e) => e.name === "ClaimRefused" && e.message === `harness_not_allowed: ${notOffered("agy")}`;
+  await assert.rejects(resolveRunnerLoop({ env: {}, serverFacts })("pi", launch, "run-1"), refused);
+  await assert.rejects(staysInRunner({ env: {}, serverFacts }, "pi", launch, "run-1", { kind: "none" }), refused);
+  const listed = { env: { [LIST]: "pi,agy" }, serverFacts };
+  for (const claim of [resolveRunnerLoop(listed)("pi", launch, "run-1"), staysInRunner(listed, "pi", launch, "run-1", { kind: "none" })]) {
+    const error = await claim.then(() => undefined, (e) => e);
+    assert.ok(!refused(error ?? {}), String(error?.message));
+  }
 });
 
 test("a public-URL server, the list unset: an SDK agent naming opencode is refused at its save like any other agent; one naming no harness is made", { timeout: 60_000 }, async (t) => {

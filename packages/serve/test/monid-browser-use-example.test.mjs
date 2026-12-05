@@ -6,7 +6,8 @@ import { monidClient } from "../dist/monid.js";
 const tutorial = new URL("../../../docs/tutorials/monid-browser-use.md", import.meta.url);
 const grant = "monid:browseruse/agent/run";
 const key = "fake-monid-key";
-const task = "Open https://example.com and return the page heading as text. Read the page only.";
+// A task that needs a browser (a form to fill and submit), never one web_fetch does (reading a public page).
+const task = "Open https://httpbin.org/forms/post, type Ada Lovelace as the customer name, choose the Medium size, submit the form, and return the customer name and size the page shows after it is submitted.";
 
 for (const providerStatus of [200, 404]) {
   test(`the Browser Use tutorial sends its bounded input and handles provider status ${providerStatus}`, async () => {
@@ -16,7 +17,7 @@ for (const providerStatus of [200, 404]) {
     const input = JSON.parse(markdown.match(/```json\n([\s\S]+?)\n```/)[1]);
     const requests = [];
     const runId = "browser-use-test";
-    const output = { result: "Example Domain" };
+    const output = { result: "custname: Ada Lovelace, size: medium" };
     const answer = await monidClient({
       key,
       sleep: async () => {},

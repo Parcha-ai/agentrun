@@ -1,6 +1,7 @@
 // Copyright 2026 Vercel Inc. Licensed under the Apache License, Version 2.0; see LICENSE in this package.
 // From github.com/vercel-labs/durable-harness, packages/harness-claude-code/src/transcript.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
+import type { CapCut } from '@parcha/agentrun-kernel';
 import type { TranscriptEntry } from './host/process.js';
 
 /**
@@ -49,6 +50,9 @@ export interface TurnEnd {
    *  own recovery of it was spent. With the turn's output tokens, as its result reports them. */
   stopReason?: 'length';
   outputTokens?: number;
+  /** The cut answer went with the output the run's cap limited it to (ModelTicket.capCut): the cap, and the least cap
+   *  that sends it whole. Set by the harness at the turn's end, never by the CLI's result. */
+  capCut?: CapCut;
 }
 
 type Block = { type?: string; text?: string; id?: string; name?: string; input?: unknown };
@@ -172,10 +176,10 @@ export class TranscriptBuilder {
    * Write the turn's last text and its end. Called at each `result`, or with
    * `interrupted` when the drive stops a turn it cannot finish.
    */
-  endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens'> | { status: 'interrupted'; error?: string }): void {
+  endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }): void {
     if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said });
     this.said = '';
-    const cut = 'stopReason' in end && end.stopReason ? { stopReason: end.stopReason, ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}) } : {};
+    const cut = 'stopReason' in end && end.stopReason ? { stopReason: end.stopReason, ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.capCut ? { capCut: end.capCut } : {}) } : {};
     this.sink.message({ type: 'turn', status: end.status, ...(end.error ? { error: end.error } : {}), ...cut });
   }
 

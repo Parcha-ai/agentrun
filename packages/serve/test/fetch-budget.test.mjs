@@ -149,7 +149,9 @@ test("a codemode script that loops on one host through the run's web_fetch sends
   assert.match(words, /^refused: this run reached web_fetch's limit of 600 new pages a minute from public\.example, so this page was not fetched\. public\.example can be fetched again in about \d+ seconds?\./, words);
   assert.equal(held, true, "a part of a page the run holds is still read");
   const lines = (await readFile(dialled, "utf8")).split("\n").filter(Boolean);
-  assert.equal(lines.length, 600, "the host was dialled 600 times: no refused read was sent");
+  // Past the run's first 10 pages of the host its robots.txt is read once (fetch-robots.ts): the fake network has none.
+  assert.deepEqual(lines.filter((url) => url.endsWith("/robots.txt")), ["http://public.example/robots.txt"]);
+  assert.equal(lines.filter((url) => !url.endsWith("/robots.txt")).length, 600, "the host was dialled 600 times: no refused read was sent");
 });
 
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
@@ -173,9 +175,10 @@ async function dialledFile(t) {
 // this process; in a process of its own (the CLI's start, the runner subcommand), its Web asks the runner across the
 // channel (run-child.ts, run-child-host.ts "fetchBudget"), and the runner counts in this process too.
 for (const [where, options] of [["in the runner beside it", {}], ["in a run's own process", { childRuns: {} }]]) {
-  test(`${where}, web_fetch past the run's budget refuses the read unsent in the budget's words, and the run goes on to complete`, { timeout: 120_000 }, async (t) => {
+  test(`${where}, web_fetch past the run's budget refuses the read unsent in the budget's words, logged once under the run's own id, and the run goes on to complete`, { timeout: 120_000 }, async (t) => {
     // The runner beside this test's server is this process's: its budgets made small, so a run of three pages reaches one.
-    forgetFetchBudgets({ run: { minute: 2, hour: 100 } });
+    const logged = [];
+    forgetFetchBudgets({ run: { minute: 2, hour: 100 }, log: (line) => logged.push(line) });
     t.after(() => forgetFetchBudgets());
     const dialled = await dialledFile(t);
     const { api, data } = await serve(t, { fauxWeb: FAUX_WEB, ...options });
@@ -188,6 +191,29 @@ for (const [where, options] of [["in the runner beside it", {}], ["in a run's ow
     assert.deepEqual(pages.map((page) => page.ok), [true, true, false], JSON.stringify(pages));
     assert.match(pages[2].refused ?? "", /^refused: this run reached web_fetch's limit of 2 new pages a minute from public\.example, so this page was not fetched\./, JSON.stringify(pages[2]));
     assert.deepEqual(await dialled(), urls.slice(0, 2), "the refused page was never dialled");
+    // The id someone looking into the refusal finds the run by, wherever its tools ran.
+    assert.equal(logged.length, 1, logged.join("\n"));
+    assert.match(logged[0], new RegExp(`event=web_fetch_budget run=${started.body.run_id} scope=run window=minute limit=2 until=`), logged[0]);
+  });
+
+  test(`${where}, a redirect to a host whose budget is spent is refused before it is followed, in the budget's words and log line, as a read of that host is`, { timeout: 120_000 }, async (t) => {
+    const logged = [];
+    forgetFetchBudgets({ run: { minute: 2, hour: 100 }, log: (line) => logged.push(line) });
+    t.after(() => forgetFetchBudgets());
+    const dialled = await dialledFile(t);
+    const { api, data } = await serve(t, { fauxWeb: FAUX_WEB, ...options });
+    assert.equal((await api("POST", "/agents", { definition: { id: "reader", name: "reader", instructions: "Read.", tools: ["web_fetch"] } })).status, 201);
+    // The third page's host is new to the run, so it is read; its redirect lands on public.example, whose budget is spent.
+    const urls = ["http://public.example/", "http://public.example/?run=2", "http://redirect.example/notes"];
+    const started = await api("POST", "/agents/reader/runs", { input: { content: `Fetch these pages: ${JSON.stringify(urls)}` } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(api, started.body.run_id, ["completed"], { deadlineMs: 60_000 });
+    const pages = pagesOf(data, started.body.run_id);
+    assert.deepEqual(pages.map((page) => page.ok), [true, true, false], JSON.stringify(pages));
+    assert.match(pages[2].refused ?? "", /^refused: this run reached web_fetch's limit of 2 new pages a minute from public\.example, so this page was not fetched\./, JSON.stringify(pages[2]));
+    assert.deepEqual(await dialled(), urls, "the redirect's target was never dialled");
+    assert.equal(logged.length, 1, logged.join("\n"));
+    assert.match(logged[0], new RegExp(`event=web_fetch_budget run=${started.body.run_id} scope=run window=minute limit=2 until=`), logged[0]);
   });
 }
 

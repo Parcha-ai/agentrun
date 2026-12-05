@@ -36,6 +36,7 @@ registerNotSecretWrite("testSlack", "A test send posts to the saved URL and writ
 registerNotSecretWrite("redeliverSlack", "A redelivery posts a logged message to the saved URL again and writes none.");
 
 import { SLACK_CHANNEL, slackUrlForms } from "./slack-url.js";
+import { BODY_FIELDS } from "./body-fields.js";
 export { SLACK_CHANNEL, slackUrlForms };
 /** The store setting that holds Slack's shortened URL, its events, when it was set, and why it is off. */
 export const SLACK_SETTING = "slack-out";
@@ -130,7 +131,7 @@ export class SlackPosts extends Webhooks {
    *  URL is sealed under a scope of its own before the setting that names it is written, and the one it replaces goes,
    *  retired (still cut from what runs say). */
   async saveSlack(body: Record<string, unknown>): Promise<{ created: boolean; view: SlackView }> {
-    const issues = unknownFields(body, ["url", "events"]);
+    const issues = unknownFields(body, BODY_FIELDS.saveSlack);
     let href: string | undefined;
     if (body.url !== undefined) {
       const url = typeof body.url === "string" && body.url.length <= MAX_URL ? URL.parse(body.url.trim()) : null;
@@ -179,11 +180,16 @@ export class SlackPosts extends Webhooks {
       // durable does the new URL go: the store never names a URL that is gone. If it can't go back, the new URL stays,
       // and the next start removes whichever URL the setting does not name (load).
       const restored = await (was ? this.write(was) : this.unwrite()).then(() => true, () => false);
-      if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message }));
+      if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message, level: "error" }));
       throw error;
     }
-    if (was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message }));
+    if (was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message, level: "error" }));
     return { created: !was, view: this.slackView() };
+  }
+
+  /** Whether a run's `type` notice would be posted now: Slack set and on, with the event on. */
+  override hears(type: (typeof RUN_EVENTS)[number]): boolean {
+    return super.hears(type) && this.wants(type);
   }
 
   /** A run's notice, queued when its event is on. */

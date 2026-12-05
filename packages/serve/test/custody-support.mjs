@@ -20,7 +20,7 @@ export const sha = (text) => createHash("sha256").update(text, "utf8").digest("h
 export const pointerOf = (tag = "CUSTODY") => `bb-ctx-${tag}-${randomBytes(10).toString("hex")}`;
 
 /** A server whose seal key is `seal`, its browser on Browserbase (faux). With `agentTools`, one agent `alpha` of those
- *  tools is made. `options` reach serve() (a `data` of an earlier server's, `allowCodeNodes`). */
+ *  tools is made. `options` reach serve() (a `data` of an earlier server's). */
 export async function server(t, { seal = randomBytes(32), agentTools = ["browser"], env = {}, ...options } = {}) {
   withEnv(t, { BROWSERBASE_API_KEY: BB_KEY, BROWSERBASE_PROJECT_ID: "proj-1", AGENTRUN_SEAL_KEY: seal.toString("base64"), ...env }, ENV);
   const served = await serve(t, { fauxBrowser: FAUX_BROWSER, fauxBrowserbase: FAUX_BROWSERBASE, ...options });

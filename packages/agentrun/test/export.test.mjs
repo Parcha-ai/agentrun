@@ -77,7 +77,7 @@ test("agentrun export refuses a --out not named as the package, writes nothing a
   assert.equal(validated.code, 0, validated.err);
 });
 
-test("agentrun export of an agent with no max_cost_usd whose trigger has its own $1 cap writes a package that validates; a trigger with no cap of its own blocks it, named", { timeout: 120_000 }, async (t) => {
+test("agentrun export of an agent with no max_cost_usd whose trigger has its own $1 cap writes a package that validates; a trigger with no cap of its own is kept, with none", { timeout: 120_000 }, async (t) => {
   const { dir, api, agentrun } = await started(t);
   const made = await api("POST", "/agents", { definition: { id: "digest", name: "Digest", instructions: "Write the digest.", tools: ["read"], skills: [], learning: false } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
@@ -94,7 +94,7 @@ test("agentrun export of an agent with no max_cost_usd whose trigger has its own
   assert.equal(pkg.budget, undefined);
   assert.deepEqual(pkg.triggers.map((trigger) => [trigger.name, trigger.target.max_cost_usd]), [["morning", 1]]);
 
-  // A second trigger capped only by the agent's default, which is then cleared: that trigger blocks the export, named.
+  // A second trigger with no cap of its own, on the agent whose default is then cleared: the export keeps it, with no cap.
   const { version: _, ...definition } = (await api("GET", "/agents/digest")).body.definition;
   assert.equal((await api("PUT", "/agents/digest/definition", { definition: { ...definition, max_cost_usd: 0.5 } })).status, 200);
   const evening = await api("POST", "/triggers", { name: "evening", source: { kind: "schedule", cron: "0 18 * * *" }, target: { kind: "start_run", agent_id: "digest", input: { content: "Write the evening digest." } } });
@@ -102,12 +102,12 @@ test("agentrun export of an agent with no max_cost_usd whose trigger has its own
   const { version: __, ...capped } = (await api("GET", "/agents/digest")).body.definition;
   assert.equal((await api("PUT", "/agents/digest/definition", { definition: { ...capped, max_cost_usd: 0 } })).status, 200);
   const again = join(dir, "again", "digest");
-  const refused = await agentrun(["export", "digest", "--out", again]);
-  assert.equal(refused.code, 2, `${refused.err}${refused.out}`);
-  assert.deepEqual(JSON.parse(refused.out).blocked.map((note) => [note.kind, note.name]), [["trigger", "evening"]]);
-  assert.match(refused.err, /trigger evening: .*max_cost_usd/);
-  assert.ok(!refused.err.includes("morning"), refused.err);
-  assert.equal(existsSync(again), false, "nothing written");
+  const kept = await agentrun(["export", "digest", "--out", again]);
+  assert.equal(kept.code, 0, `${kept.err}${kept.out}`);
+  assert.deepEqual(JSON.parse(kept.out).blocked, []);
+  assert.equal((await agentrun(["template", "validate", again])).code, 0);
+  const both = readPackage(again);
+  assert.deepEqual(both.triggers.map((trigger) => [trigger.name, Object.hasOwn(trigger.target, "max_cost_usd") ? trigger.target.max_cost_usd : "none"]).sort(), [["evening", "none"], ["morning", 1]]);
 });
 
 test("agentrun export writes nothing and exits 2 when the report blocks the export, or the server does not export the agent", { timeout: 120_000 }, async (t) => {

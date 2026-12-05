@@ -19,7 +19,7 @@ import { fauxComputers } from "../dist/faux-computers.js";
 import { computerDepsFrom, KIND_SKILLS, localWorkspace, runTools } from "../dist/workspace/index.js";
 import { runFolder } from "../dist/workspace/paths.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
-import { mode2Run, SKILL } from "./fixtures/mode2-mounted-run.mjs";
+import { firstToolCall, mode2Run, SKILL } from "./fixtures/mode2-mounted-run.mjs";
 import { specFor } from "./runner-spec-support.mjs";
 
 const ORIGINAL = "---\nname: cite\ndescription: Cite from the revision.\n---\nORIGINAL-FROM-THE-REVISION: cite every source. See ref.md.\n";
@@ -88,6 +88,8 @@ test("mid-claim: the box rewrites SKILL.md and ref.md and adds a skill after the
 test("mid-claim, Mode 2 with the computer mounting the run's folder: a rewrite in the computer's folder reads as the revision's", { timeout: 120_000 }, async (t) => {
   const run = await mode2Run(t, { disk: new FakeArchilDisk(), body: { tools: ["read"] } });
   const { spec } = await run.claimNext(adapterRunSpecFromLaunch);
+  assert.deepEqual(run.mounts, [], "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+  await firstToolCall(spec);
   assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
   boxEdit(run.scratch);
   const read = await call(spec, "read", { path: ".agents/skills/cite/SKILL.md" });

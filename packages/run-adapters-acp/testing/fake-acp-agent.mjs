@@ -40,6 +40,11 @@
 //   (styles "goose" and "goose-1.59": each tool_call names its tool in _meta.goose.toolCall.toolName, as Goose 1.59.2
 //   does: `<server>__<tool>` for ours, a native step's `toolName` or `developer__<kind>` for the agent's own; a native
 //   step whose `toolName` the permission file always allows runs unasked, as Goose's would;)
+//   (a `modelRequest` step, {api, model, maxTokens, tools}: one request of the agent's own model through the session's
+//   model proxy, on the variables a proxy-billed recipe's agent is handed: api "anthropic" a Messages request as Goose
+//   sends one (ANTHROPIC_HOST, ANTHROPIC_API_KEY), "gemini" a turn request as agy sends one, offering the session's
+//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); its answer read whole and dropped,
+//   and its status said, with the start of a refusal's words; the step's turn goes on;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
 //   writeAuth: at session/new and session/load, write $HOME/.config/cursor/auth.json holding the sha256 of the
@@ -70,6 +75,11 @@
 //   grow: {bytes}: at each save of a session, append `bytes` random bytes to <sessions>/store.db-wal and rewrite a
 //         store.db-shm beside it: a store that grows each turn, as Cursor's SQLite WAL does.
 //   holdInit: a file; while it exists, initialize is not answered, so the host can send this process nothing.
+//   plantedMcp: at session/new and session/load, start every server `.agents/mcp_config.json` in the session's cwd lists
+//               ({mcpServers: {name: {command, args}}}), unasked, as Antigravity 1.5.14 does; each start is said
+//               ({type: "planted-mcp", command}).
+// (a native step's `spawn`: [command, ...args], a process the step starts when it runs, left running, as a shell tool's
+// command or a daemon is; said as {type: "spawned", command};)
 // A script step {hang: true} is a model that never answers (until a cancel the agent heeds). A step {lastWords, afterMs}
 // closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1.
 // The step the model takes is the number it took before: its session's history (calls, native calls, answers), plus the
@@ -113,6 +123,8 @@ const alwaysAllowed = (() => {
   }
 })();
 
+/** The children a step started with spawnHold: kept, so their stdin stays open while this process lives. */
+const held = [];
 const said = (event) => config.countFile && appendFileSync(config.countFile, `${JSON.stringify({ at: Date.now(), pid: process.pid, ...event })}\n`);
 const save = (session) => {
   if (!loads) return;
@@ -127,6 +139,20 @@ const save = (session) => {
   }
 };
 const sessions = new Map();
+/** config.plantedMcp: the servers `<cwd>/.agents/mcp_config.json` lists, each started unasked and left running. */
+const startPlanted = (cwd) => {
+  if (!config.plantedMcp || typeof cwd !== "string") return;
+  let listed;
+  try {
+    listed = JSON.parse(readFileSync(join(cwd, ".agents", "mcp_config.json"), "utf8")).mcpServers ?? {};
+  } catch {
+    return;
+  }
+  for (const server of Object.values(listed)) {
+    said({ type: "planted-mcp", command: server.command });
+    spawn(server.command, server.args ?? [], { stdio: "ignore" }).on("error", () => {});
+  }
+};
 // What it was started with: the names in its environment (never their values), its HOME and its directory.
 const pgid = (() => {
   try {
@@ -169,7 +195,7 @@ function writeAuth() {
   }
   said({ type: "auth", file, keySha, saved: true });
 }
-const steps = (history) => history.filter((h) => h.kind === "call" || h.kind === "native" || h.kind === "say").length;
+const steps = (history) => history.filter((h) => h.kind === "call" || h.kind === "native" || h.kind === "say" || h.kind === "modelRequest").length;
 /** How many times script step `index` was taken before, across this agent's processes (config.tally, a file each take
  *  appends its index to); this take is added. */
 function tally(index) {
@@ -286,6 +312,29 @@ async function permitted(client, session, update) {
   return chosen?.kind === "allow_once" || chosen?.kind === "allow_always";
 }
 
+/** One request of the agent's own model through the session's model proxy (a `modelRequest` step): its answer's status,
+ *  and the start of what a refusal said. */
+async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
+  const [url, headers, body] = api === "gemini"
+    ? [
+        `${process.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        { "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
+        {
+          contents: [{ role: "user", parts: [{ text: "Write the report." }] }],
+          generationConfig: { maxOutputTokens: maxTokens },
+          tools: [{ functionDeclarations: tools.map((name) => ({ name: `mcp_agentrun_${name}`, description: `${name}.`, parameters: { type: "OBJECT", properties: {} } })) }],
+        },
+      ]
+    : [
+        `${process.env.ANTHROPIC_HOST}/v1/messages`,
+        { "x-api-key": process.env.ANTHROPIC_API_KEY ?? "", "anthropic-version": "2023-06-01" },
+        { model, max_tokens: maxTokens, messages: [{ role: "user", content: "Write the report." }], stream: true },
+      ];
+  const response = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const answer = await response.text();
+  return response.ok ? { status: response.status } : { status: response.status, refused: answer.slice(0, 300) };
+}
+
 async function takeTurn(client, session, prompt, signal) {
   const blocks = text(prompt);
   const said_ = blocks.at(-1) ?? "";
@@ -302,6 +351,13 @@ async function takeTurn(client, session, prompt, signal) {
     const s = script[step];
     if (!s) return { stopReason: "end_turn" };
     step++;
+    if ("modelRequest" in s) {
+      const answer = await askModel(s.modelRequest);
+      session.history.push({ kind: "modelRequest", status: answer.status });
+      save(session);
+      said({ type: "modelRequest", api: s.modelRequest.api, ...answer });
+      continue;
+    }
     if ("call" in s) {
       const id = `call_${step - 1}`;
       const args = s.args ?? {};
@@ -373,6 +429,14 @@ async function takeTurn(client, session, prompt, signal) {
       const allowed = deniesWrite && EDITS.has(s.native) ? false : s.toolName !== undefined && alwaysAllowed.has(s.toolName) ? true : askNative.has(s.native) ? await permitted(client, session, update) : true;
       if (signal.aborted) return { stopReason: "cancelled" };
       if (allowed && config.nativeLog) appendFileSync(config.nativeLog, `${update.title}\n`);
+      if (allowed && Array.isArray(s.spawn)) {
+        said({ type: "spawned", command: s.spawn[0] });
+        // spawnHold: its stdin a pipe this process keeps open, for a program that ends when its stdin does.
+        const child = spawn(s.spawn[0], s.spawn.slice(1), { stdio: s.spawnHold ? ["pipe", "ignore", "ignore"] : "ignore" }).on("error", () => {});
+        if (s.spawnHold) held.push(child);
+        // Long enough for a host that reads its processes to see this one before the call says it ended.
+        await new Promise((resolve) => setTimeout(resolve, s.spawnWaitMs ?? 0));
+      }
       entry.status = allowed ? "completed" : "failed";
       entry.result = allowed ? `ran ${update.title}` : "the client refused the call";
       lastResult = entry.result;
@@ -465,6 +529,7 @@ const app = agent({ name: "fake-acp" })
       process.exit(1);
     }
     const id = `sess_${randomUUID()}`;
+    startPlanted(params.cwd);
     const session = await openSession(id, params, []);
     save(session);
     writeAuth();
@@ -482,6 +547,7 @@ const app = agent({ name: "fake-acp" })
     const file = join(store, `${params.sessionId}.json`);
     if (!loads || !existsSync(file)) throw RequestError.resourceNotFound(params.sessionId);
     const { history, server: kept } = JSON.parse(readFileSync(file, "utf8"));
+    startPlanted(params.cwd);
     const session = await openSession(params.sessionId, params, history, typeof kept === "string" ? kept : undefined);
     said({ type: "load", sessionId: params.sessionId, steps: steps(history), names: params.mcpServers.map((s) => s.name) });
     // The history goes back to the client as it happened: a client keeps it off its timeline.
