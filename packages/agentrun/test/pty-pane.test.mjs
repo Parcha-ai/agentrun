@@ -450,6 +450,21 @@ test("the stop reads the terminal's answers to the CLI's last queries before it 
   assert.equal(done2, true, "its own answer alone ends the reading");
   await leaving2;
 
+  // One answered while attached in two reads (the terminal's answer cut between them) is counted all the same.
+  const split = tty({ answers: false });
+  const other3 = processTerminal(split.stdin, split.stdout);
+  other3.start(() => undefined, () => undefined);
+  other3.write(Buffer.from("\x1b[c", "latin1"));
+  split.stdin.emit("data", Buffer.from("\x1b[?62;"));
+  split.stdin.emit("data", Buffer.from("22c"));
+  let done3 = false;
+  const leaving3 = other3.stop().then(() => (done3 = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  split.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done3, true, "the answer cut in two was counted: only the stop's own is waited for");
+  await leaving3;
+
   // A terminal that never answers is let go all the same.
   const mute = tty({ answers: false });
   const other = processTerminal(mute.stdin, mute.stdout);

@@ -116,6 +116,12 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
   // The terminal's answers to an attributes ask read while attached (each sent on to the CLI).
   let answered = 0;
   const DA = /\x1b\[\?[\d;]*c/g;
+  /** How many whole answers `seen` and `more` hold, and what follows the last (an answer's start cut by the read). */
+  const answers = (seen, more) => {
+    const text = seen + more;
+    return { count: text.match(DA)?.length ?? 0, rest: text.slice(Math.max(text.lastIndexOf("c") + 1, text.length - 64)) };
+  };
+  let heard = "";
   return {
     get columns() {
       return stdout.columns || 80;
@@ -131,7 +137,9 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
     start(input, resize) {
       onData = (chunk) => {
         const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        answered += bytes.toString("latin1").match(DA)?.length ?? 0;
+        const read = answers(heard, bytes.toString("latin1"));
+        answered += read.count;
+        heard = read.rest;
         input(bytes);
       };
       onResize = () => resize();
@@ -149,13 +157,12 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
       stdout.write(`${modes.restore(how)}\x1b[c`);
       let awaited = Math.max(0, modes.asked - answered) + 1;
       await new Promise((resolve) => {
-        let seen = "";
+        let seen = heard;
         const done = () => (clearTimeout(timer), stdin.off("data", drain), resolve());
         const drain = (chunk) => {
-          seen += Buffer.from(chunk).toString("latin1");
-          awaited -= seen.match(DA)?.length ?? 0;
-          // What follows the last whole answer, which may be the start of one cut by the read.
-          seen = seen.slice(Math.max(seen.lastIndexOf("c") + 1, seen.length - 64));
+          const read = answers(seen, Buffer.from(chunk).toString("latin1"));
+          awaited -= read.count;
+          seen = read.rest;
           if (awaited <= 0) done();
         };
         const timer = setTimeout(done, DRAIN_MS);
