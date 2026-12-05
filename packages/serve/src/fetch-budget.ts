@@ -23,7 +23,7 @@
 // within the bound its gateway gives (over a minute's budget it does, but for a burst wider than a minute's room), and
 // is refused unsent when it does not (a spent hour).
 // A call admitted and then refused before it leaves (its credential's custody, checked again after a wait; its approval not
-// given or not saved; its address refused) gives its count back (BudgetWait.release).
+// given or not saved; its address refused before any request of it left) gives its count back (BudgetWait.release).
 // Logged as `mcp_call_budget`, once a counter's lift, as web_fetch's are, and apart from them: neither event's line hides
 // the other's. A server's listing at a save, and a meter's own read of its prices, are never counted.
 import { setTimeout as sleepFor } from "node:timers/promises";

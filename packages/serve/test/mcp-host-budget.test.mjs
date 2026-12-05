@@ -13,7 +13,8 @@ import { EffectFailure, runWorkflow } from "@parcha/agentrun-dsl";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { hostOf } from "@parcha/agentrun-web/server";
 import { budgetHost, FETCH_BUDGET_EVENT, fetchBudgets, forgetFetchBudgets, MCP_BUDGET_EVENT, runnerAdmit, runnerWait } from "../dist/fetch-budget.js";
-import { ADMIT_WAIT_MS, mcpGateway } from "../dist/mcp-gateway.js";
+import { ADMIT_WAIT_MS, mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
+import { boundTool, listServer } from "../dist/mcp-probe.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { keepText } from "../dist/runner/redact.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -245,6 +246,52 @@ test("through the gateway: a call admitted to its host's room and then refused b
   for (const id of ["c2", "c3", "c4"]) went.push(textOf(await gateway.call("fake", "add", { a: 1, b: 2 }, { signal: signal(), callId: id, sending: async () => undefined })));
   assert.deepEqual(went, ["3", "3", "3"], "three calls go in the hour's three: the refused one gave its count back");
   assert.equal(sent(), 3);
+});
+
+test("through the gateway: a resource listing whose later page's address is refused keeps its count, since its first page reached the host; a call refused before any request keeps none", async (t) => {
+  const url = "https://mcp.public.example/mcp";
+  let refuseNext = false;
+  const lists = [];
+  const send = async (_input, init) => {
+    if (init.method !== "POST") return new Response(null, { status: init.method === "DELETE" ? 200 : 405 });
+    const body = JSON.parse(init.body);
+    if (body.id === undefined) return new Response(null, { status: 202 });
+    let result;
+    if (body.method === "initialize") result = { protocolVersion: body.params.protocolVersion, capabilities: { resources: {} }, serverInfo: { name: "fixture", version: "1" } };
+    else if (body.method === "resources/list") {
+      lists.push(body.params?.cursor ?? "first");
+      // The first listing's first page names a second, and the allowed hosts can't be read by the time it is asked for.
+      if (lists.length === 1) refuseNext = true;
+      result = body.params?.cursor === "second" ? { resources: [{ uri: "fixture:two", name: "Two" }] } : { resources: [{ uri: "fixture:one", name: "One" }], nextCursor: "second" };
+    }
+    return Response.json(result === undefined ? { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Unsupported method" } } : { jsonrpc: "2.0", id: body.id, result });
+  };
+  const listed = await listServer(new URL(url), { authorization: `Bearer ${TOKEN}` }, "test", undefined, send);
+  const pin = mcpPinOf(listed.tools.map((tool) => `mcp:fixture/${tool.name}`), { server: () => ({ url, tools: listed.tools.map(boundTool) }) });
+  const work = await mkdtemp(join(tmpdir(), "mcp-host-budget-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const time = clock();
+  forgetFetchBudgets({ now: time.read, sleep: time.sleep, log: () => undefined, run: { minute: 100, hour: 2 }, workspace: { minute: 100, hour: 100 } });
+  t.after(() => forgetFetchBudgets());
+  const gateway = mcpGateway({
+    redact: keepText, pin, credentials: { fixture: { url, headers: { authorization: `Bearer ${TOKEN}` } } }, fetch: send, work: () => work, bounds: { callMs: 1000 },
+    reach: async () => (refuseNext ? { refused: "the allowed hosts could not be read just now" } : {}),
+    admit: runnerWait("run-1", async () => ({ name: "team:one", by: "workspace" })),
+  });
+  const list = () => gateway.call("fixture", "agentrun_list_resources", {}, { signal: signal() });
+  const partial = await list();
+  assert.equal(partial.isError, true);
+  assert.deepEqual(lists, ["first"], "its first page reached the server, its second was refused");
+  assert.match(textOf(partial), /address is refused here: the allowed hosts could not be read just now\. Its earlier requests were sent; this one was not\.$/);
+  // Refused before any request of its own: nothing reached the host, and its count is given back.
+  const unsent = await list();
+  assert.match(textOf(unsent), /Nothing was sent\.$/);
+  assert.deepEqual(lists, ["first"]);
+  refuseNext = false;
+  // The hour's two: the partial listing kept one, so one more goes and the next is over the hour.
+  const more = await list();
+  assert.ok(!more.isError, `one more listing goes: ${textOf(more)}`);
+  assert.match(textOf(await list()), /reached the limit of 2 requests an hour/);
 });
 
 test("through the gateway: a scope that can't be read refuses the call unsent, in words; a call stopped while it waits is answered stopped, unsent", async (t) => {

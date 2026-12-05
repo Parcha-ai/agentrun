@@ -200,7 +200,9 @@ export function mcpPinOf(names: readonly string[], source: McpServerSource): Mcp
 }
 
 /** An HTTP answer's facts a call's error reads: its status, and the wait its Retry-After names (filed-tool.ts errorLine). */
-type Answered = { last?: number; retryAfter?: number };
+/** What a call's own requests met: the last one's status and wait, and whether any of them left (`left`: past its
+ *  address check, sent, whatever came back). */
+type Answered = { last?: number; retryAfter?: number; left?: true };
 
 /** A request's address refused by the guarded fetch below, before anything left: thrown only there, and told apart by
  *  its class, never by its words. A server's error answer can carry the same words after it ran the call (the SDK puts
@@ -420,6 +422,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       if (at.send) through = at.send;
     }
+    // A request of a call's own leaves now (answeredBy): the call is not unsent after this, whatever a later request of it meets.
+    const leaving = answeredBy.getStore();
+    if (leaving) leaving.left = true;
     const sent = new Headers(init.headers);
     // Live credentials: the server's headers as they are at this request, held for the scrub before they leave.
     for (const [name, value] of Object.entries(hold(server, typeof headers === "function" ? headers() : headers))) sent.set(name, value);
@@ -631,6 +636,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // from the server's shared state: another call's refusal says nothing of whether this one was sent.
       const refused = addressRefusal(error);
       if (refused !== undefined) {
+        // An operation of several requests (a resource listing's pages) that sent some: it went, and is booked and counted.
+        if (answered.left) return said(`The MCP server ${server}'s address is refused here: ${refused}. Its earlier requests were sent; this one was not.`, true);
         // `sending` may have run already (the connection was open): the request's own address check refused it, so the call
         // never left and `outcome` says so, for the caller that books a price only for a call that went.
         outcome.unsent = true;
