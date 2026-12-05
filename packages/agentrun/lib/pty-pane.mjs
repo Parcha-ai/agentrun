@@ -41,14 +41,72 @@ export const PING_MS = 2_000;
 const NO_TERMINAL = 4404;
 const NORMAL = 1000;
 
-/** Undoes what a CLI's screen may have left set in this terminal: the alternate screen, a hidden cursor, mouse
- *  reporting, bracketed paste, focus events, the kitty keyboard protocol and colours. */
-export const RESTORE = "\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[<u\x1b[0m";
+/** How long the stop waits for the terminal's answer to its last query before it lets the terminal go all the same. */
+const DRAIN_MS = 200;
+/** How long a dropped connection goes unsaid: a run's end found meanwhile explains it, an attach again repaints it. */
+const LOST_SAY_MS = 1_000;
+
+/** What a CLI's screen has set in this terminal, read from the bytes written to it, and the leave that undoes it
+ *  (`restore`). Read, not assumed: a ?1049l off the alternate screen restores a cursor never saved (the top row), so what
+ *  follows lands over the CLI's last frame and the terminal looks frozen on it. agy's conversation and Claude Code draw
+ *  on the primary screen; agy's sign-in draws on the alternate one. The kitty keyboard protocol keeps a stack per
+ *  screen, so each screen's pushes are popped on it. A full reset (each attach's first frame starts with one) forgets
+ *  all of it. */
+export function screenModes() {
+  let alt;
+  let drew;
+  let pushes;
+  const reset = () => ((alt = false), (drew = false), (pushes = [0, 0]));
+  reset();
+  // An escape sequence cut by the end of a write, read whole with the next.
+  let carry = "";
+  const sequence = (seq) => {
+    if (seq === "\x1bc") return reset();
+    const csi = /^\x1b\[([<=>?]?)([\d;:]*)[ -/]*([@-~])$/.exec(seq);
+    if (!csi) return;
+    const [, mark, params, final] = csi;
+    if (mark === "?" && (final === "h" || final === "l") && params.split(";").some((p) => p === "1049" || p === "1047" || p === "47")) alt = final === "h";
+    else if (final === "u" && mark === ">") pushes[alt ? 1 : 0] += 1;
+    else if (final === "u" && mark === "<") pushes[alt ? 1 : 0] = Math.max(0, pushes[alt ? 1 : 0] - (Number(params) || 1));
+  };
+  return {
+    write(bytes) {
+      const s = carry + Buffer.from(bytes).toString("latin1");
+      carry = "";
+      for (let i = 0; i < s.length; ) {
+        const esc = s.indexOf("\x1b", i);
+        // Text on the primary screen is a frame drawn there (a control character alone is not).
+        if (!alt && /[^\x00-\x1f\x7f]/.test(esc === -1 ? s.slice(i) : s.slice(i, esc))) drew = true;
+        if (esc === -1) break;
+        const rest = s.slice(esc);
+        const seq = rest[1] === "[" ? /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest) : "]P_^X".includes(rest[1] ?? "]") ? /^\x1b[\]P_^X][\s\S]*?(?:\x07|\x1b\\)/.exec(rest) : /^\x1b[ -/]*[0-~]/.exec(rest);
+        if (!seq) {
+          // Cut by the write's end; a string that long is no sequence of a screen's, and is dropped.
+          if (rest.length < 4096) carry = rest;
+          break;
+        }
+        sequence(seq[0]);
+        i = esc + seq[0].length;
+      }
+    },
+    /** The bytes that put this terminal back. `cliEnded`: the CLI undid its own screen as it ended, and its cursor is
+     *  where it left it; else the leave is mid-frame and the cursor goes below the frame (the last row, a new line). */
+    restore({ cliEnded = false } = {}) {
+      let out = "\x1b[?2026l";
+      if (alt) out += `${pushes[1] ? `\x1b[<${pushes[1]}u` : ""}\x1b[?1049l`;
+      if (pushes[0]) out += `\x1b[<${pushes[0]}u`;
+      out += "\x1b[>4m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[0m";
+      if (!alt && drew && !cliEnded) out += "\x1b[999;1H\r\n";
+      return out;
+    },
+  };
+}
 
 /** A terminal of this process's: raw while attached, its size, its keys and its resizes. */
 export function processTerminal(stdin = process.stdin, stdout = process.stdout) {
   let onData;
   let onResize;
+  const modes = screenModes();
   return {
     get columns() {
       return stdout.columns || 80;
@@ -56,7 +114,7 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
     get rows() {
       return stdout.rows || 24;
     },
-    write: (bytes) => stdout.write(bytes),
+    write: (bytes) => (modes.write(bytes), stdout.write(bytes)),
     start(input, resize) {
       onData = (chunk) => input(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       onResize = () => resize();
@@ -65,12 +123,24 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
       stdin.resume();
       stdout.on("resize", onResize);
     },
-    stop() {
+    /** Undoes the CLI's screen, then asks the terminal its attributes (`\x1b[c`) and reads until it answers: a terminal
+     *  answers in order, so the answers to the CLI's last queries are read here, not left for the shell to read as typed. */
+    async stop(how) {
       stdin.off("data", onData);
       stdout.off("resize", onResize);
+      stdout.write(`${modes.restore(how)}\x1b[c`);
+      await new Promise((resolve) => {
+        let seen = "";
+        const done = () => (clearTimeout(timer), stdin.off("data", drain), resolve());
+        const drain = (chunk) => {
+          seen = (seen + Buffer.from(chunk).toString("latin1")).slice(-64);
+          if (/\x1b\[\?[\d;]*c/.test(seen)) done();
+        };
+        const timer = setTimeout(done, DRAIN_MS);
+        stdin.on("data", drain);
+      });
       stdin.setRawMode?.(false);
       stdin.pause();
-      stdout.write(RESTORE);
     },
   };
 }
@@ -92,10 +162,12 @@ export function statsLine(stats) {
  *  (pty-host.ts). `waitUp(say, signal)` waits until the pane answers (it wakes a parked pane) and throws when it never
  *  will; it is asked only when an open fails, so an attach to a pane that is up is one handshake. Resolves `{ left }`,
  *  `{ exited: { code, signal } }`, `{ ended }` or `{ failed }`, each with `stats`. */
-export async function runPtyPane({ url, token, terminal = processTerminal(), hello = {}, waitUp, ended = new Promise(() => {}), WebSocketImpl = globalThis.WebSocket, pingMs = PING_MS, now = () => performance.now() }) {
+export async function runPtyPane({ url, token, terminal = processTerminal(), hello = {}, waitUp, ended = new Promise(() => {}), WebSocketImpl = globalThis.WebSocket, pingMs = PING_MS, lostSayMs = LOST_SAY_MS, now = () => performance.now() }) {
   const stats = { rttMs: [], attachMs: [], attaches: 0, bytesIn: 0, bytesOut: 0 };
   let finished;
-  const done = new Promise((resolve) => (finished = (result) => resolve({ ...result, stats })));
+  // Once it has ended nothing more is written: a wait that says its phase late is not shown over the shell.
+  let over = false;
+  const done = new Promise((resolve) => (finished = (result) => ((over = true), resolve({ ...result, stats }))));
   let socket;
   // The connection being opened, until its handshake lands or fails: closed at a leave.
   let opening;
@@ -116,7 +188,14 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
     return true;
   };
   const size = () => ({ cols: terminal.columns, rows: terminal.rows });
-  const status = (text) => terminal.write(`\r\n\x1b[0m\x1b[2m[agentrun: ${text}]\x1b[0m\r\n`);
+  const status = (text) => over || terminal.write(`\r\n\x1b[0m\x1b[2m[agentrun: ${text}]\x1b[0m\r\n`);
+  // A drop not yet said, and when it is said unless an attach again or the end comes first.
+  let lost;
+  let lostBy;
+  const sayLost = () => {
+    clearTimeout(lostBy);
+    if (lost) status(lost), (lost = undefined);
+  };
 
   const forward = (data) => {
     if (data.length && live && send(data)) stats.bytesOut += data.length;
@@ -184,6 +263,8 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
       }
       if (message.t === "ready") {
         ask = { pty: message.pty };
+        clearTimeout(lostBy);
+        lost = undefined;
         live = true;
         // Sent after the ready, so the CLI has them after the screen it was asked for.
         for (const data of early ?? []) send(data), (stats.bytesOut += data.length);
@@ -203,7 +284,12 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
       // with no terminal named attaches.
       if (event?.code === NO_TERMINAL) ask = { pty: "last" };
       early = undefined;
-      status(event?.code === NO_TERMINAL ? "that terminal ended; attaching the pane's latest" : "connection lost; attaching again");
+      // Said when the wait says its phase, or after a moment: a run's end (a stop) found meanwhile is said by the
+      // command instead, and an attach again at once repaints the screen.
+      lost = event?.code === NO_TERMINAL ? "that terminal ended; attaching the pane's latest" : "connection lost; attaching again";
+      clearTimeout(lostBy);
+      lostBy = setTimeout(sayLost, lostSayMs);
+      lostBy.unref?.();
       void connect(true);
     };
     ws.onerror = () => undefined;
@@ -215,7 +301,7 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
       // Up already (the common case): one handshake. Else wait until the route answers (a parked pane wakes), then open.
       if (again || tries > 0) {
         try {
-          await waitUp?.((phase) => status(phase), off.signal);
+          await waitUp?.((phase) => (sayLost(), status(phase)), off.signal);
         } catch (error) {
           return finished({ failed: error });
         }
@@ -243,11 +329,12 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   const result = await done;
   leaving = true;
   clearTimeout(holding);
+  clearTimeout(lostBy);
   off.abort();
   clearInterval(ping);
   for (const signal of signals) process.off(signal, onSignal);
   socket?.close(NORMAL);
   opening?.close(NORMAL);
-  terminal.stop();
+  await terminal.stop({ cliEnded: Boolean(result.exited) });
   return result;
 }
