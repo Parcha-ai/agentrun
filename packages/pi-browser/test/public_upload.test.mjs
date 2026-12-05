@@ -58,7 +58,7 @@ test("a host's error status comes back as it answered, for the caller to refuse"
 test("http, a user name or password, a port other than 80 or 443 and a private host are refused, nothing dialled", async () => {
   for (const [url, names, pattern] of [
     ["http://storage.example/up", {}, /^refused: http: is not https$/],
-    ["https://user:pass@storage.example/up", {}, /^refused: the URL holds a user name or password$/],
+    ["https://alice@storage.example/up", {}, /^refused: the URL holds a user name or password$/],
     ["https://storage.example:8443/up", {}, /^refused: port 8443 is not 80 or 443$/],
     ["https://inside.example/up", { "inside.example": [PRIVATE] }, /^refused: inside\.example is not a public host$/],
     ["https://meta.example/up", { "meta.example": [PUBLIC, LINK_LOCAL] }, /^refused: meta\.example is not a public host$/],
