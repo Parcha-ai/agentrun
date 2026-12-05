@@ -253,23 +253,74 @@ func TestASocketWithNoListenerIsENOSYS(t *testing.T) {
 	}
 }
 
+// pollFd is a struct pollfd; poll waits up to ms for one of fds (ppoll, which every architecture has).
+type pollFd struct {
+	fd      int32
+	events  int16
+	revents int16
+}
+
+const pollIn = 0x1
+
+func poll(fds []pollFd, ms int) (int, error) {
+	ts := syscall.NsecToTimespec(int64(ms) * int64(time.Millisecond))
+	n, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&fds[0])), uintptr(len(fds)), uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
+	if e != 0 {
+		return 0, e
+	}
+	return int(n), nil
+}
+
 // Each socket() the jail answers is a new TCP socket of the caller's, however often the jail's thread is signaled while
 // it answers: the jail is a subreaper (SIGCHLD for each process of the pane that ends) and a Go process (SIGURG), and a
 // signal there must never answer a socket() with a descriptor the caller already holds. One answered 0 is the caller's
 // stdin: Codex's app-server made it non-blocking as its new socket's, read EAGAIN on it, and ended.
 func TestASocketAnsweredWhileTheJailIsSignaledIsANewTCPSocket(t *testing.T) {
 	const calls = 5000
+	// The jail's side: each call taken (RECV) and answered by answerSocket, as servePaneSockets does, on a thread of its
+	// own that this test ends: it waits in poll, never in RECV, so it sees the test's end (a RECV with no call to come
+	// waits for good).
 	tid := make(chan int, 1)
 	listeners := make(chan int, 1)
+	stop := make(chan struct{})
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		runtime.LockOSThread()
 		tid <- syscall.Gettid()
-		servePaneSockets(<-listeners, os.Stderr, make(chan struct{}))
+		var listener int
+		select {
+		case listener = <-listeners:
+		case <-stop:
+			return
+		}
+		defer syscall.Close(listener)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			fds := []pollFd{{fd: int32(listener), events: pollIn}}
+			if n, err := poll(fds, 50); err != nil || n == 0 || fds[0].revents&pollIn == 0 {
+				continue // EINTR (the signals below), the time up, or no call
+			}
+			var n seccompNotif
+			if err := ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&n)); err != nil {
+				continue // EINTR, or ENOENT: the caller went before the jail took the call
+			}
+			answerSocket(listener, n)
+		}
 	}()
 	jail := <-tid
-	stop := make(chan struct{})
-	defer close(stop)
+	signaled := make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		<-signaled
+		<-served
+	})
 	go func() {
+		defer close(signaled)
 		for {
 			select {
 			case <-stop:
