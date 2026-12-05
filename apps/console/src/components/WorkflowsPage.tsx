@@ -85,6 +85,10 @@ function WorkflowsList({ v2, go }: { v2: Client; go: (hash: string) => void }) {
   );
 }
 
+/** Whether an issue's words start with the node they are about, as the DSL writes a node's issue
+ *  (`root.steps[0] (label): ...`): its pointer before them would say the place twice. */
+const namesItsNode = (message: string) => /^root(?:[.[]| \(|:)/.test(message);
+
 type From = "blank" | "paste";
 type Issue = { path: string; message: string };
 
@@ -196,7 +200,7 @@ function NewWorkflow({ v2, go, learned }: { v2: Client; go: (hash: string) => vo
         {problem && (
           <div className="border border-destructive/50 bg-destructive/10 px-3 py-2 font-mono text-small text-destructive-text" role="alert">
             <p>{problem}</p>
-            {issues.length > 0 && <ul className="mt-1 list-disc pl-5" aria-label="Issues">{issues.map((i, k) => <li key={`${k}:${i.path}`}>{i.path ? <span className="text-muted-foreground">{i.path} </span> : null}{i.message}</li>)}</ul>}
+            {issues.length > 0 && <ul className="mt-1 list-disc pl-5" aria-label="Issues">{issues.map((i, k) => <li key={`${k}:${i.path}`}>{i.path && !namesItsNode(i.message) ? <span className="text-muted-foreground">{i.path} </span> : null}{i.message}</li>)}</ul>}
           </div>
         )}
       </div>

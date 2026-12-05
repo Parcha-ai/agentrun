@@ -492,9 +492,25 @@ test("agy's pane on OpenRouter (no model gateway) prices each Gemini 4 model it 
     const chosen = await agyDriver.model({ launch, revisionModel: undefined, env, host: { routeOf, env }, redact: (text) => text });
     assert.equal(chosen.name, id, `${id}: the bare id on Gemini's path`);
     assert.equal(typeof chosen.model.price, "function", `${id}: the pane's proxy has a price`);
-    const usage = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite: 0 };
+    // As agy's proxy reads a Gemini answer's usage (gemini-proxy.ts geminiUsage): no cache write, Gemini's cache being
+    // implicit. Summed as undefined, it priced every answer at NaN, booked as no price.
+    const usage = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000 };
     assert.equal(chosen.model.price(id, usage), input + output + cacheRead, `${id}: Google's list price, as OpenRouter bills it`);
     assert.ok(chosen.route, `${id}: the cap has the route it holds requests by`);
     assert.equal(chosen.route.model, id);
   }
+});
+
+test("agy's pane refuses, in words, a model it has no price for under the run's spend cap, and starts on it uncapped", async () => {
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const env = { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` };
+  // A Gemini model OpenRouter's name passes for (google/gemini-...), but no catalog here lists or prices.
+  const model = { provider: "openrouter", modelId: "google/gemini-0-unlisted" };
+  const ask = (launch) => agyDriver.model({ launch, revisionModel: undefined, env, host: { routeOf, env }, redact: (text) => text });
+  await assert.rejects(ask({ model, maxCostUsd: 2 }), /agy can't run openrouter\/google\/gemini-0-unlisted under this run's spend cap: the model has no price on this server, so the cap can't be kept/);
+  const uncapped = await ask({ model });
+  assert.equal(uncapped.name, "gemini-0-unlisted");
+  assert.equal(uncapped.model.price, undefined, "no price: its requests are booked at an unknown cost, with no cap to keep");
+  // A priced one under a cap starts.
+  assert.equal((await ask({ model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 })).name, "gemini-4-neon");
 });
