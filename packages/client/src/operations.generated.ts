@@ -1519,6 +1519,7 @@ export type Features = {
   thinking?: Array<string>;
   learning?: "on" | "off";
   caller?: boolean;
+  caller_revoke?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
   tool_quota_check?: boolean;

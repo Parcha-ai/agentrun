@@ -673,6 +673,7 @@ export interface components {
     thinking?: string[];
     learning?: "on" | "off";
     caller?: boolean;
+    caller_revoke?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
     tool_quota_check?: boolean;
@@ -7211,6 +7212,10 @@ export interface operations {
     };
   };
   revokeApiKey: {
+    body: never;
+    answer: never;
+  };
+  revokeCaller: {
     body: never;
     answer: never;
   };

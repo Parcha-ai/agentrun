@@ -9442,6 +9442,7 @@ class Features(_FeaturesRequired, total=False):
     thinking: list[str]
     learning: Literal["on", "off"]
     caller: bool
+    caller_revoke: bool
     replay_only: bool
     tool_quotas: bool
     tool_quota_check: bool

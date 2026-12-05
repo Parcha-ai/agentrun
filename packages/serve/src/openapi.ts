@@ -2813,6 +2813,12 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json(CALLER, "Who opened this request."), ...errors(400, 401, 403, 429, 500) },
       "x-agentrun-serve": "caller/1",
     },
+    delete: {
+      operationId: "revokeCaller", tags: ["capabilities"], summary: "Revoke the key that carries this request; it opens nothing from now on",
+      description: "The credential this request carries is revoked, as its owner's revoke in the console revokes it: the next request with it is 401. It is what `agentrun logout` sends with the key it kept before it removes its config file. A backend revokes only the kinds it makes revocable here (this server: `workspace_key`); a signed-in session is 403 `forbidden` (it ends when its person signs out), and this server's own token is 409 `key_set_by_server` (it is changed where the server is started), each in words with nothing changed. A request with no credential, or one already revoked, is 401. `capabilities.features.caller_revoke` says a backend serves this route.",
+      responses: { "204": { description: "Revoked." }, ...errors(400, 401, 403, 409, 429, 500) },
+      "x-agentrun-serve": "caller/1",
+    },
   },
   "/capacity": {
     get: {
@@ -5197,6 +5203,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     thinking: { type: "array", items: { type: "string" }, description: "The thinking levels an agentic revision may name.", "x-agentrun-serve": "serve/1" },
     learning: { enum: [...LEARNING_MODES], description: "This server's learning switch (`--learning`): `on`, a run of an agent whose definition says `learning: true` starts from what its agent learned and adds to it; `off`, no run this server starts does, whatever its agent says, and its `learning` is null.", "x-agentrun-serve": "learning/1" },
     caller: { type: "boolean", description: "Whether GET /caller answers who opened a request (caller/1). Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
+    caller_revoke: { type: "boolean", description: "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
     replay_only: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.", "x-agentrun-serve": "replayonly/1" },
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
