@@ -209,11 +209,11 @@ const beforeSpawnExpiry = Date.parse('2026-12-01T12:00:00Z');
 const spawnBlocked = (vulnerabilities, installed = consumerInstalled, now = beforeSpawnExpiry) => auditBlockers(audit(vulnerabilities), now, AUDIT_EXCEPTIONS, installed).blocking.map(entry => entry.package).sort();
 const acceptsExactCase = () => assert.deepEqual(spawnBlocked(crossSpawnReport()), [], 'the exact case is accepted');
 
-test('cross-spawn GHSA-ghv9-86vm-4v8m, required only by pi-coding-agent and pi-mcp at 1.5.2, is accepted with the chain it reaches until 2026-12-15', () => {
+test('cross-spawn GHSA-ghv9-86vm-4v8m, required only by pi-coding-agent and pi-mcp at 1.5.2, is accepted with the chain it reaches until 2026-12-31', () => {
   const { accepted, blocking } = auditBlockers(audit(crossSpawnReport()), beforeSpawnExpiry, AUDIT_EXCEPTIONS, consumerInstalled);
   assert.deepEqual(blocking, []);
-  assert.deepEqual(accepted, spawnChain.map(name => ({ package: name, severity: 'critical', advisories: ['GHSA-ghv9-86vm-4v8m'], expires: '2026-12-15' })));
-  assert.deepEqual(spawnBlocked(crossSpawnReport(), consumerInstalled, Date.parse('2026-12-14T23:59:59Z')), [], 'still accepted the second before it expires');
+  assert.deepEqual(accepted, spawnChain.map(name => ({ package: name, severity: 'critical', advisories: ['GHSA-ghv9-86vm-4v8m'], expires: '2026-12-31' })));
+  assert.deepEqual(spawnBlocked(crossSpawnReport(), consumerInstalled, Date.parse('2026-12-30T23:59:59Z')), [], 'still accepted the second before it expires');
   assert.deepEqual(expiredExceptions(audit(crossSpawnReport()), beforeSpawnExpiry, AUDIT_EXCEPTIONS, consumerInstalled), []);
 });
 
@@ -276,12 +276,12 @@ test('another critical or high advisory on cross-spawn blocks', () => {
   assert.deepEqual(spawnBlocked(crossSpawnReport({ 'cross-spawn': { ...report['cross-spawn'], via: [advisory('GHSA-aaaa-bbbb-cccc', 'critical')] } })), [...spawnChain].sort(), 'only another advisory');
 });
 
-test('from 2026-12-15 the exception accepts nothing, and the gate names it: id, dependents, expiry, remove or renew with a reason', () => {
+test('from 2026-12-31 the exception accepts nothing, and the gate names it: id, dependents, expiry, remove or renew with a reason', () => {
   acceptsExactCase();
-  const expiry = Date.parse('2026-12-15T00:00:00Z');
+  const expiry = Date.parse('2026-12-31T00:00:00Z');
   assert.deepEqual(spawnBlocked(crossSpawnReport(), consumerInstalled, expiry), [...spawnChain].sort());
   assert.deepEqual(expiredExceptions(audit(crossSpawnReport()), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [
-    'The audit exception for cross-spawn GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, required by @earendil-works/pi-coding-agent@1.5.2 and @earendil-works/pi-mcp@1.5.2, expired on 2026-12-15: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.',
+    'The audit exception for cross-spawn GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, required by @earendil-works/pi-coding-agent@1.5.2 and @earendil-works/pi-mcp@1.5.2, expired on 2026-12-31: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.',
   ]);
   assert.deepEqual(expiredExceptions(audit({ 'brace-expansion': braceExpansion() }), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [], 'an expired exception is named only for a report it covers');
 });
@@ -324,8 +324,8 @@ test("minimatch's advisories under pi-coding-agent's exact pin, and ws's under c
   assert.deepEqual(of('minimatch'), { package: 'minimatch', severity: 'high', advisories: minimatchAdvisories, expires: '2026-12-31' });
   assert.deepEqual(of('ws'), { package: 'ws', severity: 'high', advisories: ['GHSA-37g9-w4hg-h9qr'], expires: '2026-12-31' });
   assert.equal(of('@earendil-works/chord').expires, '2026-12-31');
-  assert.equal(of('@earendil-works/pi-coding-agent').expires, '2026-12-15', 'the earlier cross-spawn expiry carries');
-  assert.deepEqual(pinnedBlocked(pinnedReport(), pinnedInstalled, Date.parse('2026-12-14T23:59:59Z')), []);
+  assert.equal(of('@earendil-works/pi-coding-agent').expires, '2026-12-31', 'cross-spawn and minimatch end the same day');
+  assert.deepEqual(pinnedBlocked(pinnedReport(), pinnedInstalled, Date.parse('2026-12-30T23:59:59Z')), []);
 });
 
 test('minimatch or ws required by any other package, by their pinning package at another version, or with another advisory, blocks; from 2026-12-31 neither is accepted', () => {
