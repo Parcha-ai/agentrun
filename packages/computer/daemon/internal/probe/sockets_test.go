@@ -187,6 +187,34 @@ func TestConnectableSocketsSaysWhichRootItCouldNotSearchWholeAndGivesEachRootIts
 	}
 }
 
+func TestConnectableSocketsSearchesAnyDepthWithinTheEntryBudgetAndFollowsNoLink(t *testing.T) {
+	// A vendor image keeps toolchains under /opt deeper than 8 levels (Freestyle's, Groundbox's default): a socket 12
+	// levels down is found, and the root reads whole. The entry budget alone bounds the walk: a link back to the root
+	// is not followed, so it walks each folder once.
+	root := shortDir(t)
+	deep := filepath.Join(root, "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, filepath.Join(root, "a", "b", "loop")); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(deep, "s.sock")
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), noMounts, probe.DefaultSocketBounds, 2*time.Second)
+	if got := listed(search); got != "stream "+socket {
+		t.Fatalf("ConnectableSockets = %s; want the socket 12 levels down", got)
+	}
+	if len(search.Incomplete) != 0 {
+		t.Fatalf("Incomplete = %q; want none: the tree is far inside the entry budget", search.Incomplete)
+	}
+}
+
 func TestConnectableSocketsNamesTheThreeHeaviestFoldersOfAStoppedWalkMostFirst(t *testing.T) {
 	// a, b, c and d hold 1, 4, 3 and 2 files, so with each folder they are 2, 5, 4 and 3 entries. With the root that is
 	// 15, the budget, and z, walked last, stops the walk.
