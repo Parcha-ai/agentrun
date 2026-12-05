@@ -4443,7 +4443,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const before = previous?.kind === "agentic" ? { grants: (previous.body as AgenticBody).tools ?? [], pin: previous.monidPin } : undefined;
     // The key as the server reads it (env: what it was started with, its handed secrets and its saved keys).
     const pinned = await pinMonid(tools, { key: env[MONID_KEY_ENV]?.trim(), fetch: send ?? (async () => { throw new Error("no fake of monid's API under faux"); }), signal: stopping.signal, shared: monidShared, ...(before ? { previous: before } : {}) });
-    if (pinned && "refused" in pinned) throw invalid(pinned.refused.map(({ tool, message }) => ({ field: tools.includes(tool) ? `definition.tools[${tools.indexOf(tool)}]` : "definition.tools", reason: "not_an_option", message })));
+    // A grant refused for what monid's read of it said has that cause as its reason (monid.ts): `unread`, the same save
+    // sent again may pin it; `refused`, monid refused it. One refused by this server's own rule is `not_an_option`.
+    if (pinned && "refused" in pinned) throw invalid(pinned.refused.map(({ tool, message, cause }) => ({ field: tools.includes(tool) ? `definition.tools[${tools.indexOf(tool)}]` : "definition.tools", reason: cause ?? "not_an_option", message })));
     return pinned && { monid: pinned.pin, warnings: pinned.warnings.map(({ tool, reason, message }) => ({ field: `definition.tools[${tools.indexOf(tool)}]`, reason, message })) };
   }
 

@@ -2064,7 +2064,7 @@ class AgentRunBlockers(TypedDict):
 
 class _InputIssueRequired(TypedDict):
     field: str
-    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "built_in_web", "not_granted", "fallback_metadata"]
+    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "unread", "refused", "built_in_web", "not_granted", "fallback_metadata"]
     message: str
 
 

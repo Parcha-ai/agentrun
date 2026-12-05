@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { FAUX_ENV } from "../dist/model.js";
-import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidReads, monidText, pinMonid } from "../dist/monid.js";
+import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { monidForClaim, SCRIPT_VALUE_MAX } from "../dist/runner/monid-run.js";
 import { scriptValue } from "../dist/runner/meta-tools.js";
@@ -64,7 +64,7 @@ test("a save's read monid keeps refusing for its rate is sent again until its wa
   const limited = async (url) => (sent.push(new URL(url).pathname), new Response(JSON.stringify({ message: "Rate limited. Retry after 1s." }), { status: 429, headers: { "retry-after": "1" } }));
   const waits = [];
   const pinned = await pinMonid(["monid:apollo/*"], { key: KEY, fetch: limited, sleep: async (ms) => void waits.push(ms) });
-  assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid answered 429: Rate limited. Retry after 1s.)." }] });
+  assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid answered 429: Rate limited. Retry after 1s.).", cause: "unread" }] });
   assert.deepEqual(waits, Array(20).fill(1000), "monid's Retry-After each time, 20 s of waits in all");
   assert.equal(sent.length, 21, "sent once, then once after each wait");
 });
@@ -79,21 +79,21 @@ test("a save's read refused as sent (403, 404) is its answer at once, never sent
     const { sent, fetch } = once("/v1/endpoints", forbidden);
     const waits = [];
     const pinned = await pinMonid(["monid:apollo/*"], { key: KEY, fetch, sleep: async (ms) => void waits.push(ms) });
-    assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid answered 403: This key may not use this endpoint.)." }] });
+    assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid refused to list its endpoints (monid answered 403: This key may not use this endpoint.).", cause: "refused" }] });
     assert.deepEqual([sent, waits], [["/v1/endpoints"], []]);
   });
   await t.test("a 403 on an inspect", async () => {
     const { sent, fetch } = once("/v1/inspect", forbidden);
     const waits = [];
     const pinned = await pinMonid([ENRICH], { key: KEY, fetch, sleep: async (ms) => void waits.push(ms) });
-    assert.deepEqual(pinned, { refused: [{ tool: ENRICH, message: `${ENRICH} could not be pinned: monid's listing of it could not be read (monid answered 403: This key may not use this endpoint.).` }] });
+    assert.deepEqual(pinned, { refused: [{ tool: ENRICH, message: `${ENRICH} could not be pinned: monid refused to read it (monid answered 403: This key may not use this endpoint.).`, cause: "refused" }] });
     assert.deepEqual([sent, waits], [["/v1/inspect"], []]);
   });
   await t.test("a 404 on an inspect", async () => {
     const sent = [];
     const waits = [];
     const pinned = await pinMonid(["monid:faux/nowhere"], { key: KEY, fetch: async (url, init) => (sent.push(new URL(url).pathname), fakeMonid(url, init)), sleep: async (ms) => void waits.push(ms) });
-    assert.deepEqual(pinned, { refused: [{ tool: "monid:faux/nowhere", message: "monid lists no endpoint /nowhere of a provider faux." }] });
+    assert.deepEqual(pinned, { refused: [{ tool: "monid:faux/nowhere", message: "monid lists no endpoint /nowhere of a provider faux.", cause: "refused" }] });
     assert.deepEqual([sent, waits], [["/v1/inspect"], []]);
   });
   await t.test("monid out of reach", async () => {
@@ -101,7 +101,7 @@ test("a save's read refused as sent (403, 404) is its answer at once, never sent
     const waits = [];
     const down = async (url) => (sent.push(new URL(url).pathname), Promise.reject(new TypeError("fetch failed")));
     const pinned = await pinMonid(["monid:apollo/*"], { key: KEY, fetch: down, sleep: async (ms) => void waits.push(ms) });
-    assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid could not be reached: fetch failed)." }] });
+    assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid could not be reached: fetch failed).", cause: "unread" }] });
     assert.deepEqual([sent, waits], [["/v1/endpoints"], []]);
   });
   await t.test("no answer in the request's limit on the listing, a 503 on an inspect", async () => {
@@ -130,7 +130,7 @@ test("a read monid refuses for its rate with Retry-After 0 is sent again after 2
   const waits = [];
   const zero = async (url) => (sent.push(new URL(url).pathname), new Response(JSON.stringify({ message: "Rate limited." }), { status: 429, headers: { "retry-after": "0" } }));
   const pinned = await pinMonid(["monid:apollo/*"], { key: KEY, fetch: zero, sleep: async (ms) => void waits.push(ms), budgetMs: 2_000 });
-  assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid answered 429: Rate limited.)." }] });
+  assert.deepEqual(pinned, { refused: [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid answered 429: Rate limited.).", cause: "unread" }] });
   assert.deepEqual(waits, Array(20).fill(250), "each wait at least 250 ms");
   assert.equal(sent.length, 21, "sent once, then 20 times again at most");
 });
@@ -145,7 +145,7 @@ test("a save's time runs from its start: one that joins another save's slow read
   const at = Date.now();
   const joined = await pinMonid(["monid:faux/*"], { key: KEY, fetch: slow, shared, budgetMs: 200 });
   const took = Date.now() - at;
-  assert.deepEqual(joined, { refused: [{ tool: "monid:faux/*", message: "monid:faux/* could not be pinned: monid's listing could not be read (no answer within the save's time)." }] });
+  assert.deepEqual(joined, { refused: [{ tool: "monid:faux/*", message: "monid:faux/* could not be pinned: monid's listing could not be read (no answer within the save's time).", cause: "unread" }] });
   assert.ok(took < 2_000, `the joining save stopped at its own time, not the read's: ${took} ms`);
   first.abort();
   clearTimeout(stop);
@@ -175,6 +175,188 @@ test("saves sharing one server's reads (monidReads) read the listing and each in
   assert.ok("refused" in refused);
   const after = await pinMonid(["monid:apollo/*"], { key: KEY, fetch: fakeMonid, shared: other });
   assert.ok("pin" in after, "a failed read is read again by the next save");
+});
+
+/** monid's rate on one key, scaled down: at most `limit` calls in any `windowMs`, a call past them answered 429 with
+ *  a Retry-After to when the window has room (as monid answers one, up to the minute's end), and counted. Each
+ *  endpoint is listed. */
+const rateLimited = ({ limit, windowMs }) => {
+  const seen = { inspects: new Map(), limited: 0 };
+  const sent = [];
+  const fetch = async (url, init) => {
+    const now = Date.now();
+    while (sent.length && sent[0] <= now - windowMs) sent.shift();
+    if (sent.length >= limit) return (seen.limited++, new Response(JSON.stringify({ message: "Rate limited." }), { status: 429, headers: { "retry-after": String((sent[0] + windowMs - now) / 1000) } }));
+    sent.push(now);
+    const { provider, endpoint } = JSON.parse(init.body);
+    seen.inspects.set(endpoint, (seen.inspects.get(endpoint) ?? 0) + 1);
+    return new Response(JSON.stringify({ provider, endpoint, description: `${provider} ${endpoint}`, input: { body: { type: "object" } }, price: { type: "PER_CALL", amount: { value: 0.001, currency: "USD" } } }), { status: 200 });
+  };
+  return { seen, fetch };
+};
+const bigGrants = (count) => Array.from({ length: count }, (_, n) => `monid:big/e${String(n).padStart(3, "0")}`);
+
+test("an agent granted more monid endpoints of one provider than monid's rate lets one save read is pinned over its next saves, each kept under the rate and reading on from the last", async () => {
+  // monid's 60 calls a minute, the server's 55 and a save's 45 s, each fifty times shorter; the agent's saves (its
+  // runs) a minute apart. 150 endpoints are more than one save may read.
+  const grants = bigGrants(150);
+  const { seen, fetch } = rateLimited({ limit: 60, windowMs: 1_200 });
+  const shared = monidReads({ windowMs: 1_200, limit: 55 });
+  const outcomes = [];
+  for (let save = 0; save < 5 && !outcomes.some((one) => "pin" in one); save++) {
+    if (save) await new Promise((go) => setTimeout(go, 1_200));
+    outcomes.push(await pinMonid(grants, { key: KEY, fetch, shared, budgetMs: 900 }));
+  }
+  assert.ok("refused" in outcomes[0], "one save's time holds fewer reads than the grants");
+  assert.ok(outcomes[0].refused.every((one) => one.message === `${one.tool} could not be pinned: monid's listing of it could not be read (monid could not be reached: no answer within the save's time).`), JSON.stringify(outcomes[0].refused.slice(0, 2)));
+  assert.equal(outcomes[0].refused.length, 150 - 55, "the first save read as many as the rate lets it");
+  const pinned = outcomes.at(-1);
+  assert.ok("pin" in pinned, `pinned by a later save: ${outcomes.length} saves`);
+  assert.equal(outcomes.length, 3, "55 a save");
+  assert.deepEqual(Object.keys(pinned.pin), grants, "every endpoint pinned");
+  assert.equal(seen.limited, 0, "no read monid refused for its rate");
+  assert.equal(seen.inspects.size, 150);
+  assert.ok([...seen.inspects.values()].every((count) => count === 1), "each endpoint inspected once across the saves");
+});
+
+test("a save of fewer reads than the rate's room is not slowed: 50 endpoints inspected at once, nothing waited", async () => {
+  const { seen, fetch } = rateLimited({ limit: 60, windowMs: 60_000 });
+  const waits = [];
+  const pinned = await pinMonid(bigGrants(50), { key: KEY, fetch, shared: monidReads(), sleep: async (ms) => void waits.push(ms) });
+  assert.ok("pin" in pinned, JSON.stringify(pinned).slice(0, 300));
+  assert.deepEqual([waits, seen.limited, seen.inspects.size], [[], 0, 50]);
+});
+
+test("a key's pace: as many at once as the window holds, then each when the window has room; monid's hold on the key holds every read; a read due past the save's time is not sent", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const pace = monidPace({ windowMs: 1_000, limit: 3 });
+  const waits = [];
+  const sleep = async (ms) => void waits.push(ms);
+  const end = 1_000_000 + 10_000;
+  for (let n = 0; n < 5; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [1_000, 1_000], "three at once, then the window's first two a window on");
+  waits.length = 0;
+  t.mock.timers.setTime(1_000_000 + 3_000);
+  pace.hold(500);
+  for (let n = 0; n < 4; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [500, 500, 500, 1_500], "none before monid's hold ends, then three, then a window on");
+  waits.length = 0;
+  assert.equal(await pace.slot(1_000_000 + 4_500, sleep), false, "due at the save's end: not sent");
+  assert.equal(await pace.slot(end, sleep), true, "a read refused for its time reserved nothing");
+  assert.deepEqual(waits, [1_500]);
+  // A read's own wait (a 5xx, an unanswered read) is waited first.
+  waits.length = 0;
+  t.mock.timers.setTime(1_000_000 + 8_000);
+  assert.equal(await pace.slot(end, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+});
+
+test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async () => {
+  for (const headers of [{ status: 429, headers: { "retry-after": "30" } }, { status: 200, headers: { "ratelimit-remaining": "0", "ratelimit-reset": "30" } }]) {
+    const shared = monidReads();
+    let first = true;
+    const once = async (url, init) => {
+      if (!first) return fakeMonid(url, init);
+      first = false;
+      const res = await fakeMonid(url, init);
+      return new Response(headers.status === 429 ? JSON.stringify({ message: "Rate limited." }) : await res.text(), headers);
+    };
+    const waits = [];
+    const sleep = async (ms) => void waits.push(ms);
+    const pinned = await pinMonid([ENRICH], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
+    assert.ok("pin" in pinned, JSON.stringify(pinned));
+    const after = await pinMonid(["monid:apollo/people/match"], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
+    assert.ok("pin" in after);
+    assert.ok(waits.length >= 1 && waits.every((ms) => ms > 29_000 && ms <= 30_000), `${headers.status}: ${waits}`);
+    // A save whose time ends inside the hold is refused at once, unsent.
+    const short = await pinMonid(["monid:apollo/organizations/enrich"], { key: KEY, fetch: async () => assert.fail("sent inside monid's hold"), shared: (shared.paces.forEach((pace) => pace.hold(30_000)), shared), sleep, budgetMs: 1_000 });
+    assert.deepEqual(short.refused, [{ tool: "monid:apollo/organizations/enrich", message: "monid:apollo/organizations/enrich could not be pinned: monid's listing of it could not be read (monid could not be reached: no answer within the save's time).", cause: "unread" }]);
+  }
+});
+
+test("a read waiting its turn that another read's 429 holds waits out the hold too, or is not sent when the hold runs past its save's time", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 3_000_000 });
+  const pace = monidPace({ windowMs: 1_000, limit: 3 });
+  const waits = [];
+  // While this read waits its 2 s (a 503's), another read on the key is answered 429 with Retry-After 5.
+  const sleep = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(5_000));
+  assert.equal(await pace.slot(3_000_000 + 10_000, sleep, undefined, 2_000), true);
+  assert.deepEqual(waits, [2_000, 5_000], "woken inside the hold, it waits for the hold's end");
+  waits.length = 0;
+  const sooner = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(20_000));
+  assert.equal(await pace.slot(3_000_000 + 10_000, sooner), false, "the hold runs past the save's time: not sent");
+});
+
+test("a grant a save could not pin says why as monid's read of it did: `unread` (its words: could not be read) for no answer, 408, 429 or a 5xx; `refused`, never in those words, for 401, 402, 403, another 4xx or one monid does not list", async (t) => {
+  const answering = (status) => async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/v1/endpoints" && typeof status === "string") return new Response(JSON.stringify({ message: `answered ${status}` }), { status: Number(status) });
+    if (path !== "/v1/inspect" || typeof status !== "number") return fakeMonid(url, init);
+    return new Response(JSON.stringify({ message: `answered ${status}` }), { status });
+  };
+  const unread = (status) => ({ tool: ENRICH, message: `${ENRICH} could not be pinned: monid's listing of it could not be read (monid answered ${status}: answered ${status}).`, cause: "unread" });
+  const refused = (said) => ({ tool: ENRICH, message: `${ENRICH} could not be pinned: monid refused to read it (${said}).`, cause: "refused" });
+  const cases = [
+    [401, refused("monid refused the key (401): answered 401")],
+    [402, refused("the monid wallet's balance is too low for this call (402): answered 402")],
+    [403, refused("monid answered 403: answered 403")],
+    [400, refused("monid answered 400: answered 400")],
+    [422, refused("monid answered 422: answered 422")],
+    [408, unread(408)],
+    [429, unread(429)],
+    [500, unread(500)],
+    [502, unread(502)],
+    [503, unread(503)],
+  ];
+  for (const [status, expected] of cases) {
+    await t.test(String(status), async () => {
+      const pinned = await pinMonid([ENRICH], { key: KEY, fetch: answering(status), sleep: async () => {} });
+      assert.deepEqual(pinned.refused, [expected]);
+      if (expected.cause === "refused") assert.ok(!expected.message.includes("could not be read"), "a refusal is never in the words of a read that may answer otherwise");
+    });
+  }
+  await t.test("monid out of reach", async () => {
+    const pinned = await pinMonid([ENRICH], { key: KEY, fetch: async () => Promise.reject(new TypeError("fetch failed")), sleep: async () => {} });
+    assert.deepEqual(pinned.refused, [{ tool: ENRICH, message: `${ENRICH} could not be pinned: monid's listing of it could not be read (monid could not be reached: fetch failed).`, cause: "unread" }]);
+  });
+  await t.test("no time left in the save", async () => {
+    const pinned = await pinMonid([ENRICH], { key: KEY, fetch: fakeMonid, budgetMs: 0 });
+    assert.deepEqual(pinned.refused, [{ tool: ENRICH, message: `${ENRICH} could not be pinned: monid's listing of it could not be read (monid could not be reached: no answer within the save's time).`, cause: "unread" }]);
+  });
+  await t.test("an endpoint monid does not list (404), a provider it lists nothing for", async () => {
+    const pinned = await pinMonid(["monid:faux/nowhere", "monid:nobody/*"], { key: KEY, fetch: fakeMonid });
+    assert.deepEqual(pinned.refused, [
+      { tool: "monid:nobody/*", message: "monid lists no endpoint of a provider nobody.", cause: "refused" },
+      { tool: "monid:faux/nowhere", message: "monid lists no endpoint /nowhere of a provider faux.", cause: "refused" },
+    ]);
+  });
+  await t.test("the listing: 503, then 403", async () => {
+    assert.deepEqual((await pinMonid(["monid:apollo/*"], { key: KEY, fetch: answering("503"), sleep: async () => {} })).refused, [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid's listing could not be read (monid answered 503: answered 503).", cause: "unread" }]);
+    assert.deepEqual((await pinMonid(["monid:apollo/*"], { key: KEY, fetch: answering("403") })).refused, [{ tool: "monid:apollo/*", message: "monid:apollo/* could not be pinned: monid refused to list its endpoints (monid answered 403: answered 403).", cause: "refused" }]);
+  });
+  await t.test("a rule of this server's: no key", async () => {
+    assert.equal((await pinMonid([ENRICH], { key: undefined })).refused[0].cause, undefined);
+  });
+});
+
+test("an inspect one save read is kept for the server's saves for a day: a save after the listing's minute reads on, not again", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
+  const sent = [];
+  const counted = async (url, init) => {
+    const path = new URL(url).pathname;
+    sent.push(path === "/v1/inspect" ? JSON.parse(init.body).endpoint : path);
+    return fakeMonid(url, init);
+  };
+  const shared = monidReads();
+  assert.ok("pin" in (await pinMonid([ENRICH, "monid:apollo/*"], { key: KEY, fetch: counted, shared })));
+  const first = sent.length;
+  t.mock.timers.setTime(2_000_000 + 2 * 60_000);
+  assert.ok("pin" in (await pinMonid([ENRICH, "monid:apollo/*"], { key: KEY, fetch: counted, shared })));
+  assert.deepEqual(sent.slice(first).filter((one) => one !== "/v1/endpoints"), [], "two minutes on: the listing is read again, no endpoint inspected again");
+  assert.ok(sent.slice(first).includes("/v1/endpoints"), "the listing, kept a minute, is read again");
+  t.mock.timers.setTime(2_000_000 + 25 * 3_600_000);
+  assert.ok("pin" in (await pinMonid([ENRICH], { key: KEY, fetch: counted, shared })));
+  assert.equal(sent.at(-1), "/person/enrich", "a day on, read again");
 });
 
 test("an endpoint's input keeps its local references: each part's $ref rebased to where the part sits in the tool's input", async () => {

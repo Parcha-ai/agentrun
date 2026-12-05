@@ -80,7 +80,7 @@ import { MARKETPLACE_ENV, MARKETPLACE_LIMITS, MARKETPLACE_RETRY_MS, MARKETPLACE_
 import { EXPORT_NOTE_KINDS } from "./agent-package.js";
 import { MCP_SOURCES } from "./mcp-sources.js";
 import { NOT_SET_UP } from "./runnable.js";
-import { PRICED_BY_USAGE } from "./monid.js";
+import { MONID_REFUSED, MONID_UNREAD, PRICED_BY_USAGE } from "./monid.js";
 import { APPROVAL_ROW, ARGS_PREVIEW_BYTES, MAX_PIN_ARGS, MAX_PIN_CHOICES, PERMISSIONS } from "./tool-gate.js";
 import { BROWSER_VENDOR_IDS, DECISION_PROVIDER_KEYS, JEV_TOOLS, KIND_KEYS, MAX_PIN_TEXT, permissionsOf, type Pickable, PICKABLE, PROVIDERS } from "./tool-plane.js";
 import { tableTools } from "./tool-list.js";
@@ -5760,6 +5760,13 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(PRICED_BY_USAGE)) {
     issueReason.enum = [...issueReason.enum, PRICED_BY_USAGE];
     fields.push(`InputIssue.reason.${PRICED_BY_USAGE}`);
+  }
+  // A save's refusal of a monid grant for what monid's read of it said (monid.ts): `unread`, no usable answer then, so the
+  // same save sent again may pin it; `refused`, monid refused it (its key, wallet or endpoint, or it lists no such one).
+  for (const reason of [MONID_UNREAD, MONID_REFUSED]) {
+    if (!Array.isArray(issueReason.enum) || issueReason.enum.includes(reason)) continue;
+    issueReason.enum = [...issueReason.enum, reason];
+    fields.push(`InputIssue.reason.${reason}`);
   }
   // A save's warning for each monid endpoint the built-in web_search or web_fetch granted beside it already covers
   // (tool-names.ts builtInWebWords).
