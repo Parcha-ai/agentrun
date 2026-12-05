@@ -67,8 +67,8 @@ export function schemasOf(doc: WorkflowDocument, scope: string): Record<string, 
 const schemasAround = (doc: WorkflowDocument, path: string): string[] => Object.keys(schemasOf(doc, schemaScope(doc, path)));
 
 /** The keys of the input of the workflow the node at `path` is in whose schema is a list (`type: "array"`), and that a
- *  path can name: an items path is read a key at a time, split at each `.`, so a key holding one is not one; and `*`
- *  is the picker's own value for a path typed. */
+ *  path can name: an items path is read a key at a time, split at each `.`, so a key holding one is not one; an empty
+ *  or blank one reads the whole state or is refused; and `*` is the picker's own value for a path typed. */
 function inputLists(doc: WorkflowDocument, path: string): string[] {
   const scope = schemaScope(doc, path);
   const workflow = scope === "" ? doc : nodeAt(doc, scope)?.workflow;
@@ -76,7 +76,7 @@ function inputLists(doc: WorkflowDocument, path: string): string[] {
   const input = typeof id === "string" ? schemasOf(doc, scope)[id] : undefined;
   const properties = isObject(input) && isObject(input.properties) ? input.properties : {};
   return Object.keys(properties).filter((key) => {
-    if (key.includes(".") || key === "*") return false;
+    if (key.trim() === "" || key.includes(".") || key === "*") return false;
     const type = isObject(properties[key]) ? properties[key].type : undefined;
     return type === "array" || (Array.isArray(type) && type.includes("array"));
   });
