@@ -16,7 +16,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { callerIn, configFileOf, servesCaller } from "./login.mjs";
 import { toUrl } from "./target.mjs";
@@ -73,13 +73,18 @@ function rootSchemaOf(manifest, manifestOf) {
 }
 
 /** The workflow file agent.md names (`workflow:`, a workflow package's agent): a JSON file in the package, at its root or
- *  in a folder of it. None when the manifest names none, names one the target reads no file at (absolute, hidden or
- *  with an empty part, as templates.ts holds it), or does not parse: the target refuses it then, in its own words. */
-function workflowFileOf(manifest, manifestOf) {
+ *  in a folder of it, by a relative path with `/` between its parts. A path that could reach past the package (a
+ *  backslash, absolute on POSIX or Windows, a drive letter, or one that resolves outside `dir`) refuses the deploy before
+ *  anything is read. None when the manifest names none, names one the target reads no file at (hidden or with an empty
+ *  part, as templates.ts holds it), or does not parse: the target refuses it then, in its own words. */
+function workflowFileOf(manifest, manifestOf, dir, fail) {
   const workflow = manifestOf(manifest.toString("utf8"))?.workflow;
-  if (typeof workflow !== "string" || !workflow.endsWith(".json") || workflow.startsWith("/")) return undefined;
+  if (typeof workflow !== "string") return undefined;
+  const inside = relative(resolve(dir), resolve(dir, workflow));
+  const escapes = workflow.includes("\\") || posix.isAbsolute(workflow) || win32.isAbsolute(workflow) || /^[A-Za-z]:/.test(workflow) || inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside);
+  if (escapes) throw fail(2, `agent.md names its workflow at ${JSON.stringify(workflow)}, which is no path inside the package (a relative path with / between its folders): nothing was read or sent.`);
   const parts = workflow.split("/");
-  return parts.every((part) => part !== "" && !part.startsWith(".")) && workflow !== MANIFEST ? workflow : undefined;
+  return workflow.endsWith(".json") && parts.every((part) => part !== "" && !part.startsWith(".")) && workflow !== MANIFEST ? workflow : undefined;
 }
 
 /** A folder's package by path, each file its bytes: agent.md, the skills/, rules/, evals/ and samples/ trees, the
@@ -142,6 +147,8 @@ async function readFolder(dir, fail) {
   const manifest = entryOf(MANIFEST);
   if (!manifest || manifest.isDirectory()) throw fail(2, `${dir} has no agent.md: a package is a folder with agent.md (its manifest in the front matter, the agent's instructions in the body), so nothing was sent.`);
   take(MANIFEST, manifest);
+  // Its path checked before any other file is read: one that reaches past the package refuses the deploy here.
+  const workflow = workflowFileOf(files.get(MANIFEST), manifestOf, dir, fail);
   const named = manifestOf(files.get(MANIFEST).toString("utf8"))?.output?.schema;
   if (typeof named === "string") answerSchema = named;
   for (const tree of TREES) {
@@ -153,7 +160,6 @@ async function readFolder(dir, fail) {
   if (entry && !entry.isDirectory()) take(schema, entry);
   // A workflow package's agent is the workflow file agent.md names, wherever in the package it is. One in a tree went
   // with it; a folder on its way that is a link is refused as take() refuses one, so no file outside the package is sent.
-  const workflow = workflowFileOf(files.get(MANIFEST), manifestOf);
   if (workflow !== undefined && !files.has(workflow)) {
     const parts = workflow.split("/");
     const folders = parts.slice(0, -1).map((_, at) => parts.slice(0, at + 1).join("/"));

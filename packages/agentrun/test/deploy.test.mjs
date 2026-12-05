@@ -1523,3 +1523,25 @@ test("a workflow file in a folder of the package is sent at its path; one whose 
   symlinkSync(elsewhere, join(pkg, "flows"));
   await assert.rejects(packageFiles(pkg, fail), /flows is a symbolic link/);
 });
+
+test("a workflow path that could reach past the package (a backslash, absolute on POSIX or Windows, a drive letter) refuses the deploy with nothing read or sent; flows/main.workflow.json deploys", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  writeFileSync(join(dir, "secret.json"), '{"key":"not-a-secret"}\n');
+  const pkg = join(dir, "flows-pkg");
+  mkdirSync(join(pkg, "flows"), { recursive: true });
+  writeFileSync(join(pkg, "flows", "main.workflow.json"), "{}\n");
+  const manifest = (workflow) => writeFileSync(join(pkg, "agent.md"), `---\nname: flows-pkg\nversion: 0.1.0\ndescription: A workflow in a folder.\nworkflow: ${JSON.stringify(workflow)}\n---\n`);
+  const fake = await fakeTarget(t, ACCEPTS);
+  for (const workflow of ["flows\\..\\..\\secret.json", "C:\\x.json", "C:x.json", "/etc/x.json", "flows/../../secret.json", "../secret.json"]) {
+    manifest(workflow);
+    await assert.rejects(packageFiles(pkg, (_code, message) => new Error(message)), /no path inside the package/, workflow);
+    const refused = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+    assert.equal(refused.code, 2, `${workflow}: ${refused.err}`);
+    assert.match(refused.err, /no path inside the package/, workflow);
+    assert.deepEqual(fake.seen, [], `${workflow} sent ${fake.seen.join(", ")}`);
+  }
+  manifest("flows/main.workflow.json");
+  const done = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(fake.bodies["POST /templates/import"].files.map((file) => file.path), ["agent.md", "flows/main.workflow.json"]);
+});
