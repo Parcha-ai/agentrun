@@ -237,10 +237,12 @@ test("the gate: with one slot left, two calls at once never both run; a failed c
   const gate = await gateOf(t, { web_fetch: { permission: "allow" } }, [{ tools: ["web_fetch"], most: 1 }]);
   const empty = journal();
   const both = await Promise.all([gate(fetchCall("c1"), { ran: empty }), gate(fetchCall("c2"), { ran: empty })]);
-  assert.deepEqual(both.map((answer) => answer === "allow"), [true, false], `one runs: ${JSON.stringify(both)}`);
-  assert.match(refusal(both[1]) ?? "", /past this run's tool quota of at most 1 call of web_fetch: 1 has run/);
-  // c1 failed (ended, not run): its slot is free again.
-  assert.equal(await gate(fetchCall("c3"), { ran: journal({ ended: ["c1"] }) }), "allow");
+  // Either call may take the slot (on Postgres the second one does at times); the rule is that only one does.
+  const won = both.indexOf("allow");
+  assert.ok(won !== -1 && both.lastIndexOf("allow") === won, `one runs: ${JSON.stringify(both)}`);
+  assert.match(refusal(both[1 - won]) ?? "", /past this run's tool quota of at most 1 call of web_fetch: 1 has run/);
+  // The call that ran failed (ended, not run): its slot is free again.
+  assert.equal(await gate(fetchCall("c3"), { ran: journal({ ended: [`c${won + 1}`] }) }), "allow");
   // c3 ran: the quota is spent, but c3 asked again (a rerun after a crash) is not counted against itself.
   assert.ok(refusal(await gate(fetchCall("c4"), { ran: journal({ ran: ["c3"] }) })));
   assert.equal(await gate(fetchCall("c3"), { ran: journal({ ran: ["c3"] }), replayed: true }), "allow");

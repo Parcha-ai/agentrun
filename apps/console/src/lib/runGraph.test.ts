@@ -1,7 +1,7 @@
 import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchPausedRun, batchRunAt, kybRun } from "@/demo/dwf/runs";
-import { itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
+import { type Effect, itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, stoppedBy, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
 
 const MAP = "/root/steps/0";
 
@@ -136,5 +136,53 @@ describe("itemLabel", () => {
     for (const it of g.nodes[MAP].items!) delete it.label;
     expect(itemLabel(g, MAP, 0)).toBe("coi-bramblewood.pdf");
     expect(itemLabel(g, MAP, 19)).toBeUndefined();
+  });
+});
+
+describe("what stopped a cut call", () => {
+  const workflow = { v: 2, root: { node: "parallel", label: "both", branches: [
+    { node: "call", label: "fetch", via: "tool", tool: "t", args: {}, out: "O", as: "a", deadline_s: 9 },
+    { node: "call", label: "draw", via: "tool", tool: "t", args: {}, out: "O", as: "b", deadline_s: 9 },
+  ] } };
+  const graph = workflowGraph(workflow);
+  const call = (node: string, status: string): Effect => ({ node, executionPath: node, item: null, tool: "t", status, input: {}, output: null, error: "The operation was aborted" });
+  const run = (effects: Effect[]): RunGraph => ({ run: { id: "r", agent: "a", revision: "1", status: "failed", paused: false, startedAt: "2026-10-30T00:00:00Z", endedAt: "2026-10-30T00:00:09Z" },
+    workflow, graph, decisions: [], effects, nodes: {}, totals: { cost_usd: 0, decisions: 0, effects: effects.length, elapsed_ms: 9000 } });
+  it("names another node's failed call outside a map, and nothing when none failed or the call was not cut", () => {
+    const [a, b] = graph.nodes.filter((n) => n.kind === "call").map((n) => n.path);
+    const cut = call(a, "stopped");
+    expect(stoppedBy(run([cut, call(b, "failed")]), cut)).toBe('"draw"');
+    expect(stoppedBy(run([cut, call(b, "done")]), cut)).toBeUndefined();
+    // A failure a map collected stopped nothing: a call cut later (a stop, say) keeps its own words.
+    const collected = { v: 2, root: { node: "chain", steps: [
+      { node: "map", label: "each", itemsPath: "docs", as: "rows", onItemFailure: "collect", body: { node: "call", label: "fetch", via: "tool", tool: "t", args: {}, out: "O", as: "a", deadline_s: 9 } },
+    ] } };
+    const cg = workflowGraph(collected);
+    const body = "/root/steps/0/body";
+    const item = (index: number, status: string): Effect => ({ ...call(body, status), executionPath: `/root/steps/0/items/${index}/body`, item: index });
+    const stopped = item(0, "stopped");
+    const c: RunGraph = { ...run([stopped, item(1, "failed")]), workflow: collected, graph: cg,
+      nodes: { "/root/steps/0": { status: "stopped", items: [{ index: 0, status: "stopped", executionPath: "/root/steps/0/items/0" }, { index: 1, status: "failed", executionPath: "/root/steps/0/items/1" }] } } };
+    expect(stoppedBy(c, stopped)).toBeUndefined();
+    // Inside one item of that map, a parallel's failed branch stops its sibling before the map collects the item: that
+    // failure is named.
+    const both = { v: 2, root: { node: "chain", steps: [
+      { node: "map", label: "each", itemsPath: "docs", as: "rows", onItemFailure: "collect", body: workflow.root },
+    ] } };
+    const bg = workflowGraph(both);
+    const [fetch, draw] = bg.nodes.filter((n) => n.kind === "call").map((n) => n.path);
+    const inItem = (node: string, index: number, status: string): Effect => ({ ...call(node, status), executionPath: node.replace("/body", `/items/${index}/body`), item: index });
+    const cutFetch = inItem(fetch, 0, "stopped");
+    const p: RunGraph = { ...run([cutFetch, inItem(draw, 1, "failed"), inItem(draw, 0, "failed")]), workflow: both, graph: bg,
+      nodes: { "/root/steps/0": { status: "done", items: [{ index: 0, status: "failed", executionPath: "/root/steps/0/items/0" }, { index: 1, status: "failed", executionPath: "/root/steps/0/items/1" }] } } };
+    expect(stoppedBy(p, cutFetch)).toBe('"draw" on item 1');
+    // The same item index in another run of the map (an earlier turn of a loop around it) is another item: its failure
+    // stopped nothing here.
+    const turn = (x: Effect, n: number): Effect => ({ ...x, executionPath: x.executionPath.replace("/root/steps/0", `/root/turns/${n}/steps/0`) });
+    const later = turn(cutFetch, 1);
+    expect(stoppedBy({ ...p, effects: [later, turn(inItem(draw, 0, "failed"), 0)] }, later)).toBeUndefined();
+    expect(stoppedBy({ ...p, effects: [later, turn(inItem(draw, 0, "failed"), 1)] }, later)).toBe('"draw" on item 1');
+    const ok = call(a, "done");
+    expect(stoppedBy(run([ok, call(b, "failed")]), ok)).toBeUndefined();
   });
 });

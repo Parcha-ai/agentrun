@@ -377,20 +377,40 @@ export const FAL_MEDIA_READ = { httpsOnly: true, maxRedirects: 0 } as const;
  *  VOICE_MAX_BYTES, following no redirect. The bytes read are the bytes uploaded and measured, read once. */
 export const COPIED_MEDIA_READ = { maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 } as const;
 
-/** A copy of `bytes` on fal's storage, through fal's upload_file: the bytes themselves as base64, never a URL (fal would
- *  fetch the file again), named by their kind (an MP3 or a PCM WAV, the only media voiceSeconds reads). The copy's URL
- *  when fal answers one on its own media (onFalMedia: cdn_url for a file sent as data), else why there is none. */
-async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2]): Promise<{ url: string } | { why: string }> {
+/** The largest file fal's upload_file takes as base64 `data` (its tool description: "files up to 64KB"); a larger one
+ *  goes by a signed PUT (`prepare_upload`). */
+export const FAL_DATA_MAX_BYTES = 64_000;
+
+/** A copy of `bytes` on fal's storage, through fal's upload_file, never a URL (fal would fetch the file again), named by
+ *  their kind (an MP3 or a PCM WAV, the only media voiceSeconds reads). Up to FAL_DATA_MAX_BYTES the bytes go as base64
+ *  `data`; a larger file is prepared (`prepare_upload` with its name and size), and its bytes are PUT through `upload` to
+ *  the `upload_url` fal signed, once the `file_url` it will have is known to be on fal's own media. The copy's URL when
+ *  fal answers one on its own media (onFalMedia: cdn_url for a file sent as data, file_url for one PUT), else why there
+ *  is none. */
+async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2], upload: MediaUploader | undefined, signal: AbortSignal): Promise<{ url: string } | { why: string }> {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const wav = data.toString("latin1", 0, 4) === "RIFF" && data.toString("latin1", 8, 12) === "WAVE";
-  const answer = await ask("upload_file", { data: data.toString("base64"), file_name: wav ? "input.wav" : "input.mp3" });
+  const fileName = wav ? "input.wav" : "input.mp3";
+  const put = data.byteLength > FAL_DATA_MAX_BYTES;
+  if (put && !upload) return { why: `the file is ${data.byteLength} bytes, over the ${FAL_DATA_MAX_BYTES} upload_file takes as data, and this server can't PUT it to fal's storage` };
+  const answer = await ask("upload_file", put ? { prepare_upload: true, file_name: fileName, file_size: data.byteLength } : { data: data.toString("base64"), file_name: fileName });
   if (!answer) return { why: "upload_file did not answer" };
   if (answer.isError === true) return { why: "upload_file answered an error" };
   const body = bodyOf(answer);
-  const given = isObject(body) ? (body.cdn_url ?? body.file_url ?? body.url) : undefined;
+  const target = put && isObject(body) ? body.upload_url : undefined;
+  if (put && (typeof target !== "string" || !target)) return { why: "upload_file answered no upload_url to PUT the file to" };
+  const given = isObject(body) ? (put ? body.file_url : (body.cdn_url ?? body.file_url ?? body.url)) : undefined;
   if (typeof given !== "string" || !given) return { why: "upload_file answered no URL" };
   const url = onFalMedia(given);
-  return url ? { url } : { why: `upload_file answered ${given.slice(0, 200)}, not an https URL on fal.media` };
+  if (!url) return { why: `upload_file answered ${given.slice(0, 200)}, not an https URL on fal.media` };
+  if (put) {
+    try {
+      await upload!(target as string, bytes, signal);
+    } catch (error) {
+      return { why: `the PUT to upload_file's upload_url failed: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}` };
+    }
+  }
+  return { url };
 }
 
 /** ffmpeg-api/compose's timeline end in seconds: the last keyframe's end across its tracks (timestamp and duration are
@@ -494,6 +514,19 @@ const shown = (n: number) => String(micro(n));
 export type MediaRead = { maxBytes?: number; httpsOnly?: boolean; maxRedirects?: number };
 /** The bytes of a job's input media at `url`, read before the job is sent; it throws when they can't be read. */
 export type MediaReader = (url: string, signal: AbortSignal, read?: MediaRead) => Promise<Uint8Array>;
+
+/** Sends `bytes` to `url` as one PUT, for a copy of a job's input media on fal's storage (copyToFal); it throws when the
+ *  host does not take them. */
+export type MediaUploader = (url: string, bytes: Uint8Array, signal: AbortSignal) => Promise<void>;
+
+/** A MediaUploader over the public-host guard publicMedia reads through (`guard`: its fetch options): https only, no
+ *  redirect followed, so the bytes go to the URL fal signed or nowhere; a status that is not 2xx throws. */
+export const publicMediaUpload = (guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal" | "httpsOnly" | "maxRedirects">>): MediaUploader => async (url, bytes, signal) => {
+  const { publicUpload } = await import("@parcha/pi-browser");
+  const { beforeRedirect: _unused, ...options } = await guard();
+  const answer = await publicUpload(url, bytes, { ...options, signal: AbortSignal.any([signal, AbortSignal.timeout(MEDIA_TIMEOUT_MS)]), userAgent: FETCH_USER_AGENT });
+  if (answer.status < 200 || answer.status >= 300) throw new Error(`the host answered ${answer.status}`);
+};
 
 /** A MediaReader over the public-host guard web_fetch and web_save download through (`guard`: their fetch options),
  *  within web_save's size cap and download slots. */
@@ -675,11 +708,12 @@ export const falResults: McpResults = {
  *  one its header states, as a talking head's voice is: whoever sends the job made the file, so an mp4, whose only length
  *  is its header's, is unpriceable. A file on fal's own media (onFalMedia) is read with FAL_MEDIA_READ and sent as it is.
  *  A file on another host is read once (COPIED_MEDIA_READ), and those same bytes are measured and uploaded to fal's
- *  storage (fal's upload_file, through `ask`); the call leaves naming fal's copy (McpQuote.args), so fal processes the
+ *  storage (fal's upload_file, through `ask`, a file over FAL_DATA_MAX_BYTES PUT through `upload` to the URL fal signs
+ *  for it: none, such a file is not copied); the call leaves naming fal's copy (McpQuote.args), so fal processes the
  *  bytes that were priced, never a second fetch from a host that can serve other bytes. A copy that fails leaves the job
  *  unpriceable. `onlyFalMedia`: such a job is priced only when every such file is on fal's own media, and nothing is
  *  copied (a server's own fal key, fal-gateway.ts). */
-export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { media?: MediaReader; now?: () => number; onlyFalMedia?: boolean } = {}): McpMeter {
+export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean } = {}): McpMeter {
   type Read = { unitPrice: number; unit: string; at: number } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
@@ -761,7 +795,7 @@ export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { medi
     for (const file of read.filter((one) => !one.onFal)) {
       const sum = createHash("sha256").update(file.bytes).digest("hex");
       let copying = copied.get(sum);
-      if (!copying) copied.set(sum, (copying = copyToFal(file.bytes, ask)));
+      if (!copying) copied.set(sum, (copying = copyToFal(file.bytes, ask, upload, signal)));
       const copy = await copying;
       if ("why" in copy) {
         if (copied.get(sum) === copying) copied.delete(sum);

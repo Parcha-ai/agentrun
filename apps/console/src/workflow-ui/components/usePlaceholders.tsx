@@ -36,8 +36,9 @@ export function usePlaceholders(text: string, onText: (text: string) => void, co
     if (!open) return;
     // In a placeholder closed after the cursor, the taken name replaces the rest of the name the cursor is in, and a path
     // or `?` after it stays. In one left open, what follows the cursor is other text, kept as it is.
+    // A path taken (`call.pages.0.image`) is the whole of what it replaces: the path after the cursor goes too.
     const after = text.slice(open.caret);
-    const closed = /^[A-Za-z0-9_$]*((?:\.[A-Za-z0-9_.$]*)?\??\})/.exec(after);
+    const closed = (name.includes(".") ? /^[A-Za-z0-9_.$]*(\??\})/ : /^[A-Za-z0-9_$]*((?:\.[A-Za-z0-9_.$]*)?\??\})/).exec(after);
     const tail = closed ? closed[1] : "}";
     caret.current = open.start + 1 + name.length + tail.length;
     setOpen(undefined);

@@ -2,7 +2,7 @@ import { EditError, type EditResult, type RenameResult, renameBranch, setBranchC
 import { GENERATIVE_NODE_KINDS } from "@dsl/vocabulary";
 import * as React from "react";
 import { cn } from "../lib/cn";
-import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, OPEN_SCHEMA, routeBranches, schemaScope, schemasOf } from "../lib/nodeChoices";
+import { type AnswerRule, answerRule, asksOutQuestions, callSchema, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, routeBranches, schemaScope, schemasOf } from "../lib/nodeChoices";
 import { addQuestion } from "../lib/questions";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
@@ -112,12 +112,13 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
     const all = node.branches as Record<string, { criteria?: unknown }> | undefined;
     return typeof all?.[branch]?.criteria === "string" ? all[branch].criteria as string : "";
   };
-  /** Give the node a schema where its out names none: a judge or sift its first question, a call an open schema (its
-   *  tool's result keeps the fields it has), any other an empty closed one. */
+  /** Give the node a schema where its out names none: a judge or sift its first question, a call its tool's own output
+   *  schema where the server serves one or else an open schema (its tool's result keeps the fields it has), any other an
+   *  empty closed one. */
   const makeSchema = () => {
     let result: EditResult;
     try {
-      result = giveOutSchema(doc, path, reads.asked ? addQuestion({ ...EMPTY_SCHEMA }) : { ...(node.node === "call" ? OPEN_SCHEMA : EMPTY_SCHEMA) });
+      result = giveOutSchema(doc, path, reads.asked ? addQuestion({ ...EMPTY_SCHEMA }) : (node.node === "call" ? callSchema(node, options?.capabilities) : { ...EMPTY_SCHEMA }));
     } catch (error) {
       if (!(error instanceof EditError)) throw error;
       setErrors((all) => ({ ...all, out: error.message }));
@@ -246,7 +247,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                           onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                         : state
                           ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
-                            complete={(prefix) => completions(doc, path, field.name, prefix)} onValue={(next) => write(field, next)}
+                            complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)} onValue={(next) => write(field, next)}
                             onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
                             complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
@@ -311,7 +312,8 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
       return <Switch checked={value === true} onChange={onValue} label={field.label} />;
     case "enum": {
       const options = input.options.map((option) => ({ value: option, label: option }));
-      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      // A field the node needs, empty, asks for a pick; one it may leave out reads as left out.
+      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
         options={field.required ? options : [{ value: "", label: "Not set" }, ...options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
     }
     case "number":
@@ -362,7 +364,7 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
   const done = () => { if (typed !== undefined) { setTyped(undefined); onValue(typed.trim() === "" ? undefined : typed.trim()); } };
   return (
     <div className="space-y-2">
-      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
         options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
         onChange={(next) => next === OTHER && choices.other ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
       {shown !== undefined && (

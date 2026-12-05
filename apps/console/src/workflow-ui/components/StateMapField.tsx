@@ -9,8 +9,9 @@ import { DraftText } from "./DraftText";
 import { usePlaceholders } from "./usePlaceholders";
 
 // A node's `state`, what its model is given, as a row for each key. A value is picked among the names the node may read
-// and written as the placeholder "{name}", which the run fills with that name's value. Other types any other text: a path
-// into a name ("{item.text}"), an optional read ("{plan?}"), or words with placeholders in them. JSON types a value that
+// and the paths into them their schemas list ("{call.text}"), and written as the placeholder "{name}", which the run
+// fills with that value. Other types any other text: a path no schema lists ("{item.text}"), an optional read
+// ("{plan?}"), or words with placeholders in them. JSON types a value that
 // is not text. Each change hands the whole state on, for the form to write as one edit of the field. The last key
 // removed leaves `{}`, which gives the node nothing; where no state gives the node the whole workflow state (`whole`),
 // that is its own action, which removes the field.
@@ -19,7 +20,7 @@ import { usePlaceholders } from "./usePlaceholders";
 const TEXT = "*", JSON_VALUE = "#";
 
 export function StateMapField({ label, value, whole, complete, onValue, onError }: {
-  label: string; value: Record<string, unknown> | undefined; whole: boolean; complete: (prefix: string) => Completion[];
+  label: string; value: Record<string, unknown> | undefined; whole: boolean; complete: (prefix: string, deep?: boolean) => Completion[];
   onValue: (next: Record<string, unknown> | undefined) => void; onError: (message?: string) => void;
 }) {
   const entries = Object.entries(value ?? {});
@@ -27,7 +28,8 @@ export function StateMapField({ label, value, whole, complete, onValue, onError 
   const [typed, setTyped] = React.useState<ReadonlyMap<string, "text" | "json">>(new Map());
   const [adding, setAdding] = React.useState(false);
   const rows = useRowFocus(value);
-  const options = complete("").map(({ name, from }) => ({ value: `{${name}}`, label: name, description: from }));
+  // Every name, and every path into one its schema lists, so a field of an earlier output is picked, not typed.
+  const options = complete("", true).map(({ name, from }) => ({ value: `{${name}}`, label: name, description: from }));
   const listed = new Set(options.map((option) => option.value));
   const write = (next: [string, unknown][]) => { onError(); onValue(Object.fromEntries(next)); };
   const setValue = (key: string, next: unknown) => write(entries.map(([at, old]) => [at, at === key ? next : old]));
