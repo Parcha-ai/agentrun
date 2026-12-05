@@ -362,7 +362,7 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
   const done = () => { if (typed !== undefined) { setTyped(undefined); onValue(typed.trim() === "" ? undefined : typed.trim()); } };
   return (
     <div className="space-y-2">
-      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
         options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
         onChange={(next) => next === OTHER && choices.other ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
       {shown !== undefined && (
