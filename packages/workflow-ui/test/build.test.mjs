@@ -65,8 +65,14 @@ test('the stylesheet scopes every rule under the root class and resets nothing o
   // The views' floating parts (ui/scoped-portal.ts) carry the same class, and a field fits its panel with no host reset.
   assert.match(readFileSync(join(root, 'src/ui/scoped-portal.ts'), 'utf8'), new RegExp(`export const ROOT_CLASS = "${ROOT_CLASS}";`));
   let reset;
-  sheet.walkRules(`.${ROOT_CLASS} *, .${ROOT_CLASS} ::before, .${ROOT_CLASS} ::after`, rule => { reset = rule; });
+  sheet.walkRules(`.${ROOT_CLASS} *, .${ROOT_CLASS} ::before, .${ROOT_CLASS} ::after`, rule => { if (rule.parent.type === 'root') reset = rule; });
   assert.ok(reset?.nodes.some(node => node.prop === 'box-sizing' && node.value === 'border-box'), 'box-sizing: border-box under the root class');
+  // A host with no reset: the views' buttons draw no browser background and take their text's colour, scoped.
+  assert.ok(selectors.includes(`.${ROOT_CLASS} button`), 'button defaults under the root class');
+  // Less motion when the user asks for it, as the console has it.
+  const reduced = [];
+  sheet.walkAtRules('media', rule => { if (/prefers-reduced-motion:\s*reduce/.test(rule.params)) rule.walkRules(inner => reduced.push(...inner.selectors)); });
+  assert.deepEqual(reduced, [`.${ROOT_CLASS} *`, `.${ROOT_CLASS} ::before`, `.${ROOT_CLASS} ::after`], 'reduced motion, scoped');
 });
 
 test("the colour defaults are the console's tokens, in the light theme and under .dark", () => {

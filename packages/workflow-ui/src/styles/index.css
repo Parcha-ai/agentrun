@@ -20,6 +20,19 @@
 .font-mono, .caps, svg.wf { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
 
 /* The graph's own colours (who works a node: Jev, Parallel, OpenRouter, a tool, an exit), at the console's values, in
-   the light theme and under .dark. Unscoped and of no specificity (:where), so a host that sets them anywhere wins. */
+   the light theme and under .dark. Unscoped and of no specificity (:where), so a host's own value for an element wins;
+   a host that sets them for its light theme sets its dark ones under its own .dark selector too, since the .dark
+   default here applies on the .dark element and would hide values it inherits from :root. */
 :where(:root) { --wf-jev: 322 58% 51%; --wf-parallel: 174 72% 33%; --wf-openrouter: 239 70% 60%; --wf-tool: 207 70% 41%; --wf-exit: 251 55% 53%; }
 :where(.dark) { --wf-jev: 318 73% 61%; --wf-parallel: 172 66% 50%; --wf-openrouter: 234 89% 74%; --wf-tool: 206 83% 65%; --wf-exit: 253 100% 81%; }
+
+/* What the views take from preflight for their own controls: a button draws no background of the browser's, and a
+   control takes its text's font and colour from where it sits, so the variants that set neither read in a host with
+   no reset. A class on the control still wins (it is more specific). */
+button, input, select, textarea { font-family: inherit; font-size: 100%; font-weight: inherit; line-height: inherit; letter-spacing: inherit; color: inherit; }
+button { background-color: transparent; background-image: none; }
+
+/* The console's reduced motion: the graph's working nodes stop pulsing when the user asks for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
