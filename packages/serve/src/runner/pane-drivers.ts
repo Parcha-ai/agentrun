@@ -36,8 +36,8 @@ export const PANE_STATE = "agentrun.pane.state";
  *  frame). Past it the snapshot stops, says so in the run's log, and the next claim starts the CLI with no store. */
 export const PANE_STATE_BUDGET = 8 * 1024 * 1024;
 
-/** For tests: the pane's bounds. */
-export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
+/** For tests: the pane's bounds. `turnSettleMs`: how long nothing works before its turn reads ended (PANE_TURN_SETTLE_MS). */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number };
 
 /** What the pane's loop is given by its runner, the run spec's deps and the pane's own. */
 export type PaneHost = AdapterSpecDeps & {
