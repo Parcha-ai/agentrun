@@ -941,6 +941,18 @@ describe("NodeForm, the names a node reads", () => {
       expect([describe.value, describe.selectionStart]).toEqual([taken, taken.lastIndexOf("}") + 1]);
     }
   });
+  it("takes a path in place of the whole path the cursor is in", async () => {
+    const deeper = setSchema(allKinds, "Notes", { type: "object", required: ["summary"], properties: { summary: { type: "object", properties: { short: { type: "string" } } } } }).doc;
+    const host = mount(deeper, "/root/steps/5");
+    const describe = textControl(host, "describe");
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(describe, "for {notes.summary.short} now");
+    describe.setSelectionRange("for {notes.".length, "for {notes.".length);
+    await act(async () => { describe.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect(options()).toEqual(["notes.summary", "notes.summary.short"]);
+    await key(describe, "ArrowDown");
+    await key(describe, "Enter");
+    expect(describe.value).toBe("for {notes.summary.short} now");
+  });
   it("completes inside a JSON field's strings", async () => {
     const host = mount(allKinds, "/root/steps/4");
     await type(textControl(host, "images"), '{ "page": "{fa');
@@ -1698,6 +1710,21 @@ describe("NodeForm, a node's state", () => {
     ]);
     // A writer whose out names no schema of the workflow gives no paths.
     expect(completions(setField(paged, "/root/steps/0/body/steps/0", "out", "Nope").doc, READ, "state", "call.")).toEqual([]);
+  });
+  it("reads a name as its last write leaves it, follows a schema's references, and lists no property a path cannot name", () => {
+    const names = (doc: WorkflowDocument) => completions(doc, READ, "state", "call.").map(({ name }) => name);
+    // The input has a `call` of its own; the call node's write replaces it.
+    const shadowed = { ...paged, schemas: { ...(paged.schemas as Record<string, unknown>), In: { type: "object", properties: { documents: { type: "array", items: { type: "string" } }, call: { type: "object", properties: { old: { type: "string" } } } } } } } as unknown as WorkflowDocument;
+    expect(names(shadowed)).toContain("call.text");
+    expect(names(shadowed)).not.toContain("call.old");
+    // A page by reference: an inline definition, and a schema of the workflow.
+    const referenced = (pages: Record<string, unknown>, more: Record<string, unknown> = {}) => ({ ...paged, schemas: { ...(paged.schemas as Record<string, unknown>), ...more, Call: { type: "object", ...pages } } }) as unknown as WorkflowDocument;
+    expect(names(referenced({ definitions: { Page: { type: "object", properties: { image: { type: "string" } } } }, properties: { pages: { type: "array", items: { $ref: "#/definitions/Page" } } } }))).toEqual(["call.pages", "call.pages.0", "call.pages.0.image"]);
+    expect(names(referenced({ properties: { page: { $ref: "#/definitions/Page" } } }, { Page: { type: "object", properties: { image: { type: "string" } } } }))).toEqual(["call.page", "call.page.image"]);
+    // A name with a hyphen or a dot is no path; a schema of many properties gives 60 paths at most.
+    expect(names(referenced({ properties: { "first-name": { type: "string" }, "a.b": { type: "string" }, ok: { type: "string" } } }))).toEqual(["call.ok"]);
+    const wide = Object.fromEntries(Array.from({ length: 30 }, (_, n) => [`f${n}`, { type: "object", properties: Object.fromEntries(Array.from({ length: 30 }, (_, m) => [`g${m}`, { type: "string" }])) }]));
+    expect(names(referenced({ properties: wide }))).toHaveLength(60);
   });
 });
 
