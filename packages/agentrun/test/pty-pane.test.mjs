@@ -197,3 +197,142 @@ test("leaving while the connection is still opening closes it, and nothing is se
   assert.deepEqual(made[0].sent, [], "no hello on a connection opened after the leave");
   assert.equal(made.length, 1, "no new connection after the leave");
 });
+
+// Ctrl-] as a terminal sends it once the CLI turned on the kitty keyboard protocol (Claude Code, agy) or xterm's
+// modifyOtherKeys: a CSI sequence, not the byte 0x1d. The first is what Rex 1.0.1 sent for Ctrl-] under `CSI > 1 u`.
+/** The pane, ended at the test's end whatever happened (a pane that never left would wait on its terminal forever). */
+function pane(t, h, term) {
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  t.after(() => end("test over"));
+  return runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: WebSocket, pingMs: 20, ended });
+}
+/** What `running` resolved with, or "still attached" after `ms`. */
+const within = (running, ms = 2_000) => Promise.race([running, new Promise((resolve) => setTimeout(() => resolve({ left: "still attached" }), ms))]);
+
+const CTRL_BRACKET = [
+  ["kitty, disambiguate (Rex 1.0.1)", "\x1b[93;5u"],
+  ["kitty, with the press event", "\x1b[93;5:1u"],
+  ["kitty, a repeat", "\x1b[93;5:2u"],
+  ["kitty, caps lock on", "\x1b[93;69u"],
+  ["kitty, num lock on", "\x1b[93;133u"],
+  ["kitty, with the base-layout key", "\x1b[93::93;5u"],
+  ["xterm modifyOtherKeys", "\x1b[27;5;93~"],
+];
+
+for (const [name, keys] of CTRL_BRACKET) {
+  test(`Ctrl-] under the kitty keyboard protocol or modifyOtherKeys leaves too: ${name}`, async (t) => {
+    const h = await host(t, "while read line; do echo \"got=$line\"; done");
+    const term = terminal();
+    const running = pane(t, h, term);
+    term.type("before\r");
+    await term.sees("got=before");
+    term.type(`sent${keys}not-sent\r`);
+    assert.equal((await within(running)).left, "escape");
+    assert.equal(h.terminals().length, 1, "the CLI goes on after this leaves");
+  });
+}
+
+test("a release of Ctrl-], a bare ] and Ctrl-Shift-] reach the CLI and do not leave", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  const running = pane(t, h, term);
+  let left = false;
+  void running.then(() => (left = true));
+  for (const keys of ["\x1b[93;5:3u", "\x1b[93u", "\x1b[93;6u", "\x1b[27;6;93~"]) {
+    term.type(`k${keys}\r`);
+    await term.sees(`got=k033[${keys.slice(2)}`);
+    assert.equal(left, false, `${JSON.stringify(keys)} left`);
+  }
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});
+
+test("Ctrl-] split across reads (over SSH a sequence can arrive in pieces) still leaves", async (t) => {
+  for (const pieces of [["\x1b[93;5", "u"], ["\x1b", "[93;5u"], ["\x1b[", "93;5:1u"], ["\x1b[27;5;9", "3~"], ["\x1b[27", ";5;93~"]]) {
+    const h = await host(t, "while read line; do echo \"got=$line\"; done");
+    const term = terminal();
+    const running = pane(t, h, term);
+    term.type("before\r");
+    await term.sees("got=before");
+    for (const piece of pieces) term.type(piece), await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal((await within(running)).left, "escape", JSON.stringify(pieces));
+  }
+});
+
+test("a start of a sequence held for a possible Ctrl-] reaches the CLI in order: with what follows, or alone after a moment (a bare Esc)", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  const running = pane(t, h, term);
+  term.type("a\x1b[9");
+  term.type("x\r");
+  await term.sees("got=a033[9x");
+  term.type("b\x1b");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  term.type("\r");
+  await term.sees("got=b033\\n");
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});
+
+test("a start of a sequence held while the connection was down is not sent after the attach again, as no key typed then is", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  const sockets = [];
+  class Tracked extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      sockets.push(this);
+    }
+  }
+  let end;
+  t.after(() => end("test over"));
+  // The attach again waits until the test lets it go: the keys below are typed while the connection is down, and the
+  // attach lands inside the hold (HOLD_MS), so a held key would be sent on it.
+  let letGo;
+  const waitUp = () => new Promise((resolve) => (letGo = resolve));
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: Tracked, pingMs: 20, waitUp, ended: new Promise((resolve) => (end = resolve)) });
+  term.type("before\r");
+  await term.sees("got=before");
+  const screens = () => term.written.split("\x1bc").length;
+  const before = screens();
+  sockets[0].terminate();
+  await until(() => letGo, "the drop");
+  term.type("Z\x1b");
+  letGo();
+  // Attached again once its screen came (after the host's ready), and past the hold.
+  await until(() => sockets.length === 2 && screens() > before, "the attach again and its screen");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  term.type("x\r");
+  await term.sees("got=x\\n");
+  assert.ok(!term.written.includes("got=033x") && !term.written.includes("got=Z"), "a key typed while down reached the CLI");
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});
+
+test("a start of a sequence typed before the first attach is held into it: an arrow split across the first ready arrives whole", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  // Typed just before the host's first ready is handled, so the ready lands inside the hold (HOLD_MS): kept for the
+  // first attach.
+  let typed = false;
+  class TypingAtOpen extends WebSocket {
+    set onmessage(handle) {
+      super.onmessage = (frame) => {
+        if (!typed && typeof frame.data === "string" && JSON.parse(frame.data).t === "ready") typed = true, term.type("q\x1b[");
+        handle(frame);
+      };
+    }
+    get onmessage() {
+      return super.onmessage;
+    }
+  }
+  let end;
+  t.after(() => end("test over"));
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: TypingAtOpen, pingMs: 20, ended: new Promise((resolve) => (end = resolve)) });
+  await until(() => term.written.includes("\x1bc"), "the first screen");
+  term.type("A\r");
+  await term.sees("got=q033[A\\n");
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});

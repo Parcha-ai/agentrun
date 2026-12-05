@@ -5,7 +5,9 @@
 //
 // The first frame of an attach is the screen as it is on the runner, so an attach, or one again after a drop, shows the
 // CLI where it is at once. A dropped connection is attached again by itself, to the same terminal (keys typed meanwhile
-// are not sent: a key pressed into a screen not shown is a guess). Ctrl-] leaves, as telnet's escape; the CLI goes on, on the runner, for the next attach.
+// are not sent: a key pressed into a screen not shown is a guess). Ctrl-] leaves, as telnet's escape: the byte, or the
+// CSI form a terminal sends it as once the CLI asked for the kitty keyboard protocol or modifyOtherKeys. The CLI goes on,
+// on the runner, for the next attach.
 //
 // Measured as it runs, said with `stats` at the end: the round trip of a ping each PING_MS (the network and the server's
 // proxy, this machine to the runner and back), the time from the socket's open to the screen's first frame, and the
@@ -15,6 +17,24 @@
 export const PTY_WIRE = 1;
 /** Ctrl-]: leaves. */
 export const ESCAPE = 0x1d;
+/** Ctrl-] as a terminal sends it once the CLI turned on the kitty keyboard protocol (`CSI 93 ; mods [:event] u`, a press
+ *  or a repeat, alternate keys and text allowed) or xterm's modifyOtherKeys (`CSI 27 ; mods ; 93 ~`); and the byte. */
+const LEAVE_KEYS = /\x1d|\x1b\[93(?::\d*)*;(\d+)(?::[12])?(?:;[\d:]*)?u|\x1b\[27;(\d+);93~/g;
+/** Caps lock and num lock, which a kitty modifier field carries along with Ctrl. */
+const LOCKS = 64 | 128;
+/** The end of what is typed that may still become a Ctrl-] with the next read: a terminal's sequence can arrive in
+ *  pieces (over SSH most of all). */
+const LEAVE_START = /\x1b(?:\[(?:9(?:3(?:[:;][\d:;]*)?)?|2(?:7(?:;[\d;]*)?)?)?)?$/;
+/** How long that start is held for the rest: then it is the CLI's (an Esc pressed alone is one). */
+export const HOLD_MS = 50;
+/** Where the first Ctrl-] in `bytes` starts, or -1. Ctrl with another modifier too (Shift, Alt) is the CLI's key. */
+export function leaveAt(bytes) {
+  for (const match of bytes.toString("latin1").matchAll(LEAVE_KEYS)) {
+    const mods = match[1] ?? match[2];
+    if (mods === undefined || ((Number(mods) - 1) & ~LOCKS) === 4) return match.index;
+  }
+  return -1;
+}
 /** How often a ping is sent: the round trip measured, and the socket kept from an idle timeout on the way. */
 export const PING_MS = 2_000;
 /** Codes the host closes with. */
@@ -98,12 +118,34 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   const size = () => ({ cols: terminal.columns, rows: terminal.rows });
   const status = (text) => terminal.write(`\r\n\x1b[0m\x1b[2m[agentrun: ${text}]\x1b[0m\r\n`);
 
-  const input = (bytes) => {
-    const escape = bytes.indexOf(ESCAPE);
-    const data = escape === -1 ? bytes : bytes.subarray(0, escape);
+  const forward = (data) => {
     if (data.length && live && send(data)) stats.bytesOut += data.length;
     else if (data.length && early && early.length < 256) early.push(Buffer.from(data));
-    if (escape !== -1) finished({ left: "escape" });
+  };
+  // Where a key typed now goes: this attach, or nowhere (after a drop, until the next ready). Before the first ready a
+  // key is kept for the first attach, so it is that attach's.
+  const where = () => (live ? stats.attaches : early ? 1 : "nowhere");
+  // A start of a sequence that may be a Ctrl-] split across reads, held for the next read or HOLD_MS, and sent only where
+  // it was typed: one typed while the connection was down is not sent after the attach again, as no key typed then is.
+  let held;
+  let heldAt;
+  let holding;
+  const input = (chunk) => {
+    clearTimeout(holding);
+    const bytes = held && heldAt === where() ? Buffer.concat([held, chunk]) : chunk;
+    held = undefined;
+    const escape = leaveAt(bytes);
+    if (escape !== -1) return forward(bytes.subarray(0, escape)), finished({ left: "escape" });
+    const start = LEAVE_START.exec(bytes.toString("latin1"))?.index ?? -1;
+    if (start === -1) return forward(bytes);
+    forward(bytes.subarray(0, start));
+    held = Buffer.from(bytes.subarray(start));
+    heldAt = where();
+    holding = setTimeout(() => {
+      const late = held;
+      held = undefined;
+      if (heldAt === where()) forward(late);
+    }, HOLD_MS);
   };
   const resize = () => send(JSON.stringify({ t: "resize", ...size() }));
 
@@ -200,6 +242,7 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   void connect(false);
   const result = await done;
   leaving = true;
+  clearTimeout(holding);
   off.abort();
   clearInterval(ping);
   for (const signal of signals) process.off(signal, onSignal);
