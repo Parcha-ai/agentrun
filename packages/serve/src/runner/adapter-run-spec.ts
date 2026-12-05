@@ -36,7 +36,7 @@ import { offKeyProviders } from "../prices.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
-import { type HostVerdict, runToolCheck, type ToolCheck, toolCheckOf } from "../learning-judge.js";
+import { type HostVerdict, runToolCheck, type ServedCheck, servedCheckOf, type ToolCheck, toolCheckOf } from "../learning-judge.js";
 import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
@@ -87,6 +87,7 @@ import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
 import { type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
+import { servedLearning } from "./learning-served.js";
 import type { ReplayCalls } from "../learn/replay-calls.js";
 import { servedOf, workflowDigest } from "./workflow-first.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
@@ -282,6 +283,9 @@ export interface AdapterSpecDeps {
    *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
    *  run's process may not read. Absent, this process asks through its own store. */
   readonly toolCheck?: ToolCheck;
+  /** The launch hook's host's check of what a run is about to be given of what its agent learned (learning-judge.ts
+   *  servedCheckOf), handed and absent as `toolCheck` is. */
+  readonly servedCheck?: ServedCheck;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field
    *  maps onto it. Absent, or undefined for a run: none. */
@@ -1163,7 +1167,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them: it settles no audit and starts no replay run, starts on no workflow, and its tool runs
   // none (so no learned tier is routed, below).
-  const learned: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts): its
+  // # Learned section and the workflows its tool would run, once learnedFirst chose them; an item the host does not keep
+  // is withheld, the run runs on without it. A server with no hook, or a run that learns nothing, asks nothing.
+  const served = start && !seedFailed(start) ? await servedLearning(deps.servedCheck ?? servedCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }, { section: start.section, workflows: laidFirst.workflows, choice: laidFirst.choice }, launch) : undefined;
+  const learned: LearnedFirst = served ? { ...laidFirst, choice: served.choice, workflows: [...served.workflows] } : laidFirst;
   const firstChoice = learned.choice;
   // A replay run's call nodes: reads live through a cache seeded from the graded run's recorded calls, writes only ever
   // answered from that recording (runner/promotion.ts replayCallsOver, learn/replay-calls.ts).
@@ -1244,7 +1253,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // section decided once at launch, so the runner reads no learning rows), then the effort guidance (the launch's effort,
   // never this process's environment). The one path for every harness.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
-  const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
+  const seeded = start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
@@ -1358,7 +1367,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(runKey ? { modelKey: runKey } : {}),
     // The run's end-of-run step, when it learns (the spec's, which the loop prefers over its deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
-    ...(start ? { learningLaid: laidOf(seedLaid) } : {}),
+    ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),
     ...(workflowFirst ? { workflowFirst } : {}),
     ...(workflowRevise ? { workflowRevise } : {}),
     // The tool host's install lifecycle (its bindings' onConversation/beforeResume/beforeRelease), run by the adapter loop.

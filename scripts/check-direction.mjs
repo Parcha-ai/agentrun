@@ -31,6 +31,9 @@ export const LAYERS = {
   surface: ['apps/console', 'packages/agentrun', 'packages/computer-bench'],
   'api-client': ['packages/client'],
   'host-extension': ['packages/eve', 'packages/slack'],
+  // React components a surface or a host's own app embeds (the workflow graph and editor): they draw what the subsystem
+  // libraries compute (the DSL's graph and edits) and reach no server, kernel or plug-in.
+  'ui-library': ['packages/workflow-ui'],
 };
 
 /** The layers each layer may reach, besides its own package. */
@@ -43,6 +46,7 @@ export const MAY = {
   surface: [],
   'api-client': [],
   'host-extension': ['api-client', 'subsystem'],
+  'ui-library': ['subsystem'],
 };
 
 const KERNEL_DSL = ['the kernel takes the workflow types and parameter check from the DSL', 'run workflows as a harness on the kernel, so the kernel names no workflow type'];
@@ -154,7 +158,7 @@ export async function edges(root, layers = LAYERS) {
   const byName = new Map(all.map((w) => [w.manifest.name, w.dir]));
   const dataFiles = await serverFiles(root, layers);
   const outsideServer = new Set([
-    ...(layers.surface ?? []), ...(layers['api-client'] ?? []), ...(layers['host-extension'] ?? []),
+    ...(layers.surface ?? []), ...(layers['api-client'] ?? []), ...(layers['host-extension'] ?? []), ...(layers['ui-library'] ?? []),
   ]);
   const owner = (abs) => all.find((w) => abs === resolve(root, w.dir) || abs.startsWith(resolve(root, w.dir) + sep))?.dir;
   const found = [];

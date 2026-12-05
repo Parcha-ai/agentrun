@@ -5,6 +5,7 @@
 // learning start).
 import { chooseWorkflows, type LearnedWorkflow, type Seed, seedAt, type Shown } from "../learning.js";
 import { learningOf, type LearningRows } from "../learn/rows.js";
+import { type Withheld, workflowItem } from "./learning-served.js";
 
 /** What a claim reads its seed with: the save, the store's learning rows (a run's own process reads them through its
  *  runner, run-child-host.ts storeCall), the agent, the server's secrets as cuts (`shown`), its log, and
@@ -22,8 +23,12 @@ export interface LearningSeedLay {
 export type LaidSeed = { readonly seed: Seed; readonly workflows: readonly LearnedWorkflow[] };
 
 /** What a claim handed a run of its seed, by name, as the adapter loop records it (KINDS.learningLaid): each learned
- *  workflow it handed the tool; none when nothing was read. */
-export const laidOf = (laid: LaidSeed | undefined): { workflows: string[] } => ({ workflows: (laid?.workflows ?? []).map(({ name }) => name) });
+ *  workflow it handed the tool, but those the launch hook's host withheld (runner/learning-served.ts), and those, by
+ *  item, with why; none when nothing was read. */
+export const laidOf = (laid: LaidSeed | undefined, withheld: readonly Withheld[] = []): { workflows: string[]; withheld?: Withheld[] } => {
+  const out = new Set(withheld.map(({ item }) => item));
+  return { workflows: (laid?.workflows ?? []).map(({ name }) => name).filter((name) => !out.has(workflowItem(name))), ...(withheld.length ? { withheld: [...withheld] } : {}) };
+};
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 

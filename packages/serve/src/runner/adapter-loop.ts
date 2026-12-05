@@ -107,6 +107,7 @@ import { warnHoldShort } from "../print.js";
 import { type StepMarks, stepMarks, stepNow } from "../step-marks.js";
 import { type FeedbackData, feedbackOf, jobEndOpen, pendingFeedbackOf } from "./feedback-round.js";
 import { handbackText, servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
+import type { Withheld } from "./learning-served.js";
 import { unsentWhile } from "./unsent-models.js";
 
 /** The end of a harness's own call (Claude Code's WebSearch) the gate held and then let run: the host ran nothing of it,
@@ -230,9 +231,9 @@ export interface AdapterRunSpec {
    *  a tool host's beforeRelease and the run's release, its rows in the end's commit. */
   readonly endOfRun?: EndOfRunTurn;
   /** What the claim laid of the run's learning seed (runner/learning-seed.ts): the learned workflows it was given, by
-   *  name. The loop writes it on the root (KINDS.learningLaid) as this claim opens. Absent for a run that does not
-   *  learn. */
-  readonly learningLaid?: { readonly workflows: readonly string[] };
+   *  name, and what the launch hook's host withheld of it (runner/learning-served.ts), by item, with why. The loop writes
+   *  it on the root (KINDS.learningLaid) as this claim opens. Absent for a run that does not learn. */
+  readonly learningLaid?: { readonly workflows: readonly string[]; readonly withheld?: readonly Withheld[] };
   /** The run's work folder, as its file tools resolve a path: what the end-of-run turn's refusal under work/.learning/
    *  reads an absolute path against. Absent: a relative path, or the box's, still counts. */
   readonly workRoot?: string;
@@ -3485,7 +3486,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // What this claim laid of the run's learning seed, once per claim: the newest is what the run was given.
         if (restarts === 0 && spec.learningLaid) {
           const [journalOf, rootOf, laid] = [harness, root, spec.learningLaid];
-          await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind: KINDS.learningLaid, data: { workflows: [...laid.workflows] } as unknown as JsonValue }), context);
+          await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind: KINDS.learningLaid, data: { workflows: [...laid.workflows], ...(laid.withheld?.length ? { withheld: laid.withheld.map(({ item, why }) => ({ item, why })) } : {}) } as unknown as JsonValue }), context);
         }
         // Reopened by a person's follow-up (runs.reopen, or the end's own reopen): a fresh reopen is a claim whose journal's
         // root ends on an end entry, with no input of the root in flight. Then any turn its session still reads open is one
