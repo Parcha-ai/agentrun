@@ -44,6 +44,18 @@ export const PDF_PAGES_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object
   },
 });
 
+/** What a call node gives pdf_pages (its `args`), as JSON Schema, served as pdf_pages's `input_schema` in
+ *  capabilities.tools (tools.ts): the bounds `drawn` checks. */
+export const PDF_PAGES_INPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
+  type: "object",
+  required: ["path"],
+  properties: {
+    path: { type: "string", description: "The document: a path in the run's work directory (an attached file is inputs/<name>) or the server's documents." },
+    maxPages: { type: "integer", minimum: 1, maximum: MAX_PAGES, default: 3, description: "How many pages to draw, from the first." },
+    dpi: { type: "integer", minimum: 36, maximum: 300, default: 110, description: "The resolution to draw at, lowered so a page's long side is at most 1568 px." },
+  },
+});
+
 /** Where pdf_pages reads and draws: the run's Workspace, the server's documents directory when it has one. */
 export type PdfWhere = { work: Workspace; documents?: string | undefined; signal?: AbortSignal };
 

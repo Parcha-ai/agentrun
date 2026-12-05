@@ -19,6 +19,19 @@ export const LLM_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freez
   },
 });
 
+/** What a call node gives llm (its `args`), as JSON Schema, served as llm's `input_schema` in capabilities.tools
+ *  (tools.ts): the bounds `completer` checks. */
+export const LLM_INPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
+  type: "object",
+  required: ["prompt"],
+  properties: {
+    prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT, description: "What the model is asked." },
+    system: { type: "string", description: "The system prompt." },
+    maxTokens: { type: "integer", minimum: 1, maximum: 64_000, description: "The most tokens the answer may take." },
+    tier: { type: "string", enum: ["fast", "default", "strong"], description: "The model tier to answer on; the default tier where none is named." },
+  },
+});
+
 /** What the run's process gives the tool: one completion on its models. */
 export type Complete = (args: Record<string, unknown>, signal: AbortSignal) => Promise<LlmAnswer>;
 
