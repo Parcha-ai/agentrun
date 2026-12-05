@@ -1854,6 +1854,79 @@ test("a tar.pull stays the daemon's, from its first byte, where the host has no 
 	}
 });
 
+/** onNote, and the notes it is told of a copy that failed (download.ts's). */
+function copyNoted() {
+	const notes = [];
+	return { notes, onNote: (note) => (/not a downloaded copy/.test(note.note) ? notes.push(note) : undefined) };
+}
+
+test("a copy whose download the vendor refuses (Daytona's 403 on a copy its toolbox's user can't open) is said once per connection on onNote, in the step's and the vendor's words, and every read and pull is still answered through the daemon", async () => {
+	const { notes, onNote } = copyNoted();
+	const fake = fakeHost({ download: true });
+	const refusal = (path) => `403 {"message":"open ${path}: permission denied","source":"DAYTONA_DAEMON","code":"FILE_ACCESS_DENIED"}`;
+	const host = {
+		...fake.host,
+		download: async (id, path, ctx, maxBytes) => {
+			if (path.startsWith("/run/agentrun-read/")) throw new HostError("vendor", refusal(path));
+			return fake.host.download(id, path, ctx, maxBytes);
+		},
+	};
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, onNote });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	m.files.set("/work/big.bin", BIG);
+	treeIn(m);
+	const connection = made(await provider.connect(ref));
+	const before = fake.requests.length;
+	for (const time of ["first", "second"]) {
+		const read = made(await readFile(connection.client, "/work/big.bin"));
+		assert.equal(Buffer.compare(Buffer.from(read), BIG), 0, `${time} read: every byte, in order`);
+	}
+	assert.deepEqual(daemonReads(fake, "/work/big.bin", before), [0, CHUNK, 2 * CHUNK, 3 * CHUNK, 0, CHUNK, 2 * CHUNK, 3 * CHUNK], "every chunk through the bridge");
+	const tar = made(await pullTar(connection.client, "/work/tree"));
+	assert.equal(Buffer.compare(Buffer.from(tar), tarOfPath(m, "/work/tree")), 0, "the daemon's tar, whole");
+	assert.equal(fake.stages.length, 2, "each read tried its copy");
+	assert.equal(fake.treeStages.length, 1, "the pull tried its copy");
+	assert.equal(notes.length, 1, `said once for the connection: ${JSON.stringify(notes)}`);
+	const [{ computer, note }] = notes;
+	assert.equal(computer, ref.name);
+	assert.match(note, /downloading the copy of \/work\/big\.bin failed/, "the step");
+	assert.match(note, /permission denied.*FILE_ACCESS_DENIED/, "the vendor's words");
+	assert.deepEqual(await copiesLeft(m), [], "no copy left");
+	await connection.close();
+	// Another connection says it again, once.
+	const next = made(await provider.connect(ref));
+	made(await readFile(next.client, "/work/big.bin"));
+	made(await readFile(next.client, "/work/big.bin"));
+	assert.equal(notes.length, 2, "once per connection");
+	await next.close();
+});
+
+test("a copy the stage refuses, or whose download is not the size the daemon read, is said on onNote in the script's words or the sizes; a copy that comes whole says nothing", async () => {
+	for (const [what, fakeOptions, words] of [
+		["the copy fails", { stage: "fail" }, /copying \/work\/big\.bin as the daemon's user exited 1: cat: \/work\/big\.bin: Permission denied/],
+		["the copy is short", { stage: "short" }, new RegExp(`the copy of /work/big\\.bin came ${BIG.length - 1} bytes long, where the daemon read ${BIG.length}`)],
+		["the tar fails", { treeStage: "fail" }, /making the tar of \/work\/tree as the daemon's user exited 1: find: '\/work\/tree': Permission denied/],
+		["it works", {}, undefined],
+	]) {
+		const { notes, onNote } = copyNoted();
+		const { provider, fake } = setup({ onNote }, { download: true, ...fakeOptions });
+		const ref = made(await create(provider));
+		const m = only(fake);
+		m.files.set("/work/big.bin", BIG);
+		treeIn(m);
+		const connection = made(await provider.connect(ref));
+		assert.equal(Buffer.compare(Buffer.from(made(await readFile(connection.client, "/work/big.bin"))), BIG), 0, `${what}: the read`);
+		assert.equal(Buffer.compare(Buffer.from(made(await pullTar(connection.client, "/work/tree"))), tarOfPath(m, "/work/tree")), 0, `${what}: the pull`);
+		if (words === undefined) assert.deepEqual(notes, [], `${what}: nothing said`);
+		else {
+			assert.equal(notes.length, 1, `${what}: said once: ${JSON.stringify(notes)}`);
+			assert.match(notes[0].note, words, what);
+		}
+		await connection.close();
+	}
+});
+
 test("a tar.pull the daemon refuses, or of a path under /proc, is never copied", async () => {
 	const { provider, fake } = setup({}, { download: true });
 	const ref = made(await create(provider));
@@ -1920,7 +1993,8 @@ test("the copies pulls hold at once stay within one copy's bound: a pull read on
 
 test("a tar.pull ended before its first read, or the connection closed while its copy downloads, leaves nothing open and no copy behind", async () => {
 	const held = deferred();
-	const { provider, fake } = setup({}, { download: true, onStep: (step) => (step === "download" ? held.promise : undefined) });
+	const { notes, onNote } = copyNoted();
+	const { provider, fake } = setup({ onNote }, { download: true, onStep: (step) => (step === "download" ? held.promise : undefined) });
 	const ref = made(await create(provider));
 	const m = only(fake);
 	treeIn(m);
@@ -1935,6 +2009,7 @@ test("a tar.pull ended before its first read, or the connection closed while its
 	held.resolve();
 	assert.equal((await reading).ok, false, "the read waiting on the copy is the closed client's");
 	assert.deepEqual(await copiesLeft(m), [], "no copy left in the machine");
+	assert.deepEqual(notes, [], "a copy let go did not fail: nothing is said");
 });
 
 test("connect to a machine the vendor reads as gone (past its deadline or released, still being deleted) answers gone, not refused; releasing it again stays ok", async () => {
