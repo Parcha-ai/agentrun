@@ -32,8 +32,10 @@ describe("runState", () => {
     expect(view("working", "working", "agentic", ON, true, null, undefined, { kind: "phone", state: "ready" }).label).toBe("Working");
   });
 
-  it("reads working with no live turn as working: the server relaunches it on its own", () => {
-    expect(runState("working", "idle", "agentic")).toMatchObject({ label: "Working", tone: "active", live: true, needsYou: false });
+  it("reads working with no live turn as between turns, still live: a pane between its person's turns, or a run its server relaunches", () => {
+    expect(runState("working", "idle", "agentic")).toMatchObject({ label: "Between turns", tone: "active", live: true, needsYou: false });
+    expect(runState("working", "working", "agentic").label).toBe("Working");
+    expect(runState("working", "idle", "workflow").label, "a workflow run takes no turns").toBe("Working");
   });
 
   it("stops only an agentic run with a live turn", () => {
