@@ -1,15 +1,18 @@
 // A learning run on codex, one session claimed twice: its start, then a follow-up (POST /runs/{id}/messages) the harness
 // resumes. Codex keeps a thread's first developer instructions on every resume (the stand-in plays that part:
 // FAKE_CODEX_INSTRUCTIONS=history), so corrections the launch hook's host kept at the first claim and refused at the second
-// would reach the model again on the same thread. The harness starts a new thread then, and the run's log says so. Text the
-// host adds at the second claim keeps the thread: Codex not hearing it withholds it, which is no gap. The model is a loopback
-// gateway that records each Responses request; the stand-in sends the thread's history in each.
+// would reach the model again on the same thread. A learned workflow is the same: a resumed thread keeps the dynamic tools
+// it started with, so the learned_workflow tool's description would go on naming one the host refused. The harness starts a
+// new thread then, and the run's log says so. Text the host adds at the second claim keeps the thread: Codex not hearing it
+// withholds it, which is no gap. The model is a loopback gateway that records each Responses request; the stand-in sends the
+// thread's history and its tools in each.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ended, made, runnerKnowsLearn, started } from "./learn-support.mjs";
-import { agent, follow, scratch, serve } from "./support.mjs";
+import { landWorkflows, promoteChecked } from "./learned-workflow-seed-support.mjs";
+import { agent, answerFlow, follow, scratch, serve } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -20,6 +23,7 @@ const { mintSecret } = await import("../dist/standard-webhooks.js");
 const CORRECTION = "- Answer in tables from now on.\n";
 const FIRST = "First question: what is the boiling point of water?";
 const SECOND = "And once more, please.";
+const FLOWS = [{ name: "brief", description: "Writes the weekly brief", workflow: { ...answerFlow(), name: "brief" } }, { name: "invoice", description: "Chases an overdue invoice", workflow: { ...answerFlow(), name: "invoice" } }];
 
 /** A loopback model: each Responses request recorded, answered at once with one short text and its usage. */
 async function gateway(t) {
@@ -38,9 +42,10 @@ async function gateway(t) {
   return { seen, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-/** The keeper run claimed twice on codex, the host answering `first` then `second` for the corrections. Each claim's model
- *  requests (their bodies as JSON text), the run's timeline rows, and how many asks the host had. */
-async function twoClaims(t, { first, second, corrected = true }) {
+/** The keeper run claimed twice on codex, the host answering `first` then `second`: a verdict for the corrections, or one
+ *  for each item by id (an item not named is kept). `flows`: the keeper has also learned FLOWS, promoted. Each claim's model
+ *  requests (their bodies, input and tools, as JSON text), the run's timeline rows, and how many asks the host had. */
+async function twoClaims(t, { first, second, corrected = true, flows = false }) {
   const gw = await gateway(t);
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
@@ -62,7 +67,8 @@ async function twoClaims(t, { first, second, corrected = true }) {
   let verdict = first;
   const hook = await hookServer(t, (res, sent) => {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(sent.kind === "learning_served" ? { verdicts: sent.items.map(({ id }) => ({ id, verdict: id === "corrections" ? verdict : "keep" })) } : { verdict: "keep" }));
+    const said = typeof verdict === "string" ? { corrections: verdict } : verdict;
+    res.end(JSON.stringify(sent.kind === "learning_served" ? { verdicts: sent.items.map(({ id }) => ({ id, verdict: said[id] ?? "keep" })) } : { verdict: "keep" }));
   });
   const server = await serve(t, { learning: "on", faux: undefined, launchHook: { url: hook.url, secret: mintSecret() } });
   await runnerKnowsLearn(server.store);
@@ -70,6 +76,10 @@ async function twoClaims(t, { first, second, corrected = true }) {
   if (corrected) {
     const etag = (await server.api("GET", "/agents/keeper/learning/corrections")).headers.get("etag");
     assert.equal((await server.api("PUT", "/agents/keeper/learning/corrections", { text: CORRECTION }, { "if-match": etag })).status, 200);
+  }
+  if (flows) {
+    await landWorkflows(server, "keeper", FLOWS);
+    await promoteChecked(server, "keeper", FLOWS);
   }
   await server.store.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: true, relay: true });
   const runId = await started(server.api, "keeper", FIRST);
@@ -81,7 +91,7 @@ async function twoClaims(t, { first, second, corrected = true }) {
   await follow(server.api, runId, ["completed", "failed"], { deadlineMs: 90_000, done: () => gw.seen.length > atFirst });
   const { view, rows } = await ended(server.api, runId, ["completed", "failed"]);
   assert.equal(view.status, "completed", JSON.stringify(view).slice(0, 600));
-  const claims = [gw.seen.slice(0, atFirst), gw.seen.slice(atFirst)].map((list) => list.map((body) => JSON.stringify(body.input ?? [])));
+  const claims = [gw.seen.slice(0, atFirst), gw.seen.slice(atFirst)].map((list) => list.map((body) => JSON.stringify({ input: body.input ?? [], tools: body.tools ?? [] })));
   assert.ok(claims[0].length && claims[1].length, `each claim asked the model: ${claims.map((c) => c.length)}`);
   const asks = hook.got.filter(({ sent: s }) => s.kind === "learning_served").length;
   return { claims, rows, asks };
@@ -116,5 +126,22 @@ test("codex, an agent that learns and has learned nothing, claimed twice: the sa
   const { claims, rows, asks } = await twoClaims(t, { first: "keep", second: "keep", corrected: false });
   assert.equal(asks, 0);
   assert.ok(all(claims[1], FIRST));
+  assert.ok(!restarted(rows));
+});
+
+test("codex, the host keeps a learned workflow and then refuses it: a new thread, whose learned_workflow tool neither names nor describes the refused one", { timeout: 240_000 }, async (t) => {
+  const { claims, rows, asks } = await twoClaims(t, { first: {}, second: { "workflow:brief": "refuse" }, flows: true });
+  assert.equal(asks, 2, "one ask a claim");
+  assert.ok(all(claims[0], "Writes the weekly brief") && all(claims[0], "Chases an overdue invoice"), "setup: the first claim's tool describes both");
+  assert.ok(none(claims[1], "Writes the weekly brief") && none(claims[1], '"brief"'), `the refused workflow is in no request of the second claim: ${claims[1][0]?.slice(0, 1200)}`);
+  assert.ok(all(claims[1], "Chases an overdue invoice"), "the kept one is still on the tool");
+  assert.ok(none(claims[1], FIRST), "a new thread: the first claim's turn is not in it");
+  assert.ok(restarted(rows), "the run's log says the conversation restarted");
+});
+
+test("the same workflow refused and then kept: the same thread", { timeout: 240_000 }, async (t) => {
+  const { claims, rows } = await twoClaims(t, { first: { "workflow:brief": "refuse" }, second: {}, flows: true });
+  assert.ok(none(claims[0], "Writes the weekly brief"));
+  assert.ok(all(claims[1], FIRST), "the same thread: the first claim's turn is in it");
   assert.ok(!restarted(rows));
 });
