@@ -7,10 +7,18 @@
 //       The refusals, then the commit and a local tag. Prints tag=, commit= and parent= for $GITHUB_OUTPUT, and writes the diff
 //       and the folded changelog to $GITHUB_STEP_SUMMARY; with no fragment to release, prints skip=true and cuts nothing. Reads
 //       GitHub through GITHUB_REPOSITORY and GH_TOKEN.
-//   node scripts/release-cut.mjs --sha <sha> --local [--alone]
+//   node scripts/release-cut.mjs --sha <sha> --local [--alone | --after] [--running <sha> [--running-date <day>]] [--previous <tag>]
 //       The merge queue's cuts: no refusals and nothing read from GitHub. The cut release-cut.yml makes of <sha> when it releases every
-//       commit since the last release with it (cutHere), or, with --alone, when it has released each of them alone first (cutAlone);
-//       skip=true when there is nothing to release, or no such commit has a fragment of its own.
+//       commit since the last release with it (cutHere), or, with --alone, when it has released each of them alone first (cutAlone),
+//       or, with --after, when it has released them together first (cutAfter); skip=true when there is nothing to release, or when
+//       --alone or --after would cut what another of the three does. Prints previous= too, the release
+//       the cut is on. --running <sha> first tags here the release of that commit, the one release-cut.yml is cutting now, when it is a
+//       commit before <sha> since the last release (cutRunning), dated --running-date (the day that run started), so the cut is on it as it will be on GitHub. --previous <tag> cuts on
+//       that release again: the tags after it are deleted in this checkout first.
+//   node scripts/release-cut.mjs --running-cut
+//       Prints running=<sha>, the head of release-cut.yml's one run in progress on main, or running= with none (runningCut), and
+//       running-date=, the day that run started.
+//       GITHUB_REPOSITORY, GH_TOKEN.
 //   node scripts/release-cut.mjs --wait-for-release
 //       Waits until every unfinished run of release.yml has started its uploads (publish, pypi and box in progress or done) or holds
 //       them at the npm-release approval, up to 40 minutes, then goes on with a warning; nothing is created. GITHUB_REPOSITORY, GH_TOKEN.
@@ -216,6 +224,25 @@ export async function releaseTagUnder(root, sha) {
 }
 
 /**
+ * Cuts `sha` again on the release a first cut of it was on, `previous`, though releases were tagged since: deletes, in this checkout
+ * only, each release tag (`v*`) after `previous` in releaseTagUnder's order, and returns them, newest first. Versions only go up, so
+ * those are the tags made after that cut. It throws when `previous` is not a tag here, or when the newest release under `sha` is then
+ * another tag, since then the cut would not be the first one again. release-archives.yml's release-smoke cuts what release-archives
+ * packed this way: with a release tagged between the two jobs, its cut on the newest tag had another tree, and it smoked neither cut.
+ */
+export async function forgetReleasesAfter({ root = defaultRoot, sha, previous }) {
+  const git = gitIn(root);
+  const tags = (await git(['-c', 'versionsort.suffix=-', 'tag', '--list', 'v*', '--sort=-v:refname'])).split('\n').filter(Boolean);
+  const at = tags.indexOf(previous);
+  if (at < 0) throw new Error(`${JSON.stringify(previous)} is not a release tag here: fetch the tags first`);
+  const after = tags.slice(0, at);
+  if (after.length) await git(['tag', '-d', ...after]);
+  const under = await releaseTagUnder(root, sha);
+  if (under?.tag !== previous) throw new Error(`the newest release under ${sha} is ${under?.tag ?? 'none'}, not ${previous}, with the tags after ${previous} deleted: its cut on ${previous} cannot be made again here`);
+  return after;
+}
+
+/**
  * The release commit's changed files at `sha`, `{ version, previous, files, folded }`: `files` maps each path to its new text, or null for
  * a fragment deleted. Every version is read from the newest release tag under `sha` (`releaseTagUnder`), so a cut does not need main to
  * have had the previous release: the workspace version moves from the one `sha` says to the beta after the tag's (or `version`), each
@@ -318,7 +345,7 @@ export async function writeCut({ root = defaultRoot, sha, files, message, who = 
  * The cut in this checkout, with nothing read from GitHub: resolve `sha`, the files, the commit and a local tag `v<version>`. Returns
  * `{ tag, commit, tree, parent, version, previous, files, folded }`, or `{ skip: true, reason }` when no fragment at `sha` is unreleased:
  * nothing is written or tagged then. `check(full)` runs once there is something to cut, before anything is written, and throws to
- * refuse it. ci.yml's merge queue run cuts its own commit this way (`--local`), to build the archives of the cut release-cut.yml will make.
+ * refuse it. The merge queue's release-archives.yml run cuts its own commit this way (`--local`), to build the archives of the cut release-cut.yml will make.
  */
 export async function cutHere({ root = defaultRoot, sha, date, when, check = async () => {} }) {
   const git = gitIn(root);
@@ -350,6 +377,45 @@ export async function commitsSinceRelease({ root = defaultRoot, sha }) {
 }
 
 /**
+ * The commit release-cut.yml is cutting now: the head of its one run in progress on main, as `{ sha, run, date }`, or `{ reason }` when
+ * none is (or the read fails, or, as cut runs go one at a time, more than one is). That run tags on GitHub only after every release
+ * before it has started its uploads (2 to 18 minutes on 2026-12-04), and a newer push replaces only a cut run that has not started, so
+ * the one in progress releases its commit with the commits before it: the merge queue, which reads the tags, would otherwise cut on
+ * the release before (beta.228, 230, 234, 235 and 237 built their archives for that). `date` is the UTC day the run started: its cut,
+ * before the wait, dates the release's changelog that day, even when the tag goes up after midnight.
+ */
+export async function runningCut({ repository, token, fetchImpl = fetch }) {
+  const headers = { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  try {
+    const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/workflows/release-cut.yml/runs?branch=main&event=push&status=in_progress&per_page=10`, { headers, signal: AbortSignal.timeout(30_000) });
+    if (!response.ok) return { reason: `release-cut.yml's runs could not be read: ${response.status}` };
+    const listed = (await response.json())?.workflow_runs;
+    const running = (Array.isArray(listed) ? listed : []).filter(run => run?.status === 'in_progress' && run.event === 'push' && run.head_branch === 'main'
+      && run.path === '.github/workflows/release-cut.yml' && /^[0-9a-f]{40}$/.test(String(run.head_sha)));
+    if (running.length !== 1) return { reason: `${running.length ? running.length : 'no'} release-cut.yml run${running.length === 1 ? ' is' : 's are'} in progress on main` };
+    const started = String(running[0].run_started_at ?? '').slice(0, 10);
+    return { sha: running[0].head_sha, run: running[0].id, ...(/^\d{4}-\d{2}-\d{2}$/.test(started) ? { date: started } : {}) };
+  } catch (error) {
+    return { reason: `release-cut.yml's runs could not be read: ${error.name}` };
+  }
+}
+
+/**
+ * The release `running` (runningCut's commit) is being cut as, tagged in this checkout only, when it is a main commit before `sha`
+ * since the last release `sha` carries (commitsSinceRelease): cutHere of it. Its tag is then the previous release of every cut of
+ * `sha`, as it will be on GitHub. Returns that cut, `{ skip, reason }` when it releases nothing (release-cut.yml tags nothing then
+ * either), or `{ ignored }` when `running` is not such a commit: its release is tagged here already, or it is not under `sha`.
+ */
+export async function cutRunning({ root = defaultRoot, sha, running, date, when }) {
+  const git = gitIn(root);
+  let full;
+  try { full = (await git(['rev-parse', '--verify', '--quiet', `${running}^{commit}`])).trim(); } catch { return { ignored: `${running} is not a commit here` }; }
+  const commits = await commitsSinceRelease({ root, sha });
+  if (!commits.slice(0, -1).includes(full)) return { ignored: `${full} is not a commit before ${commits.at(-1)} since the last release` };
+  return cutHere({ root, sha: full, date, when });
+}
+
+/**
  * The merge queue's second cut of `sha`, tagged in this checkout only: each commit before it since the last release
  * (commitsSinceRelease) that has a fragment to release is cut first, alone and in order, then `sha` on their tags. release-cut.yml cuts
  * each push, and a pushed commit whose cut run had not started when the next push came is folded into that push's release, as are the
@@ -369,6 +435,46 @@ export async function cutAlone({ root = defaultRoot, sha, date, when }) {
 }
 
 /**
+ * The merge queue's third cut of `sha`, tagged in this checkout only: the commits before it since the last release released together
+ * first (cutHere of the one before it), then `sha` on that tag. That is the release when they were on main, or pushed together, before
+ * `sha`'s own push: beta.177, where the queue built #4737's commit on main with #4741 and the commit before it unreleased, and
+ * release-cut.yml released those two as beta.176 and #4737 as beta.177. Returns `sha`'s cut with `before`, the tag cut first, or
+ * `{ skip: true, reason }` when it is another cut's tree: with no commit before it that has a fragment to release, cutHere's; with
+ * one, cutAlone's, unless a commit after that one moves a version line of its own (a Python project's client changed with no
+ * fragment): released together, it moves once, in the first release; alone, it moves again in `sha`'s. So with one, the trees are
+ * compared, cutAlone's tags deleted here before this cut's are made. It is skipped too when the commits before it, released together,
+ * release nothing (a later one took the fragment out again): `sha` would cut on the last release, cutHere's tree.
+ */
+export async function cutAfter({ root = defaultRoot, sha, date, when }) {
+  const commits = await commitsSinceRelease({ root, sha });
+  const earlier = commits.slice(0, -1);
+  const seen = new Set();
+  let carrying = 0;
+  for (const commit of earlier) {
+    const { folded } = await cutFiles({ root, sha: commit, date });
+    const fresh = folded.filter(path => !seen.has(path));
+    if (fresh.length) carrying += 1;
+    for (const path of fresh) seen.add(path);
+  }
+  const same = { skip: true, reason: `${carrying ? 'one commit' : 'no commit'} before ${commits.at(-1)} since the last release has a fragment to release: released together first, they are ${carrying ? "cutAlone's" : "cutHere's"} cut` };
+  if (!carrying) return same;
+  const forget = async tags => { tags = tags.filter(Boolean); if (tags.length) await gitIn(root)(['tag', '-d', ...tags]); };
+  const alone = carrying === 1 ? await cutAlone({ root, sha, date, when }) : undefined;
+  // cutAlone tags the commits before `sha` even when `sha` has nothing to release (a skip with `before`): those go too.
+  if (alone) await forget([...(alone.before ?? []), alone.tag]);
+  const first = await cutHere({ root, sha: earlier.at(-1), date, when });
+  // Released together, they may release nothing (a commit after the one with a fragment took it out again): `sha` then cuts on the
+  // last release, which is cutHere's cut, and kept under the same tree's name it would replace those archives.
+  if (first.skip) return { skip: true, reason: `the commits before ${commits.at(-1)} since the last release have nothing to release together: its cut is cutHere's` };
+  const cut = await cutHere({ root, sha: commits.at(-1), date, when });
+  if (cut.skip || (alone && !alone.skip && alone.tree === cut.tree)) {
+    await forget([first.tag, ...(cut.skip ? [] : [cut.tag])]);
+    return cut.skip ? cut : same;
+  }
+  return { ...cut, before: [first.tag] };
+}
+
+/**
  * The cut, start to finish but for GitHub: `cutHere`, refusing what `cutVerdict` refuses (reading main and the CI runs through
  * `readMain` and `readCi`, release-ci-gate's by default). The cut is local and reads nothing from GitHub until there is something to
  * cut: a commit with nothing to release is skipped before main or CI are asked.
@@ -385,8 +491,11 @@ export async function prepareCut({ root = defaultRoot, sha, date, when, reposito
   });
 }
 
-/** The step outputs of a cut (GITHUB_OUTPUT lines): release-cut.yml's tag, and the tree ci.yml's release-archives job names its artifact for. */
-export const cutOutputs = cut => `tag=${cut.tag}\ncommit=${cut.commit}\nparent=${cut.parent}\ntree=${cut.tree}`;
+/**
+ * The step outputs of a cut (GITHUB_OUTPUT lines): release-cut.yml's tag, the tree release-archives.yml's release-archives job names its
+ * artifact for, and the release the cut is on (empty for none), which release-smoke cuts on again (forgetReleasesAfter).
+ */
+export const cutOutputs = cut => `tag=${cut.tag}\ncommit=${cut.commit}\nparent=${cut.parent}\ntree=${cut.tree}\nprevious=${cut.previous ?? ''}`;
 
 /** What the npm-release approver reads in the run's summary: the cut's parent, the diff, and each changelog's new section. */
 export async function summary({ root = defaultRoot, tag, parent, version }) {
@@ -412,7 +521,25 @@ export async function summary({ root = defaultRoot, tag, parent, version }) {
   ].join('\n');
 }
 
-/** POSTs JSON to the GitHub API: three attempts 10 s apart on an answer of 5xx or none; anything else that is not 2xx throws. */
+/**
+ * What GitHub said in a failed answer: its `message` and its `errors` (strings, or objects of resource, field, code and message), as
+ * `: <message> (<errors>)`, at most 1000 characters; '' for an answer with neither, no body, or a body that is not JSON.
+ */
+export async function githubSaid(response) {
+  const text = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+  let answer = {};
+  try { answer = JSON.parse(text) ?? {}; } catch { answer = {}; }
+  const errors = (Array.isArray(answer.errors) ? answer.errors : [])
+    .map(each => (typeof each === 'string' ? each : [each?.resource, each?.field, each?.code, each?.message].filter(Boolean).join(' ')))
+    .filter(Boolean);
+  const words = [typeof answer.message === 'string' ? answer.message : '', errors.length ? `(${errors.join('; ')})` : ''].filter(Boolean).join(' ');
+  return words ? `: ${words}`.slice(0, 1000) : '';
+}
+
+/**
+ * POSTs JSON to the GitHub API: three attempts 10 s apart on an answer of 5xx or none; anything else that is not 2xx throws. The
+ * error names the status and what GitHub said (githubSaid), so a refusal such as a 422 on a tree says why.
+ */
 export async function post(path, body, { token, fetchImpl, wait, retry = true }) {
   const headers = { accept: 'application/vnd.github+json', 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   for (let attempt = 1; ; attempt += 1) {
@@ -420,7 +547,7 @@ export async function post(path, body, { token, fetchImpl, wait, retry = true })
     if (response.ok) return response.status === 204 ? null : response.json();
     const transient = typeof response.status !== 'number' || response.status >= 500;
     if (!retry || !transient || attempt === 3) {
-      const error = new Error(`GitHub answered ${response.status} for POST ${path}`);
+      const error = new Error(`GitHub answered ${response.status} for POST ${path}${await githubSaid(response)}`);
       error.status = response.status;
       throw error;
     }
@@ -750,6 +877,11 @@ if (isMain(import.meta)) {
     } else if (args.includes('--wait-for-older-launchers')) {
       // stdout is the tag to publish under, then, when it is not the one asked, the line saying why; the rest goes to stderr.
       console.log(await launcherTag({ tag: flag('--tag'), repository, token, runId: process.env.GITHUB_RUN_ID }));
+    } else if (args.includes('--running-cut')) {
+      // stdout is running=<the commit release-cut.yml is cutting now>, empty when none is; why not goes to stderr.
+      const said = await runningCut({ repository, token });
+      console.log(`running=${said.sha ?? ''}\nrunning-date=${said.date ?? ''}`);
+      console.error(said.sha ? `release-cut.yml's run ${said.run} is cutting ${said.sha}: its release is the previous one of this commit's cuts.` : `${said.reason}: the cuts are on the tags.`);
     } else if (args.includes('--publish')) {
       const tag = flag('--tag');
       if (!tag) throw new Error('usage: node scripts/release-cut.mjs --publish --tag <tag>');
@@ -758,13 +890,30 @@ if (isMain(import.meta)) {
       if (stepSummary) await appendFile(stepSummary, `\nCreated ${tag} at ${commit} and dispatched Publish verified beta at it; its npm-release approval is next.\n`);
     } else {
       const sha = flag('--sha');
-      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local [--alone]]');
+      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local [--alone | --after] [--running <sha> [--running-date <day>]] [--previous <tag>]]');
       const now = new Date();
       const when = `${now.toISOString().slice(0, 19)}Z`;
       const date = flag('--date') ?? when.slice(0, 10);
       // --local: no check of main or CI, for the merge queue's run of the commit, which is that check.
       // --alone: the cut after each commit before it since the last release has been released alone (cutAlone).
-      const local = () => args.includes('--alone') ? cutAlone({ sha, date, when }) : cutHere({ sha, date, when });
+      // --after: the cut after those commits have been released together (cutAfter).
+      // --running <sha>: the commit release-cut.yml is cutting now (--running-cut), whose release is tagged here first (cutRunning),
+      // before --previous; empty: none. --running-date: the day that run started, which its release is dated (else --date).
+      // --previous <tag>: on the release an earlier cut was on, the tags after it deleted here first (forgetReleasesAfter); empty: none.
+      const running = flag('--running');
+      if (running !== undefined && !args.includes('--local')) throw new Error('--running tags in this checkout: it goes with --local only');
+      if (running) {
+        const ran = await cutRunning({ sha, running, date: flag('--running-date') || date, when });
+        console.error(ran.ignored ? `Not cut first: ${ran.ignored}.` : ran.skip ? `Not cut first: ${ran.reason}.` : `Cut first, as release-cut.yml is cutting it: ${ran.tag} on ${ran.parent}, tagged here only.`);
+      }
+      const previous = flag('--previous');
+      if (previous !== undefined && !args.includes('--local')) throw new Error('--previous deletes tags in this checkout: it goes with --local only');
+      if (previous) {
+        const forgotten = await forgetReleasesAfter({ sha, previous });
+        console.error(`Cut on ${previous}, as before${forgotten.length ? `: deleted here the tags made since, ${forgotten.join(', ')}` : ''}.`);
+      }
+      if (args.includes('--alone') && args.includes('--after')) throw new Error('--alone and --after are two different cuts: give one');
+      const local = () => args.includes('--alone') ? cutAlone({ sha, date, when }) : args.includes('--after') ? cutAfter({ sha, date, when }) : cutHere({ sha, date, when });
       const cut = args.includes('--local') ? await local() : await prepareCut({ sha, date, when, repository, token });
       if (cut.skip) {
         console.log('skip=true');

@@ -41,6 +41,13 @@ export function lapsedOf(kind: ComputerKind, kept: Kept | undefined, now: number
   return undefined;
 }
 
+/** The open viewer GET /computer may offer: a parked run's desktop or phone viewer, none. A parked run takes no take-over
+ *  of those (its desktop or phone is kept, its screen closed), and its row says parked before its runner lets the view
+ *  go, so a viewer still up in that gap is not offered. A browser's is offered as /browser offers it, parked or not. */
+export function offeredViewer<T extends { kind: ComputerKind }>(open: T | undefined, parked: boolean): T | undefined {
+  return parked && open !== undefined && open.kind !== "browser" ? undefined : open;
+}
+
 export async function computerView(deps: {
   /** The run's open viewer, the owner's link to it (its token in the fragment) and its computer's kind; none, undefined. */
   viewer(): Promise<{ kind: ComputerKind; viewer: string } | undefined>;

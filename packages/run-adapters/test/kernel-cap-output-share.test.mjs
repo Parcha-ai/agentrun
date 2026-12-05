@@ -119,3 +119,54 @@ test("with spend, the share is of what is left", async () => {
   const verdict = await judge(3, { spentUsd: 1.5 });
   assert.equal(verdict.outputTokensMax, (await judge(1.5)).outputTokensMax);
 });
+
+test("a share the cap sized below the request's own ask is the cap's cut, named with the least cap that sends it whole", async () => {
+  const cut = await judge(1.5);
+  assert.ok(cut.outputTokensMax < SHARE.most, JSON.stringify(cut));
+  assert.equal(cut.capCut?.capUsd, 1.5, JSON.stringify(cut));
+  // At that cap its share sends the same request whole, and a cent less does not: two requests' worst cases at 65,535.
+  const raised = await judge(cut.capCut.raiseToUsd);
+  assert.equal(raised.outputTokensMax, SHARE.most, `sent whole at ${cut.capCut.raiseToUsd}: ${JSON.stringify(raised)}`);
+  assert.equal(raised.capCut, undefined, JSON.stringify(raised));
+  assert.ok((await judge(cut.capCut.raiseToUsd - 0.01)).outputTokensMax < SHARE.most);
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - 2 * worst(SHARE.most)) < 0.01, `${cut.capCut.raiseToUsd} ~ ${2 * worst(SHARE.most)}`);
+});
+
+test("a request sent at the share's floor is the cap's cut too, after what the run spent", async () => {
+  const cut = await judge(2, { spentUsd: 1 });
+  assert.equal(cut.outputTokensMax, SHARE.least, JSON.stringify(cut));
+  assert.equal(cut.capCut?.capUsd, 2, JSON.stringify(cut));
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - (1 + 2 * worst(SHARE.most))) < 0.01, JSON.stringify(cut));
+  assert.equal((await judge(cut.capCut.raiseToUsd, { spentUsd: 1 })).outputTokensMax, SHARE.most);
+});
+
+test("a share cut's figure counts what the run's paid tools hold: at that cap the request is sent whole beside them", async () => {
+  // A $2.20 cap with $1.50 held by tools: the share is sized from the $2.20 the run has not spent, and the cap's rule
+  // sends it with what the $0.70 beside the tools buys. The cap that sends it whole leaves both requests' worst cases
+  // beside those $1.50.
+  const tools = { heldUsd: () => 1.5 };
+  const cut = await judge(2.2, {}, tools);
+  assert.ok(cut.outputTokensMax < SHARE.most && cut.capCut, JSON.stringify(cut));
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - (1.5 + 2 * worst(SHARE.most))) < 0.01, JSON.stringify(cut));
+  const raised = await judge(cut.capCut.raiseToUsd, {}, tools);
+  assert.equal(raised.outputTokensMax, SHARE.most, `sent whole at ${cut.capCut.raiseToUsd}: ${JSON.stringify(raised)}`);
+  assert.equal(raised.capCut, undefined, JSON.stringify(raised));
+});
+
+test("a share cut's figure keeps the host's keep-back: at that cap both requests of the turn are sent whole", async () => {
+  const keep = { keepBackUsd: () => 0.25 };
+  const cut = await judge(1.5, {}, keep);
+  assert.ok(cut.capCut, JSON.stringify(cut));
+  const first = await judge(cut.capCut.raiseToUsd, {}, keep);
+  assert.equal(first.outputTokensMax, SHARE.most, `the first at ${cut.capCut.raiseToUsd}: ${JSON.stringify(first)}`);
+  const second = await judge(cut.capCut.raiseToUsd, { inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] }, keep);
+  assert.equal(second.outputTokensMax, SHARE.most, `the second beside it: ${JSON.stringify(second)}`);
+  assert.equal(second.capCut, undefined, JSON.stringify(second));
+});
+
+test("a share at its ceiling, or one its model key sized, names no cut of the cap's", async () => {
+  assert.equal((await judge(10)).capCut, undefined, "room: sent whole");
+  const keyed = await judge(3, {}, { modelKeyUsd: () => 1.5 });
+  assert.ok(keyed.outputTokensMax < SHARE.most, JSON.stringify(keyed));
+  assert.equal(keyed.capCut, undefined, `the key sized it, and a higher cap would not: ${JSON.stringify(keyed)}`);
+});

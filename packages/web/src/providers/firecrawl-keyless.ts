@@ -1,7 +1,6 @@
-// Keyless Firecrawl: search and scrape through Firecrawl's public MCP endpoint, no key, under a free daily limit. A
-// refusal is read by its code (quota: off for the run; limit: held for its wait), and a spent daily limit by the one
-// plain-text answer Firecrawl gives for it (off until 00:00 UTC). Firecrawl's words are never passed on. A call is never
-// retried and ends at FIRECRAWL_MS. A URL the public-host guard refuses is never sent (fetch.ts).
+// Keyless Firecrawl: search and scrape through Firecrawl's public MCP endpoint under a free daily limit. Refusals are
+// read by code, except the spent daily limit, which Firecrawl answers only in plain text. Firecrawl's words are never
+// passed on, and a call is never retried.
 import { clip, PAGE_MAX_BYTES, type Read } from "../page.js";
 import { defineProvider, type ProviderRun, type Reader, readerOf } from "../provider.js";
 import { bare, type Failed, failed, type Hit, keyWide, type Limit, type Search, type SearchAsk, searchBreaker, type Searched } from "../search.js";
@@ -12,34 +11,29 @@ import { type Bounded, callTool, MAX_BYTES, RATE_LIMITED, textBlocks, type Words
 export const FIRECRAWL_MCP_URL = "https://mcp.firecrawl.dev/v2/mcp";
 export const FIRECRAWL_SEARCH_TOOL = "firecrawl_search";
 export const FIRECRAWL_SCRAPE_TOOL = "firecrawl_scrape";
-/** The most one call to Firecrawl takes: half a search's one deadline (search.ts KEYLESS_SEARCH_MS). */
+/** The most one call to Firecrawl takes: half a search's deadline (SEARCH_MS). */
 export const FIRECRAWL_MS = 30_000;
-/** Firecrawl's keyless refusal codes, by what the run's breaker makes of each; of the quotas, those of the host's whole
- *  keyless allowance (KEY_QUOTA_CODES) hold both tools, the one tool's (KEYLESS_TOOL_NOT_AVAILABLE) its tool alone. */
+/** Firecrawl's keyless refusal codes. KEY_QUOTA_CODES are the host's whole allowance and hold both tools;
+ *  KEYLESS_TOOL_NOT_AVAILABLE holds one tool. */
 const QUOTA_CODES: ReadonlySet<string> = new Set(["KEYLESS_QUOTA_EXHAUSTED", "KEYLESS_ACCESS_NOT_AVAILABLE", "KEYLESS_TOOL_NOT_AVAILABLE"]);
 const KEY_QUOTA_CODES: ReadonlySet<string> = new Set(["KEYLESS_QUOTA_EXHAUSTED", "KEYLESS_ACCESS_NOT_AVAILABLE"]);
 const RATE_CODES: ReadonlySet<string> = new Set(["KEYLESS_LIMIT_REACHED"]);
-/** Firecrawl's answer once its keyless daily limit is spent: plain text, with no code, as a tool result marked isError
- *  or a JSON-RPC error. */
+/** Firecrawl's spent-daily-limit answer, which carries no code. */
 const DAILY_LIMIT = /daily limit without an account was reached/i;
 
-/** A spent daily limit, met at `nowMs`: a quota until the next 00:00 UTC, as an HTTP date (Firecrawl names no reset). */
+/** A spent daily limit as a quota until the next 00:00 UTC, since Firecrawl names no reset. */
 function dailyLimitAt(nowMs: number): Limit {
   const day = new Date(nowMs);
   return { kind: "quota", retryAfter: new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate() + 1)).toUTCString() };
 }
 
-/** A call Firecrawl refused or failed, in our words, and the limit it met, if any (for the run's breaker). */
+/** A call Firecrawl refused or failed, in our words, and the limit it met, if any. */
 export type FirecrawlFailed = { error: string; limit?: Limit };
-/** The same, typed (the provider's own; firecrawlSearch and firecrawlScrape answer it bare). */
 type Typed = Failed;
 
-/** Where a call goes: `endpoint` (default Firecrawl's), through `send` (default fetch), ended at `timeoutMs` (default
- *  FIRECRAWL_MS) or by `signal`, whichever is first; `words`, the caller's for a rate limit (default RATE_LIMITED);
- *  `now`, the clock a daily limit's reset is read on (the breaker's; default Date.now). */
+/** Options for a keyless Firecrawl call: endpoint, fetch, bounds, rate-limit words and clock. */
 export type FirecrawlOptions = { endpoint?: string; send?: typeof fetch; signal?: AbortSignal; timeoutMs?: number; words?: Words; now?: () => number };
 
-/** A refusal's payload: the result's structuredContent, else its text read as JSON; undefined when neither is an object. */
 function payloadOf(result: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
   if (isObject(result?.structuredContent) && typeof result.structuredContent.code === "string") return result.structuredContent;
@@ -51,8 +45,7 @@ function payloadOf(result: Record<string, unknown> | undefined): Record<string, 
   }
 }
 
-/** The limit a refusal's `code` names (QUOTA_CODES, RATE_CODES), with the wait its payload names; undefined for any
- *  other code. */
+/** The limit a refusal's code names, with its wait; undefined for any other code. */
 export function firecrawlLimitOf(payload: Record<string, unknown> | undefined): Limit | undefined {
   const code = payload?.code;
   if (typeof code !== "string") return undefined;
@@ -63,20 +56,16 @@ export function firecrawlLimitOf(payload: Record<string, unknown> | undefined): 
   return { kind: "rate" };
 }
 
-/** What a call answers for a limit Firecrawl met. */
 function limitWords(limit: Limit, what: "search" | "fetch", words: Words = {}): string {
   if (limit.kind === "rate") return words.rateLimited ?? RATE_LIMITED;
   if (limit.retryAfter !== undefined) return `Keyless Firecrawl will not serve this server's ${what}es now (its free daily limit is spent): it is not asked again before 00:00 UTC`;
   return `Keyless Firecrawl will not serve this server's ${what}es now (its free limit is spent, or keyless use is not open to it): it is not asked again in this run`;
 }
 
-/** One call's outcome as Firecrawl's answer to `what`: its refusals and failures in our words, else `read` of the result's
- *  JSON text. */
 function readCalled<T>(called: Bounded, what: "search" | "fetch", read: (json: Record<string, unknown>) => T | Typed, words: Words | undefined, now: () => number): T | Typed {
   const spent = (said: string): Typed | undefined => {
     if (!DAILY_LIMIT.test(said)) return undefined;
     const limit = dailyLimitAt(now());
-    // The host's daily allowance, for both tools.
     return keyWide(failed("quota", "DAILY_LIMIT", limitWords(limit, what, words), limit));
   };
   if ("status" in called) {
@@ -108,23 +97,19 @@ function readCalled<T>(called: Bounded, what: "search" | "fetch", read: (json: R
   return failed("error", "UNREADABLE", `Firecrawl's ${what} answered no result this server reads`);
 }
 
-/** The tool `name` with `args` on Firecrawl's keyless endpoint, its answer bounded at `maxBytes`, read by `read`: once. */
 async function firecrawlCall<T>(name: string, args: Record<string, unknown>, what: "search" | "fetch", maxBytes: number, read: (json: Record<string, unknown>) => T | Typed, { endpoint = FIRECRAWL_MCP_URL, send = fetch, signal, timeoutMs = FIRECRAWL_MS, words, now = Date.now }: FirecrawlOptions): Promise<T | Typed> {
   const own = AbortSignal.timeout(timeoutMs);
   const deadline = AbortSignal.any([own, ...(signal ? [signal] : [])]);
   try {
     return readCalled(await callTool(endpoint, send, deadline, name, args, maxBytes), what, read, words, now);
   } catch (error) {
-    // Firecrawl's own bound, or the caller's: its deadline (a search's, spent) or its stop.
     if (own.aborted) return failed("infra", "TIMEOUT", `Firecrawl's ${what} did not answer within ${timeoutMs / 1000} s`);
     return thrownFailure(error, { who: "Firecrawl", what, signal, timeout: `Firecrawl's ${what} did not answer before the ${what}'s time ran out`, timeoutCode: "DEADLINE", stopped: `the ${what} was stopped`, failedWith: (said) => `Firecrawl's ${what} failed: ${said}` });
   }
 }
 
-/** `ask` searched on Firecrawl's keyless endpoint as keyed Firecrawl searches it (firecrawl.ts firecrawlSearched): up to
- *  FIRECRAWL_QUERIES_MAX of its queries, one call each, all at once, each sent the objective (which the keyless tool
- *  requires) and the same scrape of its results, each answer at most KEYED_MAX_BYTES, merged (firecrawlMerged). No
- *  conversation id is sent. A failure typed. */
+/** `ask` searched as keyed Firecrawl searches it: one call per query, at once, merged. Each sends the objective, which
+ *  the keyless tool requires. */
 async function searchTyped(ask: SearchAsk, options: FirecrawlOptions): Promise<Searched> {
   const { queries, limit } = firecrawlQueries(ask);
   const each = await Promise.all(queries.map((query) =>
@@ -133,43 +118,37 @@ async function searchTyped(ask: SearchAsk, options: FirecrawlOptions): Promise<S
   return firecrawlMerged("firecrawl-keyless", ask, each);
 }
 
-/** `query` searched on Firecrawl's keyless endpoint as the objective and the one query, at most `n` results. */
+/** `query` searched on keyless Firecrawl, at most `n` results. */
 export async function firecrawlSearch(query: string, n: number, options: FirecrawlOptions = {}): Promise<Search | FirecrawlFailed> {
   const { answer, limit } = await searchTyped({ objective: query, queries: [query], n }, options);
   return "error" in answer ? { error: answer.error, ...(limit ? { limit } : {}) } : answer;
 }
 
-/** The page at `url` scraped by Firecrawl's keyless endpoint, as markdown, its answer at most the direct fetch's bound
- *  (PAGE_MAX_BYTES), a failure typed. Firecrawl names no cut, so the text is read as the whole page's. A page whose
- *  status is not 2xx is no read: the caller fetches directly, as for a refusal. */
+/** The page at `url` as markdown. Firecrawl names no cut, so the text is taken as the whole page; a non-2xx page is
+ *  no read, so the caller fetches directly. */
 function scrapeTyped(url: string, options: FirecrawlOptions): Promise<Read | Typed> {
   return firecrawlCall<Read>(FIRECRAWL_SCRAPE_TOOL, { url, formats: ["markdown"] }, "fetch", PAGE_MAX_BYTES, (json) => firecrawlPageOf(url, json), options);
 }
 
-/** firecrawlScrape's page, or why there is none (as scrapeTyped, bare). */
+/** The page at `url` scraped by keyless Firecrawl, or why there is none. */
 export async function firecrawlScrape(url: string, options: FirecrawlOptions = {}): Promise<Read | FirecrawlFailed> {
   return bare(await scrapeTyped(url, options));
 }
 
-/** keyless Firecrawl's scrape for one run's web_fetch behind its own breaker (readerOf, on searchBreaker at `now`): held
- *  while a limit keeps it off or a rate limit's wait holds; each read one scrape, the page or why there is none. */
+/** Keyless Firecrawl's scrape as one run's web_fetch reader, behind its own breaker. */
 export function firecrawlFetch(options: Omit<FirecrawlOptions, "signal" | "now"> = {}, now: () => number = Date.now): Reader {
   return readerOf({ read: (url, { signal }) => scrapeTyped(url as string, { ...options, now, ...(signal ? { signal } : {}) }) }, searchBreaker(now));
 }
 
-/** Keyless Firecrawl: search and scrape on its public MCP endpoint (or `endpoint`). Its search ends at the call's deadline
- *  or its own bound (`bounds.firecrawlMs`: the call's where it gives one, else the Web's; default FIRECRAWL_MS); why a
- *  fetch gave no page is said on the page in our words (Firecrawl's own are never passed on) and logged once the direct
- *  fetch has answered. */
+/** Keyless Firecrawl, search and fetch. */
 export const firecrawlKeyless = defineProvider(
   { id: "firecrawl-keyless", label: "Firecrawl", keyless: true, ops: ["search", "fetch"], fetch: { miss: { log: "web_fetch_firecrawl_failed", when: "ends" } } },
   ({ endpoint, send, words, now, bounds }): ProviderRun => {
     const options: Omit<FirecrawlOptions, "signal"> = { ...(endpoint ? { endpoint } : {}), ...(send ? { send } : {}), ...(words ? { words } : {}), now };
     return {
-      async search(ask, deadline, _signal, called) {
+      async search({ ask, deadline, bounds: called }) {
         const firecrawlMs = called?.firecrawlMs ?? bounds?.firecrawlMs;
-        // Which limit Firecrawl met is the breaker's to read, never the model's; the words it answers for one (limitWords,
-        // the caller's among them) are the model's, and the breaker passes them on (Searched.worded).
+        // The limit is for the breaker; the words for it are the model's, so the breaker passes them on (worded).
         const searched = await searchTyped(ask, { ...options, signal: deadline, ...(firecrawlMs === undefined ? {} : { timeoutMs: firecrawlMs }) });
         const limitSaid = searched.limit && (searched.failure?.class === "rate" || searched.failure?.class === "quota");
         return limitSaid ? { ...searched, worded: true } : searched;

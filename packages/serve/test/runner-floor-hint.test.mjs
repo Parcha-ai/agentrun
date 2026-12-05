@@ -109,5 +109,5 @@ test("a runner whose floor timer is an hour away stops within seconds of the flo
   db.close();
   const why = await within(started.outdated, FLOOR_HINT_GAP_MS + 4_000);
   assert.notEqual(why, "never", "read on the store's hint, not at the hour's timer");
-  assert.match(why, new RegExp(`runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner knows \\(${SCHEMA_VERSION}\\)`));
+  assert.match(why, new RegExp(`runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner \\(agentrun [^)]+\\) knows \\(${SCHEMA_VERSION}\\)`));
 });

@@ -56,6 +56,7 @@ On a box with a local key broker that holds the model key, point the gateway row
 out of every process: `AGENT_MODEL_BASE_URL=<broker>/v1` and `AGENT_MODEL_API_KEY=<dummy>` for pi and codex (the
 gateway form, with `AGENT_MODEL=<model>`), and `ANTHROPIC_BASE_URL=<broker>` and `ANTHROPIC_API_KEY=<dummy>` for
 claude-agent. `<dummy>` is a random string, never a word (see [Model and key caveats](#model-and-key-caveats): a word as a key stops learning).
+How the broker takes model ids is `AGENT_MODEL_GATEWAY_IDS`: unset, a revision's `agent-model/<id>` (the advertised `default_model` among them) goes to the broker as `<id>` and a namespaced id (`fireworks/kimi-k3`) goes whole; `AGENT_MODEL_GATEWAY_IDS=bare` also sends `<provider>/<id>` as `<id>`. QA states which it ran.
 Through a broker, the OpenRouter-native forms (codex managed through OpenRouter, pi's `openrouter/<vendor>/<model>`)
 are not covered; QA reports them as a gap.
 
@@ -287,8 +288,9 @@ land (native and picked web search and tool settings, monid on every harness, th
    an unavailable tool says why in `reason`, and `missing` names the variables a tool short of a key still needs.
 2. `web_fetch` refuses loopback,
    private, link-local and metadata addresses and ports other than 80/443, at the first hop and after a redirect; a
-   refused URL is never sent to Parallel, Firecrawl or Exa. With no Parallel key `web_fetch` reads through keyless
-   Firecrawl (`via: "firecrawl-keyless"`), which is sent the URL; Firecrawl refusing it, the guarded direct fetch.
+   refused URL is never sent to Parallel, Firecrawl or Exa. With no Parallel key the engine behind the built-in
+   `web_fetch` is keyless Firecrawl (`via: "firecrawl-keyless"`), which is sent the URL; Firecrawl refusing it, the
+   guarded direct fetch.
 3. A tool key reaches only a run that names a tool it unlocks, over the pipe, never in any process's environment; a saved
    key exists on disk only sealed (no plaintext under the data directory).
 4. On claude-agent and codex, the host tools (`read`, `write`, `edit`, `web_fetch`, and
@@ -296,7 +298,7 @@ land (native and picked web search and tool settings, monid on every harness, th
    crash comes back interrupted, never re-run.
 5. A monid endpoint's call (`monid:<provider>/<endpoint>`) is sent once and never retried; a wallet refusal (402) or a workspace control (`BLOCKED`) comes back
    by name; an answer over 60,000 characters is filed under `work/evidence/monid/`.
-6. On pi with no native search, `web_search` searches through Firecrawl where the server holds a Firecrawl key, else
+6. On pi with no native search, the engine behind the built-in `web_search` is Firecrawl where the server holds a Firecrawl key, else
    Parallel where it holds a Parallel key (either fee a `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
    the server), with Exa's keyless endpoint behind it (only `{query, numResults}`, over IPv4). Firecrawl's free limit
    spent turns it off for the run and Exa answers the same call; both off, `web_search` answers `search is unavailable
@@ -411,6 +413,60 @@ pnpm --filter @parcha/agentrun-computer run test:docker` (without the variable, 
    in that row (a phone of this account said `15`); the phone is released at the run's end (a minute later the
    account lists no session `provisioning` or `ready`: `GET https://api.phone-harness.com/sessions`, the key as a
    bearer); and no key is in any answer, the timeline or the server's log.
+
+### Panes (codex, pi, Claude Code, agy)
+
+A pane run is a live CLI session. Its loop runs on the runner and its tools and files are in the agent's sandbox. A
+person attaches with `agentrun codex|pi|claude|agy`. `scripts/autoqa/panes/` drives all four kinds through one set of
+scenarios. Each pane PR cites a run of it against the deploy the PR lands on. It is also the four-pane check before a
+release.
+
+```sh
+node scripts/autoqa/panes/autoqa.mjs --base "$BASE" --token-env AGENTRUN_API_KEY \
+  --kinds codex,pi,claude,agy --cli packages/agentrun/bin/agentrun.mjs \
+  --archil-key-env ARCHIL_API_KEY --record
+```
+
+What it checks for each kind, on the kind's own wire:
+
+- Rows that apply to every kind:
+  - **start**: cold start up to the first attach, the time to the first frame, and that the pane works in
+    `/workspace` with egress.
+  - **join**: a second viewer on the same session.
+  - **reattach**.
+  - **prompt**: time to first token and turn time.
+  - **tools**: read, write, edit and bash through the model, each timed. The answers must hold the file's token, and
+    the edited file is read back through the person's shell.
+  - **stream** and **bigOutput**.
+  - **abort**: the ack, the turn ending, and the sandbox process gone.
+  - **webFetch**: six cases, including private hosts and spill files. On Claude Code and agy, whose screen shows only
+    the call's heading, each case is judged by the result the server journaled, and is a SKIP without one.
+  - **webSearch**.
+  - **paneTools**: the offered tools and MCP servers, and the push refusal.
+  - **agentMcp**: an agent's MCP server reaches its pane. The server is saved under a name of the run's own, never
+    over an existing one.
+  - **idle**, with `--idle-wait-s`: with every session closed, the pane parks, lets its claim go and holds no sandbox.
+  - **stop**.
+  - **tui**: the real CLI in tmux. Cold draw, a prompt, Esc, a resize, a second terminal, leave, `--run`.
+- Rows only some kinds support:
+  - **sessions**: the kind's own session switching. On pi, also that the pane's front refuses the RPC commands that
+    name a runner path (switch_session, export_html) and that get_state carries no session file path.
+  - **park/wake**: with `--park-run`.
+
+A check a kind cannot be driven through is a SKIP with the reason (`kinds/<kind>.mjs` `caps`). So is a kind the server
+doesn't offer. On Claude Code and agy, the harness reads turns, model requests and tool calls from the terminal host's
+session events (hello `events: true`), and the answer's text from the screen. With a host that sends no events it
+reads all of it from the screen, through markers calibrated on Claude Code 2.1.286 and agy 1.5.14.
+
+Cleanup cancels every pane run first: an agent's DELETE is refused while any of its runs is live. Then it removes the
+agents, their Archil disks and the MCP servers. Anything it can't remove is a failed check, so the run exits 1. It also checks the server's own sandbox cleanup. A run's sandbox still
+listed `--janitor-wait-s` after the last cancel was answered is `archil/server_cleaned_up`. That is a FAIL on the
+computers provider, which releases a run's sandbox when the run ends, and a WARN on an earlier pane server, which never
+deleted them. Provider sandboxes are matched by the run ids the harness made. The harness then deletes the leftovers
+by id, after writing each id to the ledger.
+
+The screens go to the agentic grader with `scripts/autoqa/panes/GRADER.md`, one rubric per kind, after the run.
+Budget: about $1 to $3 of model spend per kind at `--reps 2`. Allow 10 to 15 minutes per kind on a quiet host.
 
 ### Console, import and analytics
 

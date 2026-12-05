@@ -51,9 +51,12 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, type InFlight, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, chargersOf, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import type { SessionRecord } from "./types.js";
+
+// A run's records at their providers' rates: written beside the booking that reads them (runner.ts), exported here too.
+export { type RateOf, ratedRecords };
 
 /** The run's sessions: every key it has, and each one's records. */
 export interface RunSessions {
@@ -73,10 +76,10 @@ export interface RunBookingOptions {
   /** The run's stop (a stop, a cancel, a lost claim): every waiter but an owed step leaves the line at it, admitted for
    *  nothing. */
   stopped?: AbortSignal;
-  /** Whether the run's cap tells charges apart by who charges for them now (a run with allowances): each request is then
-   *  asked with what each provider has charged (`spentByUsd`, by each runner.request's `charged_by`), and each step in
-   *  flight names its provider (InFlight.chargedBy: a paid call's `charged_by`, a model request's admission's). False
-   *  or absent: neither, as a run with no allowances is asked. */
+  /** Whether the run's cap tells charges apart by who charges for them now (a run with allowances, or with charges billed
+   *  off its model key): each request is then asked with what each provider has charged (`spentByUsd`, by each
+   *  runner.request's `charged_by`), and each step in flight names its provider (InFlight.chargedBy: a paid call's
+   *  `charged_by`, a model request's admission's). False or absent: neither, as a run with no allowances is asked. */
   charges?(): boolean;
   /** The provider whose money a model request drew, by the host of the deployment its gateway's response said served it
    *  (the runner.turn's `servedHost`): undefined for a host it does not name. A turn it names is booked to that provider,
@@ -96,24 +99,23 @@ export const RECORD_WAIT_MS = 30_000;
 
 const idOf = (key: string, turn: number) => `${key}\u0000${turn}`;
 
-/** Who charged each turn of a session, by its runner.request's `charged_by` (numbered as sessionSpendOf numbers them),
- *  but a turn whose runner.turn names the deployment that served it (`servedHost`, a host `servedBy` knows): that
- *  deployment's provider. */
-function chargersOf(records: readonly SessionRecord[], servedBy: ((host: string) => string | undefined) | undefined): Map<number, string> {
-  const out = new Map<number, string>();
-  records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
-    const data = (r.data ?? {}) as { turn?: unknown; charged_by?: unknown };
-    if (typeof data.charged_by === "string" && data.charged_by !== "") out.set(typeof data.turn === "number" ? data.turn : i + 1, data.charged_by);
-  });
-  if (servedBy) {
-    for (const r of records) {
-      if (r.kind !== RUNNER_RECORDS.turn) continue;
-      const data = (r.data ?? {}) as { turn?: unknown; servedHost?: unknown };
-      const by = typeof data.turn === "number" && typeof data.servedHost === "string" ? servedBy(data.servedHost) : undefined;
-      if (by !== undefined) out.set(data.turn as number, by);
-    }
-  }
-  return out;
+/** `sessions` as a run's cap reads them on a run with rates (ratedRecords): each session's records at their providers'
+ *  rates, and what was spent beside them at `rateOf(undefined)`, the rate of a charge naming no provider. Read only by the
+ *  cap (runCap's booking, and its host's readers of the spend it judges: the end past the cap, the wrap-up). */
+export function ratedSessions(sessions: RunSessions, rateOf: RateOf, servedBy?: (host: string) => string | undefined): RunSessions {
+  const beside = sessions.beside;
+  return {
+    keys: () => sessions.keys(),
+    read: async (key) => ratedRecords(await sessions.read(key), rateOf, servedBy),
+    ...(beside
+      ? {
+          beside: async () => {
+            const usd = await beside.call(sessions);
+            return typeof usd === "number" ? usd * rateOf(undefined) : usd;
+          },
+        }
+      : {}),
+  };
 }
 
 /** The error a waiter leaves with when its client goes. */

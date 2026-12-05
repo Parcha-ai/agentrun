@@ -9,8 +9,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { startRunner } from "../dist/runner/runner.js";
+import { LOST_READS, lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
+import { Fenced } from "../dist/store/store.js";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { PG_URL } from "./store-target.mjs";
 
@@ -279,4 +280,339 @@ test("a lapse said while the claim taking the run over is between its read and i
   await takeover.commit();
   await lapse;
   assert.deepEqual((await server.runAttempts.forRun(RUN)).map((row) => [row.attempt, row.cause, row.cut]), [[1, null, "lease_lapse"], [2, "lease_lapse", null]], "the takeover's crash, said as the lapse it was");
+});
+
+// A turn that takes its runner down (it fills the runner's memory, say) is taken over by the next runner, which it takes
+// down too, and so on: every runner it reaches dies, with every run held beside it. After MAX_LOST_RUNNERS lost runners in
+// a row on one turn, the claim that takes it over next ends it failed, its loop never started.
+
+/** Runners `names`, each on its own store, the first claiming the run: each claim books a request and holds its turn,
+ *  then its runner dies (killed, no release) and the next takes the run over once its lease runs out. The last runner's
+ *  claim is left to the run, holding it on `last` options (a long lease, say). Returns the loops and the last runner's
+ *  events. */
+async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0, step = { usd: [0.01], unfinished: true }) {
+  const { server, runners } = await stores({ runners: names.length + spare });
+  await queue(server, RUN);
+  const loops = bookingLoops(names.map(() => step));
+  const short = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100, ...extra };
+  const events = [];
+  let lastRunner;
+  for (let i = 0; i < names.length; i++) {
+    const last = i === names.length - 1;
+    const runner = runnerOn(t, last ? lastStore(runners[i]) : runners[i], loops, names[i], { ...short, ...(last ? { ...lastOptions, onEvent: (event) => events.push(event) } : {}) });
+    if (last) {
+      lastRunner = runner;
+      break;
+    }
+    await until(() => loops.state.booked === i + 1, `claim ${i + 1} booked`);
+    runner.kill();
+  }
+  return { server, loops, events, runners, short, lastRunner };
+}
+
+const failedRun = (server) => until(async () => {
+  const row = await server.runs.get(RUN);
+  return row.state === "failed" && row.runner === null && row;
+}, "the run failed and was let go", 20_000);
+
+test("a turn that lost its runner three times in a row is not resumed a fourth time: the run fails at that claim, its loop never started, in words that say so", async (t) => {
+  assert.equal(MAX_LOST_RUNNERS, 3);
+  // runner-d holds its claim on a lease far longer than the wait below: the run is let go by its release, not a lapse.
+  const ended = [];
+  const held = { leaseMs: 120_000, renewEveryMs: 30_000, stopMarginMs: 10_000, runEnded: async (claim) => void ended.push(claim.runId) };
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held);
+  const row = await failedRun(server);
+  await until(() => ended.length === 1, "its end was said");
+  assert.deepEqual(ended, [RUN], "what earlier claims left is ended with the run (runEnded)");
+  assert.deepEqual(events.filter((event) => event.type === "ended").map((event) => [event.runId, event.status]), [[RUN, "failed"]]);
+  assert.deepEqual(loops.claims.map((claim) => claim.runner), ["runner-a", "runner-b", "runner-c"], "runner-d started no loop");
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.match(row.summary, /lost its runner 3 times in a row/);
+  const attempts = await server.runAttempts.forRun(RUN);
+  assert.deepEqual(attempts.map((a) => [a.runner, a.turn, a.attempt, a.cause]), [["runner-a", 1, 1, null], ["runner-b", 1, 2, "crash"], ["runner-c", 1, 3, "crash"], ["runner-d", 1, 4, "crash"]]);
+  const said = events.filter((event) => event.type === "lost-too-often");
+  assert.deepEqual(said.map((event) => [event.runId, event.epoch, event.lost]), [[RUN, attempts[3].epoch, 3]], "said once, for its metric line");
+});
+
+/** `store` whose write ending a run failed is refused, as a write the database does not take: every other call as is. */
+const failedWriteRefused = (store) => {
+  const bound = (target, key) => {
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const runs = new Proxy(store.runs, {
+    get: (target, key) =>
+      key === "update"
+        ? async (claim, patch, ...rest) => {
+            if (patch?.state === "failed") throw new Error("the write was not taken");
+            return target.update(claim, patch, ...rest);
+          }
+        : bound(target, key),
+  });
+  return new Proxy(store, { get: (target, key) => (key === "runs" ? runs : bound(target, key)) });
+};
+
+test("a turn the guard ends whose failed write is not taken is never resumed: the claim lapses, and the next takeover ends it as one more lost runner", async (t) => {
+  const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, failedWriteRefused, 1);
+  await until(() => events.some((event) => event.type === "lost-too-often"), "the guard ended the turn");
+  // runner-d gave nothing back: a release would leave the run running with no cut, for a new turn to start on it.
+  runnerOn(t, runners[4], loops, "runner-e", short);
+  const row = await failedRun(server);
+  // runner-d, still up, may take the lapsed claim again first, its write refused each time: each is one more lost runner.
+  const lost = Number(/lost its runner (\d+) times/.exec(row.summary)?.[1]);
+  assert.ok(lost >= 4, row.summary);
+  assert.equal(row.summary, lostTooOftenWords(lost));
+  assert.equal(loops.claims.length, 3, "neither runner-d nor runner-e started a loop");
+});
+
+test("a turn the guard ends keeps what its lost claims spent: the failed row stores their booking as its cost", async (t) => {
+  // Each lost claim books two answered requests ($0.01 and $0.02) and nothing in flight: the run spent $0.09, a figure.
+  const { server } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, (store) => store, 0, { usd: [0.01, 0.02] });
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.deepEqual([micro(row.costUsd), Boolean(row.costUpperBound)], [micro(0.09), false], "the runs list reads what it spent, never unknown");
+});
+
+test("a turn the guard ends whose census outlasts its lease still ends failed: its claim is renewed until the end lands", async (t) => {
+  const slow = { census: async () => { await new Promise((resolve) => setTimeout(resolve, 1_500)); return undefined; }, censusMs: 5_000 };
+  const { server, loops } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, slow);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3);
+});
+
+test("a turn the guard ends holds one of its runner's loops until the end lands: a runner with one loop claims no other run meanwhile", async (t) => {
+  // runner-d's end of the turn waits on its census until the test lets it go: the end's reads and scans take a slot.
+  let letGo;
+  const gate = new Promise((resolve) => (letGo = resolve));
+  const census = async (runId) => {
+    if (runId === RUN) await gate;
+    return undefined;
+  };
+  const { server, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, { loops: 1, census, censusMs: 60_000 });
+  await until(() => events.some((event) => event.type === "lost-too-often"), "the guard ended the turn");
+  try {
+    await queue(server, "run-2");
+    // Many polls (pollMs 25) while the end is still writing: none claims run-2.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal((await server.runs.get("run-2")).runner, null, "run-2 waits for the slot the end holds");
+  } finally {
+    letGo();
+  }
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  await until(async () => (await server.runs.get("run-2")).runner === "runner-d" || events.some((event) => event.runId === "run-2"), "run-2 claimed once the end landed");
+});
+
+/** `store` whose reads of runs' claims (runAttempts.forRuns) go through `read(target, runIds, calls)`: every other call as is. */
+const lostReadsBy = (read) => (store) => {
+  const bound = (target, key) => {
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  let calls = 0;
+  const runAttempts = new Proxy(store.runAttempts, {
+    get: (target, key) => (key === "forRuns" ? async (runIds) => read(target, runIds, ++calls) : bound(target, key)),
+  });
+  return new Proxy(store, { get: (target, key) => (key === "runAttempts" ? runAttempts : bound(target, key)) });
+};
+
+test("a turn whose lost runners a read could not say once is read again before anything starts: the run still ends failed", async (t) => {
+  const once = lostReadsBy(async (target, runIds, calls) => {
+    if (calls === 1) throw new Error("the database is busy");
+    return target.forRuns(runIds);
+  });
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, once);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3, "runner-d started no loop");
+  assert.ok(events.some((event) => event.type === "error" && event.step === "lost runners"), "the failed read was said");
+  // forRuns: each run asked for, its claims by epoch as forRun reads them; one with none, [].
+  const read = await server.runAttempts.forRuns([RUN, "run-none"]);
+  assert.deepEqual(read.get(RUN), await server.runAttempts.forRun(RUN));
+  assert.equal(read.get(RUN).length, 4);
+  assert.deepEqual(read.get("run-none"), []);
+  assert.deepEqual(await server.runAttempts.forRuns([]), new Map());
+});
+
+test("a turn whose lost runners can never be read is never started nor given back: its claim lapses, and the next takeover ends it", async (t) => {
+  assert.ok(LOST_READS > 1);
+  const never = lostReadsBy(async () => {
+    throw new Error("the database is down");
+  });
+  const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, never, 1);
+  await until(() => events.filter((event) => event.type === "error" && event.step === "lost runners" && event.runId === RUN).length > 0, "runner-d gave up reading");
+  assert.equal(events.filter((event) => event.type === "handed-back").length, 0, "nothing given back: a release would start the turn anew");
+  runnerOn(t, runners[4], loops, "runner-e", short);
+  const row = await failedRun(server);
+  const lost = Number(/lost its runner (\d+) times/.exec(row.summary)?.[1]);
+  assert.ok(lost >= 4, row.summary);
+  assert.equal(loops.claims.length, 3, "neither runner-d nor runner-e started a loop");
+});
+
+/** `store` whose reads of learning children's deadlines (runs.learningDeadlines) always fail: every other call as is. */
+const deadlinesUnread = (store) => {
+  const bound = (target, key) => {
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const runs = new Proxy(store.runs, {
+    get: (target, key) => (key === "learningDeadlines" ? async () => { throw new Error("the database is busy"); } : bound(target, key)),
+  });
+  return new Proxy(store, { get: (target, key) => (key === "runs" ? runs : bound(target, key)) });
+};
+
+test("a turn at its third lost runner whose learning deadlines cannot be read still ends failed: the claim is not given back to start a new turn", async (t) => {
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, deadlinesUnread);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3, "runner-d started no loop");
+  assert.ok(events.some((event) => event.type === "error" && event.step === "learning deadline"), "the failed read was said");
+  assert.equal(events.filter((event) => event.type === "handed-back").length, 0, "nothing given back: a release would start the turn anew");
+});
+
+test("a turn short of the bound whose learning deadlines cannot be read is not given back: its claim lapses, each one more lost runner, until the guard ends it", async (t) => {
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b"], {}, {}, deadlinesUnread);
+  const row = await failedRun(server);
+  assert.equal(events.filter((event) => event.type === "handed-back").length, 0, "nothing given back: a release would start the turn anew");
+  assert.equal(row.summary, lostTooOftenWords(3), "runner-b's own lapsed claims counted on");
+  assert.equal(loops.claims.length, 1, "runner-b started no loop");
+});
+
+/** `store` on which every run is a learning child past its deadline (runs.learningDeadlines) and no command is written
+ *  (command): every other call as is. */
+const overdueCancelRefused = (store) => {
+  const bound = (target, key) => {
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const runs = new Proxy(store.runs, {
+    get: (target, key) => (key === "learningDeadlines" ? async (runIds) => new Map(runIds.map((runId) => [runId, 0])) : bound(target, key)),
+  });
+  return new Proxy(store, {
+    get: (target, key) => (key === "runs" ? runs : key === "command" ? async () => { throw new Error("the cancel was not written"); } : bound(target, key)),
+  });
+};
+
+test("a turn at its third lost runner, past its learning deadline, whose cancel is not written still ends failed: the claim is not given back", async (t) => {
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, overdueCancelRefused);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3, "runner-d started no loop");
+  assert.ok(events.some((event) => event.type === "learning-deadline"), "its deadline was seen");
+  assert.equal(events.filter((event) => event.type === "handed-back").length, 0);
+});
+
+test("a batch whose lost runners take longer than a lease to read keeps its claims: renewed while they wait, the turn ends at its third lost runner", async (t) => {
+  // runner-d's read takes three leases (400 ms each).
+  const slow = lostReadsBy(async (target, runIds) => {
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    return target.forRuns(runIds);
+  });
+  const { server, loops, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, slow, 1);
+  // A runner that would take the run over the moment runner-d's claim ran out: it never gets the chance.
+  runnerOn(t, runners[4], loops, "runner-e", short);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3), "ended by runner-d, its claim never lost");
+  assert.equal(loops.claims.length, 3);
+});
+
+/** `store` with no lease clock of its own (Store.leaseClock): a claim's deadline is reckoned from when its claim or renew
+ *  was sent, as on a store whose leases are stamped on the database's clock. */
+const databaseClock = (store) => new Proxy(store, { get: (target, key) => (key === "leaseClock" ? undefined : Reflect.get(target, key)) });
+
+for (const [clocked, wrap] of [["the store's lease clock", (store) => store], ["the database's clock", databaseClock]]) {
+test(`a claim renewed while its batch was read starts its loop on the renewed lease: a read longer than a lease loses nothing (${clocked})`, async (t) => {
+  // runner-c's read of the batch's lost runners takes a lease and a half (400 ms each): the claim it starts on was renewed
+  // meanwhile, and its deadline is reckoned from that renew, not from the claim's send (which it is past, by less than the
+  // late margin: on the claim's own lease the deadline would fire on time and lose it).
+  const read = lostReadsBy(async (target, runIds) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return target.forRuns(runIds);
+  });
+  const slow = (store) => wrap(read(store));
+  const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"], {}, {}, slow, 1);
+  await until(() => loops.claims.length === 3, "runner-c resumed the turn");
+  // A runner that would take the run over the moment runner-c's claim was lost: it never gets the chance.
+  runnerOn(t, runners[3], loops, "runner-e", short);
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.deepEqual(events.filter((event) => event.type === "claim-lost"), [], "runner-c's claim was never lost");
+  assert.equal(loops.claims.length, 3, "runner-e took nothing over");
+  const row = await server.runs.get(RUN);
+  assert.deepEqual([row.state, row.runner], ["running", "runner-c"]);
+});
+}
+
+test("a claim whose renew was refused while its batch was read starts no loop and is not released: the run goes on elsewhere", async (t) => {
+  // While runner-b reads the batch's lost runners, every renew it sends is refused (Fenced), as when the run is no longer
+  // its claim's: the store's lease is left to run out, and the spare runner-e takes the run over.
+  let reading = false;
+  const refused = (store) => {
+    const read = lostReadsBy(async (target, runIds) => {
+      reading = true;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      reading = false;
+      return target.forRuns(runIds);
+    })(store);
+    return new Proxy(read, {
+      get: (target, key) => {
+        if (key !== "renewMany") return Reflect.get(target, key);
+        const renew = Reflect.get(target, key).bind(target);
+        return async (claims, options) => (reading ? claims.map((claim) => new Fenced(claim.runId, claim.epoch)) : renew(claims, options));
+      },
+    });
+  };
+  const { loops, events, runners, short, lastRunner } = await lostOneAfterAnother(t, ["runner-a", "runner-b"], {}, {}, refused, 1);
+  await until(() => events.some((event) => event.type === "error" && event.message === "claim lost before its loop started"), "runner-b gave the claim up");
+  assert.equal(loops.claims.length, 1, "runner-b started no loop");
+  assert.equal(events.filter((event) => event.type === "handed-back").length, 0, "nor released the run");
+  // runner-b goes: left up, it could claim the lapsed run again first, each such claim one more lost runner, until the
+  // guard ends the run before runner-e ever claims it.
+  lastRunner.kill();
+  runnerOn(t, runners[2], loops, "runner-e", short);
+  await until(() => loops.claims.length === 2, "runner-e took the run over once the lease ran out");
+  assert.equal(loops.claims[1].runner, "runner-e");
+});
+
+test("a turn that lost its runner twice is resumed by the third: the guard counts lost runners, not claims", async (t) => {
+  const { server, loops } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"]);
+  await until(() => loops.claims.length === 3, "runner-c resumed the turn");
+  assert.equal((await server.runs.get(RUN)).state, "running");
+});
+
+test("maxLostRunners sets the bound: at 2, the third claim fails the run; at 0, nothing does", async (t) => {
+  const two = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"], { maxLostRunners: 2 });
+  await failedRun(two.server);
+  assert.equal(two.loops.claims.length, 2);
+  const never = await lostOneAfterAnother(t, ["runner-e", "runner-f", "runner-g", "runner-h"], { maxLostRunners: 0 });
+  await until(() => never.loops.claims.length === 4, "runner-h resumed the turn after three lost runners");
+  assert.equal((await never.server.runs.get(RUN)).state, "running");
+});
+
+test("runs a deploy hands back (drain) are resumed however often: only lost runners count", async (t) => {
+  const { server, runners } = await stores({ runners: 5 });
+  await queue(server, RUN);
+  const loops = bookingLoops([{ usd: [0.01], unfinished: true }, { usd: [0.01], unfinished: true }, { usd: [0.01], unfinished: true }, { usd: [0.01], unfinished: true }, { usd: [0.01], end: true }]);
+  for (let i = 0; i < 4; i++) {
+    const runner = runnerOn(t, runners[i], loops, `runner-${i}`, { drainMs: 50 });
+    await until(() => loops.state.booked === i + 1, `claim ${i + 1} booked`);
+    await runner.close();
+  }
+  runnerOn(t, runners[4], loops, "runner-4");
+  await rested(server);
+  assert.equal(loops.claims.length, 5);
+});
+
+test("lostInARow counts the claims, ending with the claim's own, that took its turn over from a lost runner (crash or lease_lapse)", () => {
+  const row = (epoch, turn, cause) => ({ runId: RUN, epoch, turn, attempt: 1, cause, cut: null, runner: "r", from: "running", journalFrom: 1, claimedAt: 0 });
+  const rows = [row(1, 1, null), row(2, 1, "crash"), row(3, 1, "lease_lapse"), row(4, 1, "crash")];
+  assert.equal(lostInARow(rows, { epoch: 4, turn: 1 }), 3);
+  assert.equal(lostInARow([...rows].reverse(), { epoch: 4, turn: 1 }), 3, "by epoch, whatever the read's order");
+  assert.equal(lostInARow(rows, { epoch: 3, turn: 1 }), 2, "rows after the claim's own are not its");
+  assert.equal(lostInARow([row(1, 1, null), row(2, 1, "crash"), row(3, 1, "drain"), row(4, 1, "crash")], { epoch: 4, turn: 1 }), 1, "a drain ends the count");
+  assert.equal(lostInARow([row(1, 1, null), row(2, 1, "crash"), row(3, 1, "retry"), row(4, 1, "crash")], { epoch: 4, turn: 1 }), 1, "a retry ends the count");
+  assert.equal(lostInARow([row(1, 1, "crash"), row(2, 1, "crash"), row(3, 2, "crash")], { epoch: 3, turn: 2 }), 1, "another turn's losses are not this turn's");
+  assert.equal(lostInARow(rows, { epoch: 4, turn: undefined }), 0, "a claim with no turn (a store keeping no rows)");
+  assert.equal(lostInARow(rows.slice(0, 3), { epoch: 4, turn: 1 }), 0, "a claim with no row of its own");
+  assert.equal(lostInARow([], { epoch: 1, turn: 1 }), 0);
 });

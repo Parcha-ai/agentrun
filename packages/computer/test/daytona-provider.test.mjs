@@ -41,7 +41,8 @@ const EGRESS = "192.0.2.40:18100:42050";
  */
 function fakeHostFor(provider, options = {}) {
 	const fake = fakeHost({ descriptor: provider.host.descriptor, facts: { ...provider.host.facts }, box: { reached: [] }, ...options });
-	for (const call of ["create", "get", "list", "delete", "exec", "upload", "errorCode"]) provider.host[call] = fake.host[call].bind(fake.host);
+	// run too: the fake's (oneShot) or none, so every command is the fake's and none reaches Daytona's process/execute.
+	for (const call of ["create", "get", "list", "delete", "exec", "upload", "run", "errorCode"]) provider.host[call] = fake.host[call]?.bind(fake.host);
 	return { host: provider.host, rootRuns: fake.rootRuns, fake };
 }
 
@@ -289,15 +290,18 @@ test("with an Archil egress, the helper's mount names it as its last word: the D
 	assert.ok(!mount.argv.join(" ").includes(ARCHIL_SPEC.mount.token), "the token goes on stdin alone, never in argv");
 });
 
-test("DAYTONA_LISTED_MS is the provider's listedMs, create's wait for Daytona's eventually consistent label listing: a sandbox still unlisted then that reads started is kept; a value that is not a whole number of ms above 0 is refused", async () => {
+test("DAYTONA_LISTED_MS is the provider's listedMs, how long the check after a create looks for the sandbox in Daytona's eventually consistent label listing: a sandbox still unlisted then that reads started is kept; a value that is not a whole number of ms above 0 is refused", async () => {
 	assert.deepEqual(DAYTONA.keys.find((key) => key.name === "DAYTONA_LISTED_MS"), { name: "DAYTONA_LISTED_MS", option: "listedMs", required: false });
 	const { listedMs: _unset, ...timeouts } = TIMEOUTS;
-	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts, listedMs: "300" });
+	let said;
+	const told = new Promise((done) => (said = done));
+	const onNote = ({ note }) => note.startsWith("the listing by the labels") && said(note);
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts, listedMs: "300", onNote });
 	const { host } = fakeHostFor(provider);
 	host.list = async () => [];
 	const made = await provider.create(SPEC, { requestId: "r-listed-ms" });
 	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
-	assert.match(made.value.notes.join("\n"), /did not show computer-[0-9a-f]{12} \(machine [^)]+\) on 2 polls in a row within 0\.3 s .*so it is kept/);
+	assert.match(await told, /did not show computer-[0-9a-f]{12} \(machine [^)]+\) on 2 polls in a row within 0\.3 s .*so it is kept/);
 	const make = (listedMs) => () => new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request"), listedMs });
 	for (const bad of ["0", "-5", "1.5", "15s", 0, 2.5]) assert.throws(make(bad), /listedMs \(DAYTONA_LISTED_MS\) is a whole number of ms above 0/, String(bad));
 	assert.doesNotThrow(make(" 45000 "));
@@ -807,6 +811,9 @@ function liveCommand({ sessionRead, deleteAnswer, pause, onNote, timeouts = TIME
 		};
 	};
 	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, webSocket, timeouts, ...(pause ? { pause } : {}), ...(onNote ? { onNote } : {}) });
+	// These are exec's session commands (the bridge's, and any command with input): runToExit takes them only on a host
+	// with no one-shot run, so the host here has none (run's own test: daytona-baked-start.test.mjs).
+	provider.host.run = undefined;
 	return {
 		provider,
 		seen,
@@ -1195,7 +1202,9 @@ function dialDaytona({ states = ["started"], session, exec, routes = {} } = {}) 
 
 test("connect dial: create sends every boot name but AGENTRUN_ATTACH_URL as the sandbox's env, then starts agentrun-dial in a session of its own, async, through dialLaunch's line (E2B's), the URL a quoted assignment on it and the token on none", async () => {
 	const { rec, seen, host } = dialDaytona();
-	assert.deepEqual(await host.create(dialRequest(), { timeoutMs: 2_000 }), { id: REF.id });
+	const created = await host.create(dialRequest(), { timeoutMs: 2_000 });
+	assert.equal(created.id, REF.id);
+	assert.equal(created.machine?.id, REF.id, "create answers the machine as the POST answered it");
 	const { env } = posted(rec);
 	assert.deepEqual(Object.keys(env).sort(), BOOT_NAMES);
 	assert.equal(env.AGENTRUN_ATTACH_TOKEN, DIAL_TOKEN, "the token stays in the sandbox's env, which a session command inherits");
@@ -1432,6 +1441,29 @@ test("Daytona's descriptor offers a sandbox and, on connect dial, a desktop, and
 
 test("Daytona's descriptor declares the connect setting, with no default of its own: a server's settings pass it to create() as connect, else the provider's exec holds", () => {
 	assert.deepEqual(DAYTONA.settings, [{ name: "daytonaConnect", option: "connect" }]);
+});
+
+test("a Daytona computer bakes on exec alone, by a build (test/daytona-baked-start.test.mjs), never a machine's snapshot; with bake false, every create installs the daemon as before, from the spec's image, with no seed and no request to Daytona's snapshots", async () => {
+	const fetched = [];
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async (url) => (fetched.push(String(url)), assert.fail("no request to Daytona")), timeouts: { ...TIMEOUTS, listedStableMs: 0 }, bake: false });
+	const exec = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS });
+	assert.equal(typeof exec.host.bake?.build, "function", "exec: a bake hook that builds");
+	assert.equal(exec.host.bake.snapshot, undefined, "and never snapshots a machine");
+	assert.equal(new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf() }).host.bake, undefined, "dial: none");
+	const { fake } = fakeHostFor(provider);
+	for (const requestId of ["r-no-bake-1", "r-no-bake-2"]) {
+		const made = await provider.create(SPEC, { requestId });
+		assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+		const { id } = made.value;
+		const runs = fake.events.filter(({ machine, what }) => machine === id && what.startsWith("run ")).map(({ what }) => what);
+		assert.equal(fake.uploads.filter(({ machine }) => machine === id).length, 1, `${requestId}: the daemon uploaded`);
+		assert.equal(runs[0], "run boot", `${requestId}: then installed and init started (${runs.join(", ")})`);
+		assert.equal(fake.machines.get(id).request.image, SPEC.image, `${requestId}: from the spec's image`);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.deepEqual(fake.seeds(), [], "no seed machine");
+	assert.equal(fake.machines.size, 2, "one machine per create");
+	assert.deepEqual(fetched, [], "no request to Daytona");
 });
 
 test("the provider writes nowhere but its results, and reads no environment: its source has no console, no stdio and no process.env", () => {

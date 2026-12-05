@@ -374,3 +374,50 @@ test("runs_start takes a spend cap: its schema lists max_cost_usd (a number abov
     assert.equal(refused.structuredContent.error.fields?.[0]?.field, "max_cost_usd", JSON.stringify(refused.structuredContent));
   }
 });
+
+/** The tool names a doc gives as a list: `a`, `b` and `c` (backticked) or a, b and c (plain). */
+const listed = (list) => list.split(/,\s*(?:and\s+)?|\s+and\s+/).map((name) => name.trim().replace(/^`|`$/g, "")).filter(Boolean);
+const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+/** Every backticked tool name in a Markdown table's first column, between `start` and the next heading. */
+function tableTools(markdown, start) {
+  const from = markdown.indexOf(start);
+  assert.ok(from >= 0, `the doc holds ${start}`);
+  const rest = markdown.slice(from + start.length);
+  const section = rest.slice(0, rest.search(/\n#{1,6} /) === -1 ? undefined : rest.search(/\n#{1,6} /));
+  return section.split("\n").filter((line) => /^\|\s*`/.test(line)).flatMap((line) => [...line.split("|")[1].matchAll(/`([a-z_]+)`/g)].map((match) => match[1]));
+}
+
+test("every doc that lists the MCP tools names exactly the ones tools/list answers, and counts them: the serve README, the serve skill, llms.txt and the served OpenAPI document's /mcp", async (t) => {
+  const server = await serve(t);
+  const mcp = mcpClient(server);
+  await mcp.request("initialize", INIT);
+  const served = (await mcp.request("tools/list")).result.tools.map((tool) => tool.name);
+  const want = [...served].sort();
+  const count = NUMBERS[served.length];
+  assert.ok(count, `${served.length} tools has a word`);
+  const counted = (doc, text) => assert.match(text, new RegExp(`\\b${count} tools\\b`, "i"), `${doc} counts ${served.length} tools`);
+
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  assert.deepEqual(tableTools(readme, "## For coding agents").sort(), want, "README.md's For coding agents table names each tool once");
+  counted("README.md", readme.slice(readme.indexOf("## For coding agents")));
+
+  const skill = await readFile(new URL("../skills/agentrun-serve/SKILL.md", import.meta.url), "utf8");
+  const first = /Then call `([a-z_]+)` first\./.exec(skill);
+  assert.ok(first, "the skill names the tool to call first");
+  assert.deepEqual([first[1], ...tableTools(skill, "The other tools:")].sort(), want, "skills/agentrun-serve/SKILL.md names each tool once: the first, then the table of the others");
+
+  const llms = await (await fetch(`${server.url}/llms.txt`)).text();
+  const line = llms.split("\n").find((text) => text.startsWith("- [MCP endpoint](/v2/mcp)"));
+  assert.ok(line, "llms.txt has its MCP endpoint line");
+  const inLlms = /\b(\w+) tools: ([^.]+)\./.exec(line);
+  assert.ok(inLlms, `llms.txt lists the tools: ${line}`);
+  assert.deepEqual(listed(inLlms[2]).sort(), want, "llms.txt names each tool once");
+  counted("llms.txt", line);
+
+  const document = await (await fetch(`${server.baseUrl}/openapi.json`)).json();
+  const description = document.paths["/mcp"].post.description;
+  const inDocument = /\b(\w+) tools: ([^.]+)\./.exec(description);
+  assert.ok(inDocument, `the /mcp description lists the tools: ${description}`);
+  assert.deepEqual(listed(inDocument[2]).sort(), want, "the served OpenAPI document's /mcp description names each tool once");
+  counted("the /mcp description", description);
+});

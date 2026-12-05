@@ -58,7 +58,8 @@ import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
-import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
+import { archilAnswer, archilSaid } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -190,8 +191,8 @@ class FolderHeld extends Error {
  *  about the agent's own path, and one too big for a call (413) TOO_LARGE. A folder another client held past the wait
  *  (FolderHeld) says so in serve's words, Archil's status and code in them, and Archil's own message goes to the runner
  *  log. Any other failure, a disk that is not there at Archil (UNAVAILABLE, never a file or folder that is not there, so
- *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (providerFailed), its own on
- *  one runner log line through `tell`. */
+ *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (archil-again.ts archilSaid), and
+ *  all Archil answered (archil-again.ts archilAnswer) on one runner log line through `tell`. */
 function failed(error: unknown, path: string, what: string, tell: ProviderTell): WorkspaceError {
   if (error instanceof WorkspaceError) return error;
   if (error instanceof FolderNotMade) return error.why;
@@ -204,8 +205,11 @@ function failed(error: unknown, path: string, what: string, tell: ProviderTell):
   // Serve's words alone: Archil's own for a 404 add nothing the agent acts on, and name the disk's keys.
   if (status === 404 && !(error instanceof ArchilDiskMissing)) return new WorkspaceError("NOT_FOUND", `${show(path)} is not there (${what})`, at);
   if (status === 413 || (error as { code?: unknown })?.code === "EntityTooLarge") return new WorkspaceError("TOO_LARGE", `${what} ${show(path)}: more than the disk takes in one call`, at);
-  // A disk gone at Archil is the machine gone: its own words say so, and no status does.
-  const said = providerFailed(error instanceof ArchilDiskMissing ? { code: "gone", message: error.message } : error, DISK_AT, tell);
+  // A call Archil never answered is said as one, never as an answer that was an error; one it answered carries its status.
+  const said = archilSaid(error, DISK_AT);
+  // The runner log gets all Archil answered (archil-again.ts archilAnswer): its status, code, request id and body, or
+  // for a call that got no answer the cause under undici's "fetch failed".
+  tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error)}`, tell.secrets));
   const why = asOwnWords(new WorkspaceError("UNAVAILABLE", `${what} ${show(path)}: ${said.words}`, at));
   sortedAs.set(why, said.class);
   return why;
@@ -584,15 +588,25 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  /** The root made on the disk when it is not there yet; one already there is not put again, so a computer whose mount
-   *  holds it (Archil's write delegation refuses a put there) never stands in the way. A failure throws, in Archil's words. */
-  async ensureRoot(): Promise<void> {
+  /** The root made on the disk when it is not there yet: true when this call made it. One already there is not put
+   *  again, so a computer whose mount holds it (Archil's write delegation refuses a put there) never stands in the way.
+   *  A root not there is made from the top down: the folder above it is put first (a fresh run has neither, and a put
+   *  under a folder not there is 404 on an Archil that makes no parent, which #put then walks up from), so the root's
+   *  own put lands at once. That first put is only a head start: whatever it meets, the root's put decides. A failure
+   *  throws, in Archil's words. */
+  async ensureRoot(): Promise<boolean> {
     const marker = `${this.#root}/`;
     try {
       for await (const page of this.#pages(this.#root, false)) {
-        if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return;
+        if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return false;
+      }
+      const cut = this.#root.lastIndexOf("/");
+      if (cut > 0) {
+        const above = `${this.#root.slice(0, cut)}/`;
+        await this.#put(above, () => this.#disk.putObject(above, new Uint8Array(0))).catch(() => undefined);
       }
       await this.#put(marker, () => this.#disk.putObject(marker, new Uint8Array(0)));
+      return true;
     } catch (error) {
       throw this.#failed(error, "", "mkdir");
     }
@@ -746,7 +760,8 @@ class ArchilWorkspace implements Workspace {
           await this.#settle(rel, () => this.#disk.deleteObject(refused.key)).catch((error: unknown) => {
             if (error instanceof FolderHeld) throw error;
             // Archil's words for the file it kept go to the runner log; the agent reads how many, and serve's words.
-            const said = providerFailed(error, DISK_AT, this.#tell);
+            const said = archilSaid(error, DISK_AT);
+            this.#tell.log(providerErrorLine(this.#tell.runId, DISK_AT.site, said.class, `remove ${show(refused.key)}: ${archilAnswer(error)}`, this.#tell.secrets));
             throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${errors.length} of ${files.length} files under ${show(rel)} were not removed: ${said.words}`, { path: rel, cause: error }));
           });
         }
@@ -1014,7 +1029,7 @@ class ArchilWorkspace implements Workspace {
           return refusedAs(this.#failed(error, "", "the folder's sync.json: write"));
         }
       },
-      entries: () => this.#syncEntries(),
+      entries: (onPage) => this.#syncEntries(onPage),
       read: (path, size) => this.#syncRead(path, size),
       readMeta: async () => {
         let got: { readonly status: number; readonly body: Uint8Array };
@@ -1059,8 +1074,9 @@ class ArchilWorkspace implements Workspace {
 
   /** Every file and directory under the root, each once, a directory before what is in it. A key the relative-path rule
    *  refuses throws in serve's own words, naming the fix; a listing Archil fails, in serve's words for its class, Archil's
-   *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's. */
-  async *#syncEntries(): AsyncGenerator<StoredEntry> {
+   *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's.
+   *  `onPage`: told each page of the listing read (FolderStore.entries). */
+  async *#syncEntries(onPage?: () => void): AsyncGenerator<StoredEntry> {
     const prefix = `${this.#root}/`;
     const seen = new Set<string>();
     const pages = this.#pages(prefix, true);
@@ -1072,6 +1088,7 @@ class ArchilWorkspace implements Workspace {
         throw this.#failed(error, "", "list");
       }
       if (next.done) return;
+      onPage?.();
       const page = next.value;
       for (const [key, size] of [...page.objects.map((object) => [object.key, object.size] as const), ...page.commonPrefixes.map((common) => [common, 0] as const)]) {
         if (!key.startsWith(prefix)) continue;

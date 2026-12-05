@@ -627,7 +627,7 @@ test("a write that names its file by an absolute path in the workspace reads by 
   const runId = await started(api, "absolute", "Write by the absolute path.", "claude-agent", ["write"]);
   const { rows } = await follow(api, runId, ["completed"], { deadlineMs: 55_000 });
   assert.equal(await readFile(join(runDir(data, runId), "work", "hello.md"), "utf8"), "hello");
-  const shown = rows.filter((r) => ["tool_use", "tool_result", "phase"].includes(r.kind) && !/^Released|session/.test(r.summary ?? "")).map((r) => [r.kind, r.summary]);
+  const shown = rows.filter((r) => ["tool_use", "tool_result", "phase"].includes(r.kind) && !/^Released|session|^Run by runner /.test(r.summary ?? "")).map((r) => [r.kind, r.summary]);
   assert.deepEqual(shown.slice(0, 4), [["tool_use", "Wrote hello.md"], ["tool_result", "Wrote hello.md: ok"], ["phase", "Saved hello.md"], ["tool_use", "Wrote /elsewhere/away.md"]], JSON.stringify(shown));
   assert.match(shown[4]?.[1] ?? "", /^Wrote \/elsewhere\/away\.md failed: /, "a path outside the run's directory stays as given");
   assert.equal(shown.length, 5, JSON.stringify(shown));

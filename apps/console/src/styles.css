@@ -70,7 +70,7 @@
   .trace-hatch { background-image: repeating-linear-gradient(135deg, transparent 0 3px, hsl(var(--card) / 0.6) 3px 5px); }
 }
 
-/* The workflow graph (src/lib/wfGraph.ts): who works colours a card's swatch, a
+/* The workflow graph (src/workflow-ui/lib/wfGraph.ts): who works colours a card's swatch, a
    run's state its box, and an item's cell. Decision providers: Jev pink, Parallel teal, OpenRouter indigo (tokens.css). Outside a layer: Tailwind keeps it whole. */
 svg.wf { display: block; max-width: 100%; height: auto; margin: 0 auto; font-family: "JetBrains Mono", monospace; }
 .wf .wire { fill: none; stroke: hsl(var(--border-strong) / 0.55); stroke-width: 1.5; }
@@ -131,6 +131,7 @@ svg.wf { display: block; max-width: 100%; height: auto; margin: 0 auto; font-fam
 .wf .cell:hover { stroke: hsl(var(--foreground)); }
 .wf .cell.done { fill: hsl(var(--success) / 0.75); stroke: hsl(var(--success)); }
 .wf .cell.working { fill: hsl(var(--primary) / 0.25); stroke: hsl(var(--primary)); animation: wf-cell 1.6s ease-in-out infinite; animation-delay: var(--wf-phase, 0s); }
+.wf .cell.held { fill: hsl(var(--warning) / 0.25); stroke: hsl(var(--warning)); stroke-dasharray: 3 2; }
 .wf .cell.failed { fill: hsl(var(--destructive) / 0.8); stroke: hsl(var(--destructive)); }
 .wf .cell.review { fill: hsl(var(--warning) / 0.8); stroke: hsl(var(--warning)); }
 .wf .cell.escalated { fill: hsl(var(--wf-exit) / 0.7); stroke: hsl(var(--wf-exit)); }
@@ -164,7 +165,7 @@ svg.wf { display: block; max-width: 100%; height: auto; margin: 0 auto; font-fam
 .wf .rcell.tone-bad .cell-edge { fill: hsl(var(--destructive)); }
 .wf .rcell.tone-bad .cell-out { fill: hsl(var(--destructive-text)); font-weight: 600; }
 .wf .rcell.picked .cell { stroke: hsl(var(--foreground)); stroke-width: 2.5; }
-/* Held: a paused run's node or item that had started; it waits, still, until the run resumes. */
+/* Held: a paused or cap-parked run's node or item that had started; it waits, still, until the run resumes. */
 .wf .held > .box { stroke: hsl(var(--warning)); stroke-width: 2; stroke-dasharray: 5 3; }
 .wf .held > .state { fill: hsl(var(--warning-text)); }
 .wf .rcell.held .cell { fill: hsl(var(--warning) / 0.08); stroke: hsl(var(--warning)); stroke-dasharray: 4 2; }

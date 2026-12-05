@@ -151,8 +151,19 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    hosted?: boolean;
+    deployments?: boolean;
+    sign_in?: {
+      device: {
+        metadata: string;
+        scope: string;
+      };
+    };
     budgets: {
       limits: boolean;
+      ceiling?: boolean;
+      rates?: boolean;
+      cap_pricing?: boolean;
       raises?: boolean;
       tool_providers?: string[];
       allowances: boolean;
@@ -180,7 +191,7 @@ export interface components {
     places: {
       modes: ("runner" | "sandbox")[];
       boxes: {
-        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
         available: boolean;
         state: "ready" | "unavailable";
         reason?: string;
@@ -192,7 +203,7 @@ export interface components {
         mode: "runner";
       } | {
         mode: "sandbox";
-        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
       } | null;
       default_reason?: string;
       allow: string[];
@@ -261,7 +272,7 @@ export interface components {
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
       ask_needs?: "password";
-      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
     }[];
     workflows?: {
       nodes: string[];
@@ -274,6 +285,7 @@ export interface components {
           reason?: string;
           note?: string;
           route?: "parallel" | "openrouter";
+          models?: string[];
         }[];
       };
     };
@@ -323,6 +335,7 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
     unknown?: "booking_unread";
     tokens?: {
@@ -361,6 +374,7 @@ export interface components {
     output_schema?: components["JsonObject"];
     workflow?: components["JsonObject"];
     max_cost_usd?: number;
+    repo?: string | null;
     cli_learning?: {
       runtime: "codex" | "claude-code";
       connection_id: string;
@@ -416,7 +430,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
     };
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -807,7 +821,7 @@ export interface components {
   Id: string;
   InputIssue: {
     field: string;
-    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
+    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
     expected?: string;
     message: string;
     fix?: string;
@@ -848,6 +862,10 @@ export interface components {
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
     } | components["ComposioRunBinding"]>;
+    trigger_firing?: {
+      trigger_id: string;
+      firing_id: string;
+    };
     keys?: Record<string, string>;
   };
   MessageResult: {
@@ -932,6 +950,7 @@ export interface components {
     error: components["RunError"] | null;
     cost: components["Cost"];
     poll_after_ms: number;
+    existing?: true;
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1051,6 +1070,7 @@ export interface components {
       reason?: string;
       used: number;
     }[];
+    cap_pricing?: "expected";
     raises?: "never";
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
@@ -1073,7 +1093,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
     };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -1128,6 +1148,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -1189,6 +1214,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    revision?: string;
     limits?: {
       time_usd: number;
       other_usd: number;
@@ -1196,7 +1222,10 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
+    cap_pricing?: "expected";
+    ceiling_usd?: number;
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
@@ -1235,6 +1264,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
+    pane?: "codex" | "pi" | "claude" | "agy";
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1257,7 +1287,10 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
+    cap_pricing?: "expected";
+    ceiling_usd?: number;
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
@@ -1281,6 +1314,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
+    pane?: "codex" | "pi" | "claude" | "agy";
   };
   RunError: {
     code: components["RunErrorCode"];
@@ -1288,7 +1322,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "workflow_failed";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
     };
     limit?: "usd" | "requests";
   };
@@ -1317,6 +1351,11 @@ export interface components {
     output: unknown;
     final_answer: string | null;
     output_error?: string;
+    cut?: {
+      reason: "output_limit";
+      output_tokens: number | null;
+      message: string;
+    };
   };
   RunState: "working" | "waiting" | "idle";
   RunStatus: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
@@ -1496,6 +1535,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -1591,6 +1635,7 @@ export interface components {
       started_at: string | null;
       tool_use_id?: string;
       for_tool?: string;
+      execution_path?: string;
       input_tokens_max?: number;
     }[];
   };
@@ -2205,6 +2250,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -2297,6 +2343,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -2342,6 +2389,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -2434,6 +2482,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -2483,6 +2532,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -2842,6 +2892,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -3144,6 +3195,10 @@ export interface operations {
         runner?: "refused";
       };
       runner_refused?: string;
+      read_ahead?: {
+        missed: number;
+        failed: number;
+      };
     };
   };
   getLearnedWorkflowReplay: {
@@ -3907,6 +3962,8 @@ export interface operations {
           cache_write: number;
         };
         unmetered_requests?: number;
+        stopped_requests?: number;
+        stopped_usd?: number;
         not_metered_calls?: number;
         resource?: "vcpu" | "memory" | "gpu" | "disk";
         gpu_type?: string | null;
@@ -4288,7 +4345,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -4419,6 +4479,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -4511,6 +4572,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -4560,6 +4622,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -4574,6 +4637,37 @@ export interface operations {
       hook_url?: string;
       secret?: components["SecretMeta"];
       note?: string;
+    };
+  };
+  getTriggerConversation: {
+    body: never;
+    answer: {
+      key: string;
+      state: "none" | "opening" | "open";
+      run_id: string | null;
+      last_at: string | null;
+    };
+  };
+  getTriggerFiring: {
+    body: never;
+    answer: {
+      key: string;
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      nominal_at: string;
+      status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
+      at: string;
+      run_id: string | null;
+      reason: string | null;
+      error: {
+        code: string;
+        message: string;
+      } | null;
+      conversation?: string;
+      count?: number;
+      attempts?: number;
+      retry_at?: string;
+      start_by?: string;
+      catch_up?: true;
     };
   };
   getUsage: {
@@ -4891,7 +4985,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -5015,6 +5112,13 @@ export interface operations {
       toolkits: {
         slug: string;
         name: string;
+      }[];
+      connected?: {
+        toolkit: string;
+        user_id: string;
+        auth_config_id: string;
+        account_id: string;
+        label?: string;
       }[];
     };
   };
@@ -5875,7 +5979,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -5935,7 +6042,7 @@ export interface operations {
     body: never;
     answer: {
       keys: {
-        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
         kind: "tool" | "model";
         label: string;
         unlocks: string[];
@@ -5988,6 +6095,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6031,6 +6139,7 @@ export interface operations {
               prefix: string;
             })[];
           }[];
+          conversation?: boolean;
         } | {
           kind: "github";
           accept: {
@@ -6123,6 +6232,7 @@ export interface operations {
               provider: string;
               usd: number;
             }[];
+            rates?: Record<string, number>;
           };
           effort?: components["Effort"];
           max_cost_usd?: number;
@@ -6172,6 +6282,7 @@ export interface operations {
             code: string;
             message: string;
           } | null;
+          conversation?: string;
           count?: number;
           attempts?: number;
           retry_at?: string;
@@ -6563,6 +6674,7 @@ export interface operations {
   };
   raiseRunCap: {
     body: {
+      ceiling_usd?: number;
       max_cost_usd?: number;
       limits?: {
         time_usd?: number;
@@ -6583,6 +6695,7 @@ export interface operations {
           provider: string;
           usd: number;
         }[];
+        rates?: Record<string, number>;
       };
       resumed: boolean;
       message_id?: string;
@@ -6617,6 +6730,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -6638,6 +6752,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -6660,6 +6775,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6683,6 +6799,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6708,6 +6825,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6731,6 +6849,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6879,6 +6998,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -8018,6 +8138,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -8110,6 +8231,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -8155,6 +8277,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -8247,6 +8370,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -8296,6 +8420,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;

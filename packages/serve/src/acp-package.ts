@@ -86,6 +86,26 @@ function withDebug(pkg: AcpPackage): AcpPackage {
   return Object.freeze(made) as AcpPackage;
 }
 
+/** The package's harness facts alone (its `harness-facts` entry): what the harness table lists at load. */
+export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts">;
+let facts: AcpFacts | null | undefined;
+
+/** The ACP harnesses' facts, or undefined where the package is not installed beside serve: from its `harness-facts`
+ *  entry, so a process that lists the harnesses (a run's own, through the harness table) loads no adapter. The whole
+ *  package where it is already loaded, or where it is older than that entry. */
+export function acpFacts(): AcpFacts | undefined {
+  if (facts === undefined) {
+    let entry = true;
+    try {
+      requireHere.resolve(`${ACP_PACKAGE}/harness-facts`);
+    } catch {
+      entry = false;
+    }
+    facts = loaded === undefined && entry ? (requireHere(`${ACP_PACKAGE}/harness-facts`) as AcpFacts) : (acpPackage() ?? null);
+  }
+  return facts ?? undefined;
+}
+
 /** The package, or undefined where it is not installed beside serve. Only its absence is: a package that is there and
  *  fails to load throws. Its adapter factories take serve's debug switch (withDebug). */
 export function acpPackage(): AcpPackage | undefined {

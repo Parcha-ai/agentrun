@@ -1,5 +1,5 @@
 // fal on the model gateway (fal-gateway.ts): one fal job through the gateway at AGENT_MODEL_BASE_URL on the run's own
-// model key, as a model request goes. The tool submits to the model's own route (<gateway>/fal-queue/<model>), polls its
+// model key, as a model request goes, or, on a server that names no gateway, on fal's own queue with its own FAL_KEY. The tool submits to the model's own route (<gateway>/fal-queue/<model>), polls its
 // app's request routes (built from the model and the request id, never from the URLs fal answers), and saves each output
 // into the run's folder through web_save's guard. It books the job once on the run's ledger at the agent's price for the
 // model (tool_settings.fal.models), marked on the run's model key. The gateway is a recording fake; the files' host is a
@@ -11,7 +11,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { FAL_ANSWER_MAX_BYTES, FAL_TOOL, falJob } from "../dist/fal-gateway.js";
+import { FAL_ANSWER_MAX_BYTES, FAL_PRICING, FAL_QUEUE_DIRECT, FAL_TOOL, falJob, falNoServerKey, falRouteOf, falToolOf } from "../dist/fal-gateway.js";
+import { missingEnv, needsWords, toolOf } from "../dist/tools.js";
+import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -312,4 +314,210 @@ test("a gateway answer past the most the tool reads is never read whole: the job
     assert.ok(JSON.stringify(answer).length < 2_000, "none of it in the answer");
     assert.deepEqual(book.settles.map(([, usd]) => usd), [0.003], "the submit's charge stands");
   }
+});
+
+
+// Direct mode: a self-hosted server that names no model gateway runs the same job straight on fal's queue on its own fal
+// key (FAL_KEY), as fal names it. A server that names a gateway (every hosted one) never reads that key.
+const FAL_KEY = "fal-server-key-1";
+const DIRECT = FAL_QUEUE_DIRECT;
+/** fal's pricing API's answer for the model: flux/schnell at $0.003 a megapixel, as fal's get_pricing states it. */
+const PRICING = `${FAL_PRICING}?endpoint_id=${encodeURIComponent(MODEL)}`;
+const priceList = (status = 200) => json({ prices: [{ endpoint_id: MODEL, unit_price: 0.003, unit: "megapixels", currency: "USD" }], next_cursor: null, has_more: false }, status);
+const completesDirect = (pricing = priceList()) => ({
+  [`GET ${PRICING}`]: pricing,
+  [`POST ${DIRECT}/${MODEL}`]: json({ request_id: REQ, status_url: `https://elsewhere.example/status/${REQ}` }),
+  [`GET ${DIRECT}/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
+  [`GET ${DIRECT}/fal-ai/flux/requests/${REQ}`]: json({ images: [{ url: CDN, content_type: "image/png" }], seed: 7 }),
+});
+/** A flux/schnell input fal can price: its size and count named. */
+const SIZED = { prompt: "a zebra", image_size: "square_hd", num_images: 1 };
+const near = (actual, expected) => typeof actual === "number" && Math.abs(actual - expected) < 1e-9;
+
+test("direct: one job on fal's own queue with the server's fal key, priced from its input at fal's list price, booked as a tool's paid step, never on the run's model key", async () => {
+  const fal = gateway(completesDirect());
+  const net = png();
+  const book = ledger();
+  const answer = await run(book, { model: MODEL, input: SIZED }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: net.guard }));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(fal.calls.map((c) => `${c.method} ${c.url}`), [
+    `GET ${PRICING}`,
+    `POST ${DIRECT}/${MODEL}`,
+    `GET ${DIRECT}/fal-ai/flux/requests/${REQ}/status`,
+    `GET ${DIRECT}/fal-ai/flux/requests/${REQ}`,
+  ], "fal's price for the model, then its own model, status and result routes, built from the model and the request id");
+  for (const call of fal.calls) {
+    assert.equal(call.auth, `Key ${FAL_KEY}`, "fal's key as fal names it");
+    assert.equal(call.redirect, "error");
+  }
+  // square_hd is 1024x1024, billed as 2 megapixels (fal-price.ts, as fal-meter.test.mjs prices it): $0.006, not the
+  // agent's $0.003 for one job.
+  assert.deepEqual(book.admits.map((a) => ({ chargedBy: a.chargedBy, tool: a.tool, onModelKey: a.onModelKey === true })), [{ chargedBy: "fal", tool: FAL_TOOL, onModelKey: false }], "the run's tools_usd counts it: no gateway bills a model key for it");
+  assert.ok(near(book.admits[0].holdUsd, 0.006), `held at fal's price for its input: ${book.admits[0].holdUsd}`);
+  assert.match(book.admits[0].basis, /fal's price for fal-ai\/flux\/schnell: \$0\.003 per megapixel/);
+  assert.ok(book.settles.length === 1 && near(book.settles[0][1], 0.006), JSON.stringify(book.settles));
+  assert.ok(!JSON.stringify(net.dialled).includes(FAL_KEY), "the key never goes to the file host");
+  assert.ok(!JSON.stringify(answer).includes(FAL_KEY), "nor into the answer");
+});
+
+test("direct, on a run never to be raised: a job its fal allowance has no room for is answered in words that name no raise, nothing sent, nothing paused; without raises it pauses as before", async () => {
+  const step = { name: `fal ${MODEL}`, holdUsd: 0.003, basis: `this agent's price for one ${MODEL} job, made on this server's own fal key` };
+  const room = () =>
+    Object.assign(new Error(`spend_cap_reached: Not sent: fal's allowance has $0 left, and the next step, ${step.name}, could cost up to $0.003 (${step.basis}). Raise the cap to at least $0.01 to continue.`), {
+      code: "spend_cap_reached",
+      forGood: false,
+      spentUsd: 0,
+      figures: { spentUsd: 0, heldUsd: 0, needsUsd: 0.003, leastCapUsd: 0.01, step, allowance: { provider: "fal", allowanceLeftUsd: 0, poolLeftUsd: 0 } },
+    });
+  const tries = [];
+  for (const raises of ["never", undefined]) {
+    const fal = gateway(completesDirect());
+    const book = ledger(room());
+    let paused = 0;
+    const answer = await bookedIn({ call: "call-1", paid: book.paid, pause: async () => void paused++, ...(raises ? { raises } : {}) }, () =>
+      falJob({ model: MODEL, input: SIZED }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard })),
+    );
+    assert.deepEqual(fal.calls.map((c) => `${c.method} ${c.url}`), [`GET ${PRICING}`], "fal's price read, no job sent");
+    assert.deepEqual(book.admits.map((a) => [a.chargedBy, a.onModelKey === true]), [["fal", false]], "held as fal's own paid step, the allowance's provider");
+    tries.push({ raises, ok: answer.ok, refused: answer.refused, paused });
+  }
+  const [never, before] = tries;
+  assert.equal(never.ok, false);
+  assert.match(never.refused, new RegExp(`Nothing was sent or charged, and this run's budget will not be raised: go on without fal ${MODEL.replaceAll("/", "\\/")}\\.$`), never.refused);
+  assert.equal(never.paused, 0);
+  assert.equal(before.ok, false);
+  assert.doesNotMatch(before.refused ?? "", /will not be raised/);
+  assert.equal(before.paused, 1, "without raises the run pauses for a raise, as before");
+});
+
+test("direct: a job its input asks more of is held at what fal bills for it, never at the agent's one price per job", async () => {
+  // Two square_hd images: 2 megapixels each at $0.003, $0.012 (fal-meter.test.mjs prices the same job the same).
+  const fal = gateway(completesDirect());
+  const book = ledger();
+  const answer = await run(book, { model: MODEL, input: { ...SIZED, num_images: 2 } }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard }));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.ok(near(book.admits[0]?.holdUsd, 0.012), `held at $0.012: ${book.admits[0]?.holdUsd}`);
+  assert.ok(near(book.settles[0]?.[1], 0.012), "booked at it");
+});
+
+test("direct: a job whose price can't be read from its input is refused unsent in words that say what to name, nothing booked", async () => {
+  const fal = gateway(completesDirect());
+  const book = ledger();
+  const answer = await run(book, { model: MODEL, input: { prompt: "a zebra" } }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard }));
+  assert.equal(answer.ok, false);
+  assert.match(answer.refused, /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out: .*image_size.*Nothing was sent\.$/, answer.refused);
+  assert.deepEqual(fal.calls.map((c) => c.method), ["GET"], "only fal's price was read");
+  assert.equal(book.admits.length, 0);
+  assert.ok(!answer.refused.includes(FAL_KEY));
+});
+
+test("direct: fal's price not read (an error, or no USD price) refuses the job unsent; the read is asked twice, never kept", async () => {
+  for (const pricing of [priceList(500), json({ prices: [] }), json({ prices: [{ endpoint_id: MODEL, unit_price: 0, unit: "megapixels", currency: "USD" }] })]) {
+    const fal = gateway(completesDirect(pricing));
+    const book = ledger();
+    const answer = await run(book, { model: MODEL, input: SIZED }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard }));
+    assert.equal(answer.ok, false);
+    assert.match(answer.refused, /could not be worked out: fal's price for fal-ai\/flux\/schnell could not be read/, answer.refused);
+    assert.ok(fal.calls.every((c) => c.method === "GET" && c.url === PRICING), "no job sent");
+    assert.equal(book.admits.length, 0);
+  }
+});
+
+test("direct: a job fal bills by its input media's length is priced from that media on fal's own storage, read through the job's download guard; media elsewhere or unreadable refuses the job unsent", async () => {
+  // speech-to-text at $0.03 a minute of its audio (fal-meter.test.mjs prices the same job the same): the 2 s WAV, $0.001.
+  const STT = "fal-ai/elevenlabs/speech-to-text";
+  const VOICE = "https://v3.fal.media/files/voice.wav";
+  const routes = {
+    [`GET ${FAL_PRICING}?endpoint_id=${encodeURIComponent(STT)}`]: json({ prices: [{ endpoint_id: STT, unit_price: 0.03, unit: "minutes", currency: "USD" }], next_cursor: null, has_more: false }),
+    [`POST ${DIRECT}/${STT}`]: json({ request_id: REQ }),
+    [`GET ${DIRECT}/fal-ai/elevenlabs/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
+    [`GET ${DIRECT}/fal-ai/elevenlabs/requests/${REQ}`]: json({ text: "hello" }),
+  };
+  const fal = gateway(routes);
+  const net = network({ [VOICE]: () => new Response(SAMPLES.wav.bytes, { status: 200, headers: { "content-type": "audio/wav" } }) });
+  const book = ledger();
+  const answer = await run(book, { model: STT, input: { audio_url: VOICE } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: net.guard }));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(net.dialled.map((d) => d.url), [VOICE], "the audio read through the public guard, before the job");
+  assert.ok(!JSON.stringify(net.dialled).includes(FAL_KEY), "the server's fal key never goes to the media's host");
+  assert.ok(near(book.admits[0]?.holdUsd, (2 / 60) * 0.03), `held at 2 s of audio: ${book.admits[0]?.holdUsd}`);
+  assert.ok(near(book.settles[0]?.[1], (2 / 60) * 0.03), "booked at it");
+
+  // An MP3 whose Info header states 1 frame, uploaded to fal.media: whoever sends the job made the file, so its length
+  // is the 86 frames of 36 ms it plays, never the count its header states.
+  const forged = Uint8Array.from(SAMPLES.mp3Info.bytes);
+  const info = forged.findIndex((_, at) => String.fromCharCode(...forged.subarray(at, at + 4)) === "Info");
+  new DataView(forged.buffer).setUint32(info + 8, 1);
+  const FORGED = "https://v3.fal.media/files/forged.mp3";
+  const played = ledger();
+  const short = await run(played, { model: STT, input: { audio_url: FORGED } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: gateway(routes).fetch, work: work().ws, guard: network({ [FORGED]: () => new Response(forged, { status: 200, headers: { "content-type": "audio/mpeg" } }) }).guard }));
+  assert.equal(short.ok, true, JSON.stringify(short));
+  assert.ok(near(played.admits[0]?.holdUsd, ((86 * 0.036) / 60) * 0.03), `held at the 3.096 s it plays: ${played.admits[0]?.holdUsd}`);
+
+  // A file whose length only its header states (an mp4's movie header): unpriceable, refused unsent.
+  const CLIP = "https://v3.fal.media/files/clip.mp4";
+  const iso = gateway(routes);
+  const clip = await run(ledger(), { model: STT, input: { audio_url: CLIP } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: iso.fetch, work: work().ws, guard: network({ [CLIP]: () => new Response(SAMPLES.mp4.bytes, { status: 200, headers: { "content-type": "video/mp4" } }) }).guard }));
+  assert.equal(clip.ok, false);
+  assert.match(clip.refused, /clip\.mp4 plays could not be read .*Nothing was sent\.$/, clip.refused);
+  assert.ok(iso.calls.every((c) => c.method === "GET" && c.url.startsWith(FAL_PRICING)), "no job sent");
+
+  // Audio that isn't there: its length can't be read, so the job is refused and never sent.
+  const lost = gateway(routes);
+  const refused = await run(ledger(), { model: STT, input: { audio_url: "https://v3.fal.media/files/gone.wav" } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: lost.fetch, work: work().ws, guard: network({}).guard }));
+  assert.equal(refused.ok, false);
+  assert.match(refused.refused, /could not be worked out: .*gone\.wav plays could not be read/, refused.refused);
+  assert.ok(lost.calls.every((c) => c.method === "GET" && c.url.startsWith(FAL_PRICING)), "no job sent");
+
+  // Audio on a host of the caller's choosing: it could be read short here and fetched long by fal, on this server's key.
+  // It is never read, and the job is refused unsent, in words that say where the file has to be.
+  for (const audio_url of ["https://media.example/voice.wav", "https://fal.media.example/voice.wav", "http://v3.fal.media/files/voice.wav", "https://V3.FAL.MEDIA/files/voice.wav"]) {
+    const off = gateway(routes);
+    const elsewhere = network({ [audio_url]: () => new Response(SAMPLES.wav.bytes, { status: 200, headers: { "content-type": "audio/wav" } }) });
+    const book = ledger();
+    const answer = await run(book, { model: STT, input: { audio_url } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: off.fetch, work: work().ws, guard: elsewhere.guard }));
+    assert.equal(answer.ok, false, audio_url);
+    assert.match(answer.refused, /is not an https URL on fal\.media, written as fal answered it .*Nothing was sent\.$/, answer.refused);
+    assert.deepEqual(elsewhere.dialled, [], `${audio_url} never read`);
+    assert.ok(off.calls.every((c) => c.method === "GET" && c.url.startsWith(FAL_PRICING)), "no job sent");
+    assert.equal(book.admits.length, 0);
+  }
+});
+
+test("direct with no fal key of the server's: refused in words, nothing sent, nothing booked", async () => {
+  for (const key of [undefined, () => undefined, () => " "]) {
+    const fal = gateway(completesDirect());
+    const book = ledger();
+    const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ route: "direct", base: DIRECT, key, fetch: fal.fetch, work: work().ws, guard: png().guard }));
+    assert.deepEqual([answer.ok, answer.refused], [false, falNoServerKey]);
+    assert.equal(fal.calls.length, 0);
+    assert.equal(book.admits.length, 0);
+  }
+});
+
+test("a server that names a model gateway reaches fal through it alone: never on FAL_KEY, not even where the gateway's name is not one a key may go to", () => {
+  const hosted = falRouteOf({ AGENT_MODEL_BASE_URL: "https://gw.example/v1", FAL_KEY });
+  assert.deepEqual([hosted.route, hosted.base], ["gateway", "https://gw.example"]);
+  assert.notEqual(hosted.key?.(), FAL_KEY, "the run's model key reader, never the server's fal key");
+  const broken = falRouteOf({ AGENT_MODEL_BASE_URL: "ftp://gw.example", FAL_KEY });
+  assert.deepEqual([broken.route, broken.base], ["gateway", undefined], "each job refused unsent: no fall back to fal directly");
+  const own = falRouteOf({ FAL_KEY: ` ${FAL_KEY} ` });
+  assert.deepEqual([own.route, own.base, own.key()], ["direct", DIRECT, FAL_KEY]);
+  assert.equal(falRouteOf({}), undefined);
+  assert.equal(falRouteOf({ FAL_KEY: " " }), undefined);
+});
+
+test("the tool runs on a gateway or on a fal key: either is enough, and with neither both are named, each in its own words, joined by or", () => {
+  const fal = toolOf(FAL_TOOL);
+  assert.deepEqual(missingEnv(fal, { AGENT_MODEL_BASE_URL: "https://gw.example" }), []);
+  assert.deepEqual(missingEnv(fal, { FAL_KEY }), []);
+  const missing = missingEnv(fal, {});
+  assert.deepEqual(missing, ["AGENT_MODEL_BASE_URL", "FAL_KEY"]);
+  assert.equal(needsWords(fal, missing), "AGENT_MODEL_BASE_URL, set where the server starts; or a fal key: save one in Settings → API Keys (or set FAL_KEY where the server starts)");
+});
+
+test("the bound tool tells the model how its server reaches fal", () => {
+  const bound = (env) => falToolOf({ env, toolSettings: { fal: { models: MODELS } } }, () => work().ws, async () => ({})).description;
+  assert.match(bound({ FAL_KEY }), /with this server's own fal key/);
+  assert.match(bound({ AGENT_MODEL_BASE_URL: "https://gw.example", FAL_KEY }), /model gateway, on the run's own model key/);
 });

@@ -28,14 +28,15 @@ export type NotPredicate = { predicate: "not"; of: AcceptPredicate };
 
 export const MECHANICAL_PREDICATE_NAMES: ReadonlySet<string> = new Set(MECHANICAL_PREDICATES);
 
-/** Resolve a dotted state path the one way every reader does: a record by key, an array by a
+/** Resolve a dotted state path the one way every reader does: a record by its own key, an array by a
  *  non-negative integer index, anything else (a string, a number, a missing value) to undefined.
  *  `requires`, interpolation, `itemsPath`, `output.path` and predicates all read through here, so a
- *  path that names a value for one names it for all. */
+ *  path that names a value for one names it for all. A key is the record's own: `constructor` or
+ *  `toString` that nothing wrote is undefined, never the prototype's. */
 export function getPath(value: unknown, key: string): unknown {
   if (!key) return value;
   return key.split(".").reduce<unknown>((current, part) => {
-    if (isRecord(current)) return current[part];
+    if (isRecord(current)) return Object.hasOwn(current, part) ? current[part] : undefined;
     if (Array.isArray(current)) {
       // Only a position inside the array resolves: a canonical integer below its length. Anything
       // else (a property name, an out-of-range or non-canonical number) is not an element.

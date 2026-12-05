@@ -19,13 +19,13 @@
 // to monid alone: never in the tool's input, its answer, or the run's computer. A run in a process of its own is never
 // handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
 // own read of the pin, and the run's process files the answer (monidWhereHeld).
-import type { HostTool } from "@parcha/agentrun-kernel";
+import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
 import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
-import { monidNameOf } from "../tool-names.js";
+import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
 import type { MonidPinBody } from "../store/index.js";
 import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
@@ -34,6 +34,9 @@ import { held } from "./held.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
 export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf">;
+/** The longest answer, as JSON, a script reads whole as its value (monidTools): a nested call's value is recorded with
+ *  its call, so a longer one reaches the script as its text, cut and filed as the model reads it. */
+export const SCRIPT_VALUE_MAX = 1_000_000;
 /** A template eval case's monid fake (template-eval.ts, `monid:` in its case.yaml): `unavailable`, monid unreachable. */
 export type MonidFake = "unavailable";
 
@@ -42,6 +45,27 @@ export type MonidFake = "unavailable";
 const UNREACHABLE: typeof fetch = async () => {
   throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
 };
+
+/** The built-in web tools on for a run: each of web_search and web_fetch `granted` that the run's resolved plane does not
+ *  leave unavailable (tool-plane.ts Resolution: turned off in settings, no key for the provider picked) and its permission
+ *  does not deny (`policy`, the run gate's: the plane resolves a denied tool as an ask, but the gate refuses each call). A
+ *  run whose web_search is the harness's own search still has one. */
+export function builtInWebOn(granted: readonly string[], plane: Readonly<Record<string, string | undefined>> | undefined, policy?: (tool: string) => string): ("web_search" | "web_fetch")[] {
+  return (["web_search", "web_fetch"] as const).filter((tool) => granted.includes(tool) && !(plane?.[tool] ?? "").startsWith("unavailable") && policy?.(tool) !== "deny");
+}
+
+/** The run's pin without the monid endpoints a built-in web tool that is `on` does the work of (tool-names.ts
+ *  MONID_WEB), so a run is never handed two searches or two page reads and left to
+ *  pick the one it pays a third party for. Every other endpoint is kept; with none of those tools on, `pin` as it is. */
+export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly string[]): MonidPinBody | undefined {
+  if (!pin || !on.length) return pin;
+  const kept = Object.entries(pin).filter(([name]) => {
+    const at = monidNameOf(name);
+    const row = at && monidWebOf(at.provider, at.endpoint);
+    return !(row && on.includes(row.tool));
+  });
+  return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
+}
 
 /** One host tool per endpoint of `pin`, on the claim's environment `env` (its key, and the tests' fake under faux), an
  *  answer too long for the model filed in `work()`; undefined when the pin holds none. `runId` names the run in the log;
@@ -100,7 +124,12 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
         const answer = await call(name, args ?? {}, { signal: context.signal, callId: context.callId });
         // The run's files are read only for an answer too long for the model (monidText), never for a refusal.
         const whole = JSON.stringify(answer);
-        return { text: whole.length <= CLIP ? whole : await monidText(answer, work(), at.provider), ...(answer.error !== undefined ? { isError: true } : {}) };
+        const text = whole.length <= CLIP ? whole : await monidText(answer, work(), at.provider);
+        if (answer.error !== undefined) return { text, isError: true };
+        // A script's call (codemode, tools_call) reads the answer's value (meta-tools.ts scriptValue), never its text: a
+        // cut text ends in a "[cut at ...]" note, parses as no JSON, and would reach the script as a string, so the same
+        // call answered an object or a string by its length. Held to SCRIPT_VALUE_MAX, since the value is recorded.
+        return { text, ...(whole.length <= SCRIPT_VALUE_MAX ? { structured: answer as JsonValue } : {}) };
       },
     } satisfies HostTool];
   });
@@ -143,7 +172,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   // left as a crash leaves it: the run is stopping or its claim is going.
   const estimated = async (ledger: PaidBooking, callId: string | undefined, name: string, at: Endpoint, input: Json, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<Estimated> => {
     const client = await clientOf();
-    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: "monid", reported: true }, async () => {
+    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: MONID_PROVIDER, reported: true }, async () => {
       const refused = await going();
       return refused === undefined ? client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal) : uncharged({ error: refused });
     }, (outcome) => {
@@ -188,7 +217,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   /** One paid step for the call `callId` of `name` on the run's ledger `ledger`: held at `held.usd`, `send` run, settled at
    *  what monid says it charged; a charge above the hold is logged (overHold) and left to the run's cap. */
   const paidCall = async (ledger: PaidBooking, callId: string | undefined, name: string, held: Held, send: () => Promise<MonidAnswer>) => {
-    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: "monid", reported: true }, send, (outcome) => {
+    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true }, send, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);
       return usd === undefined ? 0 : usd;

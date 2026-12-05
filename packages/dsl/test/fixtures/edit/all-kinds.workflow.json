@@ -1,0 +1,46 @@
+{
+  "v": 2,
+  "name": "all-kinds",
+  "schemas": {
+    "In": { "type": "object", "required": ["topic", "items"], "properties": { "topic": { "type": "string" }, "items": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" } } } } } },
+    "Any": { "type": "object" },
+    "Notes": { "type": "object", "required": ["summary"], "properties": { "summary": { "type": "string" } } },
+    "Verdict": { "type": "object", "additionalProperties": false, "required": ["valid"], "properties": { "valid": { "type": "boolean", "description": "Does the text name a real thing?" } } },
+    "Found": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } }
+  },
+  "input": { "schemaId": "In" },
+  "output": { "schemaId": "Any", "path": "report_markdown" },
+  "root": {
+    "node": "chain",
+    "steps": [
+      { "node": "code", "label": "seed", "code": "s => ({ flag: false, again: 0 })" },
+      { "node": "agent", "label": "research", "instructions": "Research {topic}.", "out": "Notes", "as": "notes" },
+      { "node": "decide", "label": "plan", "instructions": "Plan from {notes.summary}.", "out": "Notes", "as": "plan" },
+      { "node": "extract", "label": "facts", "instructions": "Extract facts from {notes.summary}.", "out": "Notes", "as": "facts" },
+      { "node": "judge", "label": "check", "state": { "text": "{topic}" }, "out": "Verdict", "as": "verdict" },
+      { "node": "pick", "label": "choose", "itemsPath": "items", "describe": "{item.id}", "instructions": "Pick the item that best fits {topic}.", "as": "chosen" },
+      { "node": "sift", "label": "filter", "itemsPath": "items", "describe": "{item.id}", "out": "Verdict", "as": "kept" },
+      { "node": "route", "label": "triage", "state": { "text": "{topic}" }, "instructions": "Which way should {topic} go?", "as": "triaged", "branches": {
+        "deep": { "criteria": "It needs a closer look.", "body": { "node": "code", "label": "deep_path", "code": "s => ({ way: 'deep' })" } },
+        "quick": { "criteria": "It is plain.", "body": { "node": "code", "label": "quick_path", "code": "s => ({ way: 'quick' })" } }
+      } },
+      { "node": "route", "label": "switch", "valuePath": "topic", "otherwise": "other", "branches": {
+        "known": { "body": { "node": "code", "label": "known_path", "code": "s => ({ seen: true })" } },
+        "other": { "body": { "node": "code", "label": "other_path", "code": "s => ({ seen: false })" } }
+      } },
+      { "node": "parallel", "label": "both", "branches": [
+        { "node": "call", "label": "lookup", "via": "tool", "tool": "lookup", "args": { "id": "{topic}" }, "out": "Found", "as": "found", "deadline_s": 30 },
+        { "node": "code", "label": "side", "code": "s => ({ side: 1 })" }
+      ] },
+      { "node": "map", "label": "each", "itemsPath": "items", "as": "outs", "resultPath": "sub", "maxConcurrency": 1, "onItemFailure": "collect", "failedAs": "failed", "body": {
+        "node": "workflow", "label": "sub", "as": "sub", "out": "Any", "input": { "id": "{item.id}" },
+        "workflow": { "v": 2, "name": "child", "schemas": { "Any": { "type": "object" }, "ChildIn": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } } },
+          "input": { "schemaId": "ChildIn" }, "output": { "schemaId": "Any", "path": "res" },
+          "root": { "node": "chain", "steps": [ { "node": "code", "label": "shape", "code": "s => ({ res: { id: s.id } })" } ] } }
+      } },
+      { "node": "loop", "label": "again", "until": { "predicate": "field_true", "path": "flag" }, "maxIters": 2, "body": { "node": "code", "label": "tick", "code": "s => ({ flag: true })" } },
+      { "node": "escalate", "label": "stop", "when": { "predicate": "field_true", "path": "seen" }, "kind": "review", "stage": "end", "summary": "A person looks at it." },
+      { "node": "report", "label": "write", "instructions": "Write up {topic} with {notes.summary}." }
+    ]
+  }
+}

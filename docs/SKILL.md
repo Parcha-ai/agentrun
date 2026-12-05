@@ -6,9 +6,10 @@ description: Set up AgentRun in Cloud, locally or on a self-hosted server. Creat
 # Set up AgentRun
 
 AgentRun is an open-source platform for running agents: a console in the browser, runs that survive a restart, a
-spend cap on every run, and agents that learn from their own runs. Get the person from this prompt to a finished first
-run in about five minutes, with no Node install, no Terminal steps and no hunt for a key. Never ask for a password, key
-or token in this chat, never print one, and never put one on a command line.
+spend cap for any run that needs one, and agents that learn from their own runs. Get the person from this prompt to a
+finished first run in about five minutes, with no Node install, no Terminal steps and no hunt for a key. Never ask for a
+password, key or token in this chat, never print one, and never put one on a command line. Don't set `max_cost_usd` or
+`--max-cost-usd` on an agent or a run unless the person explicitly requests a spending cap.
 
 The person saves every secret (a model or tool key, an MCP server's token or headers, the webhook's secret, Slack's incoming-webhook URL, GitHub) in
 the console; the API token you hold can't. Prepare everything else through the API or CLI. A secret write answers `403
@@ -161,17 +162,17 @@ schedule as part of deployment; a first run needs its own explicit request.
 
 Draft a new agent as soon as you know its task. Complete these steps in order before uploading or creating an agent:
 
-1. **Sign in to the Console.** Open [Billing](https://console.agentrun.ai/settings?section=billing) and have the person
-   sign in. Reuse the Console's selected workspace unless the person named another. For a named
-   preview or another Cloud server, use that server's Console and Billing page throughout, not these production links.
+1. **Sign in to the Console.** Open [Credits](https://console.agentrun.ai/settings?section=credits) and have the person
+   sign in. Reuse the Console's selected workspace unless the person named another. For a named preview or another
+   Cloud server, use that server's Console and its Credits and Billing pages throughout, not these production links.
 2. **Fund the account or claim credits.** If that workspace is not funded or has no available credit, guide the person
-   to [Partner credits](https://console.agentrun.ai/settings?section=billing#partner-credits), where they can claim
-   $1,000 in free credits subject to the displayed offers and eligibility, or to Billing to add funds. They complete
-   any required verification or payment in the Console; never collect payment details or verification codes in chat.
-   Do not require every offer or a new payment when the workspace already has funding and available credit. Wait
-   until the Console confirms the funding or credit claim and shows available credit. If you cannot observe that
-   confirmation, use the question tool to confirm completion and wait for the answer. Opening the page, saving a
-   payment method or starting a claim is not completion.
+   to [Credits](https://console.agentrun.ai/settings?section=credits), where they can claim $1,000 in free credits
+   subject to the displayed offers and eligibility, or to [Billing](https://console.agentrun.ai/settings?section=billing)
+   to add funds. They complete any required verification or payment in the Console; never collect payment details or
+   verification codes in chat. Do not require every offer or a new payment when the workspace already has funding and
+   available credit. Wait until the Console confirms the funding or credit claim and shows available credit. If you
+   cannot observe that confirmation, use the question tool to confirm completion and wait for the answer. Opening the
+   page, saving a payment method or starting a claim is not completion.
 3. **Authorize the CLI only after funding is confirmed.** Device authorization cannot finish for an unfunded Cloud
    workspace. Do not generate a device code while the person is signing in, claiming credits or adding funds. If
    authorization reports a funding requirement, return to step 2; do not keep generating replacement codes.
@@ -560,19 +561,19 @@ Check `agents list` first. Reuse a `release-notes` agent only when `agents get r
 tools; if another agent has that id, use the first free `release-notes-N` (N from 2) in both commands. Otherwise:
 
 ```sh
-~/.agentrun/bin/agentrun agents create --body '{"definition":{"id":"release-notes","name":"Release notes","harness":"pi","tools":[],"max_cost_usd":0.25,"instructions":"Write concise release notes from the changes you are given. Group them under Added, Changed and Fixed. Do not invent changes."}}'
+~/.agentrun/bin/agentrun agents create --body '{"definition":{"id":"release-notes","name":"Release notes","harness":"pi","tools":[],"instructions":"Write concise release notes from the changes you are given. Group them under Added, Changed and Fixed. Do not invent changes."}}'
 ```
 
 With `"tools":[]` it needs no shell, so it runs at once with no container to start; keep the empty list.
 
-Question tool, header `First run`: "Start the first run of release-notes now on <model>, capped at $0.25?" (the model
-from `models.default`, and whether it bills their ChatGPT plan, a key or nothing). Recommendation: Run it now because
-it is the fastest way to a finished result, and the cap bounds the spend.
+Question tool, header `First run`: "Start the first run of release-notes now on <model>?" (the model from
+`models.default`, and whether it bills their ChatGPT plan, a key or nothing). Recommendation: Run it now because it is
+the fastest way to a finished result.
 - Run it now (Recommended): I follow it to the end and give you the link to the finished run.
 - Show me the agent: open it in the console; nothing runs until you press Run.
 
 ```sh
-~/.agentrun/bin/agentrun runs start release-notes --wait --timeout 300 --max-cost-usd 0.25 --body '{"input":{"content":"Write release notes: added CSV export to the runs page; fixed the date filter resetting after refresh; renamed workspace settings to Settings."}}'
+~/.agentrun/bin/agentrun runs start release-notes --wait --timeout 300 --body '{"input":{"content":"Write release notes: added CSV export to the runs page; fixed the date filter resetting after refresh; renamed workspace settings to Settings."}}'
 ```
 
 If they want an agent to use a service such as Sentry, GitHub or Slack, follow [Give an agent tools](https://github.com/Parcha-ai/agentrun/blob/main/docs/connect-tools.md): connect it as an MCP server in the console and give the agent its tools, never a token in the box.

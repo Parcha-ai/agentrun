@@ -12,7 +12,7 @@ import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { after } from "node:test";
 
 const { paidRequest, paidStep, bookedIn } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { timelineOf } = await import("../dist/timeline/index.js");
 const { readLaunchBody, launchBody } = await import("../dist/run-launch.js");
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -36,7 +36,7 @@ async function searchRun(t, capUsd, raises) {
     run: async () => {
       let text;
       try {
-        text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (reached++, new Response("{}", { status: 200 })))).status})`;
+        text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (reached++, { billed: true }))).kind})`;
       } catch (error) {
         text = String(error?.message ?? error);
       }

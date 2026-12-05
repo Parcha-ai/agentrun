@@ -95,3 +95,9 @@ export const EFFECT_FAILURE_CODES = [
 ] as const;
 /** Artifact types the engine itself treats as prose (the report writer). Every other type names a file. */
 export const PROSE_ARTIFACT_TYPES = ["markdown", "report"] as const;
+
+/** Whether `name` is one an object's prototype has (`constructor`, `toString`, `__proto__` and the rest of
+ *  `Object.prototype`'s own names), or `prototype`. As a label, an `as`, a `failedAs` or a route branch, a read of one that
+ *  nothing wrote would find the prototype's value: the editor refuses to write such a name (edit.ts), and the validator
+ *  refuses a document that has one (workflow.ts). */
+export const isPrototypeName = (name: string): boolean => name === "prototype" || Object.hasOwn(Object.prototype, name);
