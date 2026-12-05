@@ -49,11 +49,13 @@ const config = readFileSync(join(home, "config.toml"), "utf8");
 const base = /base_url = "([^"]+)"/.exec(config)[1];
 const model = /^model = "([^"]+)"/m.exec(config)[1];
 const key = process.env[/env_key = "([^"]+)"/.exec(config)[1]];
+// `[fake: no reasoning]`: its requests ask for none (reasoning.effort "none"), so a stop has no unseen reasoning to count.
+const noReasoning = config.includes("[fake: no reasoning]");
 const ask = (signal) => fetch(`${base}/responses`, {
   method: "POST",
   signal,
   headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-  body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true }),
+  body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true, ...(noReasoning ? { reasoning: { effort: "none" } } : {}) }),
 }).then(async (r) => `${r.status} ${(await r.text()).length}`).catch((error) => `failed ${error.message}`);
 // `[fake: N requests together]` in the agent's instructions: N requests, each sent 50 ms after the one before and before
 // it is answered, as a CLI sends a turn's side request beside its answer.

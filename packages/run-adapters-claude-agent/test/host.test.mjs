@@ -740,7 +740,8 @@ test("the reasoning a Messages stream shows, as the policy reads each event: a t
 });
 
 test("a Messages request thinking at budget_tokens 8,192 whose short thinking summary came before 8,000 bytes of answer text, then stopped, counts all it was sent and the budget its thinking left unseen", async () => {
-  const thinker = anthropicPolicy({ model: 'claude-main', tools: [], maxOutputTokens: 32_000 });
+  // No speed stated (null): the budget its thinking left unseen counts whole, however soon the stop came.
+  const thinker = anthropicPolicy({ model: 'claude-main', tools: [], maxOutputTokens: 32_000, outputTokensPerSecondMost: null });
   const summary = 'Weighing the layouts and the totals. '.repeat(8);
   const text = 'The ledger balances once the March entries move to April. '.repeat(140).slice(0, 8_000);
   const sse = (type, extra) => `event: ${type}\ndata: ${JSON.stringify({ type, ...extra })}\n\n`;
@@ -787,6 +788,64 @@ test("a Messages request thinking at budget_tokens 8,192 whose short thinking su
     { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: 8_192, reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text) + 8_192 - Buffer.byteLength(summary))) },
     'the summary and the text it sent, and the unseen thinking, count',
   );
+});
+
+/** A Claude request with adaptive thinking (its budget its whole output, 128,000 tokens), whose provider has sent
+ *  message_start and nothing more when its client goes `ms` in (a person's Esc): what the proxy tells the host, and how it
+ *  ended. */
+async function escAfter(model, ms, rate) {
+  const thinker = anthropicPolicy({ model, tools: [], maxOutputTokens: 128_000, ...(rate === undefined ? {} : { outputTokensPerSecondMost: rate }) });
+  const start = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_e', type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 2_000, output_tokens: 1 } } })}\n\n`;
+  const streaming = async (_url, init) => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(start));
+      init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true });
+    },
+  }), { headers: { 'content-type': 'text/event-stream' } });
+  let report;
+  const done = new Promise((resolve) => (report = resolve));
+  const proxy = await startModelProxy({ policy: thinker, model, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: priced, hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: streaming }, 'session-key');
+  try {
+    await new Promise((resolve) => {
+      const req = request(`${proxy.url}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01' } }, (res) => {
+        res.once('data', () => setTimeout(() => { req.destroy(); resolve(); }, ms));
+        res.on('error', resolve);
+      });
+      req.on('error', resolve);
+      req.end(JSON.stringify(body({ model, stream: true, max_tokens: 128_000, thinking: { type: 'adaptive' } })));
+    });
+    return await done;
+  } finally {
+    await proxy.close();
+  }
+}
+
+// What a $2 cap holds for it: 2,000 input tokens at $5 a million and its 128,000 output tokens at $15.5 a million, $1.994.
+const escStoppedUsd = (tokens) => 2_000 * 5 / 1e6 + Math.min(128_000, tokens) * 15.5 / 1e6;
+
+test("a Claude request a person stops 1.5 s in, its adaptive thinking never streamed, counts the thinking a Claude model can stream in 1.5 s (1,000 tokens a second at most), not its whole budget: cents of a $2 cap, not $1.99", { timeout: 30_000 }, async () => {
+  const { usage, ended } = await escAfter('claude-opus-5-5', 1_500);
+  const hold = escStoppedUsd(128_000);
+  assert.ok(hold > 1.99 && hold < 2, `setup: the hold is nearly all of a $2 cap: ${hold}`);
+  assert.equal(ended.end, 'stopped');
+  // At least what 1.5 s allow, at most what they and the stop's own few milliseconds allow: never the budget.
+  assert.ok(ended.streamedTokens >= 1_500 && ended.streamedTokens <= 2_500, `the unseen thinking counted at the rate for the time it was open: ${JSON.stringify(ended)}`);
+  const store = memorySessionStore();
+  const booking = await modelPortFor(await store.open('chat:esc'), { key: 'chat:esc', beforeRequest: () => ({ holdUsd: hold, stoppedUsd: escStoppedUsd }) });
+  await booking.models.beforeRequest({ model: 'claude-opus-5-5' });
+  await booking.models.afterRequest(usage, undefined, ended);
+  assert.ok(booking.spentUsd() < 0.05, `booked at cents: $${booking.spentUsd()} of its $${hold} hold`);
+  assert.ok(booking.spentUsd() >= escStoppedUsd(1_500), `never below what 1.5 s of thinking can cost: $${booking.spentUsd()}`);
+});
+
+test("a stopped request of a model that is not Claude's, on the same policy, counts its whole unseen budget: its speed is not one the policy states", { timeout: 30_000 }, async () => {
+  const { ended } = await escAfter('kimi-k3', 200);
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as before');
+});
+
+test("a Claude policy told no speed (outputTokensPerSecondMost null) counts a stopped request's whole unseen budget", { timeout: 30_000 }, async () => {
+  const { ended } = await escAfter('claude-opus-5-5', 200, null);
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as before');
 });
 
 test("the content a Messages stream shows, as the policy reads each event: text, thinking and a tool call's JSON count their delta's bytes; a signature and every other event count none", () => {

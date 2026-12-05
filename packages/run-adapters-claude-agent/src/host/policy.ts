@@ -78,6 +78,9 @@ export interface AnthropicPolicyOptions {
   /** The session's model, and the one the CLI's small background calls use (default: the session's). */
   model: string;
   smallModel?: string;
+  /** The most output tokens a second the model streams (ProviderPolicy.outputTokensPerSecondMost): default
+   *  CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST for a Claude model, none for another; null: none. */
+  outputTokensPerSecondMost?: number | null;
   /** The session's own tool names (`spec.tools`): every other tool definition is dropped. */
   tools: readonly string[];
   /** The CLI's own tools the session has, offered by their own names beside its tools (`Skill`, when it has skills). */
@@ -511,9 +514,21 @@ export function addAnthropicNote(body: Record<string, unknown>, text: string): R
   return { ...body, messages: [...messages.slice(0, end), { role: "user", content: [note] }, ...trailing] };
 }
 
+/** The most output tokens a second, thinking included, a Claude model streams: about seven times the fastest any
+ *  publishes. Artificial Analysis measures Claude Opus 5 on Anthropic's API at about 54 a second (median, 2026-12), and
+ *  fast mode streams up to 2.5 times standard speed (Anthropic's docs), about 135; the Haiku models are faster than Opus
+ *  and slower than this. A stopped request's unseen thinking counts at most this many for each second it was open. */
+export const CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
+
+/** Whether a model id names a Claude model (`claude-…`, or a gateway's `anthropic/claude-…`). */
+const isClaudeModel = (model: string): boolean => /(^|\/)claude-/i.test(model);
+
 export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy {
+  // A Claude model's speed, unless the caller states another (null: none, the whole budget counted).
+  const rate = options.outputTokensPerSecondMost === undefined ? (isClaudeModel(options.model) ? CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST : undefined) : options.outputTokensPerSecondMost ?? undefined;
   return {
     id: "anthropic",
+    ...(rate === undefined ? {} : { outputTokensPerSecondMost: rate }),
     routes: CLAUDE_MESSAGES_ROUTES,
     addNote: addAnthropicNote,
     keyOf: (headers) => {

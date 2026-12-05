@@ -6,7 +6,9 @@
  * A path says how its request ended (`Ended`), and `bookRequest` gives its figure:
  * - `answered`: a whole answer, at the cost its usage (or its gateway) says, else the hold. A figure the provider reported
  *   above the hold (the request's worst case at list) is not believed: the table's figure beside it, else the hold. A
- *   200 stream the provider ended in its error event after it reported tokens is one too (`error`): those tokens at list;
+ *   200 stream the provider ended in its error event after it reported tokens is one too (`error`): those tokens at list.
+ *   One that said no usage but says what it can have streamed (`streamedTokens`: its content, and the reasoning its
+ *   model can have streamed in the time it was open) is priced by them as a stop is, never past the hold;
  * - `nothing`: the provider answered a status before any event (not a gateway's timeout), the request provably never
  *   left (`isConnectCode`), or the provider refused it inside its answer (its error event in a 200 stream, an overload or
  *   a rate limit, before it reported any token): 0;
@@ -26,8 +28,8 @@
  *  `tableUsd`: beside a figure the provider reported (`usd`), the price table's for the same usage. A refusal's or an
  *  error's `reason`: the provider's own words, the credential cut. */
 export type Ended =
-  | { end: "answered"; usd: number | null; label?: "filtered"; tableUsd?: number | null }
-  | { end: "answered"; usd: number | null; label: "error"; reason?: string; tableUsd?: number | null }
+  | { end: "answered"; usd: number | null; label?: "filtered"; tableUsd?: number | null; streamedTokens?: number }
+  | { end: "answered"; usd: number | null; label: "error"; reason?: string; tableUsd?: number | null; streamedTokens?: number }
   | { end: "nothing"; label: "status" | "never_left" }
   | { end: "nothing"; label: "refused"; reason?: string }
   | { end: "lost"; label: "error_before" | "error_after" | "gateway_timeout" | "retried" | "cut"; began?: boolean }
@@ -57,6 +59,12 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
       // A provider's figure above what the cap held for the request (its worst case at list) is not what it can have
       // cost: the table's figure for the same usage stands, else the hold. A table's own figure (no `tableUsd`) is not judged.
       if (usd !== undefined && hold !== undefined && usd > hold && ended.tableUsd !== undefined) return { usd: figure(ended.tableUsd) ?? hold, rule: `${rule}:over_hold` };
+      // No usage said, but what it can have streamed: priced by that as a stop is, never past the hold.
+      if (usd === undefined && hold !== undefined && priced.stoppedPrice) {
+        const streamed = figure(ended.streamedTokens);
+        const counted = streamed === undefined ? undefined : figure(priced.stoppedPrice(streamed));
+        if (counted !== undefined && counted < hold) return { usd: counted, rule };
+      }
       return { usd: usd ?? hold ?? null, rule };
     }
     case "nothing":
