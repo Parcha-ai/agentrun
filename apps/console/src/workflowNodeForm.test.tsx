@@ -1746,15 +1746,25 @@ describe("NodeForm, a node's state", () => {
     expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
     // The token is a value the node's state can hold as it is, where the image belongs.
     const page = valueOf(host, "page")!;
-    expect((await optionsOf(page)).find((option) => option.value === "page_1")?.text).toContain("The image page_1");
-    await pick(valueOf(host, "page")!, "page_1");
+    expect((await optionsOf(page)).find((option) => option.value === '"page_1')?.text).toContain("The image page_1");
+    await pick(valueOf(host, "page")!, '"page_1');
     next = setField(next.doc, READ, "state", { text: "", page: "page_1" });
     expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
-    expect(valueOf(host, "page")!.getAttribute("data-value")).toBe("page_1");
+    expect(wordsOf(valueOf(host, "page"))).toBe("page_1");
+    expect(typedOf(host, "page")).toBeNull();
     // The last image removed removes the field, which takes no empty map.
     await press(labelled(fieldOf(host, "images"), "Remove page_1"));
     next = setField(next.doc, READ, "images", undefined);
     expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    drop(host);
+    // A token that is the picker's own value for Other… or JSON… is still a token picked, and written as it is.
+    const starred = mount(setField(paged, READ, "images", { "*": "{call.pages.0.image}", "#": "{call.pages.0.image}" }).doc, READ, { onDoc });
+    for (const token of ["*", "#"]) {
+      await pick(picker(fieldOf(starred, "state"), "page value")!, `"${token}`);
+      expect((at(onDoc.mock.calls.at(-1)![0], READ).state as Record<string, unknown>).page).toBe(token);
+      expect(wordsOf(picker(fieldOf(starred, "state"), "page value"))).toBe(token);
+    }
+    drop(starred);
   });
 });
 
