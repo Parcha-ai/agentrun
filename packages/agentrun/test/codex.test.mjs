@@ -182,8 +182,11 @@ test("agentrun codex --run attaches again at the conversation left (Codex's resu
   const picked = await run(["--run", "run-7", "resume"]);
   assert.equal(picked.code, 0, picked.err);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).args.slice(2), ["-C", "/workspace", "resume"], "arguments given go as given");
+  const folder = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-7", "--new", "--base-url", base, "--codex", codex, "--", "-C", "resume"]);
+  assert.equal(folder.code, 0, folder.err);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).args.slice(2), ["-C", "resume"], "--new with arguments: Codex's, as given (here a folder named resume)");
 
-  for (const args of [["--agent", "a", "--run", "b"], ["--run", "run-7", "--keep"], ["--agent", "coder", "--hold-minutes", "5"], ["--run", "bad id"], ["--agent", "coder", "--effort", "xhigh"], ["--run", "run-7", "--new", "resume"], ["--run", "run-7", "--new", "resume", "abc"], ["--run", "run-7", "--new", "--", "-C", "/workspace", "resume", "--last"]]) {
+  for (const args of [["--agent", "a", "--run", "b"], ["--run", "run-7", "--keep"], ["--agent", "coder", "--hold-minutes", "5"], ["--run", "bad id"], ["--agent", "coder", "--effort", "xhigh"]]) {
     const refused = await run(args);
     assert.equal(refused.code, 2, `${args.join(" ")}: ${refused.err}`);
   }

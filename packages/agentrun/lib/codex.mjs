@@ -320,7 +320,7 @@ export const CODEX = {
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
-    ["--new", "a new conversation, beside the others the session has (the default only for a pane this starts)"],
+    ["--new", "with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given"],
     ["--task TEXT", "the run's input, as its record names it (default: \"Codex session\")"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
@@ -332,8 +332,6 @@ export const CODEX = {
   async run({ values, args, env, io, cli }) {
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
-    // Anywhere among Codex's arguments: its flags (-C DIR, -m MODEL) may come before its resume.
-    if (values.new === true && args.includes("resume")) throw cli.fail(REFUSED, "agentrun codex takes --new or resume, not both.");
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
     const effort = values.run === undefined ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
