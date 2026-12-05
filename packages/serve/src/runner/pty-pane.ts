@@ -69,6 +69,11 @@ export type PtyPaneCommon = {
 
 /** The parts a CLI's setup is given: the bridge (its environment names it to a client), the sandbox MCP server, and the
  *  model proxy with the key the CLI sends it. */
+/** What a terminal-UI pane's model is told of the machine its own prompt describes: the CLI's, on the runner, whose
+ *  platform, OS version and working directory are not the sandbox's, where its commands and files are. */
+export const runnerMachineNote = (cli: string) =>
+  `The environment section of your system prompt (its platform, OS version and working directory) describes the machine that runs ${cli}, not the agent's sandbox: your commands and files are in the sandbox, which can be another system. Run \`uname -a\` in your shell when the sandbox's own matters.`;
+
 export type PtyPaneParts = {
   readonly bridge: PaneBridge;
   readonly sandbox: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[] };
