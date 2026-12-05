@@ -354,7 +354,7 @@ test("a package the server's own import refuses is refused through the fallback 
   assert.equal(bySource.code, 1, bySource.err);
   assert.equal(byUpload.code, 1, byUpload.err);
   assert.match(byUpload.err, READ_HERE);
-  assert.deepEqual(problems(bySource), [["package", "invalid", "notes/: a package's folders are skills/, rules/ and evals/"]]);
+  assert.deepEqual(problems(bySource), [["package", "invalid", "notes/: a package's folders are skills/, rules/, evals/ and samples/"]]);
   assert.deepEqual(problems(byUpload), problems(bySource));
   assert.deepEqual([await direct.store.importedTemplates.list(), await hosted.store.importedTemplates.list()], [[], []]);
 });

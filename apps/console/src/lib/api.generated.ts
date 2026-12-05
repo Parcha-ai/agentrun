@@ -4414,6 +4414,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
@@ -5056,6 +5065,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
@@ -6052,6 +6070,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       }[];
     };
   };

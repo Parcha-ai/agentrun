@@ -616,6 +616,8 @@ __all__ = [
     "GetTemplateResponseTemplateModelChoicesItem",
     "GetTemplateResponseTemplateModelTiersHere",
     "GetTemplateResponseTemplateOutput",
+    "GetTemplateResponseTemplateSamplesItem",
+    "GetTemplateResponseTemplateSamplesItemFilesItem",
     "GetTemplateResponseTemplateToolPolicy",
     "GetTemplateResponseTemplateToolPolicyFal",
     "GetTimelineResponse",
@@ -729,6 +731,8 @@ __all__ = [
     "ImportTemplateResponseTemplateModelChoicesItem",
     "ImportTemplateResponseTemplateModelTiersHere",
     "ImportTemplateResponseTemplateOutput",
+    "ImportTemplateResponseTemplateSamplesItem",
+    "ImportTemplateResponseTemplateSamplesItemFilesItem",
     "ImportTemplateResponseTemplateToolPolicy",
     "ImportTemplateResponseTemplateToolPolicyFal",
     "InputIssue",
@@ -884,6 +888,8 @@ __all__ = [
     "ListTemplatesResponseTemplatesItemModelChoicesItem",
     "ListTemplatesResponseTemplatesItemModelTiersHere",
     "ListTemplatesResponseTemplatesItemOutput",
+    "ListTemplatesResponseTemplatesItemSamplesItem",
+    "ListTemplatesResponseTemplatesItemSamplesItemFilesItem",
     "ListTemplatesResponseTemplatesItemToolPolicy",
     "ListTemplatesResponseTemplatesItemToolPolicyFal",
     "ListToolKeysResponse",
@@ -10311,7 +10317,7 @@ class GetTemplateResponse(TypedDict):
     console_url: str
 
 
-class GetTemplateResponseTemplate(TypedDict):
+class _GetTemplateResponseTemplateRequired(TypedDict):
     id: str
     bundled: bool
     source: str | None
@@ -10348,6 +10354,10 @@ class GetTemplateResponseTemplate(TypedDict):
     triggers: list[dict[str, Any]]
     skills: list[str]
     evals: list[str]
+
+
+class GetTemplateResponseTemplate(_GetTemplateResponseTemplateRequired, total=False):
+    samples: list[GetTemplateResponseTemplateSamplesItem]
 
 
 class _GetTemplateResponseTemplateAuthorRequired(TypedDict):
@@ -10454,6 +10464,18 @@ class GetTemplateResponseTemplateBudget(_GetTemplateResponseTemplateBudgetRequir
     max_requests: int
 
 
+class GetTemplateResponseTemplateSamplesItem(TypedDict):
+    name: str
+    title: str
+    files: list[GetTemplateResponseTemplateSamplesItemFilesItem]
+    input: dict[str, Any]
+
+
+class GetTemplateResponseTemplateSamplesItemFilesItem(TypedDict):
+    path: str
+    size: int
+
+
 class ImportTemplateBody(TypedDict, total=False):
     source: str
     files: list[ImportTemplateBodyFilesItem]
@@ -10478,7 +10500,7 @@ class ImportTemplateResponse(TypedDict):
     console_url: str
 
 
-class ImportTemplateResponseTemplate(TypedDict):
+class _ImportTemplateResponseTemplateRequired(TypedDict):
     id: str
     bundled: bool
     source: str | None
@@ -10515,6 +10537,10 @@ class ImportTemplateResponseTemplate(TypedDict):
     triggers: list[dict[str, Any]]
     skills: list[str]
     evals: list[str]
+
+
+class ImportTemplateResponseTemplate(_ImportTemplateResponseTemplateRequired, total=False):
+    samples: list[ImportTemplateResponseTemplateSamplesItem]
 
 
 class _ImportTemplateResponseTemplateAuthorRequired(TypedDict):
@@ -10621,11 +10647,23 @@ class ImportTemplateResponseTemplateBudget(_ImportTemplateResponseTemplateBudget
     max_requests: int
 
 
+class ImportTemplateResponseTemplateSamplesItem(TypedDict):
+    name: str
+    title: str
+    files: list[ImportTemplateResponseTemplateSamplesItemFilesItem]
+    input: dict[str, Any]
+
+
+class ImportTemplateResponseTemplateSamplesItemFilesItem(TypedDict):
+    path: str
+    size: int
+
+
 class ListTemplatesResponse(TypedDict):
     templates: list[ListTemplatesResponseTemplatesItem]
 
 
-class ListTemplatesResponseTemplatesItem(TypedDict):
+class _ListTemplatesResponseTemplatesItemRequired(TypedDict):
     id: str
     bundled: bool
     source: str | None
@@ -10662,6 +10700,10 @@ class ListTemplatesResponseTemplatesItem(TypedDict):
     triggers: list[dict[str, Any]]
     skills: list[str]
     evals: list[str]
+
+
+class ListTemplatesResponseTemplatesItem(_ListTemplatesResponseTemplatesItemRequired, total=False):
+    samples: list[ListTemplatesResponseTemplatesItemSamplesItem]
 
 
 class _ListTemplatesResponseTemplatesItemAuthorRequired(TypedDict):
@@ -10766,6 +10808,18 @@ class _ListTemplatesResponseTemplatesItemBudgetRequired(TypedDict):
 
 class ListTemplatesResponseTemplatesItemBudget(_ListTemplatesResponseTemplatesItemBudgetRequired, total=False):
     max_requests: int
+
+
+class ListTemplatesResponseTemplatesItemSamplesItem(TypedDict):
+    name: str
+    title: str
+    files: list[ListTemplatesResponseTemplatesItemSamplesItemFilesItem]
+    input: dict[str, Any]
+
+
+class ListTemplatesResponseTemplatesItemSamplesItemFilesItem(TypedDict):
+    path: str
+    size: int
 
 
 class ListToolKeysResponse(TypedDict):
