@@ -446,8 +446,10 @@ export const SCENARIOS = {
     await sleep(2500);
     const rows = (await toolRows(x, x.S.run, /web_search/)).slice(before);
     x.R.check(sc, "journaled_server_side", rows.length >= 1, `${rows.length} web_search rows`, K);
-    const got = await x.c.api("GET", `/runs/${x.S.run}`);
-    x.R.check(sc, "booked", (got.json?.cost?.tools_usd ?? 0) > 0, `cost.tools_usd=${got.json?.cost?.tools_usd}`, { ...K, severity: "warn" });
+    // Which provider answered, from the result the server journaled (a terminal driver sees only the call's heading),
+    // else the driver's. Its booking is read by `stop`, once the run has ended: tools_usd is null while a run is at work.
+    const journaled = (await toolResults(x, x.S.run, /web_search/)).slice(before).find((y) => y.done)?.text;
+    if (call || journaled) x.S.search = { provider: searchProvider(journaled) ?? searchProvider(call?.text) };
   },
 
   async paneTools(x) {
@@ -589,6 +591,7 @@ export const SCENARIOS = {
     let status;
     const gone = await (async () => { while (now() - t < x.T.stop) { status = (await x.c.api("GET", `/runs/${x.S.run}`)).json?.status; if (["cancelled", "completed", "failed"].includes(status)) return Math.round(now() - t); await sleep(300); } return null; })();
     x.R.under(sc, "run_ended", gone, x.T.stop, `status ${status}`, K);
+    if (x.S.search) await searchBooked(x, gone !== null);
     const tc = now();
     while (!s.closed && now() - tc < x.T.clientClosed) await sleep(200);
     x.R.check(sc, "attached_client_closed", s.closed, `client closed=${s.closed} ${Math.round(now() - tc)} ms after the run read ended`, { ...K, severity: "warn" });
@@ -598,6 +601,35 @@ export const SCENARIOS = {
     x.S.session = undefined;
   },
 };
+
+/** serve's keyless web_search providers (packages/serve/src/tool-plane.ts KEYLESS): no key and no price, so $0 is their
+ *  booking. Any other provider is paid, and its search shows in tools_usd. */
+const KEYLESS_SEARCH = new Set(["firecrawl-keyless", "exa-keyless"]);
+
+/** The `provider` of a web_search result, or undefined. */
+function searchProvider(text) {
+  try { return JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)).provider; } catch { return undefined; }
+}
+
+/** web_search/booked, read once the run has ended: tools_usd must be a number then, above $0 unless the search was keyless. */
+async function searchBooked(x, ended) {
+  const K = { kind: x.k.name, severity: "warn" };
+  const { provider } = x.S.search;
+  x.S.search = undefined;
+  if (!ended) return x.R.skip("web_search", "booked", "the run did not end: tools_usd is read only once it has", K);
+  const usd = (await x.c.api("GET", `/runs/${x.S.run}`)).json?.cost?.tools_usd;
+  const keyless = KEYLESS_SEARCH.has(provider);
+  const pass = typeof usd === "number" && (keyless ? usd >= 0 : usd > 0);
+  x.R.check("web_search", "booked", pass, `after the run ended: cost.tools_usd=${usd}, provider ${provider ?? "unknown"} (${keyless ? "keyless, $0 is its booking" : "paid, its price must show"})`, K);
+}
+
+/** web_search/booked as a skip, for a kind whose search ran and whose `stop` never judged its booking (left out by --only
+ *  or --skip, the kind's scenarios cut short, or a crash before it read the cost): never a check silently missing. */
+export function searchUnjudged(x) {
+  if (!x.S.search) return;
+  x.S.search = undefined;
+  x.R.skip("web_search", "booked", "the stop scenario did not judge it: tools_usd is read only once the run has ended, and the run's stop did not run (--only, --skip, or the kind's scenarios stopped first)", { kind: x.k.name, severity: "warn" });
+}
 
 /** The tool names the model says it has (asked, one line). */
 async function listTools(x) {

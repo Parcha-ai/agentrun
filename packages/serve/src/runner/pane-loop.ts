@@ -24,8 +24,8 @@ import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { beforeRequestOf, checkRaise, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
+import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord } from "@parcha/agentrun-kernel";
+import { checkRaise, planCapModel, runCap } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
@@ -46,7 +46,7 @@ import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, toolCalls } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
-import { bookedCapSpend, bookedSpend } from "./metrics.js";
+import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
@@ -57,6 +57,8 @@ import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
+/** The pane's model session, as the run's cap keys it (its requests' records are in the run's conversation). */
+const PANE_SESSION = "pane";
 const MARK = "agentrun.pane";
 export { paneModel, PI_SESSION, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
 
@@ -430,27 +432,37 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // TUI has been attached for idleMs.
             const clock = activityClock();
 
-            // Each model request judged by the cap's one rule (the kernel's beforeRequestOf, as every run's): its input bound
-            // and the output it asks priced at the session's model, beside what the run spent and what its requests in flight
+            // Each model request judged by the cap's one rule, through the run's booking (runCap, below): its input bound and
+            // the output it asks priced at the session's model, beside what the run spent and what its requests in flight
             // hold, its output limited to what the cap has left. Admitted one at a time, so two requests at once never both
-            // take room only one fits; a refusal is the request's, in the rule's words, and a raise sends the next.
+            // take room only one fits; one that fits once those in flight settle waits for them; a refusal is the request's,
+            // in the rule's words, and a raise sends the next.
             let turn = previous.filter((e) => e.kind === RUNNER_RECORDS.request).length;
             const book = async (kind: string, data: Record<string, unknown>) => {
               bookedOne(kind, data);
               await append(kind, data);
             };
-            const rule = beforeRequestOf({ capUsd: () => capUsd, modelOf: () => capModel });
+            // The run's cap as every run's is held (the kernel's runCap, its run booking): each request judged on what the run's
+            // sessions spent (each request at the figure it was booked at, a lost or unpriced answer's among them) and what its
+            // requests in flight hold, and one refused for room that those hold waits in the run's line until they settle,
+            // never refused at once: Claude Code's terminal UI sends a side request beside each answer, and the one admitted
+            // first may hold all the room the cap has left. The pane's model session's records are the claim's booked ones in
+            // the run's conversation. `cap` is the claim's, for any other session it books (its tools(), decisions()).
+            const paneSessions: RunSessions = {
+              keys: () => [PANE_SESSION],
+              read: async () => booked.filter((e) => String(e.conversationId) === String(ROOT) && (e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn)).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] })),
+            };
+            const cap = runCap({ sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
+            const rule = cap.before;
+            // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
-            // What the run spent as its cap reads it (bookedCapSpend, the kernel's sessionSpendOf: each request at the figure it
-            // was booked at, a lost or unpriced answer's among them, whose cost alone is unknown), every booked request but
-            // this claim's in flight, which the rule counts at their holds.
-            const spentNow = () => bookedCapSpend(booked.filter((e) => !(e.kind === RUNNER_RECORDS.request && String(e.conversationId) === String(ROOT) && flying.has(turnOf(e.data) as number))) as never);
             let admitting: Promise<unknown> = Promise.resolve();
             const hooks: ModelProxyHooks = {
               beforeRequest: async (request) => {
                 const admit = admitting.then(async () => {
                   const next = turn + 1;
-                  const answer = await rule({ ...request, key: "pane", label: "pane", turn: next, maxTurns: null, spentUsd: spentNow(), inFlight: [...flying.values()] });
+                  // The run booking reads the run's spend and its requests in flight itself, in place of these.
+                  const answer = await rule({ ...request, key: PANE_SESSION, label: "pane", turn: next, maxTurns: null, spentUsd: 0, inFlight: [] });
                   if (answer && "refuse" in answer) throw new Error(answer.refuse);
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
