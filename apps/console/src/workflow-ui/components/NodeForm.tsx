@@ -4,6 +4,7 @@ import * as React from "react";
 import { cn } from "../lib/cn";
 import { type AnswerRule, answerRule, asksOutQuestions, callSchema, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, routeBranches, schemaScope, schemasOf } from "../lib/nodeChoices";
 import { addQuestion } from "../lib/questions";
+import { ArgsField, argsFit, argsSchemaOf } from "./ArgsField";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Button } from "../ui/button";
@@ -233,11 +234,15 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           // A decision node's images, a row for each token while each names its image as text.
           const images = field.name === "images" && (value === undefined || isTextMap(value));
           const unset = reads.unset.get(field.name);
+          // A tool call's args, a field for each argument, where its tool's input schema lists them and the args fit it.
+          const argsSchema = field.name === "args" && node.via === "tool" && typeof node.tool === "string"
+            ? argsSchemaOf(options?.capabilities?.tools?.find((tool) => tool.name === node.tool)?.input_schema) : undefined;
+          const args = argsSchema && argsFit(argsSchema, value) ? argsSchema : undefined;
           return (
             <React.Fragment key={field.name}>
               <div data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
-                {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : state ? { "data-choice": "state" } : images ? { "data-choice": "images" } : {})}>
-                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule || state || images ? true : input.kind === "boolean" ? "heading" : undefined}
+                {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : state ? { "data-choice": "state" } : images ? { "data-choice": "images" } : args ? { "data-choice": "args" } : {})}>
+                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule || state || images || args ? true : input.kind === "boolean" ? "heading" : undefined}
                   hint={locked ? LABEL_KEY_HINT : undefined}
                   error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                   warning={unset || mentions ? <>
@@ -260,6 +265,10 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                             ? <StateMapField label={field.label} value={value as Record<string, string> | undefined} whole={false} words={IMAGE_WORDS} json={false}
                               complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)}
                               onValue={(next) => write(field, next && Object.keys(next).length ? next : undefined)}
+                              onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
+                          : args
+                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => completions(doc, path, field.name, prefix, true)}
+                              onValue={(next) => write(field, next)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                             : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
                               complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}

@@ -376,13 +376,29 @@ test("the panes' migration (0039) is breaking for runners: the floor rises to 39
   assert.deepEqual([panes?.name, panes?.breaking], ["agent_panes", true], "0039_agent_panes.sql says \"-- runners: breaking\" in its leading comment");
   assert.equal(all.filter((m) => m.version === 37).length, 1, "one 0037, the runner floor");
   assert.equal(all.filter((m) => m.version === 38).length, 1, "one 0038, the conversation opener");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [38, 39], "0038 then 0039, in order");
+  assert.deepEqual(all.slice(37, 39).map((m) => m.version), [38, 39], "0038 then 0039, in order");
   assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_attaches[\s\S]*CHECK \(cli IN \('codex', 'pi', 'claude', 'agy'\)\)/);
   assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_panes/);
   const state = { version: 39, runnerFloor: floorAt(39) };
   assert.equal(state.runnerFloor, 39);
   assert.equal(runnerOn(state, 38), "refused", "a runner of the build before the panes, which would run a pane run as an ordinary one");
   assert.equal(runnerOn(state, 39), "opens", "this build's runner");
+});
+
+// The runs' fetch group (0040) is additive: the column is nullable and a runner of an earlier build neither reads nor
+// writes it, so the floor stays where the panes put it and a runner that knows 39 still opens the store.
+test("the runs' fetch group column (0040) is additive: the floor at 40 stays 39, and a runner that knows 40, or only 39, opens it", () => {
+  const all = migrationsIn();
+  const group = all.find((m) => m.version === 40);
+  assert.deepEqual([group?.name, group?.breaking], ["run_fetch_group", false], "0040_run_fetch_group.sql, additive");
+  assert.equal(all.filter((m) => m.name === "run_fetch_group").length, 1, "one fetch group migration, at 0040");
+  assert.deepEqual(all.slice(-2).map((m) => m.version), [39, 40], "0039 then 0040, in order");
+  assert.match(group.sql, /ALTER TABLE runs ADD COLUMN IF NOT EXISTS fetch_group TEXT/);
+  const state = { version: 40, runnerFloor: floorAt(40) };
+  assert.equal(state.runnerFloor, 39);
+  assert.equal(runnerOn(state, 38), "refused", "a runner of the build before the panes");
+  assert.equal(runnerOn(state, 39), "opens", "a runner that knows 39 opens it: it reads no fetch group");
+  assert.equal(runnerOn(state, 40), "opens", "this build's runner");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {
