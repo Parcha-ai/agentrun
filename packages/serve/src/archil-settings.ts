@@ -7,12 +7,13 @@
 // written to the store: unset again, the saved row (or Mode 1) is back.
 //
 // There is no server-wide disk: every agent has its own (agentDiskOf), made on its first run that needs it, and a run's
-// launch may name another (a disk per customer: run-launch.ts archilDisk). A row saved before that still names a
+// launch may name another (a disk per customer: run-launch.ts archilDisk), which belongs to the first workspace whose
+// run names it (launchDiskHolder). A row saved before that still names a
 // `diskId`: it is dropped on read, and no agent uses that disk.
 import { createHash, randomBytes } from "node:crypto";
 import type { InputIssue } from "./errors.js";
 import { ARCHIL_API_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
-import type { Settings } from "./store/index.js";
+import type { Runs, Settings } from "./store/index.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
 import { ARCHIL_CONTROL_URLS, archilHasExec } from "./workspace/archil-mount-credential.js";
 
@@ -228,6 +229,56 @@ export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, ru
 export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, runId: string, diskId: string): Promise<void> {
   await store.settings.put(runDiskKey(runId), { diskId });
 }
+
+/** The settings key of the workspace launch disk `diskId` belongs to (launchDiskHolder). */
+export const launchDiskKey = (diskId: string): string => `${ARCHIL_SETTINGS_KEY}.launch.${diskId}`;
+
+/** A launch disk's row under launchDiskKey: the workspace it is bound to, or `shared` (runs of more than one workspace,
+ *  or of a workspace and of none, used it before it was bound: no one's). */
+type LaunchDiskRow = { readonly workspace: string } | { readonly shared: true };
+
+const launchDiskRowOf = (read: unknown): LaunchDiskRow | undefined => {
+  if (typeof read !== "object" || read === null) return undefined;
+  const row = read as Record<string, unknown>;
+  if (row.shared === true) return { shared: true };
+  return typeof row.workspace === "string" ? { workspace: row.workspace } : undefined;
+};
+
+/** Launch disk `diskId` to a caller in `workspace` (null: in none): `yours` when it may name or mount it, `theirs` when
+ *  another holds it, `shared` when runs of more than one workspace (or of a workspace and of none) used it. */
+export type LaunchDiskHold = "yours" | "theirs" | "shared";
+
+/** Whose launch disk `diskId` is, to a caller in `workspace` (null: none). A disk is the first workspace's whose run
+ *  names it, and that counts the runs that named it before the binding row was kept: the runs whose launch named it
+ *  (Runs.list `disk`, purged and archived ones too), each in its own workspace else its agent's (Runs.workspace).
+ *  - A row kept: the disk is its workspace's, or no one's (`shared`).
+ *  - No row, and runs of one workspace used it: bound to that workspace (one write, the first writer wins a race).
+ *  - No row, and runs of two workspaces, or of one and of none, used it: kept as `shared`, refused to every caller.
+ *  - No row, and only runs in no workspace used it: a caller in none names it, and no workspace binds it.
+ *  - No row and no run: a caller in a workspace binds it; one in none names it and binds nothing.
+ *  A run's mount credential is minted disk-wide, so a run of another caller on it would reach the holder's folders, and a
+ *  delete of the disk for one would take the other's. Read at the launch (archil-routes.ts checkLaunchDisk) and at every
+ *  claim (workspace/run-disk.ts runDiskOf). */
+export async function launchDiskHolder(store: { settings: Pick<Settings, "get" | "putIfAbsent">; runs: Pick<Runs, "list" | "workspace"> }, diskId: string, workspace: string | null): Promise<LaunchDiskHold> {
+  let row = launchDiskRowOf(await store.settings.get(launchDiskKey(diskId)));
+  if (row === undefined) {
+    const used = new Set<string | null>();
+    for (const run of await store.runs.list({ disk: diskId, purged: true })) used.add((await store.runs.workspace(run.id)) ?? null);
+    const named = [...used].filter((one): one is string => one !== null);
+    if (named.length === 0) {
+      if (workspace === null) return "yours";
+      if (used.has(null)) return "theirs";
+    }
+    const first: LaunchDiskRow = named.length > 1 || (named.length === 1 && used.has(null)) ? { shared: true } : { workspace: named[0] ?? workspace! };
+    row = launchDiskRowOf(await store.settings.putIfAbsent(launchDiskKey(diskId), first));
+  }
+  if (row === undefined || "shared" in row) return "shared";
+  return row.workspace === workspace ? "yours" : "theirs";
+}
+
+/** The words of a launch disk kept as shared (launchDiskHolder), naming no workspace. */
+export const sharedLaunchDiskWords = (diskId: string): string =>
+  `The Archil disk ${diskId} was named by runs of more than one workspace (or of a workspace and of none) before this server kept each launch disk's workspace: a run's mount credential reaches the whole disk, so no run names it now. Give each workspace a disk of its own.`;
 
 /** Forgets agent `agentId`'s disk `diskId`, only while the agent's stored disk is still that one: its next run that uses
  *  it makes a new one, and a disk stored since (a run's, after an earlier removal) is kept. */

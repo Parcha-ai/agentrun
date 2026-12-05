@@ -1777,7 +1777,8 @@ owner's.
   launch keeps the disk it used, and whether it was the launch's or the agent's, so every claim, revoke and reclaim of
   that run acts on that one disk, after a restart too. Any disk in the key's region may be named, by design: this
   server has one owner, and a backend that launches runs for its customers is a trusted caller. Isolation comes from a
-  disk per boundary.
+  disk per boundary. On an API-only server a launch disk belongs to the first workspace whose run names it (see
+  [Workspaces](#workspaces)).
 - **The plan's disk limit.** Archil's free plan allows 5 disks per region. When Archil refuses to make an agent's disk
   for its plan's limit, the run fails in words ("your Archil plan allows 5 disks; upgrade or delete an agent"); no run
   falls back to a shared disk.
@@ -4869,10 +4870,22 @@ so a credential copied to another workspace's row does not open. A preview is of
 operator's MCP origins (`AGENTRUN_API_ONLY_MCP_ORIGINS`), any other `404` before anything is sent. A sign-in
 (`/oauth/start`) and the Composio triggers' routes stay unscoped.
 
-Launch disks (`archil_disk` on a run's start) are the backend's to map to its tenants: the server keeps no record of which
-tenant a disk it did not make is for, and a run in a workspace may name any of them. It names no agent's own disk
-(`GET /agents/{id}/archil`) outside its workspace: that reads as a disk Archil does not have (`422` at
-`archil_disk.disk_id`, in the same words).
+A launch disk (`archil_disk` on a run's start) belongs to the first workspace whose run names it: the server keeps that
+binding, once a disk Archil has passes its check and before the run is made, and every other caller that names it, a
+run of another workspace or a request with no header, reads it as a disk Archil does not have (`422` at
+`archil_disk.disk_id`, in those words, never naming the workspace that has it), before any run is made or mount
+credential minted. A run's mount credential is minted on the whole disk, so two callers on one disk would reach each
+other's folders, and one's delete of the disk would take the other's. Of two workspaces naming a disk at once, one binds
+it. A request with no header has no workspace to bind: it names a disk no workspace has bound, as before, and binds
+none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
+same words; an agent's own disk binds nothing.
+
+"First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
+in its own workspace, else its agent's: a disk only one workspace's runs named is bound to that workspace at the next
+start or claim that names it, and one only runs in no workspace named is no workspace's to bind. A disk runs of two
+workspaces named, or of a workspace and of none, is refused to every caller: `422` at `archil_disk.disk_id`, reason
+`disk_shared`, naming no workspace. Each claim of a run on a launch disk checks the binding again, so a run queued or
+reopened on a disk another workspace holds fails at its claim, before any mount credential is minted.
 
 A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
 in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or
