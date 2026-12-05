@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname } from 'node:path';
-import type { CapCut, GateAnswer, GateCall, OwnCalls } from '@parcha/agentrun-kernel';
+import { type CapCut, type GateAnswer, type GateCall, type OwnCalls, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
@@ -118,6 +118,9 @@ import {
  * points nowhere and no git config is read.
  */
 
+/** The run's log line when a resume starts a new Codex thread because instructions its thread started with were withdrawn. */
+export const CONVERSATION_RESTARTED = 'This turn starts a new Codex conversation, without the earlier turns: part of the instructions the earlier conversation started with was withdrawn since, and Codex would have gone on sending it.';
+
 export interface CodexHarnessOptions {
   /**
    * The app's tools, as app-server dynamic tools: each call a kernel effect
@@ -158,6 +161,10 @@ export interface CodexHarnessOptions {
   model?: string;
   /** Developer instructions for the thread (`developerInstructions`). */
   instructions?: string;
+  /** This launch's withdrawable digests (SessionSpec.withdrawable). Codex keeps a thread's first developer instructions
+   *  on every resume, so a thread started with a digest missing here is not resumed: a new thread starts, and the run is
+   *  told so (a `notice`). */
+  withdrawable?: readonly string[];
   /** Replace Codex's own base instructions (they describe its built-in tools). */
   baseInstructions?: string;
   /** Reasoning effort per turn. Default Codex's. */
@@ -710,7 +717,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // again: only a canonical one is ever uploaded or tailed.
       const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
       const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
-      const resume = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
+      const resumable = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
+      // A thread started with instructions this launch withdrew: Codex would go on sending them (it keeps a thread's first
+      // developer instructions), so a new thread starts, without the earlier turns, and the run's log says so.
+      const restart = resumable !== undefined && withdrawnSince(resumable.withdrawable, options.withdrawable);
+      if (restart) ctx.live({ type: 'notice', text: CONVERSATION_RESTARTED });
+      const resume = restart ? undefined : resumable;
       // Settled before Codex starts (below): a host call the rollout left with no output gets one.
       let lines = resume ? restored : [];
       // The restored rollout's length in bytes, where the tail starts. Its bytes are made only for the upload (rolloutFile), never
@@ -1165,7 +1177,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // The path is the VM's word: the driver tails only the one it would derive itself (no file is no thread to mirror: every later drive would start over).
         const path = rolloutPathIn(homes, String(started?.thread?.path ?? ''), id);
         threadId = id;
-        journal.append(THREAD_STREAM, { threadId, path } satisfies ThreadRecord, { id: `thread:${threadId}` });
+        journal.append(THREAD_STREAM, { threadId, path, ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
         tail = await machine.tail('codex-home', path, { offset: 0 });
       }
       stream = rolloutStream(threadId);
