@@ -238,8 +238,11 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
   const link = linkScript(opts.cwd);
   const { startPtyPane, SANDBOX_MCP } = await import("./pty-pane.js");
   const acp = await import("@parcha/agentrun-harness-acp");
+  // A reply the person cuts off (Esc) is one agy drops from its conversation: the proxy keeps it and puts it back.
+  const replies = acp.interruptedReplies();
   const pane = await startPtyPane({
     ...opts,
+    route: { ...opts.route, fetch: replies.fetch(opts.route.fetch) },
     cli: AGY_CLI,
     tag: "agy-attach",
     cwd: opts.cwd,
@@ -256,6 +259,7 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         // AGY_SIDE_MODEL (its title model too) and escalates to AGY_RATER_MODEL. Refused, every tool call waits on the
         // rater and the turn stalls.
         sideModels: [acp.AGY_SIDE_MODEL, acp.AGY_RATER_MODEL],
+        replies,
         ...(opts.route.provider.auth === "x-api-key" ? { auth: "x-goog-api-key" as const } : {}),
       }),
     configure: async ({ bridge, sandbox, proxy }) => {
