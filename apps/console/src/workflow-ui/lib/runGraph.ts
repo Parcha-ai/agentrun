@@ -84,6 +84,16 @@ export const isFinal = (status: string) => ["completed", "failed", "cancelled", 
  *  the server serves with `paused` false). Its begun nodes and items show the server's "working" with nothing in flight. */
 export const isHeld = (run: RunGraph["run"]) => run.paused || run.status === "paused" || run.status === "input_required";
 
+/** A workflow run's status as its header says it, so the header and the graph agree. The graph's `paused` is the pause's or
+ *  the resume's answer as soon as it lands; the run's status changes only once the calls in flight have ended (a pause)
+ *  or the run is claimed again (a resume). Until then a paused working run reads paused, and a resumed paused one working. */
+export function headerStatus(status: string, graph: Pick<RunGraph["run"], "paused"> | null | undefined): string {
+  if (!graph) return status;
+  if (graph.paused && status === "working") return "paused";
+  if (!graph.paused && status === "paused") return "working";
+  return status;
+}
+
 /** Every node's meta, from the graph node when it carries it, else from the workflow. */
 export function metaOf(workflow: unknown, graph: WorkflowGraph): Record<string, NodeMeta> {
   return Object.fromEntries(graph.nodes.map((n) => [n.path, nodeMeta(workflow, n.path, n as unknown as Record<string, unknown>)]));
