@@ -34,6 +34,10 @@ const OWN_TABLES = /^\[\s*(tui|features|notice)(\s*\]|\.)/;
 /** The session's own settings, last in the TUI's config so none of the person's replaces them: no sandbox or approval of
  *  Codex's own (the box is the sandbox, and no command runs here), and no update check. */
 const SESSION_CONFIG = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\ncheck_for_update_on_startup = false\n';
+/** Codex on its own (alternate) screen, whatever the person's [tui] says: the CLI wipes the exit summary Codex prints
+ *  after leaving it (leaveRoom), which holds a command that dies with this CLI. Drawn inline, there would be no line
+ *  between the TUI's transcript and the summary. */
+const ALT_SCREEN = 'alternate_screen = "always"';
 
 /** The TUI's config.toml: the kept lines of the person's (`own`, their config.toml's text, or undefined), then the
  *  session's. A top-level key is kept when OWN_KEYS has it; a table, with every line under it, when OWN_TABLES matches
@@ -58,6 +62,7 @@ export function tuiConfig(own) {
       open = true;
       continue;
     }
+    if (table && key && key[1] === "alternate_screen" && /^\[\s*tui\s*\]/.test(kept.findLast((k) => k.startsWith("[")))) continue;
     if (table === undefined ? key && OWN_KEYS.has(key[1]) : table && key) kept.push(line.trim());
   }
   const top = [];
@@ -66,6 +71,15 @@ export function tuiConfig(own) {
   for (const line of kept) {
     if (line.startsWith("[")) inTable = true;
     (inTable || line === "" ? rest : top).push(line);
+  }
+  // ALT_SCREEN at the end of the person's [tui] table, or in a [tui] of its own: a second [tui] is a config Codex refuses.
+  const tui = rest.findIndex((line) => /^\[\s*tui\s*\]\s*(#.*)?$/.test(line));
+  if (tui < 0) rest.push("", "[tui]", ALT_SCREEN);
+  else {
+    const next = rest.findIndex((line, i) => i > tui && line.startsWith("["));
+    let end = next < 0 ? rest.length : next;
+    while (end > tui + 1 && rest[end - 1] === "") end -= 1;
+    rest.splice(end, 0, ALT_SCREEN);
   }
   return [...top, SESSION_CONFIG.trimEnd(), "", "[analytics]", "enabled = false", ...rest, ""].join("\n");
 }
@@ -95,8 +109,162 @@ export function tuiArgs(args) {
   return [...(has("-C", "--cd") ? [] : ["-C", "/workspace"]), ...args];
 }
 
-/** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. */
-function relay(sock, base, path, token) {
+/** Rows Codex's exit summary takes at `columns`, at most, when attached through `sock` (codex-rs exit_summary.rs): the
+ *  disconnect line, "To reconnect, run:", its resume command, the stop line with its agents command, token usage. Each
+ *  wraps at the terminal's width; a thread id is 36 characters, a key's label and the token counts are given room. */
+export function summaryRows(sock, columns) {
+  const remote = `codex --remote unix://${sock}`.length + 2;
+  const lines = [58, 18, 2 + remote + 8 + 36, 27 + remote + 7 + 32 + 24, 140];
+  return lines.reduce((rows, length) => rows + Math.ceil(length / Math.max(columns, 1)), 0);
+}
+
+/** Room under the cursor for what Codex prints once it leaves its screen, on a terminal (`out` a TTY) where Codex draws on
+ *  its own screen (no --no-alt-screen): `rows` blank rows (the summary's, bounded by the terminal's height), the cursor
+ *  back at their top and saved there (DECSC). Codex enters its screen from that cursor and is put back on it as it
+ *  leaves. `wipe()` returns there and erases down (DECRC, ED): the summary, with nothing above it. A summary longer than
+ *  the room scrolls the screen, and the rows wiped are then its last ones: what the terminal showed before is kept
+ *  either way. Undefined where there is no such room to keep. */
+export function leaveRoom(out, args, sock) {
+  if (out?.isTTY !== true || args.includes("--no-alt-screen")) return undefined;
+  const rows = Math.min(summaryRows(sock, out.columns || 80), Math.max((out.rows || 24) - 2, 0));
+  if (rows < 1) return undefined;
+  out.write(`${"\n".repeat(rows)}\x1b[${rows}A\x1b7`);
+  return { wipe: () => out.write("\x1b8\x1b[J") };
+}
+
+/** The largest WebSocket message the thread tap reads (a resume's answer carries the thread's turns). */
+const TAP_MAX = 32 * 1024 * 1024;
+/** Requests whose answer is the thread the TUI then shows (codex app-server): a new one, an earlier one, a fork. */
+const THREAD_METHODS = new Set(["thread/start", "thread/resume", "thread/fork"]);
+const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The text messages of one direction of a WebSocket, however its bytes are cut: `onText` for each whole one that
+ *  `wanted()` asked for as it began. After an HTTP handshake first when `handshake` (the server's side, from its 101).
+ *  Binary, control and unwanted frames are passed over without being kept. A wanted message past TAP_MAX, or bytes that
+ *  are not WebSocket, end the reading and call `lost()`. Never throws. */
+function textMessages(onText, { handshake = false, wanted = () => true, lost }) {
+  let list = [];
+  let have = 0;
+  let need = 0;
+  let head = handshake;
+  let drop = 0;
+  let parts = [];
+  let size = 0;
+  let text = false;
+  let dead = false;
+  const die = () => ((dead = true), (list = []), (parts = []), lost());
+  return (chunk) => {
+    if (dead) return;
+    try {
+      if (drop > 0) {
+        const n = Math.min(drop, chunk.length);
+        drop -= n;
+        chunk = chunk.subarray(n);
+      }
+      // Kept as a list until a frame is whole: one copy per frame, however many chunks it came in.
+      list.push(chunk);
+      have += chunk.length;
+      if (have < need) return;
+      let buf = list.length === 1 ? list[0] : Buffer.concat(list, have);
+      list = [];
+      have = 0;
+      need = 0;
+      const wait = (n) => ((list = [buf]), (have = buf.length), (need = n));
+      if (head) {
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return buf.length > 65536 ? die() : wait(0);
+        buf = buf.subarray(end + 4);
+        head = false;
+      }
+      for (;;) {
+        if (buf.length < 2) return wait(2);
+        const fin = (buf[0] & 0x80) !== 0;
+        const op = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let length = buf[1] & 0x7f;
+        let at = 2;
+        if (length === 126) {
+          if (buf.length < 4) return wait(4);
+          length = buf.readUInt16BE(2);
+          at = 4;
+        } else if (length === 127) {
+          if (buf.length < 10) return wait(10);
+          const big = buf.readBigUInt64BE(2);
+          if (big > BigInt(Number.MAX_SAFE_INTEGER)) return die();
+          length = Number(big);
+          at = 10;
+        }
+        const keyAt = at;
+        if (masked) at += 4;
+        if (buf.length < at) return wait(at);
+        // A text or binary frame begins a message; a continuation (op 0) goes on with one; op 8 and up are control frames.
+        if (op === 1 || op === 2) (parts = []), (size = 0), (text = op === 1 && wanted());
+        if (op < 8 && (!text || size + length > TAP_MAX)) {
+          if (text) return die();
+          // Not read: passed over without being kept.
+          const n = Math.min(buf.length - at, length);
+          drop = length - n;
+          buf = buf.subarray(at + n);
+          if (drop > 0) return;
+          continue;
+        }
+        if (buf.length < at + length) return wait(at + length);
+        const key = masked ? buf.subarray(keyAt, keyAt + 4) : undefined;
+        let payload = buf.subarray(at, at + length);
+        buf = buf.subarray(at + length);
+        if (op >= 8) continue;
+        if (key) payload = Buffer.from(payload.map((byte, i) => byte ^ key[i & 3]));
+        parts.push(payload);
+        size += payload.length;
+        if (fin) {
+          const whole = Buffer.concat(parts);
+          (parts = []), (size = 0), (text = false);
+          onText(whole.toString("utf8"));
+        }
+      }
+    } catch {
+      die();
+    }
+  };
+}
+
+/** The thread the TUI is on, read from what passes through the relay. Per connection (`connection()`): its client side
+ *  (the TUI's frames, masked) and its server side (from the 101 on). A thread/start, thread/resume or thread/fork the TUI
+ *  asks for (not an ephemeral one) is kept by its request id, and the answer to it names the thread (`result.thread.id`).
+ *  The server's messages are read only while such an answer is awaited. `thread()`: the latest so answered on any
+ *  connection; undefined when there is none, or when a message that could have moved it was not read (too big, or bytes
+ *  that are not WebSocket), so a thread it names is never stale. Never a thread another request or a notification names
+ *  (a thread/read, a sub-agent's thread/started). */
+export function threadTap() {
+  let latest;
+  let lost = false;
+  const lose = () => void (lost = true);
+  return {
+    thread: () => (lost ? undefined : latest),
+    connection() {
+      const asked = new Map();
+      const client = textMessages((text) => {
+        if (!text.includes('"thread/')) return;
+        const message = JSON.parse(text);
+        // Not an ephemeral one (the TUI's own side requests, a title's): Codex keeps no rollout of it to resume.
+        if (THREAD_METHODS.has(message?.method) && message.id !== undefined && message.params?.ephemeral !== true) asked.set(JSON.stringify(message.id), message.method);
+      }, { lost: lose });
+      const server = textMessages((text) => {
+        if (!text.includes('"thread"')) return;
+        const message = JSON.parse(text);
+        const key = JSON.stringify(message?.id);
+        if (message?.id === undefined || !asked.delete(key)) return;
+        const id = message.result?.thread?.id;
+        if (typeof id === "string" && THREAD_ID.test(id)) latest = id;
+      }, { handshake: true, wanted: () => asked.size > 0, lost: lose });
+      return { client, server };
+    },
+  };
+}
+
+/** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What passes through is
+ *  read by `tap` (threadTap), never changed. */
+function relay(sock, base, path, token, tap) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -112,6 +280,10 @@ function relay(sock, base, path, token) {
       remote.once(ready, () => {
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
+        const read = tap.connection();
+        if (rest.length) read.client(rest);
+        remote.on("data", read.server);
+        local.on("data", read.client);
         remote.pipe(local);
         local.pipe(remote);
         local.resume();
@@ -189,7 +361,8 @@ export const CODEX = {
     mkdirSync(cache, { recursive: true, mode: 0o700 });
     const dir = mkdtempSync(join(cache, "codex-"));
     const sock = join(dir, "codex.sock");
-    const server = await relay(sock, base, path, target.token);
+    const tap = threadTap();
+    const server = await relay(sock, base, path, target.token, tap);
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -202,6 +375,7 @@ export const CODEX = {
     // of this machine's.
     const work = join(dir, "workspace");
     mkdirSync(work, { mode: 0o700 });
+    const room = leaveRoom(io.stdout, args, sock);
     const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(args)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const ignore = () => {};
     process.on("SIGINT", ignore);
@@ -225,7 +399,13 @@ export const CODEX = {
       io.stderr.write(`agentrun codex: run ${runId} ended (${ended}): its Codex session with it\n`);
       return 0;
     }
-    io.stderr.write(`agentrun codex: run ${runId}'s session goes on. To attach again: agentrun codex --run ${runId}\n  To end it: agentrun runs stop ${runId}\n`);
+    // A plain exit: the summary Codex printed under the cursor names this machine's socket and a command that dies with
+    // this CLI; this line replaces it. Anything else (an error, a run that ended) leaves what Codex said.
+    if (code === 0) room?.wipe();
+    // The conversation left, by its thread, when the relay read one; else attaching again opens a new one.
+    const thread = tap.thread();
+    const again = thread ? `To reopen this conversation: agentrun codex --run ${runId} resume ${thread}\n  A new one: agentrun codex --run ${runId}` : `To attach again: agentrun codex --run ${runId}`;
+    io.stderr.write(`agentrun codex: run ${runId}'s session goes on. ${again}\n  To end it: agentrun runs stop ${runId}\n`);
     return code === 0 ? 0 : 1;
   },
 };

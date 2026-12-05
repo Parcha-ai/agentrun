@@ -49,7 +49,7 @@ c.on("data", (d) => {
 });
 `;
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0 } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [] };
   let status = "queued";
   const server = createServer(async (req, res) => {
@@ -82,7 +82,12 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     socket.once("end", () => (session.ended = true));
     socket.once("error", () => (session.reset = true));
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
-    socket.pipe(socket);
+    // `thread`: a session that answers the TUI's first request (id 0) with that thread, as Codex's app server does.
+    if (thread === undefined) return socket.pipe(socket);
+    socket.once("data", () => {
+      const text = Buffer.from(JSON.stringify({ id: 0, result: { thread: { id: thread } } }));
+      socket.write(Buffer.concat([Buffer.from([0x81, text.length]), text]));
+    });
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -521,4 +526,236 @@ test("a codex of another version: the pinned one runs from the cache; a package 
   const relativeCodex = await cli(env, ["codex", "--codex", `./${relative(dir, join(bin, "codex"))}`, "--agent", "coder", "--base-url", base], { cwd: dir });
   assert.equal(relativeCodex.code, 0, relativeCodex.err);
   assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(bin, "codex"));
+});
+
+// Leaving the TUI on a terminal. Codex prints its own exit summary on stdout once it has left its screen: "To reconnect,
+// run: codex --remote unix://<this machine's socket> resume <thread>", a command that dies with this CLI (the socket is
+// its relay's, removed at the exit), and a path of this machine's. The CLI keeps room for it under the cursor before
+// the TUI starts and wipes it after a plain exit, so its own line is the one left. On a real terminal (tmux): what was
+// on the screen before stays, and a summary that outgrows the room, a Codex that never drew its screen, or one told to
+// draw inline (--no-alt-screen) leaves today's output.
+
+const TMUX = (() => {
+  try {
+    execFileSync("tmux", ["-V"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+/** A codex that behaves as Codex 0.172 does on a terminal: its screen on the alternate one (unless --no-alt-screen),
+ *  then, once it has left it, its exit summary on stdout with the --remote socket in it (codex-rs exit_summary.rs).
+ *  FAKE_EXTRA lines more first (Codex's archive warnings); FAKE_FAIL: an error on stderr before any screen, exit 1. */
+const SCREEN_CODEX = `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const sock = args[args.indexOf("--remote") + 1];
+writeFileSync(process.env.SAW, JSON.stringify({ args, config: readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8") }));
+if (process.env.FAKE_FAIL) {
+  process.stderr.write("Error: failed to connect to remote app server at \`" + sock + "\`\\n");
+  process.exit(1);
+}
+const alt = !args.includes("--no-alt-screen");
+process.stdout.write(alt ? "\\x1b[?1049h\\x1b[H\\x1b[2JCODEX-SCREEN\\r\\n" : "INLINE-TRANSCRIPT\\r\\n");
+setTimeout(() => {
+  if (alt) process.stdout.write("\\x1b[?1049l");
+  const lines = Array.from({ length: Number(process.env.FAKE_EXTRA || 0) }, (_, i) => "Archive of thread " + i + " was not confirmed.");
+  lines.push("Disconnected from this task. Any running work continues.", "To reconnect, run:", "  \\x1b[36mcodex --remote " + sock + " resume 123e4567-e89b-12d3-a456-426614174000\\x1b[39m", "Stop the current turn: run \\x1b[36mcodex --remote " + sock + " agents\\x1b[39m, select this task, and press x.", "Token usage so far: total=12,345 input=12,000 (+ 8,000 cached) output=345 (reasoning 100)");
+  for (const line of lines) process.stdout.write(line + "\\n");
+  process.exit(0);
+}, 300);
+`;
+
+/** The CLI run in a tmux pane of `columns` x `rows`, after a line of the shell's own: the pane's whole text (its
+ *  scrollback too, wrapped lines joined) once the CLI has exited, and its exit code. */
+async function inTmux(t, dir, env, args, { columns = 100, rows = 30 } = {}) {
+  const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const script = join(dir, "run.sh");
+  const exports = Object.entries(env).map(([key, value]) => `export ${key}=${quote(value)}`);
+  writeFileSync(script, ["unset TMUX", ...exports, "printf 'BEFORE-MARK\\n'", `${quote(process.execPath)} ${quote(new URL("../bin/agentrun.mjs", import.meta.url).pathname)} ${args.map(quote).join(" ")}`, 'echo "CLI-EXIT=$?"', "sleep 60", ""].join("\n"));
+  const socket = `agentrun-test-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmux = (...rest) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...rest], { encoding: "utf8" });
+  tmux("new-session", "-d", "-x", String(columns), "-y", String(rows), "-s", "t", `sh ${quote(script)}`);
+  t.after(() => {
+    try {
+      tmux("kill-server");
+    } catch {}
+  });
+  const end = Date.now() + 30_000;
+  for (;;) {
+    const text = tmux("capture-pane", "-p", "-J", "-S", "-", "-t", "t");
+    const exit = /CLI-EXIT=(\d+)/.exec(text);
+    if (exit) return { text, code: Number(exit[1]) };
+    if (Date.now() > end) throw new Error(`the CLI never exited in tmux:\n${text}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+function screenCodexIn(dir, env) {
+  const codex = join(dir, "codex");
+  writeFileSync(codex, SCREEN_CODEX);
+  chmodSync(codex, 0o755);
+  return { codex, env: { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), TERM: "xterm-256color" }, saw: () => JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")) };
+}
+
+test("leaving the TUI on a terminal: Codex's summary, with this machine's socket and a command that dies with the CLI, is wiped; the CLI's own line is left, and what was on the screen before stays", { skip: !TMUX && "no tmux on this machine", timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-leave");
+  const { base } = await standIn(t, { readyAfter: 0 });
+  const { codex, env, saw } = screenCodexIn(dir, base0);
+  const { text, code } = await inTmux(t, dir, env, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex]);
+  assert.equal(code, 0, text);
+  assert.match(text, /BEFORE-MARK/, `what was on the screen before stays:\n${text}`);
+  assert.match(text, /agentrun codex: run run-7\n/, text);
+  assert.doesNotMatch(text, /unix:\/\/|codex\.sock|To reconnect|Stop the current turn/, `no socket of this machine's, no command that dies with the CLI:\n${text}`);
+  assert.match(text, /run run-7's session goes on\. To attach again: agentrun codex --run run-7\n {2}To end it: agentrun runs stop run-7\n/, text);
+  assert.match(saw().config, /^\[tui\]\nalternate_screen = "always"$/m, "Codex draws on its own screen, whatever the person's config says");
+});
+
+test("a summary longer than the room kept for it, a Codex that fails before drawing its screen, or one told to draw inline: the terminal keeps today's output, never less", { skip: !TMUX && "no tmux on this machine", timeout: 90_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-leave-keep");
+  const { base } = await standIn(t, { readyAfter: 0 });
+  const { codex, env } = screenCodexIn(dir, base0);
+  const args = ["codex", "--agent", "coder", "--base-url", base, "--codex", codex];
+
+  const long = await inTmux(t, dir, { ...env, FAKE_EXTRA: "40" }, args);
+  assert.equal(long.code, 0, long.text);
+  assert.match(long.text, /BEFORE-MARK/, `nothing above the room is wiped:\n${long.text}`);
+  assert.match(long.text, /To attach again: agentrun codex --run run-7/, long.text);
+
+  const failed = await inTmux(t, dir, { ...env, FAKE_FAIL: "1" }, args);
+  assert.equal(failed.code, 1, failed.text);
+  assert.match(failed.text, /Error: failed to connect to remote app server/, `Codex's error stays on the screen:\n${failed.text}`);
+
+  const inline = await inTmux(t, dir, env, [...args, "--", "--no-alt-screen"]);
+  assert.equal(inline.code, 0, inline.text);
+  assert.match(inline.text, /INLINE-TRANSCRIPT/, `a TUI drawn inline keeps its transcript:\n${inline.text}`);
+  assert.match(inline.text, /To reconnect, run:/, "and its summary, as today");
+});
+
+test("the TUI's config puts Codex on its own screen: the person's [tui] table kept, their alternate_screen replaced", async () => {
+  const { tuiConfig } = await import("../lib/codex.mjs");
+  assert.match(tuiConfig(undefined), /\n\[tui\]\nalternate_screen = "always"\n$/);
+  const own = tuiConfig('[tui]\ntheme = "dark"\nalternate_screen = "never"\n\n[features]\nx = true\n');
+  assert.match(own, /\[tui\]\ntheme = "dark"\nalternate_screen = "always"\n\n\[features\]\nx = true\n$/);
+  assert.equal(own.match(/alternate_screen/g).length, 1, "one key: a second would be a config Codex refuses");
+  assert.equal(tuiConfig('[tui.notifications]\nx = 1\n').match(/^\[tui\]$/gm).length, 1);
+  assert.equal(tuiConfig('[tui] # mine\ntheme = "dark"\n').match(/^\[tui\]/gm).length, 1, "a header with a comment is the same table");
+});
+
+// The conversation left, by its thread: the relay reads it from what the TUI and the session say through it (the
+// answer to the TUI's thread/start, thread/resume or thread/fork), and the CLI's line reopens it.
+
+/** A WebSocket frame: `text` in one frame (FIN, text), masked as a client's are when `mask`. */
+function frame(text, mask) {
+  const payload = Buffer.from(text, "utf8");
+  const head = payload.length < 126 ? Buffer.from([0x81, payload.length]) : payload.length < 65536 ? Buffer.from([0x81, 126, payload.length >> 8, payload.length & 255]) : (() => {
+    const h = Buffer.alloc(10);
+    h[0] = 0x81;
+    h[1] = 127;
+    h.writeBigUInt64BE(BigInt(payload.length), 2);
+    return h;
+  })();
+  if (!mask) return Buffer.concat([head, payload]);
+  head[1] |= 0x80;
+  const key = Buffer.from([1, 2, 3, 4]);
+  return Buffer.concat([head, key, Buffer.from(payload.map((byte, i) => byte ^ key[i & 3]))]);
+}
+
+const THREAD = "01a2452f-bef2-76f3-932f-b90fef22e495";
+
+test("the thread the TUI is on: the answer to its thread/start, resume or fork, read from frames however the bytes are cut; an ephemeral thread, a thread another request names, or bytes that are not WebSocket are no thread", async () => {
+  const { threadTap } = await import("../lib/codex.mjs");
+  const tap = threadTap();
+  const bytes = (...parts) => Buffer.concat(parts);
+  const { client, server } = tap.connection();
+  server(Buffer.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"));
+  const ask = frame(JSON.stringify({ id: 3, method: "thread/start", params: { cwd: "/workspace" } }), true);
+  // Cut anywhere: a byte at a time.
+  for (const byte of ask) client(Buffer.from([byte]));
+  assert.equal(tap.thread(), undefined, "asked, not yet answered");
+  const answer = bytes(frame(JSON.stringify({ method: "thread/started", params: { thread: { id: "aaaaaaaa-0000-0000-0000-000000000000" } } })), frame(JSON.stringify({ id: 3, result: { thread: { id: THREAD, preview: "x".repeat(70_000) } } })));
+  server(answer.subarray(0, 5));
+  server(answer.subarray(5));
+  assert.equal(tap.thread(), THREAD, "the answer's thread, never another a notification names");
+
+  // An ephemeral thread (the TUI's own side request, a title's: Codex keeps no rollout of it, so it can't be resumed).
+  client(frame(JSON.stringify({ id: "temporary-structured-1", method: "thread/start", params: { ephemeral: true, threadSource: "thread_title" } }), true));
+  server(frame(JSON.stringify({ id: "temporary-structured-1", result: { thread: { id: "dddddddd-0000-4000-8000-000000000000" } } })));
+  assert.equal(tap.thread(), THREAD, "an ephemeral thread is never the conversation left");
+  // A thread/read of another thread is not the one the TUI is on.
+  client(frame(JSON.stringify({ id: 4, method: "thread/read", params: { threadId: "bbbbbbbb-0000-0000-0000-000000000000" } }), true));
+  server(frame(JSON.stringify({ id: 4, result: { thread: { id: "bbbbbbbb-0000-0000-0000-000000000000" } } })));
+  assert.equal(tap.thread(), THREAD);
+  // A resume (another connection of the same TUI's, as a reconnect makes) moves it.
+  const { client: second, server: secondServer } = tap.connection();
+  secondServer(Buffer.from("HTTP/1.1 101 Switching Protocols\r\n\r\n"));
+  second(frame(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "cccccccc-0000-4000-8000-000000000000" } }), true));
+  secondServer(frame(JSON.stringify({ id: 1, result: { thread: { id: "cccccccc-0000-4000-8000-000000000000" } } })));
+  assert.equal(tap.thread(), "cccccccc-0000-4000-8000-000000000000");
+  // An id that is no thread id never reaches the terminal.
+  second(frame(JSON.stringify({ id: 2, method: "thread/fork", params: {} }), true));
+  secondServer(frame(JSON.stringify({ id: 2, result: { thread: { id: "\u001b]0;x\u0007" } } })));
+  assert.equal(tap.thread(), "cccccccc-0000-4000-8000-000000000000");
+
+  // A server message no answer is awaited for, however big, is passed over unkept, and the tap reads on.
+  const big = Buffer.alloc(10);
+  big[0] = 0x81;
+  big[1] = 127;
+  big.writeBigUInt64BE(BigInt(40 * 1024 * 1024), 2);
+  secondServer(big);
+  const zeros = Buffer.alloc(1024 * 1024);
+  for (let i = 0; i < 40; i += 1) secondServer(zeros);
+  second(frame(JSON.stringify({ id: 5, method: "thread/start", params: {} }), true));
+  secondServer(frame(JSON.stringify({ id: 5, result: { thread: { id: "eeeeeeee-0000-4000-8000-000000000000" } } })));
+  assert.equal(tap.thread(), "eeeeeeee-0000-4000-8000-000000000000");
+  // One that could have named the thread and is too big to read: the thread is no longer known, never a stale one.
+  second(frame(JSON.stringify({ id: 6, method: "thread/resume", params: {} }), true));
+  big.writeBigUInt64BE(BigInt(33 * 1024 * 1024), 2);
+  secondServer(big);
+  assert.equal(tap.thread(), undefined);
+
+  // Not WebSocket after the handshake: the tap stops, and says no thread.
+  const junk = threadTap();
+  const { client: junkClient, server: junkServer } = junk.connection();
+  junkServer(Buffer.from("HTTP/1.1 101 Switching Protocols\r\n\r\n"));
+  junkClient(frame(JSON.stringify({ id: 1, method: "thread/start" }), true));
+  junkServer(Buffer.from([0x81, 127, 255, 255, 255, 255, 255, 255, 255, 255]));
+  junkServer(frame(JSON.stringify({ id: 1, result: { thread: { id: THREAD } } })));
+  assert.equal(junk.thread(), undefined);
+});
+
+/** A codex that starts a thread through the relay as Codex does (a masked thread/start), and exits once answered. */
+const THREAD_CODEX = `#!/usr/bin/env node
+import { connect } from "node:net";
+const args = process.argv.slice(2);
+const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
+const text = Buffer.from(JSON.stringify({ id: 0, method: args.includes("resume") ? "thread/resume" : "thread/start", params: {} }));
+const key = Buffer.from([9, 8, 7, 6]);
+const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
+let got = Buffer.alloc(0);
+let asked = false;
+c.on("data", (d) => {
+  got = Buffer.concat([got, d]);
+  if (!asked && got.includes("\\r\\n\\r\\n")) {
+    asked = true;
+    c.write(Buffer.concat([Buffer.from([0x81, 0x80 | text.length]), key, Buffer.from(text.map((b, i) => b ^ key[i & 3]))]));
+  }
+  if (got.includes("result")) (c.end(), process.exit(0));
+});
+`;
+
+test("the CLI's line reopens the conversation left, by its thread, on the same run; with no thread read, the line is today's", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-thread");
+  const { base } = await standIn(t, { readyAfter: 0, thread: THREAD });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, THREAD_CODEX);
+  chmodSync(codex, 0o755);
+  const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
+  const out = await cli(env, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex]);
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, new RegExp(`run run-7's session goes on\\. To reopen this conversation: agentrun codex --run run-7 resume ${THREAD}\\n {2}A new one: agentrun codex --run run-7\\n {2}To end it: agentrun runs stop run-7\\n`), out.err);
+  const resumed = await cli(env, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex, "resume", THREAD]);
+  assert.equal(resumed.code, 0, resumed.err);
+  assert.match(resumed.err, new RegExp(`To reopen this conversation: agentrun codex --run run-7 resume ${THREAD}\\n`), "a resumed one, the same");
 });
