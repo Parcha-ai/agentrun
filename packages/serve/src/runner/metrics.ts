@@ -8,9 +8,10 @@
 // passes its decisions. `effort` is the level the run ran at and `model`, on a harness other than pi, the model its
 // revision named — both as storedMetrics added them, resolved by the caller from the run's launch and harness.
 import { type DecisionLike, type EntryLike, runMetricsWithDecisions, type RunMetrics, timelineOf } from "../timeline/index.js";
-import { billedToPlan, costOfParts, type CostParts, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { billedToPlan, costOfParts, type CostParts, type RateOf, ratedRecords, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
+import { servedProviderOfHost } from "../model-charger.js";
 import { anthropicModelId } from "../provider.js";
 import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
 
@@ -32,7 +33,11 @@ import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
  *  output and cache, as each booking reported them; none yet for one in flight). Each is $0 to the run by the kernel's one
  *  rule (turnCostOf), however it ended: the plan pays for it, so no reader counts it unpriced. Counted as `requests` is:
  *  a request booked twice is one. */
-export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true };
+/** `stopped`: of its requests with a known figure, those our side stopped part way (bookRequest's rule `stopped`: a person's
+ *  cancel or stop, the cap) and the sum of their figures, in `usd`: each its estimate of what streamed (its input, its
+ *  output so far) at its price, or its hold. A provider's meter keeps no usage for such a request on some routes, so a
+ *  host that bills by its meter reads these to bill what the meter lacks. Absent when there is none. */
+export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true; readonly stopped?: { readonly requests: number; readonly usd: number } };
 
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
@@ -119,6 +124,7 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
   let estimated = 0;
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const plan = { requests: 0, tokens: 0 };
+  const stopped = { requests: 0, usd: 0 };
   // Each request is booked once, as the kernel's sessionSpendOf reads it: a second runner.turn of a turn already booked
   // (two bookings of one session that each read it open, a cut written twice) counts no money and no request again.
   const booked = new Set<string>();
@@ -148,6 +154,8 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
     if (own.usd === null) unpriced += 1;
     else if (own.atMost) (bounded += own.usd), (atMost += 1);
     else known += own.usd;
+    // One our side stopped part way, at a figure: counted apart too (BookedSpend.stopped). A plan's costs the run nothing.
+    if (own.usd !== null && d.rule === "stopped" && d.billing !== "plan") (stopped.requests += 1), (stopped.usd += own.usd);
     // How its figure was reached (costBasisOf): a price table's (the proxy's `estimated`, or a hold), or the provider's own
     // (the proxy keeps the table's figure beside a reported one, `tableUsd`). A native or SDK task's one booking for the whole
     // task (`aggregate`, native-loop.ts and sdk-loop.ts) carries its harness's own figure, an estimate. A plan's request
@@ -165,7 +173,7 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
       if (d.billing === "plan") plan.tokens += d.usage[key] as number;
     }
   }
-  return { usd: unpriced ? null : known + bounded, known, bounded, unpriced, atMost, requests, unmetered, models, tokens, priced: { reported, estimated }, plan, ...(requests > 0 && free === requests ? { free: true as const } : {}) };
+  return { usd: unpriced ? null : known + bounded, known, bounded, unpriced, atMost, requests, unmetered, models, tokens, priced: { reported, estimated }, plan, ...(requests > 0 && free === requests ? { free: true as const } : {}), ...(stopped.requests > 0 ? { stopped } : {}) };
 }
 
 /** The run's decisions whose ids are in `ids` (each booked as `decision:<id>`), as bookedSpend reads its decisions, with
@@ -278,12 +286,14 @@ export function cliModelWorked(entries: readonly EntryLike[]): boolean {
   // A run its learned workflow served first and answered (runner/workflow-first.ts, the loop's WORKFLOW_FIRST entry) keeps
   // the step's call and the workflow's answer, as the model's message written with that entry (pi's too: adapter-loop.ts
   // serveFirst): neither took a model request of the run's agent. Only that one message is passed over: a model message
-  // after it (a follow-up's answer, its look-back's) is the model at work, so with nothing booked its cost is unknown.
+  // after it (a follow-up's answer, its look-back's) is the model at work, so with nothing booked its cost is unknown. The
+  // calls the served workflow made (`<step's call>/<key>`, adapter-loop.ts servedNested) are its own, as the step is.
   const roleOf = (e: EntryLike) => (e.data as { role?: unknown } | undefined)?.role;
+  const served = (callId: unknown) => callId === WORKFLOW_FIRST_CALL || (typeof callId === "string" && callId.startsWith(`${WORKFLOW_FIRST_CALL}/`));
   const servedAt = entries.findLastIndex((e) => e.kind === WORKFLOW_FIRST && (e.data as { outcome?: unknown } | undefined)?.outcome === "answered");
   const servedAnswer = servedAt < 0 ? -1 : entries.slice(0, servedAt).findLastIndex((e) => e.kind === KINDS.message && roleOf(e) === "model");
   return entries.some((e, i) => {
-    if (e.kind === KINDS.callStart) return (e.data as { callId?: unknown } | undefined)?.callId !== WORKFLOW_FIRST_CALL;
+    if (e.kind === KINDS.callStart) return !served((e.data as { callId?: unknown } | undefined)?.callId);
     if (e.kind === KINDS.message) return roleOf(e) === "model" && i !== servedAnswer;
     return e.kind === KINDS.endOfRunTurn && roleOf(e) === "model";
   });
@@ -298,14 +308,16 @@ export function costIsBooked(entries: readonly EntryLike[], cli: boolean): boole
 
 /** What the run has spent and holds as its cap reads it (the kernel's sessionSpendOf over every session's records: a
  *  request still out at its hold and bound), for a run whose cost is its booking: the figure a gate holds it to (the
- *  runs list says bookedListSpend). Null when one session's is unknown, never 0 for it. */
-export function bookedCapSpend(entries: readonly EntryLike[]): number | null {
+ *  runs list says bookedListSpend). Null when one session's is unknown, never 0 for it. On a run with rates (`rateOf`,
+ *  its limits' rateOfLimits), the host's dollars: each session's records at their providers' rates (the kernel's
+ *  ratedRecords), as its cap reads them. */
+export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf): number | null {
   let spent = 0;
   // Every conversation that holds booking records, keyed or not, as bookedSpend reads them.
   const booking = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn).map((e) => Number(e.conversationId)));
   for (const conversation of booking) {
     const records = entries.filter((e) => Number(e.conversationId) === conversation && e.kind !== KINDS.sessionKey).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
-    const read = sessionSpendOf(records).spentUsd;
+    const read = sessionSpendOf(rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records).spentUsd;
     if (read === null) return null;
     spent += read;
   }

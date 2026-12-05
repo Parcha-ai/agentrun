@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseKey, readLock, snapshotDependencies } from './pnpm-lock.mjs';
-import { AUDIT_EXCEPTIONS, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
+import { AUDIT_EXCEPTIONS, advisoryLines, advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 
 const advisory = (id, severity) => ({ source: 1, title: id, url: `https://github.com/advisories/${id}`, severity, range: '>=4.0.0 <5.0.12' });
 const shrinkwrapped = 'node_modules/@earendil-works/pi-coding-agent/node_modules/brace-expansion';
@@ -235,6 +235,37 @@ test('the same advisory required by any other package, or by pi-coding-agent or 
     { ...consumerInstalled, [nested]: '1.6.0' }), [...spawnChain].sort(), 'a second copy of pi-mcp at another version');
 });
 
+test('cross-spawn GHSA-m6qr-m48x-3xhh (Windows, fixed in 7.1.0 as the other is) is accepted under the same pin, alone or with GHSA-ghv9-86vm-4v8m, and blocks under any other dependent', () => {
+  const report = crossSpawnReport();
+  const quote = advisory('GHSA-m6qr-m48x-3xhh', 'high');
+  for (const via of [[quote], [spawnAdvisory, quote]]) {
+    const { accepted, blocking } = auditBlockers(audit(crossSpawnReport({ 'cross-spawn': { ...report['cross-spawn'], via } })), beforeSpawnExpiry, AUDIT_EXCEPTIONS, consumerInstalled);
+    assert.deepEqual(blocking, [], via.map(advisoryOf => advisoryOf.url).join(' '));
+    assert.ok(accepted.some(entry => entry.package === 'cross-spawn'));
+  }
+  const otherDependent = crossSpawnReport({
+    'cross-spawn': { ...report['cross-spawn'], via: [quote], effects: [...report['cross-spawn'].effects, '@modelcontextprotocol/client'] },
+    '@modelcontextprotocol/client': pkg('@modelcontextprotocol/client', { via: ['cross-spawn'], effects: ['@parcha/agentrun-serve'] }),
+  });
+  assert.ok(spawnBlocked(otherDependent, { ...consumerInstalled, 'node_modules/@modelcontextprotocol/client': '2.4.0' }).includes('cross-spawn'), 'another dependent');
+});
+
+test('cross-spawn GHSA-w3gc-668g-rf8f (Windows, fixed in 7.1.1) is accepted under the same pin, alone or with the other two, and blocks under any other dependent', () => {
+  const report = crossSpawnReport();
+  const quote = advisory('GHSA-m6qr-m48x-3xhh', 'high');
+  const batch = advisory('GHSA-w3gc-668g-rf8f', 'high');
+  for (const via of [[batch], [spawnAdvisory, quote, batch]]) {
+    const { accepted, blocking } = auditBlockers(audit(crossSpawnReport({ 'cross-spawn': { ...report['cross-spawn'], via } })), beforeSpawnExpiry, AUDIT_EXCEPTIONS, consumerInstalled);
+    assert.deepEqual(blocking, [], via.map(advisoryOf => advisoryOf.url).join(' '));
+    assert.ok(accepted.some(entry => entry.package === 'cross-spawn'));
+  }
+  const otherDependent = crossSpawnReport({
+    'cross-spawn': { ...report['cross-spawn'], via: [batch], effects: [...report['cross-spawn'].effects, '@modelcontextprotocol/client'] },
+    '@modelcontextprotocol/client': pkg('@modelcontextprotocol/client', { via: ['cross-spawn'], effects: ['@parcha/agentrun-serve'] }),
+  });
+  assert.ok(spawnBlocked(otherDependent, { ...consumerInstalled, 'node_modules/@modelcontextprotocol/client': '2.4.0' }).includes('cross-spawn'), 'another dependent');
+});
+
 test('another critical or high advisory on cross-spawn blocks', () => {
   acceptsExactCase();
   const report = crossSpawnReport();
@@ -250,7 +281,7 @@ test('from 2026-12-15 the exception accepts nothing, and the gate names it: id, 
   const expiry = Date.parse('2026-12-15T00:00:00Z');
   assert.deepEqual(spawnBlocked(crossSpawnReport(), consumerInstalled, expiry), [...spawnChain].sort());
   assert.deepEqual(expiredExceptions(audit(crossSpawnReport()), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [
-    'The audit exception for cross-spawn GHSA-ghv9-86vm-4v8m, required by @earendil-works/pi-coding-agent@1.5.2 and @earendil-works/pi-mcp@1.5.2, expired on 2026-12-15: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.',
+    'The audit exception for cross-spawn GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, required by @earendil-works/pi-coding-agent@1.5.2 and @earendil-works/pi-mcp@1.5.2, expired on 2026-12-15: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.',
   ]);
   assert.deepEqual(expiredExceptions(audit({ 'brace-expansion': braceExpansion() }), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [], 'an expired exception is named only for a report it covers');
 });
@@ -265,4 +296,70 @@ test('a cross-spawn the consumer requires itself, or one no named package requir
     ['no dependents listed', (({ effects: _, ...rest }) => rest)(report['cross-spawn'])],
   ];
   for (const [label, entry] of cases) assert.ok(spawnBlocked(crossSpawnReport({ 'cross-spawn': entry })).includes('cross-spawn'), label);
+});
+
+// minimatch 11.0.3 and ws 8.21.0 as the package check's consumer has them: minimatch pinned exactly by pi-coding-agent, and
+// ws installed for chord's exact optional peer beside the server's own fixed copy. The real list's exceptions judge them.
+const minimatchAdvisories = ['GHSA-cf2h-pxjq-68xw', 'GHSA-c859-jr93-m5j4', 'GHSA-hqmv-qgp3-jx75'];
+const wsAdvisory = advisory('GHSA-37g9-w4hg-h9qr', 'high');
+const pinnedReport = (overrides = {}) => ({
+  ...crossSpawnReport(),
+  minimatch: pkg('minimatch', { severity: 'high', via: [advisory(minimatchAdvisories[0], 'high'), advisory(minimatchAdvisories[1], 'moderate'), advisory(minimatchAdvisories[2], 'moderate')], effects: ['@earendil-works/pi-coding-agent'] }),
+  ws: pkg('ws', { severity: 'high', via: [wsAdvisory], effects: ['@earendil-works/chord'] }),
+  '@earendil-works/chord': pkg('@earendil-works/chord', { severity: 'high', via: ['ws'], effects: ['@earendil-works/pi-durable', '@parcha/agentrun-serve', '@parcha/pi-browser'] }),
+  '@earendil-works/pi-durable': pkg('@earendil-works/pi-durable', { severity: 'high', via: ['@earendil-works/chord'], effects: ['@parcha/agentrun-serve', '@parcha/pi-browser'] }),
+  '@parcha/pi-browser': pkg('@parcha/pi-browser', { severity: 'high', isDirect: true, via: ['@earendil-works/chord', '@earendil-works/pi-durable'], effects: ['@parcha/agentrun-serve'] }),
+  '@earendil-works/pi-coding-agent': pkg('@earendil-works/pi-coding-agent', { isDirect: true, via: ['@earendil-works/pi-mcp', 'cross-spawn', 'minimatch'], effects: ['@parcha/agentrun-serve'] }),
+  '@parcha/agentrun-serve': pkg('@parcha/agentrun-serve', { isDirect: true, via: ['@earendil-works/chord', '@earendil-works/pi-coding-agent', '@earendil-works/pi-durable', '@parcha/pi-browser', 'fast-xml-parser'], effects: ['@parcha/agentrun'] }),
+  ...overrides,
+});
+const pinnedInstalled = { ...consumerInstalled, 'node_modules/minimatch': '11.0.3', 'node_modules/ws': '8.21.0', 'node_modules/@earendil-works/chord': '1.5.2',
+  'node_modules/@earendil-works/pi-durable': '1.5.2', 'node_modules/@parcha/pi-browser': '0.1.0-beta.80' };
+const pinnedBlocked = (vulnerabilities, installed = pinnedInstalled, now = beforeSpawnExpiry) => auditBlockers(audit(vulnerabilities), now, AUDIT_EXCEPTIONS, installed).blocking.map(entry => entry.package).sort();
+
+test("minimatch's advisories under pi-coding-agent's exact pin, and ws's under chord's exact peer, are accepted with the chains they reach until 2026-12-31", () => {
+  const { accepted, blocking } = auditBlockers(audit(pinnedReport()), beforeSpawnExpiry, AUDIT_EXCEPTIONS, pinnedInstalled);
+  assert.deepEqual(blocking, []);
+  const of = name => accepted.find(entry => entry.package === name);
+  assert.deepEqual(of('minimatch'), { package: 'minimatch', severity: 'high', advisories: minimatchAdvisories, expires: '2026-12-31' });
+  assert.deepEqual(of('ws'), { package: 'ws', severity: 'high', advisories: ['GHSA-37g9-w4hg-h9qr'], expires: '2026-12-31' });
+  assert.equal(of('@earendil-works/chord').expires, '2026-12-31');
+  assert.equal(of('@earendil-works/pi-coding-agent').expires, '2026-12-15', 'the earlier cross-spawn expiry carries');
+  assert.deepEqual(pinnedBlocked(pinnedReport(), pinnedInstalled, Date.parse('2026-12-14T23:59:59Z')), []);
+});
+
+test('minimatch or ws required by any other package, by their pinning package at another version, or with another advisory, blocks; from 2026-12-31 neither is accepted', () => {
+  const report = pinnedReport();
+  assert.deepEqual(pinnedBlocked(report), [], 'the exact case is accepted');
+  assert.ok(pinnedBlocked(pinnedReport({ minimatch: { ...report.minimatch, effects: ['@earendil-works/pi-coding-agent', 'glob'] }, glob: pkg('glob', { severity: 'high', via: ['minimatch'], effects: [] }) }), { ...pinnedInstalled, 'node_modules/glob': '14.0.4' }).includes('minimatch'), 'minimatch through glob');
+  assert.ok(pinnedBlocked(pinnedReport({ ws: { ...report.ws, effects: ['@earendil-works/chord', '@parcha/agentrun-serve'] } })).includes('ws'), "ws the server's own copy requires");
+  assert.ok(pinnedBlocked(report, { ...pinnedInstalled, 'node_modules/@earendil-works/chord': '1.7.0' }).includes('ws'), 'chord at another version');
+  assert.ok(pinnedBlocked(report, { ...pinnedInstalled, 'node_modules/@earendil-works/pi-coding-agent': '1.7.0' }).includes('minimatch'), 'pi-coding-agent at another version');
+  assert.ok(pinnedBlocked(pinnedReport({ ws: { ...report.ws, via: [wsAdvisory, advisory('GHSA-aaaa-bbbb-cccc', 'high')] } })).includes('ws'), 'another advisory on ws');
+  assert.ok(pinnedBlocked(pinnedReport({ minimatch: { ...report.minimatch, via: [...report.minimatch.via, advisory('GHSA-aaaa-bbbb-cccc', 'high')] } })).includes('minimatch'), 'another advisory on minimatch');
+  const after = pinnedBlocked(pinnedReport(), pinnedInstalled, Date.parse('2026-12-31T00:00:00Z'));
+  for (const name of ['minimatch', 'ws', '@earendil-works/chord']) assert.ok(after.includes(name), `${name} on 2026-12-31`);
+});
+
+test('the advisory report lists each advisory once, at the package that has it, with what the gate makes of it', () => {
+  const advisory = (id, severity, title, range) => ({ url: `https://github.com/advisories/${id}`, severity, title, range });
+  const audit = {
+    metadata: { vulnerabilities: { info: 0, low: 0, moderate: 1, high: 3, critical: 0, total: 4 } },
+    vulnerabilities: {
+      tar: { severity: 'high', via: [advisory('GHSA-aaaa-bbbb-cccc', 'high', 'Symlink\nescape', '<8.0.0'), advisory('GHSA-dddd-eeee-ffff', 'moderate', 'Smuggling', '>=7.0.0 <8.0.0')] },
+      e2b: { severity: 'high', via: ['tar'] },
+      ws: { severity: 'high', via: [advisory('GHSA-1111-2222-3333', 'high', 'Pong flood', '<8.23.0')] },
+      debug: { severity: 'moderate', via: [advisory('GHSA-4444-5555-6666', 'moderate', 'ReDoS', '<4.3.1')] },
+    },
+  };
+  const accepted = [{ package: 'tar', severity: 'high', advisories: [], expires: '2026-12-15' }, { package: 'e2b', severity: 'high', advisories: [], expires: '2026-12-15' }];
+  assert.deepEqual(advisoryLines(audit, accepted), [
+    '- debug (moderate): [GHSA-4444-5555-6666](https://github.com/advisories/GHSA-4444-5555-6666) ReDoS, <4.3.1: moderate, below high',
+    '- tar (high): [GHSA-aaaa-bbbb-cccc](https://github.com/advisories/GHSA-aaaa-bbbb-cccc) Symlink escape, <8.0.0: accepted until 2026-12-15',
+    '- tar (moderate): [GHSA-dddd-eeee-ffff](https://github.com/advisories/GHSA-dddd-eeee-ffff) Smuggling, >=7.0.0 <8.0.0: accepted until 2026-12-15',
+    '- ws (high): [GHSA-1111-2222-3333](https://github.com/advisories/GHSA-1111-2222-3333) Pong flood, <8.23.0: not accepted',
+  ]);
+  const report = advisoryReport(audit, accepted, [{ package: 'ws', severity: 'high' }]);
+  assert.match(report, /^npm audit names 4 advisories in a clean consumer's production dependencies \(critical 0, high 3, moderate 1, low 0\); 1 high or critical package not accepted: ws\.\n\n- debug/);
+  assert.equal(advisoryReport({ metadata: { vulnerabilities: {} }, vulnerabilities: {} }), "npm audit names no advisory in a clean consumer's production dependencies.\n");
 });

@@ -16,6 +16,13 @@ export function holdsMove(to: string | null, replay?: () => void): boolean {
   return holder ? holder({ to, replay }) : false;
 }
 
+/** The holding page's own move once what it held is saved: a create that landed opens the new agent's page. The hold
+ *  lets go first, so that move is not asked about; the page goes with it. Until then a create or save on its way holds
+ *  like any unsaved edit, as one that fails has only this page to say so. */
+export function releaseHold(): void {
+  holder = null;
+}
+
 /** Guards a page's unsaved changes while `dirty`: a move to another console address asks first (`asking`; `stay` keeps
  *  the page and its edits, `leave` makes the move and drops them), and closing or reloading the tab, or opening another
  *  site's address, gets the browser's own prompt (beforeunload). Clean, nothing is held and nothing is asked. */

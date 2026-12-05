@@ -42,7 +42,7 @@ describe("the synced folder's delta in a Docker computer", { skip: LIVE ? false 
 		}
 	});
 
-	CASES.forEach(({ name, setup, run }, n) => {
-		it(name, async () => run(await folderOf(connection.client, "/work/folders", `case-${n}`, setup)));
+	CASES.forEach(({ name, setup, run, pieces }, n) => {
+		it(name, async () => run(await folderOf(connection.client, "/work/folders", `case-${n}`, setup, { pieces })));
 	});
 });

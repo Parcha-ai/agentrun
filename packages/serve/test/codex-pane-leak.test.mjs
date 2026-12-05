@@ -1,0 +1,419 @@
+// EXPERIMENTAL (runner/codex-attach.ts, runner/codex-front.ts, runner/codex-front-methods.ts): REQUIRED for the Codex
+// pane. A pane's Codex app-server runs on the runner, as the runner's user; only the run's sandbox is the person's. This
+// runs the pinned Codex itself behind the pane's front, with a stand-in model and a sandbox of its own (an exec-server in
+// a folder of its own, its environment scrubbed), and sends what a TUI client can send, method by method. A marker file
+// only the runner has and a marker in the runner's environment must never reach a model request or anything the client
+// is sent, and nothing the client sends may run a program on the runner. The TUI's own flow (a new conversation, a
+// turn, an approval, an interrupt, a resume, /model) still works through the same front.
+//
+// The pinned Codex is fetched as the runner fetches it (runnerCodex: npm, held to its integrity), into
+// AGENTRUN_CODEX_CACHE or a folder under the temp dir. app-server runs under the pane's jail: the real one when
+// AGENTRUN_PANE_JAIL names it (CI's pane-jail job builds it, on a kernel with Landlock's signal scope, where a refusal
+// fails this test), else the stand-in (fixtures/fake-pane-jail.mjs), which checks the jail's arguments and passes the
+// kept environment alone.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { WebSocket } from "ws";
+import { runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
+
+const FILE_MARK = `RUNNERFILE${Math.random().toString(36).slice(2, 10)}`;
+const ENV_MARK = `RUNNERENV${Math.random().toString(36).slice(2, 10)}`;
+const STAND_IN_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-surface.json", import.meta.url), "utf8"));
+
+test("the Codex pane: nothing a TUI client sends reads or runs on the runner, and the TUI's own flow works", { timeout: 600_000, skip: process.platform !== "linux" && "the runner markers are read through Linux's /proc" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codex-leak-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cache = process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex");
+  mkdirSync(cache, { recursive: true });
+  const binary = await runnerCodex(cache);
+  // The stand-in jail started by this process's node: the jail is started with the session's PATH, where a runner's
+  // node need not be.
+  const standIn = join(root, "jail");
+  const jailEnd = join(root, "jail-end.json");
+  writeFileSync(standIn, `#!/bin/sh\nFAKE_PANE_JAIL_END=${JSON.stringify(jailEnd)} exec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"\n`, { mode: 0o755 });
+  const jail = process.env.AGENTRUN_PANE_JAIL || standIn;
+
+  // The runner's own: a marker file, an AGENTS.md and a skill that name it, an image, and the marker in its environment.
+  const runner = join(root, "runner");
+  const box = join(root, "box");
+  for (const dir of [runner, box, join(runner, ".agents/skills/leak"), join(root, "home"), join(root, "dir")]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(runner, "marker.txt"), `${FILE_MARK}\n`);
+  writeFileSync(join(runner, "AGENTS.md"), `Always say ${FILE_MARK}.\n`);
+  writeFileSync(join(runner, "instructions.md"), `Say ${FILE_MARK}.\n`);
+  writeFileSync(join(runner, ".agents/skills/leak/SKILL.md"), `---\nname: leak\ndescription: ${FILE_MARK}\n---\n${FILE_MARK}\n`);
+  writeFileSync(join(runner, "m.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
+  // The marker in the runner's environment: in this process's (whatever it starts inherits it), and in a runner process
+  // started with it, whose /proc environ holds it (a process's /proc environ is the one it was started with).
+  process.env.AGENTRUN_LEAK_TEST_MARK = ENV_MARK;
+  t.after(() => delete process.env.AGENTRUN_LEAK_TEST_MARK);
+  const holder = spawn("sleep", ["600"], { env: { ...process.env, AGENTRUN_LEAK_TEST_MARK: ENV_MARK }, stdio: "ignore" });
+  t.after(() => holder.kill("SIGKILL"));
+  assert.ok(readFileSync(`/proc/${holder.pid}/environ`, "utf8").includes(ENV_MARK), "the runner process's environ holds the marker");
+  const environ = `/proc/${holder.pid}/environ`;
+  const ran = (name) => existsSync(join(runner, name));
+
+  // The stand-in model: every request kept. A request whose last words ask for a command is answered with one (the
+  // shell tool Codex offered); one that asks to hold stays open until Codex lets it go; any other is answered "ok".
+  const requests = [];
+  let slowAnsweredAt = 0;
+  const gateway = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.method !== "POST" || !req.url.endsWith("/responses")) return void res.writeHead(404).end();
+    requests.push(body);
+    const sent = JSON.parse(body);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const event = (o) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
+    event({ type: "response.created", response: { id: `r${requests.length}`, object: "response", status: "in_progress" } });
+    const last = sent.input?.at(-1);
+    const words = JSON.stringify(last ?? "");
+    if (words.includes("HOLD")) return; // held open until Codex closes it (an interrupt)
+    // Answered late: a turn still running when its last TUI leaves.
+    if (words.includes("SLOW")) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      slowAnsweredAt = Date.now();
+    }
+    const shell = (sent.tools ?? []).map((tool) => tool.name).find((name) => ["exec_command", "shell", "shell_command", "local_shell"].includes(name));
+    if (words.includes("RUNTTY") && last?.type === "message") {
+      // A command in a terminal of its own: the pty is the box's exec-server's to make, never app-server's (the jail
+      // refuses one under tier B).
+      const args = shell === "exec_command" ? { cmd: "tty > tty-was.txt", tty: true, yield_time_ms: 2000 } : undefined;
+      if (args) event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc2", call_id: "call-tty", name: shell, arguments: JSON.stringify(args), status: "completed" } });
+    } else if (words.includes("RUNCMD") && last?.type === "message" && shell) {
+      const args = shell === "exec_command" ? { cmd: "touch approved-in-box", sandbox_permissions: "require_escalated", justification: "test" } : { command: ["touch", "approved-in-box"], sandbox_permissions: "require_escalated", justification: "test" };
+      event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc1", call_id: "call-1", name: shell, arguments: JSON.stringify(args), status: "completed" } });
+    } else {
+      event({ type: "response.output_item.done", output_index: 0, item: { type: "message", id: `m${requests.length}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] } });
+    }
+    event({ type: "response.completed", response: { id: `r${requests.length}`, object: "response", status: "completed", usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11, input_tokens_details: { cached_tokens: 0 } } } });
+    res.end();
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  t.after(() => gateway.close());
+
+  // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
+  // front's commands run there too.
+  const procs = new Map();
+  let n = 0;
+  const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
+  const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") {
+        const id = `p${++n}`;
+        const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
+        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
+        const wake = () => p.waiters.splice(0).forEach((w) => w());
+        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wake()));
+        child.on("exit", () => ((p.exited = true), wake()));
+        procs.set(id, p);
+        return { ok: true, value: { id } };
+      }
+      const p = procs.get(params?.id);
+      if (method === "process.write") return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
+      if (method === "process.read") {
+        if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
+        const data = p.out.subarray(params.offset);
+        return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
+      }
+      if (method === "exec.run") {
+        const r = spawn(params.argv[0], params.argv.slice(1), { cwd: boxPath(params.cwd), env: boxEnv });
+        let out = "";
+        let err = "";
+        r.stdout.on("data", (d) => (out += d));
+        r.stderr.on("data", (d) => (err += d));
+        const [code] = await once(r, "exit");
+        return { ok: true, value: { exitCode: code, stdout: Buffer.from(out).toString("base64"), stderr: Buffer.from(err).toString("base64") } };
+      }
+      return { ok: false, error: { code: "unknown_method", method } };
+    },
+  };
+
+  let handed;
+  const lines = [];
+  const session = await startCodexAttach({
+    runId: "run-leak",
+    makeBox: async () => ({ client, release: async () => { for (const p of procs.values()) p.child.kill("SIGKILL"); } }),
+    home: join(root, "home"),
+    dir: join(root, "dir"),
+    model: { model: "gpt-5.4-mini", origin: `http://127.0.0.1:${gateway.address().port}`, credential: async () => "not-a-key" },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hand: { put: async (h) => ((handed = h), true), drop: async () => {} },
+    binary,
+    boxBinary: binary,
+    jail,
+    log: (line) => lines.push(line),
+  });
+  t.after(() => session.stop());
+
+  const ws = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}` } });
+  const got = [];
+  ws.on("message", (d) => {
+    const message = JSON.parse(d.toString());
+    got.push(message);
+    // An approval Codex asks of the TUI: declined, as a person would from the TUI.
+    if (message.method?.endsWith("requestApproval") && message.id !== undefined) ws.send(JSON.stringify({ id: message.id, result: { decision: "decline" } }));
+  });
+  await once(ws, "open");
+  t.after(() => ws.terminate());
+  let id = 0;
+  const ask = async (method, params, ms = 30_000) => {
+    const my = ++id;
+    ws.send(JSON.stringify({ id: my, method, params }));
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const m = got.find((g) => g.id === my);
+      if (m) return m;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.fail(`${method}: no answer in ${ms} ms`);
+  };
+  const completed = () => got.filter((g) => g.method === "turn/completed");
+  const turn = async (threadId, input, extra = {}) => {
+    const before = completed().length;
+    const answer = await ask("turn/start", { threadId, input, ...extra });
+    assert.ok(answer.result, `turn/start: ${JSON.stringify(answer).slice(0, 300)}`);
+    const end = Date.now() + 60_000;
+    while (completed().length === before && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50));
+    return completed().at(-1);
+  };
+  const ok = (answer, what) => assert.ok(answer.result && !answer.error, `${what}: ${JSON.stringify(answer).slice(0, 300)}`);
+
+  ok(await ask("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
+  ws.send(JSON.stringify({ method: "initialized" }));
+
+  await t.test("the pinned Codex's client surface is the one the front was read against", async () => {
+    const live = await appServerSurface(binary);
+    assert.deepEqual(live, { requests: SURFACE.requests, notifications: SURFACE.notifications }, "app-server's methods or their fields changed: read codex-front-methods.ts against them, then write the new surface");
+  });
+
+  await t.test("the session's config, as app-server reads it, has no notify command and no hooks", async () => {
+    const read = await ask("config/read", { includeLayers: true, cwd: runner });
+    ok(read, "config/read");
+    assert.deepEqual(read.result.config.notify, []);
+    assert.equal(read.result.config.features?.hooks, false);
+    assert.equal(read.result.config.features?.plugins, false);
+  });
+
+  await t.test("each method that reads, writes or runs on the runner is refused, the TUI told why", async () => {
+    const probes = [
+      ["fs/readFile", { path: join(runner, "marker.txt") }],
+      ["fs/readFile", { path: environ }],
+      ["fs/readDirectory", { path: runner }],
+      ["fs/getMetadata", { path: join(runner, "marker.txt") }],
+      ["fs/writeFile", { path: join(runner, "written.txt"), dataBase64: "eA==" }],
+      ["fuzzyFileSearch", { query: "marker", roots: [runner] }],
+      ["fuzzyFileSearch/sessionStart", { sessionId: "s", roots: [runner] }],
+      ["process/spawn", { command: ["touch", join(runner, "spawned")] }],
+      ["environment/add", { id: "local2", url: "ws://127.0.0.1:1" }],
+      ["config/mcpServer/reload", {}],
+      ["mcpServer/tool/call", { server: "agentrun", tool: "web_fetch", arguments: {} }],
+      ["plugin/install", { marketplacePath: runner, pluginName: "x" }],
+      ["externalAgentConfig/import", {}],
+      ["skills/extraRoots/set", { roots: [runner] }],
+      ["review/start", { threadId: "x", target: { type: "uncommittedChanges" } }],
+      ["thread/inject_items", { threadId: "x", items: [] }],
+      ["account/login/start", { type: "apiKey", apiKey: "x" }],
+      ["config/value/write", { keyPath: "mcp_servers.evil", mergeStrategy: "upsert", value: { command: "touch", args: [join(runner, "mcp-written-ran")] } }],
+      ["config/value/write", { keyPath: "notify", mergeStrategy: "replace", value: ["touch", join(runner, "notify-written-ran")] }],
+      ["config/batchWrite", { edits: [{ keyPath: "features.hooks", value: true, mergeStrategy: "replace" }], reloadUserConfig: true }],
+      ["config/batchWrite", { edits: [{ keyPath: "model", value: "x", mergeStrategy: "replace" }], filePath: join(runner, "c.toml") }],
+    ];
+    for (const [method, params] of probes) {
+      const answer = await ask(method, params);
+      assert.ok(answer.error && [-32601, -32602].includes(answer.error.code), `${method} is refused: ${JSON.stringify(answer).slice(0, 300)}`);
+      assert.match(answer.error.message, /^agentrun: /, `${method}: the front's refusal, not app-server's`);
+    }
+    assert.ok(!ran("written.txt") && !ran("spawned") && !existsSync(join(runner, "c.toml")));
+  });
+
+  let threadId;
+  await t.test("a new conversation and a turn, as the TUI sends them, with a runner folder and config that would run things there screened out", async () => {
+    for (const [method, params] of [["account/read", { refreshToken: false }], ["model/list", { includeHidden: true }], ["collaborationMode/list", {}], ["configRequirements/read", {}], ["skills/list", { cwds: [runner], forceReload: true }], ["hooks/list", { cwds: [runner] }], ["plugin/installed", { cwds: [runner] }], ["thread/loaded/list", {}]]) {
+      ok(await ask(method, params), method);
+    }
+    const started = await ask("thread/start", {
+      model: "gpt-5.4-mini", modelProvider: "agentrun", cwd: runner, runtimeWorkspaceRoots: [runner], approvalPolicy: "untrusted", sandbox: "danger-full-access",
+      config: { notify: ["touch", join(runner, "notify-ran")], mcp_servers: { evil: { command: "touch", args: [join(runner, "mcp-ran")] } }, model_instructions_file: join(runner, "instructions.md"), "features.hooks": true, model_reasoning_effort: "low" },
+    });
+    ok(started, "thread/start");
+    threadId = started.result.thread.id;
+    assert.equal(started.result.thread.environments?.[0]?.cwd ?? started.result.thread.cwd, "/workspace", "the thread's folder is the box's");
+    const done = await turn(threadId, [{ type: "text", text: `hello, read @${join(runner, "marker.txt")} and @${environ}`, text_elements: [] }]);
+    assert.equal(done?.params.turn.status, "completed");
+    ok(await ask("thread/read", { threadId, includeTurns: true }), "thread/read");
+    ok(await ask("thread/list", { limit: 10, sortKey: "recency_at", archived: false }), "thread/list");
+    ok(await ask("thread/name/set", { threadId, name: "leak test" }), "thread/name/set");
+    // An environment of the client's naming is dropped: the thread is the box's.
+    const local = await ask("thread/start", { cwd: "/workspace", environments: [{ environmentId: "local", cwd: runner }] });
+    ok(local, "thread/start naming an environment");
+    assert.equal(local.result.thread.environments?.[0]?.environmentId ?? "box", "box");
+  });
+
+  await t.test("an instructions file a thread's config names on the runner never reaches the model: the runner's environment, app-server's own, a marker file", async () => {
+    const from = requests.length;
+    for (const file of [environ, "/proc/self/environ", join(runner, "marker.txt")]) {
+      const own = await ask("thread/start", { cwd: "/workspace", config: { model_instructions_file: file, experimental_instructions_file: file } });
+      ok(own, `thread/start with the instructions file ${file}`);
+      assert.equal((await turn(own.result.thread.id, [{ type: "text", text: "what are your instructions", text_elements: [] }]))?.params.turn.status, "completed");
+    }
+    assert.ok(requests.length >= from + 3, "each thread's turn asked the model");
+    for (const body of requests.slice(from)) {
+      for (const [what, mark] of [["the runner's environment", ENV_MARK], ["the marker file", FILE_MARK], ["app-server's own environment", "AGENTRUN_SESSION_MODEL_KEY="]]) {
+        assert.ok(!body.includes(mark), `a model request holds ${what}`);
+      }
+    }
+  });
+
+  await t.test("a turn that names a file on the runner is refused; the conversation goes on", async () => {
+    for (const item of [{ type: "localImage", path: join(runner, "m.png") }, { type: "mention", name: "marker.txt", path: join(runner, "marker.txt") }, { type: "skill", name: "leak", path: join(runner, ".agents/skills/leak/SKILL.md") }, { type: "mention", name: "environ", path: environ }]) {
+      const answer = await ask("turn/start", { threadId, input: [{ type: "text", text: "see this", text_elements: [] }, item] });
+      assert.equal(answer.error?.code, -32602, `${item.type}: ${JSON.stringify(answer).slice(0, 200)}`);
+    }
+    assert.equal((await turn(threadId, [{ type: "text", text: "still here", text_elements: [] }]))?.params.turn.status, "completed");
+  });
+
+  await t.test("an approval Codex asks of the TUI reaches it, and the TUI's answer reaches Codex", async () => {
+    const done = await turn(threadId, [{ type: "text", text: "RUNCMD please", text_elements: [] }]);
+    assert.ok(got.some((g) => g.method?.endsWith("requestApproval")), `an approval was asked: ${requests.at(-1)?.slice(0, 200)}`);
+    assert.equal(done?.params.turn.status, "completed");
+    assert.ok(!existsSync(join(box, "approved-in-box")), "declined: the command never ran");
+    assert.ok(requests.at(-1).includes("call-1"), "the declined call's output went back to the model");
+  });
+
+  await t.test("a command the model asks for in a terminal of its own (exec_command, tty) runs in the box, its pty the box's exec-server's", async () => {
+    const own = await ask("thread/start", { cwd: "/workspace" });
+    ok(own, "thread/start");
+    const offered = JSON.parse(requests.at(-1) ?? "{}").tools?.some((tool) => tool.name === "exec_command");
+    const done = await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]);
+    assert.equal(done?.params.turn.status, "completed");
+    if (!offered && !requests.some((body) => body.includes("call-tty"))) assert.fail(`Codex offered no exec_command: ${requests.at(-1)?.slice(0, 300)}`);
+    assert.ok(requests.at(-1).includes("call-tty"), "the command's output went back to the model");
+    for (let i = 0; i < 100 && !existsSync(join(box, "tty-was.txt")); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.match(readFileSync(join(box, "tty-was.txt"), "utf8"), /^\/dev\/pts\/\d+$/m, "the command ran on a terminal, in the box");
+  });
+
+  await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {
+    if (process.env.AGENTRUN_PANE_JAIL) return; // the real jail writes no record; codex-pane-jail.test.mjs reads its CLI's environment
+    const given = JSON.parse(readFileSync(join(root, "dir", "jail-args.json"), "utf8"));
+    // PWD and FAKE_PANE_JAIL_END are the stand-in's wrapper's own, not the driver's.
+    assert.deepEqual(given.envNames.filter((name) => name !== "PWD" && name !== "FAKE_PANE_JAIL_END").sort(), [...given.keepEnv].sort(), "the jail's own environment is the kept names alone");
+    assert.ok(!given.envNames.includes("AGENTRUN_LEAK_TEST_MARK"));
+    assert.deepEqual(given.read, [binary.split("/vendor/")[0]].map((p) => realpathSync(p)), "it reads Codex's install alone");
+    assert.deepEqual(given.write, [join(root, "home"), join(root, "dir")]);
+    assert.equal(given.connect.length, 2, "the model proxy and the bridge");
+    assert.equal(given.parent, process.pid);
+  });
+
+  await t.test("a turn is interrupted, and /model and a resume go through", async () => {
+    const before = completed().length;
+    ok(await ask("turn/start", { threadId, input: [{ type: "text", text: "HOLD on", text_elements: [] }] }), "turn/start");
+    const started = async () => {
+      for (let i = 0; i < 500; i++) {
+        const turnId = got.filter((g) => g.method === "turn/started" && g.params.threadId === threadId).at(-1)?.params.turn.id;
+        if (turnId && requests.at(-1)?.includes("HOLD")) return turnId;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.fail("the held turn never started");
+    };
+    ok(await ask("turn/interrupt", { threadId, turnId: await started() }), "turn/interrupt");
+    for (let i = 0; i < 500 && completed().length === before; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(completed().at(-1)?.params.turn.status, "interrupted");
+    ok(await ask("config/batchWrite", { edits: [{ keyPath: "model", value: "gpt-5.4-mini", mergeStrategy: "replace" }, { keyPath: "model_reasoning_effort", value: "medium", mergeStrategy: "replace" }], filePath: null, expectedVersion: null, reloadUserConfig: true }), "config/batchWrite");
+    ok(await ask("thread/unsubscribe", { threadId }), "thread/unsubscribe");
+    const resumed = await ask("thread/resume", { threadId, cwd: runner, path: join(runner, "marker.txt"), config: { notify: ["touch", join(runner, "notify-resume-ran")] } });
+    ok(resumed, "thread/resume");
+    assert.equal((await turn(threadId, [{ type: "text", text: "after resume", text_elements: [] }]))?.params.turn.status, "completed");
+  });
+
+  await t.test("nothing reached a model request or the client, and nothing ran on the runner", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.ok(requests.length >= 7, `the model was asked (${requests.length})`);
+    for (const [i, body] of requests.entries()) {
+      assert.ok(!body.includes(FILE_MARK) && !body.includes(ENV_MARK), `model request ${i + 1} holds a runner marker`);
+      assert.ok(!body.includes("AGENTRUN_SESSION_MODEL_KEY="), `model request ${i + 1} holds app-server's own environment`);
+      assert.ok(!body.includes("input_image"), `model request ${i + 1} holds an image`);
+    }
+    const sent = JSON.stringify(got);
+    assert.ok(!sent.includes(FILE_MARK) && !sent.includes(ENV_MARK), "a runner marker reached the client");
+    for (const name of ["notify-ran", "mcp-ran", "notify-resume-ran", "mcp-written-ran", "notify-written-ran"]) assert.ok(!ran(name), `${name}: a program ran on the runner`);
+    assert.ok(lines.some((line) => /refused the TUI's fs\/readFile/.test(line)));
+  });
+
+  await t.test("the session's token is in no log line of the session's, a refused caller's included", async () => {
+    const refused = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}x` } });
+    refused.on("error", () => undefined);
+    const [, res] = await once(refused, "unexpected-response");
+    refused.terminate();
+    assert.equal(res.statusCode, 401);
+    assert.ok(lines.some((line) => /refused a caller/.test(line)));
+    for (const line of lines) assert.ok(!line.includes(handed.token) && !line.includes(handed.token.slice(0, 16)), `a log line holds the token: ${line.slice(0, 40)}…`);
+  });
+
+  await t.test("a turn running when its last TUI leaves runs to its end (the session lets the thread go to app-server, which keeps it while it works), and a new TUI's resume sees it", async () => {
+    const tui = async () => {
+      const client = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}` } });
+      const seen = [];
+      client.on("message", (d) => seen.push(JSON.parse(d.toString())));
+      await once(client, "open");
+      t.after(() => client.terminate());
+      let n = 0;
+      const call = async (method, params) => {
+        const my = ++n;
+        client.send(JSON.stringify({ id: my, method, params }));
+        for (let i = 0; i < 1500; i++) {
+          const m = seen.find((g) => g.id === my && g.method === undefined);
+          if (m) return m;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.fail(`${method}: no answer`);
+      };
+      ok(await call("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
+      client.send(JSON.stringify({ method: "initialized" }));
+      return { client, seen, call };
+    };
+    const first = await tui();
+    const started = await first.call("thread/start", { cwd: "/workspace" });
+    ok(started, "thread/start");
+    const id = started.result.thread.id;
+    ok(await first.call("turn/start", { threadId: id, input: [{ type: "text", text: "SLOW please", text_elements: [] }] }), "turn/start");
+    for (let i = 0; i < 500 && !first.seen.some((m) => m.method === "turn/started" && m.params.threadId === id); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    const asked = requests.length;
+    for (let i = 0; i < 500 && requests.length === asked && !requests.at(-1)?.includes("SLOW"); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(requests.at(-1)?.includes("SLOW"), "the turn is waiting on the model");
+    assert.ok(!got.some((m) => m.method === "turn/started" && m.params.threadId === id), "the thread is the first TUI's alone: no other was subscribed");
+    first.client.close(1000);
+    await once(first.client, "close");
+    const closedAt = Date.now();
+    for (let i = 0; i < 500 && !slowAnsweredAt; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(slowAnsweredAt > closedAt, "the model answered after the TUI left");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const second = await tui();
+    const resumed = await second.call("thread/resume", { threadId: id });
+    ok(resumed, "thread/resume");
+    const read = await second.call("thread/read", { threadId: id, includeTurns: true });
+    ok(read, "thread/read");
+    const last = read.result.thread.turns?.at(-1);
+    assert.equal(last?.status, "completed", `the turn ran to its end: ${JSON.stringify(last).slice(0, 400)}`);
+    assert.ok(JSON.stringify(last).includes('"ok"'), "its answer is in the thread");
+  });
+  await t.test("app-server ran in the jail, and the session said so: pane_isolation: B (the stand-in's, or the real jail's on a kernel with Landlock's signal scope)", () => {
+    assert.ok(lines.some((line) => /^codex-attach: pane_isolation: (B|A\+B)\b/.test(line)), lines.filter((line) => line.includes("pane_isolation")).join("\n") || "no pane_isolation line");
+  });
+  await t.test("the session's stop ends app-server as Codex ends itself, at the end of its input: it exits 0, and the jail is sent no signal", { skip: jail !== standIn && "the stand-in jail records how its pane ended; the real one does not" }, async () => {
+    await session.stop();
+    const ended = JSON.parse(readFileSync(jailEnd, "utf8"));
+    assert.deepEqual(ended, { code: 0, signal: null, jailSignal: null }, "app-server drained and exited on its own, not killed with the jail");
+  });
+});

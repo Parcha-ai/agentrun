@@ -15,6 +15,7 @@ import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
 import { INPUTS_DIR } from "./inputs-dir.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export { INPUTS_DIR };
 
@@ -53,7 +54,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
  *  sent in one call, as its bytes arrive, under the root; a PUT's bytes, in its file's folder. */
 const INCOMING_TEMP = /^\.incoming\.\d+\.[0-9a-f]{12}\.tmp$/;
 const BYTES_TEMP = /^bytes\.\d+\.[0-9a-f]{12}\.tmp$/;
-const FIELDS = ["path", "size_bytes", "content_type", "sha256"];
+const FIELDS = BODY_FIELDS.createFile;
 /** What a file sent in one call takes in the query: its path, and when given its type and the hash its bytes must have. */
 const QUERY = ["path", "content_type", "sha256"];
 /** A request's types that say only "bytes", never the file's own: curl's `--data-binary` default and octet-stream. */
@@ -613,13 +614,18 @@ export const messageBytes = (message: string): Buffer => Buffer.from(message.rep
 
 /** At a run's claim: its opening message (`message`, the start's text content) saved as inputs/message.md
  *  (MESSAGE_FILE) when it has one and the file is not there yet, then its uploaded files (`ids`) copied in as
- *  copyRunFiles copies them. Neither, and nothing is written. */
-export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string): Promise<void> {
+ *  copyRunFiles copies them. Neither, and nothing is written. `rootMade` (RunWorkspace.rootMade): the claim's open just
+ *  made the workspace's folder, so no message is there to look for, and inputs/ is made before the file (unless the
+ *  copy made it), each put landing at once on an Archil that makes no parent for a put. */
+export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false): Promise<void> {
   if (ids.length) await copyRunFiles(data, runId, workspace, ids);
   if (!message) return;
-  const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
-  if (there) return;
+  if (!rootMade) {
+    const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
+    if (there) return;
+  }
   try {
+    if (rootMade && !ids.length) await workspace.mkdir(INPUTS_DIR);
     await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
   } catch (error) {
     throw new Error(`The run's message could not be saved in its workspace as ${INPUTS_DIR}/${MESSAGE_FILE}: ${(error as Error).message}`, { cause: error });

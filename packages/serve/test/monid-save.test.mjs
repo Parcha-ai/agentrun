@@ -140,7 +140,7 @@ test("a burst of saves on one key that monid limits by rate pins every grant: th
   const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
   assert.ok(calls.some((call) => call.limited), "monid refused some of the burst for its rate");
   const answered = calls.filter((call) => !call.limited);
-  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 8, "the listing's eight pages, read once for all eight saves");
+  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 10, "the listing's ten pages, read once for all eight saves");
   assert.deepEqual(answered.filter((call) => call.path === "/v1/inspect").map((call) => call.endpoint).sort(), ["/news_articles/search", "/organizations/enrich", "/people/match", "/person/enrich"], "each endpoint inspected once for all eight saves");
 });
 
@@ -180,6 +180,25 @@ test("an endpoint whose input the agent's harness refuses is refused at the save
   const pi = await api("POST", "/agents", agent("tagger-pi", { tools: ["monid:tagger/*"] }));
   assert.equal(pi.status, 201, JSON.stringify(pi.body));
   assert.deepEqual(Object.keys(await pinOf(store, "tagger-pi")), ["monid:tagger/tag"]);
+});
+
+test("an endpoint whose input holds propertyNames (monid's exa/answer, its body's outputSchema) is saved on codex: Codex only drops it, and the adapter describes it and checks each call", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("exa-codex", { harness: "codex", tools: ["monid:exa/answer"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "exa-codex");
+  assert.deepEqual(Object.keys(pin), ["monid:exa/answer"]);
+  assert.deepEqual(pin["monid:exa/answer"].input.properties.body.properties.outputSchema.propertyNames, { type: "string" }, "the pin keeps the schema whole");
+});
+
+test("an endpoint whose propertyNames binds the keys (monid's exa/search here) is saved on codex, with the rule kept whole in its pin for the adapter to describe and check", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("exa-search-codex", { harness: "codex", tools: ["monid:exa/search"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "exa-search-codex");
+  assert.deepEqual(pin["monid:exa/search"].input.properties.body.properties.outputSchema.propertyNames, { pattern: "^[a-z_]+$" });
 });
 
 test("a carried pin is still held to the harness when the monid key is gone: a move to a harness that refuses its input is refused, never only the key's warning", async (t) => {

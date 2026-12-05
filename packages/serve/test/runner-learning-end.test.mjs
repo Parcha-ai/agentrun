@@ -16,6 +16,9 @@ import { startRunner } from "../dist/runner/runner.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { mergesOf } from "./learn-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { runReflect } = await import("../dist/store-reads/journal.js");
@@ -99,7 +102,7 @@ async function world(t, body, launchOf, setup = async () => {}) {
   return { dir, server, launch, start, ended, turnOf, textsOn };
 }
 
-const runner = (learning) => (dir) => ({ input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, ...(learning ? { learning: learning(dir) } : {}) });
+const runner = (learning) => (dir) => ({ input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, caller: CALLER, ...(learning ? { learning: learning(dir) } : {}) });
 /** A learning start over agent-1's learning as it is now (its definition's compile_after says when it is asked to compile). */
 const learnsFrom = (dir, server) => seedOf(dir, server, "agent-1").then((seed) => runner(() => ({ seed: seed.sha, section: "" }))(dir));
 /** The compile turn's first ask among a run's user messages. */

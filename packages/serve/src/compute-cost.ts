@@ -8,10 +8,11 @@
 //   AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_<PROVIDER>_<GPU_TYPE>    USD per GPU-second, by the provider's own GPU type name
 //   AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_<PROVIDER>            USD per GB-month of disk (a month: 730 hours)
 //
-// <PROVIDER> and <GPU_TYPE> in capitals, every other character an underscore (daytona, H100 → DAYTONA_H100). No price is
-// built in: a provider whose descriptor bills nothing (metered false) is $0, as is a resource set at 0 (booked at $0, its
-// usage line $0, never `unpriced`), and any other resource with no price set, or
-// with a figure its provider never said, is unpriced: its time is never $0 and never refused. A metered provider whose
+// <PROVIDER> and <GPU_TYPE> in capitals, every other character an underscore (daytona, H100 → DAYTONA_H100). A provider
+// whose descriptor bills nothing (metered false) is $0, as is a resource set at 0 (booked at $0, its usage line $0, never
+// `unpriced`). A setting wins over a list price (COMPUTE_LIST_PRICES: Archil's vCPU and memory alone), and a setting
+// that can't be read is unpriced, never the list. Any other resource with no price set, or with a figure its provider
+// never said, is unpriced: its time is never $0 and never refused. A metered provider whose
 // create never answers the size it runs a computer at (its descriptor not `sized`) is unpriced for every resource, whatever
 // its settings say: a size only the spec asked for is not one the vendor said it billed. An unpriced resource runs
 // outside the cap, as a tool call with no price does (TOOL_UNMETERED): nothing of it is held or booked, and its usage line
@@ -92,15 +93,30 @@ export const unmetered = (provider: string): boolean => PROVIDERS.some((entry) =
  *  `sized`): its time has no figure the vendor said, so it is unpriced whatever its price settings say. */
 export const unsized = (provider: string): boolean => PROVIDERS.some((entry) => entry.id === provider && entry.metered && entry.sized !== true);
 
-/** The operator's price of `resource` of `provider`, in USD per its unit: a non-negative decimal, $0 for a provider
- *  that bills nothing; null when none is set, the setting can't be read, or the provider never says a computer's size
- *  (unpriced, never $0). */
+/** List prices by provider and resource, in USD an hour of one vCPU or one GiB of memory, as the vendor publishes them.
+ *  Archil: $0.055 a vCPU-hour and $0.020 a GiB-hour of a sandbox's time (https://archil.com/pricing,
+ *  https://docs.archil.com/administration/billing); its disks bill apart, by what they store, and are no computer's time. */
+export const COMPUTE_LIST_PRICES: Readonly<Record<string, Readonly<Partial<Record<"vcpu" | "memory", number>>>>> = Object.freeze({
+  archil: Object.freeze({ vcpu: 0.055, memory: 0.02 }),
+});
+
+/** The list price of `resource` of `provider` in USD per its unit (a second), or undefined when none is listed. */
+export function computeListRate(provider: string, resource: ComputeResource): number | undefined {
+  if (resource !== "vcpu" && resource !== "memory") return undefined;
+  const hourly = Object.hasOwn(COMPUTE_LIST_PRICES, provider) ? COMPUTE_LIST_PRICES[provider]![resource] : undefined;
+  return hourly === undefined ? undefined : hourly / 3600;
+}
+
+/** The price of `resource` of `provider`, in USD per its unit: the operator's setting (a non-negative decimal), else its
+ *  list price, $0 for a provider that bills nothing; null when neither names one, the setting can't be read, or the
+ *  provider never says a computer's size (unpriced, never $0). */
 export function computeRate(provider: string, resource: ComputeResource, gpuType: string | null, env: NodeJS.ProcessEnv): number | null {
   if (unmetered(provider)) return 0;
   if (unsized(provider)) return null;
   if (resource === "gpu" && gpuType === null) return null;
   const text = env[computePriceEnvOf(resource, provider, gpuType)]?.trim();
-  if (!text || !/^(\d+(\.\d*)?|\.\d+)$/.test(text)) return null;
+  if (!text) return computeListRate(provider, resource) ?? null;
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(text)) return null;
   const rate = Number(text);
   return Number.isFinite(rate) ? rate : null;
 }
@@ -129,7 +145,11 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  judge a step now (`judges`, RunLedger.judges: false while the run's spec, whose cap it is, is still built). `judged`
  *  (RunLedger.judged) settles once `judges` is true: the meter never reads it; a run's own process hands it to its
  *  runner, whose meter can't ask `judges` across the channel at once (run-child-host.ts heldComputeLedger). */
-export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void> };
+/** `holdsAhead`: false while nothing is held before a computer's create (`before`), the rest metered as ever: a runner's
+ *  own ledger beside a run's process whose cap cannot judge yet (its spec still built), whose own meter holds nothing
+ *  ahead then either. The computer is made, its first stretch held owed once it is (madeFirstStretch), and the run
+ *  pauses at its cap rather than failing. */
+export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean };
 
 /** A hold-only step on the ledger, given back by `drop` (answered once the ledger has it back). */
 type Hold = { drop(): Promise<void> };
@@ -282,7 +302,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       const usd = stretchUsd(priced);
       // A cap that can't judge yet (the claim's first computer, made while the run's spec is built) holds nothing ahead:
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
-      if (!ledger.paid || usd === 0 || ledger.judges?.() === false) return undefined;
+      if (!ledger.paid || usd === 0 || ledger.judges?.() === false || ledger.holdsAhead?.() === false) return undefined;
       const held = await holdOf(provider, usd, basisOf(provider, priced));
       if ("refused" in held) throw new ComputeRefused(held.refused);
       return held.hold;
@@ -324,5 +344,37 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     async stopAll() {
       await Promise.all([...held.values()].map((one) => stop(one.provider, one.providerId)));
     },
+  };
+}
+
+/** Two meters of one claim's computers as one: `own`, the runner's own (on a ledger it keeps itself, which judges at
+ *  once: runner/runner-ledger.ts), and `run`, the run's process's (on the ledger the process handed, its bookings waiting
+ *  for its cap to judge). Each computer is asked of `own` first, so a computer whose first stretch the runner's ledger has
+ *  no room for is refused before the run's ledger is asked, and neither meter waits on the other: the runner's checks
+ *  and records never wait on the process, and the process's records are as they were. */
+export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
+  const parts = new WeakMap<Hold, { own?: Hold; run?: Hold }>();
+  return {
+    async before(provider, figures) {
+      const mine = await own.before(provider, figures);
+      let theirs: Hold | undefined;
+      try {
+        theirs = await run.before(provider, figures);
+      } catch (error) {
+        await mine?.drop();
+        throw error;
+      }
+      if (!mine && !theirs) return undefined;
+      const both: Hold = { drop: async () => void (await Promise.all([mine?.drop(), theirs?.drop()])) };
+      parts.set(both, { ...(mine ? { own: mine } : {}), ...(theirs ? { run: theirs } : {}) });
+      return both;
+    },
+    start(provider, providerId, figures, ahead) {
+      const held = ahead ? parts.get(ahead) : undefined;
+      own.start(provider, providerId, figures, held?.own);
+      run.start(provider, providerId, figures, held?.run);
+    },
+    stop: async (provider, providerId) => void (await Promise.all([own.stop(provider, providerId), run.stop(provider, providerId)])),
+    stopAll: async () => void (await Promise.all([own.stopAll(), run.stopAll()])),
   };
 }

@@ -173,7 +173,17 @@ export function subagentTool(options: SubagentOptions): ToolRegistration {
           return { output: [{ type: "text" as const, text: boundedAnswer(text || "(the subagent answered with no text)") }], details };
         }
         // Unanswered: its own words for why (a request the cap refused, a provider's error), from its last answer.
-        const last = await api.commit(async (tx) => (await tx.scanEntries({ conversationId: child, order: "descending" } as never, 20)).items.flatMap((entry) => entry.model ?? []).find((each) => each.role === "assistant"), context);
+        // Its newest 20 entries, over as many pages as they come in: a page of big entries holds fewer than asked.
+        const last = await api.commit(async (tx) => {
+          for (let seen = 0, cursor: unknown = undefined; seen < 20; ) {
+            const page = await tx.scanEntries({ conversationId: child, order: "descending" } as never, 20 - seen, cursor as never);
+            const found = page.items.flatMap((entry) => entry.model ?? []).find((each) => each.role === "assistant");
+            if (found !== undefined || page.next === undefined || page.items.length === 0) return found;
+            seen += page.items.length;
+            cursor = page.next;
+          }
+          return undefined;
+        }, context);
         const why = (last as { errorMessage?: string } | undefined)?.errorMessage ?? settled.reason ?? "it stopped";
         return { ...fail(boundedAnswer(`subagent: it stopped before it answered: ${why}`)), details };
       } finally {

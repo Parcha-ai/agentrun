@@ -3,7 +3,7 @@ import { AnalyticsFilter, MissionAnalytics } from "@/components/MissionAnalytics
 import type { Agent } from "@/lib/agentForm";
 import { type Client, follow, problemOf } from "@/lib/client";
 import { hasAnalyticsActivity, rangeFrom, type Stats, type StatsRange } from "@/lib/mission";
-import { isFinal } from "@/lib/runGraph";
+import { isFinal } from "@/workflow-ui/lib/runGraph";
 import type { RunStatus } from "@/lib/v2";
 import { pause, TRIES_MS } from "@/lib/viewing";
 

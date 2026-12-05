@@ -11,13 +11,17 @@ import { after } from 'node:test';
 import { toolSchemaProblems } from '@parcha/agentrun-kernel';
 import { memorySessionStore, SCHEMA_CHECK_CASES } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, codexSchemaProblems as codexSchemaProblemsOfPackage } from '@parcha/agentrun-harness-codex';
+import { argumentsChecked } from '../dist/adapter.js';
 import { findCodex } from '../dist/binary.js';
 import { verifyCodexBinary } from '../dist/verify.js';
 import { codexSchemaProblems, describeDropped, describedDescription, DESCRIBED_HEADING, stripDescribed } from '../dist/schema.js';
+import * as schemaModule from '../dist/schema.js';
 import { CLASSIC_MODEL, codeModeOffer, exec } from './offer.mjs';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const P = (inner) => ({ type: 'object', properties: { p: inner } });
+/** Every JSON type: what a position with none is offered as. */
+const ANY_TYPE = ['string', 'number', 'boolean', 'object', 'array', 'null'];
 
 test('each structural shape Codex drops or retypes is refused, by tool, JSON pointer and keyword', () => {
   const refused = {
@@ -33,15 +37,131 @@ test('each structural shape Codex drops or retypes is refused, by tool, JSON poi
     'an object const': [P({ const: { a: 1 } }), '/properties/p/const', 'enum with a non-scalar value'],
     'an enum of integers with no type': [P({ enum: [1, 2, 3] }), '/properties/p/enum', 'enum with non-string values and no type (Codex types it string)'],
     'a numeric const with no type': [P({ const: 5 }), '/properties/p/const', 'enum with non-string values and no type (Codex types it string)'],
-    contains: [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' } }), '/properties/p/contains', 'contains'],
-    dependentRequired: [{ type: 'object', properties: { a: { type: 'string' } }, dependentRequired: { a: ['b'] } }, '/dependentRequired', 'dependentRequired'],
-    propertyNames: [P({ type: 'object', propertyNames: { pattern: '^a' } }), '/properties/p/propertyNames', 'propertyNames'],
     'items true': [P({ type: 'array', items: true }), '/properties/p/items', 'items (a boolean)'],
     'allOf with constraints in a member': [P({ allOf: [{ type: 'string' }, { minLength: 2 }] }), '/properties/p/allOf', 'allOf with constraints in its members'],
   };
   for (const [name, [schema, pointer, keyword]] of Object.entries(refused)) {
     assert.deepEqual(codexSchemaProblems('lookup', schema), [`lookup: ${pointer}: ${keyword} is not supported by Codex 0.164.0 (it drops or retypes it)`], name);
   }
+});
+
+/** An input shaped as monid's exa/answer pin (monid.ts inputSchema): `body.outputSchema`, the JSON Schema the caller
+ *  hands Exa, is a record of any keys, `propertyNames` beside `additionalProperties` (the pointer staging refused). */
+const EXA = { type: 'object', additionalProperties: false, properties: { body: { type: 'object', properties: { query: { type: 'string', minLength: 1 }, outputSchema: { type: 'object', propertyNames: { type: 'string' }, additionalProperties: {} } }, required: ['query'] } }, required: ['body'] };
+
+test('propertyNames, contains (with minContains, maxContains) and dependentRequired are only dropped by Codex (the codex-probe rows): accepted, described in words, and the node keeps its type', () => {
+  const rows = JSON.parse(readFileSync(new URL('./fixtures/schema-column.json', import.meta.url), 'utf8')).rows;
+  for (const source of ['codex-probe: contains', 'codex-probe: dependentRequired', 'codex-probe: propertyNames']) {
+    const row = rows.find((r) => r.source === source);
+    assert.deepEqual(codexSchemaProblems('t', row.schema), [], `${source}: accepted`);
+    assert.deepEqual(row.forwarded, stripDescribed(row.schema), `${source}: Codex forwarded the original less exactly that keyword`);
+    assert.equal(row.argsIntact, true, `${source}: the call's arguments came back intact`);
+  }
+  assert.deepEqual(codexSchemaProblems('monid_exa_answer', EXA), [], "monid's exa/answer input is no refusal");
+  const shapes = {
+    'a name rule': [P({ type: 'object', propertyNames: { pattern: '^a' } }), ['p: object, property names match {"pattern":"^a"}']],
+    'names from a list': [P({ type: 'object', propertyNames: { enum: ['a', 'b'] }, additionalProperties: { type: 'number' } }), ['p: object, property names match {"enum":["a","b"]}']],
+    'no properties': [P({ type: 'object', propertyNames: false }), ['p: object, no properties']],
+    'a rule every name meets (a record of any keys) says nothing': [EXA, ['body.query: string, at least 1 characters']],
+    'a rule that binds the keys (the exa/search shape) is named where it sits': [P({ type: 'object', properties: { body: { type: 'object', properties: { outputSchema: { type: 'object', propertyNames: { pattern: '^[a-z_]+$' }, additionalProperties: {} } } } } }), ['p.body.outputSchema: object, property names match {"pattern":"^[a-z_]+$"}']],
+    'contains': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' } }), ['p: array, at least 1 item matches {"const":"a"}']],
+    'contains, counted': [P({ type: 'array', items: { type: 'number' }, contains: { type: 'number', const: 1 }, minContains: 2, maxContains: 3 }), ['p: array, at least 2 and at most 3 items match {"type":"number","const":1}']],
+    'contains, at most': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0, maxContains: 1 }), ['p: array, at most 1 item matches {"const":"a"}']],
+    'contains, of none': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0 }), []],
+    'dependentRequired': [{ type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' }, c: { type: 'string' } }, dependentRequired: { a: ['b', 'c'], b: ['c'] } }, ['(the whole value): object, when a is given, b and c are required too; when b is given, c is required too']],
+  };
+  for (const [name, [schema, lines]] of Object.entries(shapes)) {
+    assert.deepEqual(codexSchemaProblems('t', schema), [], `${name}: accepted`);
+    assert.deepEqual(describeDropped(schema), lines, name);
+  }
+  // Their schemas are dropped whole, so nothing inside one is refused or described on its own: a `not` or an untyped
+  // number const in a contains never reaches the model.
+  assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', items: { type: 'number' }, contains: { not: { const: 1 } } })), []);
+  assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', items: { type: 'number' }, contains: { const: 1 } })), []);
+  assert.deepEqual(describeDropped(P({ type: 'object', propertyNames: { pattern: '^a', maxLength: 3 } })), ['p: object, property names match {"pattern":"^a","maxLength":3}'], 'one line, at the parent');
+  // The node keeps its type: typed, it is forwarded typed; untyped, it is offered every JSON type (codexOffered), which
+  // Codex carries.
+  assert.deepEqual(stripDescribed(P({ propertyNames: { pattern: '^a' } })), P({ type: ANY_TYPE, items: {}, properties: {} }));
+  assert.deepEqual(stripDescribed(EXA).properties.body.properties.outputSchema, { type: 'object', properties: {}, additionalProperties: {} });
+  // Inside allOf, as any other constraint in its members.
+  assert.match(codexSchemaProblems('t', P({ allOf: [{ type: 'object' }, { propertyNames: { pattern: '^a' } }] }))[0], /allOf with constraints in its members/);
+});
+
+test('an array with no items and a position with no type are offered to Codex in a form of the same meaning it carries (items {}, every JSON type), and the host\'s schema is left as it is', () => {
+  const { codexOffered } = schemaModule;
+  assert.equal(typeof codexOffered, 'function', 'the adapter offers Codex its own copy of a schema');
+  const offered = {
+    'an array with no items': [P({ type: 'array', description: 'd' }), P({ type: 'array', description: 'd', items: {} })],
+    'one that may be null': [P({ type: ['array', 'null'] }), P({ type: ['array', 'null'], items: {} })],
+    'an array with no items in an anyOf': [P({ anyOf: [{ type: 'array' }, { type: 'null' }] }), P({ anyOf: [{ type: 'array', items: {} }, { type: 'null' }] })],
+    'in items': [P({ type: 'array', items: { type: 'array' } }), P({ type: 'array', items: { type: 'array', items: {} } })],
+    'in additionalProperties': [P({ type: 'object', additionalProperties: { type: 'array' } }), P({ type: 'object', additionalProperties: { type: 'array', items: {} } })],
+    'a description and no type': [P({ description: 'Any JSON value.' }), P({ description: 'Any JSON value.', type: ANY_TYPE, items: {} })],
+    'a bound Codex would type number': [P({ maximum: 3 }), P({ maximum: 3, type: ANY_TYPE, items: {} })],
+    'a format Codex would type string': [P({ format: 'email' }), P({ format: 'email', type: ANY_TYPE, items: {} })],
+    'properties Codex would type object': [P({ properties: { a: { type: 'string' } } }), P({ properties: { a: { type: 'string' } }, type: ANY_TYPE, items: {} })],
+    'items Codex would type array': [P({ items: { type: 'string' } }), P({ items: { type: 'string' }, type: ANY_TYPE })],
+  };
+  for (const [name, [schema, copy]] of Object.entries(offered)) {
+    const before = structuredClone(schema);
+    assert.deepEqual(codexOffered(schema), copy, name);
+    assert.deepEqual(schema, before, `${name}: the host's schema is not changed`);
+    assert.deepEqual(codexSchemaProblems('t', schema), [], `${name}: no refusal`);
+  }
+  const carried = {
+    'an empty schema (any value)': P({}),
+    'an array with items': P({ type: 'array', items: { type: 'number' } }),
+    'an untyped anyOf': P({ anyOf: [{ type: 'string' }, { type: 'number' }], description: 'd' }),
+    'an untyped oneOf': P({ oneOf: [{ type: 'string' }, { type: 'null' }] }),
+    'an untyped enum of strings': P({ enum: ['a', 'b'] }),
+    'an untyped const': P({ const: 'a' }),
+    'a $ref': { type: 'object', $defs: { N: { type: 'string' } }, properties: { p: { $ref: '#/$defs/N' } } },
+    'a typed scalar': P({ type: 'string', description: 'd' }),
+    'a type list with no array': P({ type: ['string', 'null'] }),
+  };
+  for (const [name, schema] of Object.entries(carried)) assert.equal(codexOffered(schema), schema, `${name}: offered as it is, the host's own object`);
+  // A schema object with its own toJSON (a function no clone copies) is offered as it serializes, not refused at open.
+  const hooked = { type: 'object', properties: { list: { type: 'array' } }, toJSON() { return { type: this.type, properties: this.properties }; } };
+  assert.deepEqual(codexOffered(hooked), { type: 'object', properties: { list: { type: 'array', items: {} } } }, 'a schema with a toJSON of its own is offered in its JSON form');
+  assert.deepEqual(hooked.properties.list, { type: 'array' }, 'and the host object is left as it was');
+  // The host's own object back means a caller that changes the answer changes the tool: stripDescribed copies it first.
+  for (const [name, schema] of Object.entries(carried)) {
+    const before = structuredClone(schema);
+    stripDescribed(schema);
+    assert.deepEqual(schema, before, `${name}: stripDescribed leaves it as it was`);
+  }
+  // What Codex forwards of the copy, as measured: a description kept, a described keyword gone, `properties: {}` where it
+  // may be an object. Before, `{ minLength: 2 }` was modelled as a string and Codex forwarded `{}`.
+  assert.deepEqual(stripDescribed(P({ minLength: 2 })), P({ type: ANY_TYPE, items: {}, properties: {} }));
+  assert.deepEqual(stripDescribed(P({ maximum: 3, description: 'd' })), P({ type: ANY_TYPE, description: 'd', items: {}, properties: {} }));
+  assert.deepEqual(stripDescribed(P({ type: 'array' })), P({ type: 'array', items: {} }));
+});
+
+test('a call to a tool whose schema Codex drops part of whole is checked against the original schema before it runs: one that breaks it is refused, unrun', async () => {
+  const ran = [];
+  const tool = (name, inputSchema) => ({ name, description: 'd', inputSchema, replay: 'safe', call: async (args) => { ran.push([name, args]); return { text: 'ran' }; } });
+  const context = { callId: 'c', signal: new AbortController().signal };
+  const named = argumentsChecked(tool('named', P({ type: 'object', propertyNames: { pattern: '^a' } })));
+  assert.deepEqual(await named.call({ p: { ab: 1 } }, context), { text: 'ran' });
+  const refused = await named.call({ p: { zz: 1 } }, context);
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /^named was not run: its arguments break its schema .*\/p \(the property name "zz"\): must match pattern "\^a"/);
+  const counted = argumentsChecked(tool('counted', P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 2 })));
+  assert.equal((await counted.call({ p: ['a', 'b'] }, context)).isError, true);
+  assert.deepEqual(await counted.call({ p: ['a', 'a'] }, context), { text: 'ran' });
+  const paired = argumentsChecked(tool('paired', { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, dependentRequired: { a: ['b'] } }));
+  assert.match((await paired.call({ a: 'x' }, context)).text, /^paired was not run: .*: must have property b when property a is present/);
+  assert.deepEqual(await paired.call({ a: 'x', b: 'y' }, context), { text: 'ran' });
+  assert.deepEqual(ran.map(([name]) => name), ['named', 'counted', 'paired'], 'only the calls that meet the original schema ran');
+  // A tool whose schema Codex carries (or only strips a bound of), or whose dropped rule says nothing (monid's exa input:
+  // an outputSchema of any keys), is handed on as it is: its server checks it, as on any harness.
+  for (const schema of [P({ type: 'string', minLength: 2 }), EXA, P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0 })]) {
+    const plain = tool('plain', schema);
+    assert.equal(argumentsChecked(plain), plain, JSON.stringify(schema).slice(0, 80));
+  }
+  // A schema the check cannot compile is refused when the session is checked, not at each call.
+  assert.match(codexSchemaProblems('t', { type: 'object', properties: { a: { $ref: '#/$defs/Missing' }, m: { type: 'object', propertyNames: { pattern: '^a' } } } })[0], /^t: \/: the tool's schema could not be compiled to check its calls .*only that check holds$/);
+  assert.deepEqual(codexSchemaProblems('t', { type: 'object', properties: { a: { $ref: '#/$defs/Missing' } } }), [], 'no dropped rule: no check, so nothing to compile');
 });
 
 test('every schema position is walked: $defs, union branches, items, additionalProperties, and the submit tool', () => {
@@ -188,6 +308,64 @@ test("on the pinned binary, for a code-mode model (gpt-6-luna), the constraints 
   for (const line of RATE_LINES) assert.ok(section.includes(line), `${line} in ${JSON.stringify(section)}`);
   const declaration = /```ts\n([\s\S]*?)```/.exec(section)?.[1] ?? '';
   assert.equal(declaration, 'declare const tools: { rate(args: {\n  id?: string;\n  // A score.\n  score: number;\n}): Promise<unknown>; };\n', 'the arguments, less every described keyword');
+});
+
+test("on the pinned binary, a tool with propertyNames, contains or dependentRequired is offered as the original less those keywords, the rules said in its description, and a call that breaks one is refused unrun, classic and code mode", { skip, timeout: 120_000 }, async () => {
+  const LABELS = { type: 'object', properties: { labels: { type: 'object', propertyNames: { pattern: '^[a-z]+$' }, additionalProperties: { type: 'string' } }, tags: { type: 'array', items: { type: 'string' }, contains: { const: 'urgent' } } }, required: ['labels'], dependentRequired: { tags: ['labels'] } };
+  const LINES = ['- (the whole value): object, when tags is given, labels is required too', '- labels: object, property names match {"pattern":"^[a-z]+$"}', '- tags: array, at least 1 item matches {"const":"urgent"}'];
+  for (const [mode, model, call] of [
+    ['classic', CLASSIC_MODEL, (id, args) => ({ type: 'function_call', name: 'label', arguments: JSON.stringify(args), call_id: id })],
+    ['code mode', 'gpt-6-luna', (id, args) => exec(id, `text(await tools.label(${JSON.stringify(args)}));`)],
+  ]) {
+    const ran = [];
+    const label = { name: 'label', description: 'Label a thing.', inputSchema: LABELS, replay: 'safe', call: async (args) => { ran.push(args); return { text: 'labelled' }; } };
+    const exa = { name: 'monid_exa_answer', description: 'Answer with Exa.', inputSchema: EXA, replay: 'safe', call: async () => ({ text: 'answered' }) };
+    // A call whose label name breaks propertyNames, then one that meets every rule.
+    const broken = await turn(model, `dropped-${mode.length}-bad`, [label, exa], [call('call_bad', { labels: { 'Not-A-Name': 'x' } })]);
+    const fine = await turn(model, `dropped-${mode.length}-ok`, [label, exa], [call('call_ok', { labels: { kind: 'bug' }, tags: ['urgent'] })]);
+    assert.deepEqual(ran, [{ labels: { kind: 'bug' }, tags: ['urgent'] }], `${mode}: only the call that meets the original schema ran`);
+    const answer = JSON.stringify(broken[1].input.filter((item) => /output/.test(item.type)));
+    assert.match(answer, /label was not run: its arguments break its schema .*\/labels \(the property name \\"Not-A-Name\\"\): must match pattern/, `${mode}: the model is told why: ${answer.slice(0, 400)}`);
+    assert.match(JSON.stringify(fine[1].input.filter((item) => /output/.test(item.type))), /labelled/, `${mode}: the good call's answer`);
+    if (mode === 'classic') {
+      const offered = (name) => broken[0].tools.find((t) => t.name === name);
+      assert.deepEqual(offered('label').parameters, stripDescribed(LABELS), 'Codex forwarded the original less exactly the dropped keywords');
+      assert.deepEqual(offered('monid_exa_answer').parameters, stripDescribed(EXA), "monid's exa input, less its propertyNames");
+      for (const line of LINES) assert.ok(offered('label').description.includes(line), `${line} in ${JSON.stringify(offered('label').description)}`);
+    } else {
+      const section = codeModeOffer(broken[0]).nested.get('label');
+      for (const line of LINES) assert.ok(section?.includes(line), `${line} in ${JSON.stringify(section)}`);
+      assert.ok(codeModeOffer(broken[0]).nested.has('monid_exa_answer'), 'exa is offered in code mode');
+    }
+  }
+});
+
+test("on the pinned binary, an array with no items and a position with no type reach the model as they mean, classic and code mode, and a call with any values runs with them", { skip, timeout: 120_000 }, async () => {
+  const ANYS = { type: 'object', properties: { list: { type: 'array', description: 'Any values.' }, value: { description: 'Any JSON value.' }, top: { maximum: 3, description: 'At most three.' } }, required: ['list'] };
+  const args = { list: [1, { a: 2 }, 'x', null], value: { k: [1] }, top: 'high' };
+  for (const [mode, model, call] of [
+    ['classic', CLASSIC_MODEL, { type: 'function_call', name: 'anys', arguments: JSON.stringify(args), call_id: 'call_anys' }],
+    ['code mode', 'gpt-6-luna', exec('call_anys', `text(await tools.anys(${JSON.stringify(args)}));`)],
+  ]) {
+    const ran = [];
+    const tool = { name: 'anys', description: 'Take anything.', inputSchema: ANYS, replay: 'safe', call: async (a) => { ran.push(a); return { text: 'took' }; } };
+    const seen = await turn(model, `anys-${mode.length}`, [tool], [call]);
+    assert.deepEqual(ran, [args], `${mode}: the call ran with its values as sent`);
+    if (mode === 'classic') {
+      const offered = seen[0].tools.find((t) => t.name === 'anys');
+      assert.deepEqual(offered.parameters, stripDescribed(ANYS), 'Codex forwarded the offered copy less exactly the described keywords');
+      assert.deepEqual(offered.parameters.properties.list.items, {}, 'an array of any values, not of strings');
+      assert.deepEqual(offered.parameters.properties.value, { type: ANY_TYPE, description: 'Any JSON value.', items: {}, properties: {} }, 'any value, its description kept');
+      assert.deepEqual(offered.parameters.properties.top.type, ANY_TYPE, 'a bound does not make it a number');
+      assert.ok(offered.description.includes('- top: at most 3'), offered.description);
+    } else {
+      const declaration = /```ts\n([\s\S]*?)```/.exec(codeModeOffer(seen[0]).nested.get('anys') ?? '')?.[1] ?? '';
+      const any = 'string | number | boolean | { [key: string]: unknown; } | Array<unknown> | null';
+      assert.match(declaration, /\/\/ Any values\.\n  list: Array<unknown>;/, declaration);
+      assert.ok(declaration.includes(`// Any JSON value.\n  value?: ${any};`), declaration);
+      assert.ok(declaration.includes(`top?: ${any};`), declaration);
+    }
+  }
 });
 
 test("Codex's check() runs the shared cases: every place the shared check refuses is refused, first, and nothing it allows is refused for a shared reason", () => {

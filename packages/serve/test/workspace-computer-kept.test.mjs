@@ -3,7 +3,7 @@
 // within that time attaches the same one (no create, nothing of the run's let go, not called a new one), and a resume
 // after it makes a new one, said so with why. The janitor's pass over the rows (sweepKept) ends one past its time, or
 // whose run ended, whatever process parked it: a server's restart keeps it found, and ended, on time. A sandbox is kept
-// the same way; a paired computer and --faux's desktop are never kept. Every provider is a loopback fake that keeps its computers across
+// the same way, once the run's first tool call that uses it has made it; a paired computer and --faux's desktop are never kept. Every provider is a loopback fake that keeps its computers across
 // claims, as a vendor's account does; the clock is the test's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { AttachHub, readBackOf } from "@parcha/agentrun-computer";
 import { FakeUiDriver, serveUiSocket } from "@parcha/agentrun-computer/fake-ui-driver";
+import { bookedIn } from "../dist/paid-calls.js";
 import { getSealedKey, putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
 import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
@@ -32,6 +33,8 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
+/** A log line that is no step mark (step-marks.ts): the claim's computer says its steps on the same log. */
+const notStep = (line) => !/ event=step /.test(line);
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 function scratch() {
@@ -99,7 +102,7 @@ function memoryStore(now = Date.now) {
 /** A vendor's account: its computers by id, kept across claims (and across a server's restart). Create makes `c<n>`
  *  under the spec's labels; attach finds one and reads its mount back under its own epoch label, as a provider reads it;
  *  delete ends it. Every call is recorded. */
-function vendor(root, groups, machine = "linux") {
+function vendor(root, groups, machine = "linux", { parks } = {}) {
   const computers = new Map();
   const calls = [];
   const computer = fakeComputer(root);
@@ -107,7 +110,7 @@ function vendor(root, groups, machine = "linux") {
   const provider = {
     id: "fake",
     version: "0",
-    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, ...(parks ? { release: ["stop", "delete"], parks } : {}) }),
     check: () => [],
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
     async list(labels) {
@@ -164,7 +167,7 @@ const nicknames = (archil) => [...archil.users.values()].map((user) => user.nick
 /** One server: its store, a vendor's account, a clock, and its claims of run-1 (each a claim at `epoch`). `archil`: the
  *  fake of Archil's control plane (archilControlFetch) its janitor reaches, with the server's Archil settings, its sealed
  *  account key and the agent's disk saved. */
-async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS, machine, keys = { E2B_API_KEY: "fake-test-key" }, workspace, archil } = {}) {
+async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS, machine, keys = { E2B_API_KEY: "fake-test-key" }, workspace, archil, parks } = {}) {
   const root = scratch();
   // One clock for the store and the claims: a kept row's `until` is stamped and judged on the store's.
   const clock = { now: T0 };
@@ -177,15 +180,20 @@ async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS
     await store.settings.put(agentDiskKey("agent-1"), { diskId: DISK });
   }
   const mountControl = archil ? { mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } } : {};
-  const account = vendor(root, groups, machine);
+  const account = vendor(root, groups, machine, { parks });
   const providers = Object.fromEntries(["docker", "e2b", "agent37", "phone-harness", "daytona"].map((id) => [id, () => account.provider]));
   const mounts = { revoked: 0, inherited: 0, steps: [] };
   const deps = { mode, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: workspace ?? localWorkspace(root), revokeMount: async () => void (mounts.revoked += 1, mounts.steps.push("revoke")), inheritMount: () => void (mounts.inherited += 1, mounts.steps.push("inherit")), ...(archil ? { mountDisk: () => DISK } : {}), now: () => clock.now };
   // `launch`: more of the claim's launch (its `holder`: the runner that claims and its incarnation). `runners`: who is
-  // there, as the claim reads it (its give-back of a kept row, its park's keep); absent, none is read.
-  const claim = (epoch, extra = {}, launch = {}, runners = undefined) => {
+  // there, as the claim reads it (its give-back of a kept row, its park's keep); absent, none is read. A sandbox starts at
+  // the run's first tool call that uses it: the claim's answer has it made so, inside a tool call, as the run's first call
+  // would. `made`: the kind the claim told the run's journal it made or took back (onMade), once it did.
+  const claim = async (epoch, extra = {}, launch = {}, runners = undefined) => {
     store.runs.take("run-1", epoch);
-    return computerForClaim({ runId: "run-1", epoch, computer: setting, ...launch }, runners ? { ...store, runners } : store, { ...deps, check: { readBackOf, epoch }, ...extra });
+    const told = [];
+    const answer = await computerForClaim({ runId: "run-1", epoch, computer: setting, ...launch }, runners ? { ...store, runners } : store, { ...deps, check: { readBackOf, epoch }, onMade: (kind) => void told.push(kind), ...extra });
+    if (answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    return Object.defineProperty(answer, "made", { get: () => told.at(-1), enumerable: true });
   };
   // `self` and `runners`: the janitor of a runner (its name and incarnation), reading which runners are there. `now`: its
   // process's own clock, where it is not the store's. `log`: where it says what it did. One start over the left removes
@@ -241,6 +249,41 @@ test("a desktop parked and resumed within 10 minutes is the same computer: attac
   await resumed.release();
   assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
   assert.equal(one.mounts.revoked, 1);
+});
+
+test("a computer whose provider parks by pause is paused at the run's park (release stop, after its connection closed), and the resume attaches the same one: no create, nothing deleted; one whose provider does not park is left running", async () => {
+  const one = await server({ parks: "pause" });
+  const first = await one.claim(3);
+  assert.equal(await first.park(), true, "kept");
+  assert.deepEqual(one.account.calls.slice(-2), [["close", "c1"], ["release", "c1", "stop"]], "its connection closed, then the machine paused");
+  assert.deepEqual(deletes(one.account), [], "nothing deleted at the park");
+  assert.equal(one.mounts.revoked, 0, "its mount credential is left in place");
+  one.clock.now = T0 + KEEP_MS - 1;
+  const before = one.account.calls.length;
+  const resumed = await one.claim(5, { hadComputer: async () => true });
+  const calls = one.account.calls.slice(before);
+  assert.ok(calls.some(([verb, id]) => verb === "attach" && id === "c1"), "the paused one attached again (its provider resumes it)");
+  assert.deepEqual(creates(one.account), ["c1"], "no create");
+  assert.equal(resumed.replaced, undefined, "not replaced");
+  await resumed.release();
+  assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
+  const plain = await server();
+  assert.equal(await (await plain.claim(3)).park(), true);
+  assert.deepEqual(plain.account.calls.filter(([verb, , how]) => verb === "release" && how === "stop"), [], "a provider that does not park by pause is never stopped at a park");
+});
+
+test("a paused computer its vendor stopped meanwhile (attach reads it gone, though there): the resume says it could not be taken back, in the provider's words, and goes on on a new one, said replaced", async () => {
+  const one = await server({ parks: "pause" });
+  assert.equal(await (await one.claim(3)).park(), true, "kept");
+  const attach = one.account.provider.attach;
+  one.account.provider.attach = async (ref, ...rest) => (ref.id === "c1" ? { ok: false, error: { code: "gone", message: "the computer c1 is stopped: its processes and its folder's mount ended with it" } } : attach(ref, ...rest));
+  one.clock.now = T0 + KEEP_MS - 1;
+  const logged = [];
+  const resumed = await one.claim(5, { hadComputer: async () => true, log: (line) => void logged.push(line) });
+  assert.ok(logged.some((line) => /could not be taken back, so the claim goes on on a new one: the computer c1 is stopped/.test(line)), logged.join("\n"));
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "a new one");
+  assert.equal(resumed.replaced?.refused, true, "said replaced, as a refused one is");
+  await resumed.release();
 });
 
 test("Mode 2, a resume of a run whose desktop an earlier claim's deny turned off: the desktop its park kept is deleted and its mount revoked at once, so the run's folder is its own again, and the claim goes on with none", async () => {
@@ -1659,7 +1702,7 @@ test("a kept Docker sandbox its provider refuses to attach again (its proxy made
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: it couldn't be taken back. It's a new sandbox: the one before is gone, with what was on it.");
   assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, refused: true });
-  assert.deepEqual(logged, [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${words}`], "the provider's words on the log alone");
+  assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${words}`], "the provider's words on the log alone");
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "its delete at the launch marked its row ended");
   await resumed.release();
 });
@@ -1684,7 +1727,7 @@ test("a kept Docker sandbox whose runner is gone and whose take-back its provide
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: the runner that kept it is gone. It's a new sandbox: the one before is gone, with what was on it.");
   assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lost: true, refused: true });
-  assert.deepEqual(logged, [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${DOCKER_MOUNTS_REFUSAL}`]);
+  assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${DOCKER_MOUNTS_REFUSAL}`]);
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "the launch's delete marked its row ended: nothing is left for a janitor");
   await resumed.release();
   // The run ends with the claim at epoch 5: its end removes the row.
@@ -1980,7 +2023,7 @@ test("an interval that can't be written never fails the claim: it is said on the
   const held = await one.claim(3, { log: (line) => void said.push(line) });
   assert.equal(held.computer.kind, "desktop");
   assert.equal(await held.park(), true, "its park keeps it as before");
-  assert.deepEqual(said, ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
+  assert.deepEqual(said.filter(notStep), ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
 });
 
 // A computer's time on the run's ledger (compute-cost.ts), priced by the operator's per-resource settings: its first

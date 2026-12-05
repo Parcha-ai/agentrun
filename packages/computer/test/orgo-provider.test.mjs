@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gunzipSync } from "node:zlib";
 import { kindOf, serves, sweep } from "../dist/index.js";
 import { API, fakeOrgoApi, fakeOrgoChannel, KEY, LABELS_PATH, ORGO_AUTOCUTSELS, selectionsOf, VNC, WORKSPACE } from "./fake-orgo.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -179,7 +180,7 @@ test("Orgo create: the computer in the workspace, computerd uploaded and install
 	assert.ok(created.value.notes.some((note) => /Orgo's own network listens on 5900, 8231/.test(note)), JSON.stringify(created.value.notes));
 	const upload = channel.calls[0];
 	assert.match(upload.path, /^\/tmp\/agentrun-computerd-[0-9a-f]{16}$/);
-	assert.equal(upload.size, DAEMON_BYTES.length);
+	assert.deepEqual(gunzipSync(upload.bytes), DAEMON_BYTES, "the daemon's gzip, which install unpacks");
 	const x11 = channel.calls.find((call) => call.kind === "orgo-x11");
 	assert.equal(x11.argv.at(-1), "/tmp/.X11-unix/X99", "the path socket, which init's own network namespace still reaches");
 	const init = channel.boxes.get(record.id).init;
@@ -241,7 +242,7 @@ test("Orgo create: a computer Orgo answers creating is waited for until it runs;
 	assert.equal(channel.calls.find((call) => call.op === "start").how, "session");
 });
 
-test("Orgo create: each refusal deletes the computer and says why, never with the key: an install that fails, a sha256 that differs, no X path socket, a daemon that drifts, a probe that reaches out", async () => {
+test("Orgo create: each refusal deletes the computer and says why, never with the key: an install that fails, a sha256 that differs, no X path socket, a daemon that drifts, a gate that fails (a probe that reaches out is its tripwire's: orgo-network-gate.test.mjs)", async () => {
 	for (const [channelOptions, words] of [
 		[{ install: 5 }, /installing the daemon/],
 		[{ sha: "lie" }, /sha256/],
@@ -251,9 +252,7 @@ test("Orgo create: each refusal deletes the computer and says why, never with th
 		[{ box: { status: { Seccomp: "0" } } }, /daemon seccomp: declared 2/],
 		[{ box: { interfaces: ["lo", "eth0"] } }, /daemon network: declared its own \(lo alone\), read back lo, eth0/],
 		[{ box: { raised: ["tunl0"] } }, /brought up tunl0/],
-		[{ box: { reached: ["1.1.1.1:443"] } }, /1\.1\.1\.1:443/],
-		[{ box: { reached: ["127.0.0.1:8231"] } }, /127\.0\.0\.1:8231/],
-		[{ box: { interfaces: ["lo", "eth0"] } }, /daemon network: declared its own \(lo alone\), read back lo, eth0/],
+		[{ box: { routes: null } }, /network: declared none, and the routes could not be read/],
 	]) {
 		const { provider, api } = setup({}, { channel: channelOptions });
 		const created = await provider.create(SPEC, newRequest());

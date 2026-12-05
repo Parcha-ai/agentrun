@@ -3,7 +3,7 @@
 // spent (a quota) and a 429 a rate limit for its Retry-After, both for the run's breaker. A request on a stopped call is
 // never asked of the Pay, and one that failed before it left (paidSend) is settled at $0. Nothing is retried. A
 // provider's own words are never passed on: a failure is said in ours, with its status and, where it gives one, its code.
-import { chargedSaying, type Fee, PaidRefused, type Pay, unmetered, unsentAnswer } from "../fees.js";
+import { billedStatus, type Charge, type Fee, type FeeLedger, PaidRefused, type Pay, type Sent, unmetered } from "../fees.js";
 import { cutAt, withoutUserinfo } from "../page.js";
 import { type Failed, failed, keyWide, type Limit } from "../search.js";
 
@@ -13,8 +13,8 @@ export const KEYED_MAX_BYTES = 8 * 1024 * 1024;
 /** A request that gave no answer this server reads, typed, and the limit it met, if any (for the breaker). */
 export type KeyedFailed = Failed;
 /** One provider on one key: `who` names it in our words, `live` is false once it refused the key, `post` is one paid
- *  request to `path` below its base. */
-export type Keyed = { who: string; live(): boolean; post(path: string, body: unknown, signal?: AbortSignal): Promise<Response> };
+ *  request to `path` below its base. `on`, the same client, its requests' lines on one call's `fees` (FeeLedger). */
+export type Keyed = { who: string; live(): boolean; post(path: string, body: unknown, signal?: AbortSignal): Promise<Response>; on?(fees: FeeLedger): Keyed };
 /** A provider's API: its name in our words, its base URL, its auth headers, its prices, its bound, the statuses that
  *  refuse the key for the client's life. `chargeOf`, for a provider that reports what a request cost: what an answer
  *  a cap books at its price (billedStatus: a 2xx, a 408 or a 5xx) held at `fee` is charged and the receipt's words for
@@ -23,31 +23,30 @@ export type Keyed = { who: string; live(): boolean; post(path: string, body: unk
  *  `heldUsd` of the fee; undefined when that buys none, and then nothing is sent. */
 export type KeyedSpec = { who: string; base: string; headers: Record<string, string>; feeOf: (path: string, body: unknown) => Fee | undefined; timeoutMs: number; refuseOn: readonly number[]; chargeOf?: (fee: Fee, path: string, json: unknown, status: number) => { usd: number; basis: string }; fitOf?: (path: string, body: unknown, heldUsd: number) => { body: unknown; fee: Fee } | undefined };
 
-/** Whether a cap books an answer of `status` at its price, as serve's paidRequest does: a 2xx, a 408 or a 5xx. Another
- *  4xx is booked at nothing, so its body is not read for a charge. */
-export const billedStatus = (status: number): boolean => (status >= 200 && status < 300) || status === 408 || status >= 500;
-
 export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, chargeOf, fitOf }: KeyedSpec, send: typeof fetch = fetch, pay: Pay = unmetered): Keyed {
   let refused = false;
   const root = base.replace(/\/+$/, "");
-  return {
+  const on = (fees: FeeLedger | undefined): Keyed => ({
     who,
     live: () => !refused,
     async post(path, body, signal) {
-      const fee = feeOf(path, body);
-      if (!fee) throw new PaidRefused(`${who}'s ${path} was not sent: it has no price here`);
-      // What was sent and its fee: the body as asked, or, when the cap held less than its fee (Fee.least), the body
-      // fitted to that hold (fitOf), whose fee is never above it.
-      let sent: { body: unknown; fee: Fee } = { body, fee };
-      // What an answer the cap books at its price reports it cost, read from its body before the cap settles; never
-      // above the hold.
-      let charge: { usd: number; basis: string } | undefined;
-      const charged = chargeOf ? chargedSaying(() => Math.min(charge?.usd ?? sent.fee.usd, sent.fee.usd), () => charge?.basis) : undefined;
-      return paidSend(pay, fee, signal, async (heldUsd) => {
-        if (heldUsd !== undefined && heldUsd < fee.usd) {
+      // A request with no price here goes to its Pay at $0 under its provider, marked unpriced: the Pay sends it only
+      // when the host pays that provider itself (serve's absorbedProviders) and refuses it unsent otherwise.
+      const fee: Fee = feeOf(path, body) ?? { name: `${who}'s ${path}`, by: who.toLowerCase(), usd: 0, basis: `${who}'s ${path} has no price here; its provider's charge is the host's`, unpriced: true };
+      // The answer handed to the caller: the provider's. A hold that buys none of it hands none: `tooLittle` says why.
+      let answer: Response | undefined;
+      let tooLittle: string | undefined;
+      await paidSend(pay, fee, signal, async (heldUsd): Promise<Sent> => {
+        // What was sent and its fee: the body as asked, or, when the cap held less than its fee (Fee.least), the body
+        // fitted to that hold (fitOf), whose fee is never above it.
+        let sent: { body: unknown; fee: Fee } = { body, fee };
+        if (heldUsd < fee.usd) {
           const fitted = fitOf?.(path, body, heldUsd);
-          // A hold that buys none of it: not sent, settled at $0.
-          if (!fitted) return unsentAnswer(`its hold, $${heldUsd}, buys none of it`);
+          // A hold that buys none of it: not sent, never billed; the caller reads the cap's shortfall (PaidRefused).
+          if (!fitted) {
+            tooLittle = `the run's cap had too little left for one ${who} request: it held $${heldUsd}, and ${fee.name} costs at least $${fee.least?.usd ?? fee.usd}`;
+            return { unbilled: `its hold, $${heldUsd}, buys none of it` };
+          }
           sent = fitted;
         }
         const response = await send(`${root}${path}`, {
@@ -59,21 +58,33 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
           signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
         });
         if (refuseOn.includes(response.status)) refused = true;
-        if (!chargeOf || !billedStatus(response.status)) return response;
+        const billed = billedStatus(response.status);
+        if (!chargeOf || !billed) {
+          answer = response;
+          return billed ? { billed } : { billed, why: `${who} answered ${response.status}, which it does not bill` };
+        }
         // The answer read once, to KEYED_MAX_BYTES at most (bytesOf), and handed on as read: keyedCall takes its parse
         // (readAhead), and one past the bound goes on with no body, unreadable as before; its charge is the hold. A 2xx
         // whose body breaks throws, charged its hold; a 408 or a 5xx whose body breaks goes on with none, its charge
         // read as for one that reported no count.
         const bytes = response.ok ? await bytesOf(response).catch((error: unknown) => { throw brokeOff(error); }) : await bytesOf(response).catch(() => undefined);
         const json = bytes === undefined ? undefined : parsed(bytes);
-        charge = chargeOf(sent.fee, path, json, response.status);
-        const read = new Response(bytes === undefined ? null : new Uint8Array(bytes), { status: response.status, statusText: response.statusText, headers: response.headers });
-        readAhead.set(read, json);
-        return read;
-      }, charged);
+        // What it reports it cost, read from its body before the cap settles; never above the fee it was sent at.
+        const charge = chargeOf(sent.fee, path, json, response.status);
+        answer = new Response(bytes === undefined ? null : new Uint8Array(bytes), { status: response.status, statusText: response.statusText, headers: response.headers });
+        readAhead.set(answer, json);
+        return { billed, cost: { usd: Math.min(charge.usd, sent.fee.usd), basis: charge.basis } };
+      }, fees);
+      if (!answer) throw new PaidRefused(tooLittle ?? `${fee.name} was not sent`);
+      return answer;
     },
-  };
+    on,
+  });
+  return on(undefined);
 }
+
+/** `client` with its requests' lines on one call's `fees`, where both are given (Keyed.on); else `client` as it is. */
+export const keyedOn = (client: Keyed | null, fees: FeeLedger | undefined): Keyed | null => (client && fees && client.on ? client.on(fees) : client);
 
 /** The codes of a fetch's failure (the cause of undici's TypeError "fetch failed") from before its request was written:
  *  the host's name not resolved, the host or its network not reached, the connection refused or not made within
@@ -97,14 +108,15 @@ export function unsentWhy(error: unknown, stoppedFirst: boolean): string | undef
   return UNSENT_CODES.has(code) || code.startsWith("CERT_") || (code.startsWith("ERR_TLS_") && !TLS_LATER.has(code)) ? code : undefined;
 }
 
-/** `send`, one paid request at `fee`, through `pay`: on a signal already stopped, never asked of `pay` (nothing held),
- *  the stop's own reason thrown as fetch throws it; one whose send failed before it left (unsentWhy) answered to `pay`
- *  as unsentAnswer, a 4xx the cap settles at $0, and then thrown as it was, marked `unsent`. Every other failure is
- *  thrown inside `pay`, which books it at its hold. `send` is told what the cap held (Pay). */
-export async function paidSend(pay: Pay, fee: Fee, signal: AbortSignal | undefined, send: (heldUsd?: number) => Promise<Response>, charged?: () => number): Promise<Response> {
+/** `send`, one paid request at `fee`, through `pay` (on `fees`, its line on that call's receipt, where given): on a
+ *  signal already stopped, never asked of `pay` (nothing held), the stop's own reason thrown as fetch throws it; one
+ *  whose send failed before it left (unsentWhy) said to `pay` as never billed (Sent's `unbilled`), and then thrown as it
+ *  was, marked `unsent`. Every other failure is thrown inside `pay`, which leaves it at its hold. `send` is told what the
+ *  cap held (Pay). */
+export async function paidSend(pay: Pay, fee: Fee, signal: AbortSignal | undefined, send: (heldUsd: number) => Promise<Sent>, fees?: FeeLedger): Promise<Charge> {
   if (signal?.aborted) throw signal.reason;
   let unsent: { error: unknown } | undefined;
-  const answer = await pay(fee, async (heldUsd) => {
+  const sending = async (heldUsd: number): Promise<Sent> => {
     const stoppedFirst = signal?.aborted === true;
     try {
       return await send(heldUsd);
@@ -112,9 +124,10 @@ export async function paidSend(pay: Pay, fee: Fee, signal: AbortSignal | undefin
       const why = unsentWhy(error, stoppedFirst);
       if (why === undefined) throw error;
       unsent = { error };
-      return unsentAnswer(why);
+      return { unbilled: why };
     }
-  }, charged);
+  };
+  const charge = fees ? await fees.pay(pay, fee, sending) : await pay(fee, sending);
   if (unsent) {
     const { error } = unsent;
     // Marked where it can be: a frozen or sealed error is thrown as it was, never replaced by the marking's own failure.
@@ -125,7 +138,7 @@ export async function paidSend(pay: Pay, fee: Fee, signal: AbortSignal | undefin
     }
     throw error;
   }
-  return answer;
+  return charge;
 }
 
 /** What a status says of the run's key: its credit spent (402), or a rate limit (429) for its Retry-After. */
@@ -186,8 +199,9 @@ async function jsonOf(response: Response): Promise<unknown> {
 
 /** How a provider names a thrown failure: `who` and `what` (its name, the tool), the caller's `signal`, `read` where it
  *  broke while the answer was read, and the provider's own words where it keeps them: `timeout` (with its `timeoutCode`)
- *  for a bound it names, `stopped`, and `failedWith`, the words around what the error said. */
-export type ThrownSay = { who: string; what: string; signal?: AbortSignal | undefined; read?: boolean; timeout?: string; timeoutCode?: string; stopped?: string; failedWith?: (said: string) => string };
+ *  for a bound it names, `ranOut` for `signal`'s own time running out (a search's deadline), `stopped`, and
+ *  `failedWith`, the words around what the error said. */
+export type ThrownSay = { who: string; what: string; signal?: AbortSignal | undefined; read?: boolean; timeout?: string; ranOut?: string; timeoutCode?: string; stopped?: string; failedWith?: (said: string) => string };
 /** The most of what a thrown error said that a failure quotes. */
 const THROWN_SAID_MAX = 300;
 
@@ -196,9 +210,9 @@ const THROWN_SAID_MAX = 300;
  *  the bound running out (TIMEOUT); an AbortError, or the caller's signal stopped, a stop (STOPPED); anything else
  *  CONNECT, what it said with no URL's user name or password, cut at THROWN_SAID_MAX ("answer broke off" where it broke
  *  while the answer was read). A provider without words of its own says "<who>'s <what> ...". */
-export function thrownFailure(error: unknown, { who, what, signal, read = false, timeout, timeoutCode = "TIMEOUT", stopped, failedWith }: ThrownSay): Failed {
+export function thrownFailure(error: unknown, { who, what, signal, read = false, timeout, ranOut, timeoutCode = "TIMEOUT", stopped, failedWith }: ThrownSay): Failed {
   const name = ((signal?.aborted ? signal.reason : error) as Error | null | undefined)?.name;
-  if (name === "TimeoutError") return failed("infra", timeoutCode, timeout ?? `${who}'s ${what} did not answer in time`);
+  if (name === "TimeoutError") return failed("infra", timeoutCode, (signal?.aborted ? ranOut : undefined) ?? timeout ?? `${who}'s ${what} did not answer in time`);
   if (name === "AbortError" || signal?.aborted) return failed("infra", "STOPPED", stopped ?? `${who}'s ${what} was stopped`);
   const said = cutAt(withoutUserinfo(String((error as Error | null | undefined)?.message ?? error)), THROWN_SAID_MAX);
   return failed("infra", "CONNECT", failedWith ? failedWith(said) : read ? `${who}'s ${what} answer broke off` : `${who}'s ${what} failed to connect`);

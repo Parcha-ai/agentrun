@@ -1,5 +1,5 @@
 // OpenRouter's free models that take tools but that pi-ai's catalog does not list (Baidu's ERNIE 5.5 Flash preview,
-// inclusionAI's Ling 3.2 Flash) are serve's own entries (local-models.ts ADDED_MODELS): they
+// inclusionAI's Ling 3.2 Flash) are among serve's own entries (local-models.ts ADDED_MODELS): they
 // resolve, run and are priced at a known $0 wherever serve reads a model. Capabilities say which of the models a person may
 // pick for a harness are free (harnesses[].free_models, with each one's context window): those whose catalog price is all
 // zeros, read from the price and never from the id; OpenRouter's routers, whose catalog zeros are no price, are not.
@@ -37,16 +37,18 @@ test("an added model never takes its sibling's toolsAs: a stub sibling that take
   assert.deepEqual([copy.toolsAs, copy.cost], [undefined, ZERO]);
 });
 
-test("every added model is chosen on OpenRouter's key and runs at a known $0: a capped run on it has its price", async () => {
-  for (const { id } of ADDED_MODELS) {
-    const chosen = await chooseModel({ OPENROUTER_API_KEY: KEY }, `openrouter/${id}`, "default", "pi");
-    assert.ok("model" in chosen, `${id}: ${JSON.stringify(chosen)}`);
-    const { models, unpriced } = await runModels({ OPENROUTER_API_KEY: KEY }, `openrouter/${id}`);
-    assert.deepEqual(models.getModel("openrouter", id)?.cost, ZERO, id);
-    assert.deepEqual([...unpriced], [], id);
-    assert.deepEqual(await unpricedModels({ OPENROUTER_API_KEY: KEY }, `openrouter/${id}`, ["default"], "pi"), [], id);
+test("every added model is chosen on its provider's key and runs at its own price, the free ones at a known $0: a capped run on it has its price", async () => {
+  const keys = { OPENROUTER_API_KEY: KEY, OPENAI_API_KEY: `not-a-secret-${"openai"}`, GEMINI_API_KEY: `not-a-secret-${"gemini"}`, GOOGLE_CLOUD_API_KEY: `not-a-secret-${"vertex"}` };
+  for (const { provider, id, cost } of ADDED_MODELS) {
+    const ref = `${provider}/${id}`;
+    const chosen = await chooseModel(keys, ref, "default", "pi");
+    assert.ok("model" in chosen, `${ref}: ${JSON.stringify(chosen)}`);
+    const { models, unpriced } = await runModels(keys, ref);
+    assert.deepEqual(models.getModel(provider, id)?.cost, id.endsWith(":free") ? ZERO : cost, ref);
+    assert.deepEqual([...unpriced], [], ref);
+    assert.deepEqual(await unpricedModels(keys, ref, ["default"], "pi"), [], ref);
   }
-  assert.deepEqual(ADDED_MODELS.map((m) => m.id), ["baidu/ernie-5.5-flash-preview:free", FREE]);
+  assert.deepEqual(ADDED_MODELS.filter((m) => m.id.endsWith(":free")).map((m) => m.id), ["baidu/ernie-5.5-flash-preview:free", FREE]);
   // Behind a gateway a $0 catalog entry is no price (catalogPrices: a plan's $0 never prices a metered model), as for
   // pi-ai's own free entries: AGENT_MODEL_PRICE=0,0 says it there.
   assert.equal(catalogPrice(await catalogPrices(), `openrouter/${FREE}`, "openrouter"), undefined);

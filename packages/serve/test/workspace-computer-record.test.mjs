@@ -221,3 +221,46 @@ test("a park pauses it, said on the timeline; the claim that resumes the run rec
     "Recording the phone's screen into recordings/c1-2.mp4.",
   ]);
 });
+
+/** The run's disk (Mode 2's RecordInput.keep) whose every keep waits on `land()`: the files it was handed, in order. */
+function heldDisk() {
+  let land;
+  const landed = new Promise((resolve) => (land = resolve));
+  const kept = [];
+  return { kept, land, keep: { listed: async () => [], bytes: () => 0, keep: async (name) => { await landed; kept.push(name); } } };
+}
+
+test("Mode 2: the release lets the computer go before its recording's upload, and returns only once the file is on the run's disk", async () => {
+  const one = await server({ setting: { ...DESKTOP, record: true } });
+  const runDisk = heldDisk();
+  const claimed = await one.claim(3, { recordings: { folder: one.folder, say: (words) => void one.lines.push(words), ffmpeg: join(one.data, "ffmpeg"), keep: runDisk.keep } });
+  await until(() => one.account.watches.length === 1, "the recorder's watch");
+  show(one.account.watches[0], 1);
+  await until(() => existsSync(join(one.folder, "c1.mp4")), "the file");
+  await sleep(150);
+  let returned = false;
+  const releasing = claimed.release().then(() => void (returned = true));
+  await until(() => one.account.watches[0].closed, "the watch let go");
+  await sleep(100);
+  assert.equal(returned, false, "the release waits for the upload");
+  runDisk.land();
+  await releasing;
+  assert.deepEqual(runDisk.kept, ["c1.mp4"]);
+});
+
+test("Mode 2: a park returns only once its recording's file is on the run's disk, so the claim never lets its disk go first", async () => {
+  const one = await server({ setting: { kind: "phone", provider: "phone-harness", record: true }, groups: PHONE_GROUPS, machine: "android", keys: { PHONE_HARNESS_API_KEY: "fake-test-key" } });
+  const runDisk = heldDisk();
+  const first = await one.claim(3, { recordings: { folder: one.folder, say: (words) => void one.lines.push(words), ffmpeg: join(one.data, "ffmpeg"), keep: runDisk.keep } });
+  await until(() => one.account.watches.length === 1, "the recorder's watch");
+  show(one.account.watches[0], 1, "png");
+  await until(() => existsSync(join(one.folder, "c1.mp4")), "the file");
+  let parked = false;
+  const parking = first.park("approval").then((kept) => { parked = true; return kept; });
+  await sleep(200);
+  assert.equal(parked, false, "the park waits for the upload");
+  runDisk.land();
+  assert.equal(await parking, true, "kept");
+  assert.deepEqual(runDisk.kept, ["c1.mp4"]);
+  await first.release();
+});

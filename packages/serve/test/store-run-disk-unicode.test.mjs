@@ -1,12 +1,14 @@
 // A launch body may hold an escaped NUL or a lone surrogate anywhere (a run's input): the JSON text keeps them, and Postgres's
 // json functions refuse the whole document over one. The run-disk backfill (0026_run_disk.sql) and the reset's seeded-before
-// read take one id or one number out of such a body, so neither may fail on a string elsewhere in it.
+// read take one id or one number out of such a body, as does the list of one caller's runs, so none may fail on a
+// string elsewhere in it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { scratchConnection, runRow, T0 } from "./store-support.mjs";
 import { readSeededBefore } from "../dist/store/sqlite/run-launch.js";
 import { migrationsIn } from "../dist/store/postgres/migrate.js";
 import { postgresOnly } from "./store-target.mjs";
+import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
 const ESCAPES = ["\u0000", "\ud800", "\udc00", "\ud800\ud800", "\\u0000"];
 
@@ -38,4 +40,17 @@ test("the run-disk backfill reads a launch's disk past an escaped NUL or a lone 
   await db.run(backfill);
   const rows = await db.all("SELECT id, disk FROM runs ORDER BY id");
   assert.deepEqual(rows.map((row) => [row.id, row.disk]), [["plain", null], ...ESCAPES.map((_, index) => [`run-${index}`, `dsk-${index}`])]);
+});
+
+test("the runs of one caller list past an escaped NUL or a lone surrogate elsewhere in their launch bodies", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const [index, escaped] of ESCAPES.entries()) {
+    for (const caller of ["token:alice", "token:bob"]) {
+      await store.runs.create({ id: `${caller.slice(6)}-${index}`, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: `Task ${escaped} here.` }, caller } });
+    }
+  }
+  await store.runs.create({ id: "none", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Task \u0000." } } });
+  const listed = await store.runs.list({ agentId: "agent-1", caller: "token:bob" });
+  assert.deepEqual(listed.map((run) => run.id).sort(), ESCAPES.map((_, index) => `bob-${index}`).sort());
 });

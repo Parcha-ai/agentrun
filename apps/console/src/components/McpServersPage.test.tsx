@@ -1359,15 +1359,16 @@ describe("Settings → MCP servers, a server's tool settings", () => {
 
 describe("Settings → MCP servers, URL presets", () => {
   // The servers the templates use: each fills the add form's name, address, credential and toolkit, and says one line
-  // about it. Preview and Save are the form's own: the server checks the address as it checks any.
+  // about it. Preview and Save are the form's own: the server checks the address as it checks any. In the form's order:
+  // Parallel's and Firecrawl's last, their notes saying web search (and fetch) is already built in, never pitching it.
   const PRESETS = [
-    { label: "Parallel Search", name: "parallel", url: "https://mcp.parallel.ai/mcp", auth: "none", note: /no key/i },
-    { label: "Firecrawl", name: "firecrawl", url: "https://mcp.firecrawl.dev/v2/mcp", auth: "none", note: /without a key/i },
     { label: "GitHub (token)", name: "github", url: "https://api.githubcopilot.com/mcp/", auth: "bearer", note: /fine-grained/i },
     { label: "Linear", name: "linear", url: "https://mcp.linear.app/mcp", auth: "oauth", note: /sign in/i },
     { label: "Notion", name: "notion", url: "https://mcp.notion.com/mcp", auth: "oauth", note: /sign in/i },
     { label: "fal (key)", name: "fal", url: "https://mcp.fal.ai/mcp", auth: "bearer", note: /your fal key.*bill your fal account/i },
     { label: "fal (sign in)", name: "fal", url: "https://mcp.fal.ai/mcp-relay", auth: "oauth", note: /sign in with your fal account.*bill/i },
+    { label: "Parallel Search", name: "parallel", url: "https://mcp.parallel.ai/mcp", auth: "none", note: /^Parallel's MCP server, for a template that names it: web search is already built in \(web_search\)\..*no key/ },
+    { label: "Firecrawl", name: "firecrawl", url: "https://mcp.firecrawl.dev/v2/mcp", auth: "none", note: /^Firecrawl's MCP server \(scrape, crawl and parse\), for a template that names it: web search and fetch are already built in \(web_search, web_fetch\)\..*without a key/ },
   ] as const;
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const checkedAuth = (host: HTMLElement) => host.querySelector<HTMLInputElement>('input[name="mcp-auth"]:checked')?.value;
@@ -1391,6 +1392,8 @@ describe("Settings → MCP servers, URL presets", () => {
     await p.click(/^Add server$/);
     const text = p.text();
     for (const preset of PRESETS) expect(text.indexOf(preset.label)).toBeGreaterThan(-1);
+    const shown = PRESETS.map((x) => text.indexOf(x.label));
+    expect(shown).toEqual([...shown].sort((a, b) => a - b));
     expect(text.indexOf("Or any MCP URL")).toBeGreaterThan(Math.max(...PRESETS.map((x) => text.indexOf(x.label))));
     await p.click(/^Cancel$/);
     await p.click(/^Change$/, p.row("fake"));

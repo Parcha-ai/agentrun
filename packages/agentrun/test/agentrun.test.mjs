@@ -164,9 +164,11 @@ test("the server is this package's dependency at the exact version of the server
   const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8"));
   const lock = npmTree(new URL("../../..", import.meta.url).pathname);
   const pins = launcherPins(serve, lock);
-  // pi-ai is the server's peer at "*": the one pin today, at the version the repository tests on.
-  assert.deepEqual(Object.keys(pins), ["@earendil-works/pi-ai"]);
-  assert.equal(pins["@earendil-works/pi-ai"], lock["node_modules/@earendil-works/pi-ai"].version);
+  // pi-ai is the server's peer at "*", and pi-coding-agent and pi-tui draw `agentrun pi`'s TUI: each at the version the
+  // repository tests on, pi-coding-agent's the server's own.
+  assert.deepEqual(Object.keys(pins), ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"]);
+  for (const name of Object.keys(pins)) assert.equal(pins[name], lock[`node_modules/${name}`].version, name);
+  assert.equal(pins["@earendil-works/pi-coding-agent"], serve.dependencies["@earendil-works/pi-coding-agent"]);
   assert.deepEqual(MANIFEST.dependencies, { "@parcha/agentrun-serve": SERVE_VERSION, ...pins });
   assert.ok(existsSync(new URL("../../serve/launcher/agentrun-serve", import.meta.url)), "the server ships the launcher this runs");
   const installed = () => join("/opt", "app", "node_modules", "@parcha", "agentrun-serve", "package.json");
@@ -876,8 +878,10 @@ test("the setup skill asks every choice with the host's question tool, recommend
   assert.ok(skill.split(/^## /m)[1].startsWith("How to ask\n"), "How to ask is the first section, before anything that could read as 'just tell them'");
   const how = skillSection(skill, "How to ask");
   for (const tool of ["`AskUserQuestion`", "`request_user_input`", "`AskQuestion`", "`question`"]) assert.ok(how.includes(tool), tool);
-  assert.match(how, /Call the tool; don't write the choices as chat text when the tool is available\./);
-  assert.match(how, /Reply with a number\." Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
+  assert.match(how, /If you end the turn while a choice is unanswered, your final reply must contain\s+the question and every option/);
+  assert.match(how, /This applies even if the options already appeared in a tool or progress update/);
+  assert.match(how, /Return the complete question and all options as your final answer and finish the turn/);
+  assert.match(how, /Reply with a number\."\s+Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
   assert.match(how, /Never answer a question for the person, and never pass a flag that answers one\./);
   assert.doesNotMatch(skill, /\bbatch/i, "nothing tells the model to batch its questions into one message");
   const questions = setupQuestions(skill);
@@ -893,6 +897,20 @@ test("the setup skill asks every choice with the host's question tool, recommend
   }
   const options = Object.fromEntries(questions.map((q) => [q.header, q.options]));
   assert.deepEqual(options["Run where"], ["AgentRun Cloud", "Deploy locally", "Self host"]);
+  const codexExample = how.match(/^```json\n([\s\S]*?)\n```$/m);
+  assert.ok(codexExample, "Codex has a concrete question tool payload");
+  const { questions: codexQuestions } = JSON.parse(codexExample[1]);
+  assert.equal(codexQuestions.length, 1);
+  const [codex] = codexQuestions;
+  assert.equal(codex.title, questions[0].question);
+  assert.deepEqual(codex.options.map((option) => option.split(" — ")[0].replace(/ \(Recommended\)$/, "")), options["Run where"]);
+  assert.match(codex.options[0], /\(Recommended\) — /);
+  const where = skillSection(skill, "2. Choose where it runs");
+  const fallbackExample = where.match(/^```markdown\n([\s\S]*?)\n```$/m);
+  assert.ok(fallbackExample, "the destination has a concrete numbered fallback");
+  const fallbackChoices = [...fallbackExample[1].matchAll(/^(\d+)\. \*\*([^*]+)\*\*/gm)];
+  assert.deepEqual(fallbackChoices.map((choice) => Number(choice[1])), [1, 2, 3]);
+  assert.deepEqual(fallbackChoices.map((choice) => choice[2]), codex.options.map((option) => option.split(" — ")[0]));
   assert.deepEqual(options["Cloud agent"], ["Deploy an existing agent", "Create a new agent"]);
   assert.deepEqual(options.Scan, ["Check", "I'll tell you", "No, start fresh"]);
   assert.deepEqual(options.Host, ["My always-on machine", "Other providers"]);
@@ -941,13 +959,21 @@ test("the setup skill confirms Cloud funding for the selected workspace before d
   const loginAt = setup.indexOf('`~/.agentrun/bin/agentrun login --to "$BASE"`');
   assert.ok(loginAt > 0, "Cloud setup includes device authorization");
   const beforeLogin = setup.slice(0, loginAt);
-  assert.match(beforeLogin, /sign in and select the workspace.*funded or has no available credit.*Partner credits/);
+  assert.match(beforeLogin, /Draft a new agent as soon as you know its task.*before uploading or creating an agent/);
+  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit/);
+  assert.match(beforeLogin, /funded or has no available credit.*\[Credits\]\(https:\/\/console\.agentrun\.ai\/settings\?section=credits\), where they can claim/, "credits are claimed on the Console's Credits page");
+  assert.match(beforeLogin, /\[Billing\]\(https:\/\/console\.agentrun\.ai\/settings\?section=billing\) to add funds/, "funds are added on Billing");
+  assert.doesNotMatch(setupSkill(), /section=billing#partner-credits/, "Billing no longer lists partner credits");
   assert.match(beforeLogin, /until the Console confirms the funding or credit claim and shows available credit/);
   assert.match(beforeLogin, /use the question tool to confirm completion and wait for the answer/);
   assert.match(beforeLogin, /Do not generate a device code while the person is signing in, claiming credits or adding funds/);
   assert.match(beforeLogin, /Do not require every offer or a new payment when the workspace already has funding and available credit/);
-  assert.match(beforeLogin, /Require that workspace to match the one whose funding was confirmed; resolve a mismatch before preparing or uploading the agent/);
-  assert.match(setup.slice(loginAt), /approve it for the same funded workspace/);
+  assert.match(beforeLogin, /Check the saved login with `~\/\.agentrun\/bin\/agentrun api GET \/caller --base-url "\$BASE"`/);
+  assert.match(beforeLogin, /authenticated response's `workspace\.id` and `workspace\.name`/);
+  assert.doesNotMatch(setup, /source_deployment/, "deployment capabilities do not authenticate the caller");
+  assert.match(setup.slice(loginAt), /approve it for the funded workspace\. Then repeat the authenticated caller check/);
+  assert.match(setup.slice(loginAt), /Use the returned workspace as the destination\. Skip a separate confirmation when it matches their choice\. Resolve a mismatch before uploading or creating anything/);
+  assert.match(setup.slice(loginAt), /If the server does not serve `\/caller` or the workspace cannot be verified, open that server's Console/);
 });
 test("the setup skill's new Cloud agent commands discover choices, create once and read back the reviewed definition", (t) => {
   const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));
@@ -1090,9 +1116,13 @@ test("the setup skill's model step offers ChatGPT, a capped key, then a local Ol
   const first = skillSection(skill, "7. Create the first agent and run it");
   const create = shellBlocks(first).find((block) => block.includes("agents create"));
   const definition = JSON.parse(create.match(/--body '(.+)'/)[1]).definition;
-  assert.deepEqual(Object.keys(definition).sort(), ["harness", "id", "instructions", "max_cost_usd", "name", "tools"], "no place or thinking");
+  assert.deepEqual(Object.keys(definition).sort(), ["harness", "id", "instructions", "name", "tools"], "no place, thinking or spend cap");
   assert.deepEqual(definition.tools, [], "no tools: an agent that needs no shell runs on the runner");
-  assert.equal(definition.max_cost_usd, 0.25);
+  // A cap is the person's call: neither the first agent nor its first run names one.
+  const firstRun = shellBlocks(first).find((block) => block.includes("runs start"));
+  assert.ok(firstRun, "the first run's command");
+  assert.doesNotMatch(firstRun, /--max-cost-usd|max_cost_usd/);
+  assert.match(skill.replace(/\s+/g, " "), /Don't set `max_cost_usd` or `--max-cost-usd` on an agent or a run unless the person explicitly requests a spending cap\./);
 });
 test("the setup skill names a hosted cloud session before the questions, and its check prints names, never values", (t) => {
   const skill = setupSkill();

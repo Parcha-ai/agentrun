@@ -227,6 +227,10 @@ export type LearnedWorkflowRun = {
    *  RunGate.filedRefused: a path in the folder an MCP tool's file setting files its answers in), asked as each call node
    *  runs, after `policy`; undefined when it is not. None: no folder is filed for the run (main's process). */
   filed?: (tool: string, args: unknown) => string | undefined;
+  /** Why a call node of `tool` with the arguments the workflow resolved is refused for a tool quota of the run's that
+   *  covers it (adapter-run-spec.ts RunPermissions.quota: a node neither counts calls nor waits for a person), asked as
+   *  each call node runs, after a deny; undefined when none covers it. None: the run keeps no tool quotas. */
+  quota?: (tool: string, args: unknown) => string | undefined;
   /** The run's own Workspace (on the runner: its local folder in Mode 1, its folder on the run's disk in Mode 2), which
    *  a decision node's images are read through. Absent: the local folder at `work`. */
   workspace?: Workspace;
@@ -527,13 +531,17 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     await run.refresh?.();
     const permission = run.policy(tool!);
     if (permission === "deny") throw new Error(deniedText(tool!, undefined, run.denyFrom(tool!)));
+    // A tool a run's tool quota covers: refused in the quota's words, after a deny, as a workflow run's node is.
+    const quota = run.quota?.(tool!, given);
+    if (quota) throw new Error(quota);
     if (permission === "ask") throw new Error(`This ${tool} call needs a person's approval, which a workflow's call node cannot wait for; it was not run.`);
     // Its arguments as the agent's own call's are held: a path in a filed folder is refused in the gate's words.
     const filed = run.filed?.(tool!, given);
     if (filed) throw new Error(filed);
     // Its paid requests booked under the tool's call, as a call of its own: the node, its execution path, its item in a map.
     const booked = ledger ? { ledger: { ...ledger, call: callId } } : {};
-    return effect(given, { signal: own, env: run.env, work: run.work, ...(run.complete ? { complete: run.complete } : {}), ...(run.search ? { search: run.search } : {}), ...booked });
+    // The run's files through its Workspace (Mode 2: its folder on the run's disk), as its decisions' images are read.
+    return effect(given, { signal: own, env: run.env, work: run.work, ...(run.workspace ? { workspace: run.workspace } : {}), ...(run.complete ? { complete: run.complete } : {}), ...(run.search ? { search: run.search } : {}), ...booked });
   };
   // A replay run's call nodes through the replay's rules (learn/replay-calls.ts); a live one runs as above, gate and all.
   const replay = run.replay;

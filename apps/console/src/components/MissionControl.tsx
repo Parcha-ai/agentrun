@@ -13,7 +13,7 @@ import { ProblemCard } from "@/components/Problem";
 import { MissionSkeleton } from "@/components/Skeleton";
 import type { Problem } from "@/lib/problem";
 import { RANGES, type StatsRange } from "@/lib/mission";
-import { elapsed } from "@/lib/runGraph";
+import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { Brain, History, LayoutGrid } from "lucide-react";
 import { stoppedRun } from "@/lib/needs";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";

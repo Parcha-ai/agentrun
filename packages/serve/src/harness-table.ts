@@ -16,7 +16,8 @@ import type { AcpProxy, AcpRecipe } from "@parcha/agentrun-harness-acp";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CURSOR_FACTS, GOOSE_FACTS } from "./adapter-facts.js";
+import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS } from "./adapter-facts.js";
+import { agyHidden, agyMissing, agyModel } from "./harness-agy.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
 import type { OwnerMissing } from "./harness-owned.js";
@@ -24,7 +25,7 @@ import { CURSOR_DEFAULT_MODEL, CURSOR_KEY, cursorCardOf, cursorHidden, cursorLim
 import type { AdapterNeeds } from "./adapters.js";
 import { DEFAULT_HARNESS, HARNESS_ID_PATTERN, type HarnessId, PLAN_HARNESSES, RESERVED_HARNESS_IDS } from "./harness.js";
 import { HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
-import { chooseModel, gatewayClaudeModel, hostModel } from "./model.js";
+import { chooseModel, gatewayClaudeModel, hostModel, MODEL_PROVIDER } from "./model.js";
 import { HarnessUnavailable, type ModelChoice, modelOn, openRouterOnly, priceModelFor, providerFor } from "./provider.js";
 import { modelWire, routedId, wireOf, WIRES } from "./wires.js";
 import type { SkillCheck } from "./skills.js";
@@ -97,6 +98,10 @@ export interface HarnessEntry {
   skillCheck?(): Promise<SkillCheck | undefined>;
   /** What its first-use install needs (installs). */
   pins?(): Promise<HarnessPins>;
+  /** A runner's pass of its binary in the image's install at `root`, which the runner checked (runner/harness-look.ts),
+   *  for a claim's own process to keep in place of its own check (AdapterNeeds.cliVouch); none where the runner can't
+   *  vouch for it, and that process checks it itself. claude-agent's: adapters.ts claudeCliVouch. */
+  vouch?(root: string): Promise<string | undefined>;
   /** Why it is not listed on `env` (harnessIds: capabilities, the tools' harnesses), in words that end with what to do;
    *  undefined while it is. One its owner installs (Goose: harness-goose.ts) is listed only once it is there and verified.
    *  It is still in the table, so a run or a save naming it is refused with these words. */
@@ -190,6 +195,10 @@ export type HarnessTableModule = { entries(builtins: Readonly<Record<string, Har
 //  (and x2). A check that reads a binary whole adds its size to the server and to each run (294 MB for codex, 230 MB
 //  for the claude-agent CLI), and these sizes do not cover it. The faux model and the faux
 //  harness reserve the size of the harness they stand in for, so tests admit as a real server does.
+//  Codex's is 256 since 2026-12-03: its app-server grows with the thread. Driven turn by turn on the pinned binary
+//  (scripted models on a loopback stand-in, each turn a code-mode script reading five 30 KB pages), its anon was 37 MB
+//  at the first turn, 75 MB with a 1.2 MB request and 114 MB with a 2.5 MB one, before Codex compacted the thread; its
+//  code-mode host stayed at 5 MB. The probe's 143 MB plus that growth to a 2.5 MB request is 220 MB → 256 (+16%).
 
 /** pi: the run's own process, on its own models. */
 const PI: HarnessEntry = Object.freeze({
@@ -209,7 +218,7 @@ const PI: HarnessEntry = Object.freeze({
 const onOpenRouter = (id: string, vendor: string): boolean => new RegExp(`^openrouter/${vendor}/[^/]+$`).test(id);
 
 /** An adapter harness's entry, from its facts and the factory that builds its adapter. */
-function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs: AdapterNeeds) => Promise<AgentAdapter>, extra: Pick<HarnessEntry, "skillCheck" | "pins" | "promises" | "hidden"> = {}): HarnessEntry {
+function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs: AdapterNeeds) => Promise<AgentAdapter>, extra: Pick<HarnessEntry, "skillCheck" | "pins" | "vouch" | "promises" | "hidden"> = {}): HarnessEntry {
   const { wire, id } = facts;
   // A harness billed to its own plan is acpEntryOf's plan-billed entry (Cursor's): this one is for a model wire of ours.
   if (!modelWire(wire)) throw new Error(`${id} is billed to its own plan, so its table entry is its own, never adapterEntry's`);
@@ -226,10 +235,12 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
     ...(installs ? { installs } : {}),
     ...extra,
     // Its wire's vendor's model, or that vendor's on OpenRouter; behind serve's gateway, on the wire it serves, any id,
-    // which is the gateway's own string and names no provider here. One that runs on a ChatGPT plan, the plan's models.
-    // A model the route translates onto its wire (wires.ts routed: an Ollama model on Messages or Responses), where its
-    // proxy forwards with the route's fetch (its forwardsRoute fact), except behind a gateway.
-    runs: (env, model) => (gateway && Boolean(env.AGENT_MODEL_BASE_URL)) || model.slice(0, Math.max(0, model.indexOf("/"))) === vendor || onOpenRouter(model, vendor) || (onPlan && model.startsWith(`${PLAN_PROVIDER}/`)) || (facts.forwardsRoute === true && routedId(wire, model) && !env.AGENT_MODEL_BASE_URL),
+    // which is the gateway's own string and names no provider here, and on Messages any model the run names as the
+    // gateway's (`agent-model/<id>`, a GPT or Gemini model included: the gateway takes Messages for every model it serves).
+    // One that runs on a ChatGPT plan, the plan's models. A model the route translates onto its wire (wires.ts routed: an
+    // Ollama model on Messages or Responses), where its proxy forwards with the route's fetch (its forwardsRoute fact),
+    // except behind a gateway.
+    runs: (env, model) => (Boolean(env.AGENT_MODEL_BASE_URL) && (gateway || model.startsWith(`${MODEL_PROVIDER}/`))) || model.slice(0, Math.max(0, model.indexOf("/"))) === vendor || onOpenRouter(model, vendor) || (onPlan && model.startsWith(`${PLAN_PROVIDER}/`)) || (facts.forwardsRoute === true && routedId(wire, model) && !env.AGENT_MODEL_BASE_URL),
     onWire: (env) => facts.ownModel || openRouterOnly(wire, env),
     // Where it does not run here and its model is its own, or the run names none, no model: the harness's reason says what
     // it needs. Its wire's generic "No model yet" would name keys it never runs on (an Anthropic key for codex).
@@ -491,9 +502,9 @@ const MODULE_KIT: HarnessModuleKit = Object.freeze<HarnessModuleKit>({
   acpEntry: (options) => acpProxyEntryOf(options),
 });
 
-/** Why Goose cannot run here (harness-owned.ts `missing`: not installed, or not the pinned binary) as an error of its
- *  code, so moduleAdapter refuses it with the install fix its facts name. */
-const gooseRefused = (missing: OwnerMissing): Error => Object.assign(new Error(missing.message), { code: missing.code });
+/** Why an owner-installed harness (Goose, agy) cannot run here (harness-owned.ts `missing`: not installed, or not the
+ *  pinned binary) as an error of its code, so moduleAdapter refuses it with the install fix its facts name. */
+const ownerRefused = (missing: OwnerMissing): Error => Object.assign(new Error(missing.message), { code: missing.code });
 
 /** Goose's adapter for one run (moduleAdapter's builder, after its `missing`): its package's gooseAdapter on the binary
  *  its owner installed into the data's harnesses directory (`agentrun harness install goose`) and from nowhere else,
@@ -501,11 +512,51 @@ const gooseRefused = (missing: OwnerMissing): Error => Object.assign(new Error(m
  *  where claude-agent's does, the host's Anthropic Messages provider, through a model proxy of its own. */
 async function gooseLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   const found = await gooseMissing(launch.env);
-  if ("missing" in found) throw gooseRefused(found.missing);
+  if ("missing" in found) throw ownerRefused(found.missing);
   return acpPackage()!.gooseAdapter({
     binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
     ...(launch.confine ? { confine: launch.confine } : {}),
     ...(launch.fetch ? { fetch: launch.fetch } : {}),
+  });
+}
+
+/** agy's adapter for one run (moduleAdapter's builder, after its `missing`): its package's agyAdapter on the binary its
+ *  owner installed into the data's harnesses directory (`agentrun harness install agy`) and from nowhere else, looked
+ *  up and verified again. Its model goes to serve's gateway on Gemini's API (providerFor), through a model proxy of its
+ *  own. */
+async function agyLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
+  const found = await agyMissing(launch.env);
+  if ("missing" in found) throw ownerRefused(found.missing);
+  return acpPackage()!.agyAdapter!({
+    binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+    ...(launch.confine ? { confine: launch.confine } : {}),
+    ...(launch.fetch ? { fetch: launch.fetch } : {}),
+  });
+}
+
+/** agy's entry: as Goose's (moduleEntryOf over its launch, listed once installed and verified), its model a Gemini
+ *  model of serve's gateway alone, one its package lists, the first by default (harness-agy.ts agyModel); its start's
+ *  probe asks of that default. */
+function agyEntryOf(facts: AdapterFacts): HarnessEntry {
+  const base = moduleEntryOf(facts, agyLaunch, {
+    missing: async (env) => {
+      const found = await agyMissing(env);
+      if ("missing" in found) throw ownerRefused(found.missing);
+      return undefined;
+    },
+    promises: ACP_PROMISES,
+    // Read when called, never here: harness-agy's import of model.js reaches this table while harness-agy is still
+    // loading when it is the first module imported, and its names are not yet set.
+    hidden: (env) => agyHidden(env),
+  });
+  return Object.freeze({
+    ...base,
+    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in agyModel(env, model),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? agyModel(env, ref) : undefined),
+    refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
+      const chosen = given ? undefined : agyModel(env, undefined);
+      return base.refusal(env, given ?? (chosen && "model" in chosen ? { model: chosen.model, models: { getModel: () => undefined } } : undefined), options);
+    },
   });
 }
 
@@ -565,6 +616,7 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
   [claudeFacts.id]: adapterEntry(claudeFacts, async (env, needs) => (await import("./adapters.js")).claudeOf(env, needs), {
     skillCheck: async () => (await import("./adapters.js")).packageSkillCheck(() => import("@parcha/agentrun-harness-claude")),
     pins: async () => (await import("./adapters.js")).claudePins(),
+    vouch: async (root) => (await import("./adapters.js")).claudeCliVouch(root),
   }),
   [codexFacts.id]: adapterEntry(codexFacts, async (env, needs) => (await import("./adapters.js")).codexOf(env, needs), {
     skillCheck: async () => (await import("./adapters.js")).packageSkillCheck(() => import("@parcha/agentrun-harness-codex")),
@@ -584,7 +636,7 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
     [GOOSE_FACTS.id]: moduleEntryOf(GOOSE_FACTS, gooseLaunch, {
       missing: async (env) => {
         const found = await gooseMissing(env);
-        if ("missing" in found) throw gooseRefused(found.missing);
+        if ("missing" in found) throw ownerRefused(found.missing);
         return undefined;
       },
       promises: GOOSE_PROMISES,
@@ -594,6 +646,10 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
   // Cursor, over ACP, where the same package is beside serve: its owner installs its pinned release (`agentrun harness
   // install cursor`, harness-cursor.ts) and sets CURSOR_API_KEY; listed only once it is installed and verified.
   ...(CURSOR_FACTS ? { [CURSOR_FACTS.id]: acpEntryOf(cursorOptions(CURSOR_FACTS)) } : {}),
+  // agy (Antigravity's CLI), over ACP, where the same package has it: its owner installs its pinned binary (`agentrun
+  // harness install agy`, harness-agy.ts); listed only once it is installed and verified, and its model only a Gemini
+  // model of serve's gateway.
+  ...(AGY_FACTS ? { [AGY_FACTS.id]: agyEntryOf(AGY_FACTS) } : {}),
 } as Record<HarnessId, HarnessEntry>);
 
 /** The ids of the harnesses this server has built in (Goose and Cursor where their package is beside it, as a recipe

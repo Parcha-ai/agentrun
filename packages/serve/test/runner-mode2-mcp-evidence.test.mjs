@@ -1,6 +1,7 @@
 // A Mode 2 run's MCP files its answers in the run's own files, on its Archil disk, never in a folder of this machine.
 // Every place a claim makes its MCP is tested: pi's spec (adapter-run-spec.ts), the CLI spec (cli-run-spec.ts), and a
-// run's own process, whose MCP is its runner's (run-child-host.ts heldFor). Where the run's computer mounts the folder,
+// run's own process, whose MCP is its runner's (run-child-host.ts heldFor). Where the run's computer mounts the folder
+// (a sandbox, once the run's first tool call that uses it has made it),
 // its mount holds the disk's write delegation and a write over the disk's file API is refused (409): the gateway files
 // through the computer then, and a fal job's result is filed at evidence/fal/<request_id>.json (the attached Workspace
 // makes a file without the chance of replacing one). Where nothing mounts the folder, the gateway files over the disk's
@@ -13,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { AGENT, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
+import { AGENT, firstToolCall, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const { sealMcpCredential } = await import("../dist/store/index.js");
@@ -35,6 +36,8 @@ const SEAL_KEY = Buffer.alloc(32, 7);
 const TOKEN = `not-a-secret-${"mode2-mcp-evidence-bearer"}`;
 const WAIT = { name: "wait_for_jobs", description: "Wait for fal jobs.", inputSchema: { type: "object", properties: {} } };
 const GRANTS = ["mcp:fal/wait_for_jobs"];
+/** Set to allow: a run's own process calls it with no person asked, and its runner holds each call to its setting. */
+const ALLOWED = Object.fromEntries(GRANTS.map((name) => [name, { permission: "allow" }]));
 const PIN = (url) => ({ fal: { url, tools: [WAIT], meter: "fal" } });
 const ID = "01a1fb43-5e6f-7a8b-9c0d-1e2f3a4b5c6d";
 const RESULT = { audio: { url: "https://v3.fal.media/files/voice.mp3", content_type: "audio/mpeg" }, timestamps: [{ text: "Hi ", start: 0.1, end: 0.4 }] };
@@ -106,6 +109,8 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const run = await mode2Run(t, { harness, disk, mcp: MCP(fake, register) });
     strayFolder(run.data, AGENT, RUN);
     const { spec } = await run.claimNext(build);
+    assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
     const tool = spec.mcp.tools.find((one) => spec.mcp.catalogOf(one.name) === "mcp:fal/wait_for_jobs");
     assert.ok(tool, "the run's wait_for_jobs");
@@ -134,13 +139,16 @@ test("Mode 2, a run's own process (its runner's MCP, heldFor), its computer moun
   const disk = new FakeArchilDisk();
   const run = await mode2Run(t, { disk, mcp: MCP(fake, register) });
   strayFolder(run.data, AGENT, RUN);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...GRANTS], computer: { kind: "sandbox", provider: "e2b" } }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...GRANTS], computer: { kind: "sandbox", provider: "e2b" }, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   const reads = { claim: { runId: RUN, epoch: 1 }, run: { agentId: AGENT, revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "Do the thing." } }, revision, claimed: {} };
   const side = host.heldFor(run.deps, reads, heldRedactor((text) => text), () => {});
   t.after(() => side.release());
   const mcp = await side.held.mcp({ appendRoot: async () => {} });
   const got = await side.held.computer({ hadComputer: async () => false });
-  assert.equal(got?.computer?.kind, "sandbox", "the runner made the run's computer");
+  assert.equal(got?.computer?.kind, "sandbox", "the runner claimed the run's computer");
+  assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+  // The run's first tool call that uses it, in the run's process, makes it through its runner.
+  await bookedIn({ call: "toolu_first", pause: async () => {} }, () => got.computer.lazy.make());
   assert.equal(run.mounts.length, 1, "it mounts the run's folder");
   const tool = mcp?.tools.find((one) => one.catalog === "mcp:fal/wait_for_jobs");
   assert.ok(tool, "the run's wait_for_jobs");
@@ -158,7 +166,7 @@ test("Mode 2, a run's own process (its runner's MCP, heldFor), no computer: the 
   await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   const disk = new FakeArchilDisk();
@@ -181,7 +189,7 @@ test("Mode 1, a run's own process (its runner's MCP, heldFor): the MCP files in 
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "mode1-mcp-evidence-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   const deps = { store, sealKey: SEAL_KEY, env: {}, data, mcpLoopback: true };
@@ -213,7 +221,7 @@ test("Mode 2, a run's own process, no computer: its MCP opens the run's disk Wor
   await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   const key = runKey("agent-own", "run-own");
@@ -260,7 +268,7 @@ async function ownMode2(t, answers) {
   await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   strayFolder(data, "agent-own", "run-own");
@@ -294,7 +302,7 @@ function gatedDisk(key) {
   return { disk, open: () => open(), reached };
 }
 
-/** The run's disk Workspace's spill sweeps: one at its open, one at its end. */
+/** The claim's disk Workspace's spill sweeps: one at its open, one at its end. */
 const sweepsOf = (disk, key) => disk.calls.filter((call) => call.op === "listPage" && call.recursive === true && call.prefix === `${spillFolderOf(key)}/`).length;
 /** What was put under the run's evidence folder. */
 const evidencePuts = (disk, key) => disk.calls.filter((call) => call.op === "putObject" && call.key.startsWith(`${key}/evidence/`)).map((call) => call.key);
@@ -314,26 +322,31 @@ test("Mode 2, a run's own process: a disk Workspace whose open is still running 
   open();
   await released;
   const answer = await call;
-  assert.equal(sweepsOf(disk, key), 0, `the filing Workspace sweeps no spill folder, at its open or at the release: ${JSON.stringify(disk.calls.map((c) => [c.op, c.prefix ?? c.key]))}`);
+  assert.equal(sweepsOf(disk, key), 2, `the claim's Workspace, its open still running at the release, is ended with it: its open's sweep, then its end's: ${JSON.stringify(disk.calls.map((c) => [c.op, c.prefix ?? c.key]))}`);
   assert.deepEqual(evidencePuts(disk, key), [], "the filing whose open outlived the claim writes nothing on the run's disk");
   if (!answer.error) assert.doesNotMatch(answer.text, /the whole answer is in the run's files/, "and says nothing was saved");
 });
 
-test("Mode 2, a run's own process, no computer: the MCP's filing Workspace, opened mid-run, sweeps no spill folder, so an exec of the run's other Workspace keeps its spill files", { timeout: 120_000 }, async (t) => {
+test("Mode 2, a run's own process, no computer: the MCP files mid-run on the claim's one Workspace, opened at its inputs, so it sweeps no spill folder and an exec of the run's keeps its spill files", { timeout: 120_000 }, async (t) => {
   const { claimOn, key, data } = await ownMode2(t);
   const disk = new FakeArchilDisk();
-  // A command the run's own Workspace (the archil answer's) is running: its output spill file, still to be read back.
+  const side = claimOn(disk);
+  t.after(() => side.release());
+  // The claim's Workspace opened at its inputs, before the run's process starts: its one start sweep.
+  await side.inputs();
+  assert.equal(sweepsOf(disk, key), 1, "the claim's start sweep");
+  // A command the run's process is running on the claim's Workspace (the archil answer's): its output spill file, still
+  // to be read back.
   const inFlight = `${spillFolderOf(key)}/exec-in-flight.out`;
   await disk.putObject(inFlight, Buffer.from("the command's output"));
-  const side = claimOn(disk);
   const mcp = await side.held.mcp({ appendRoot: async () => {} });
   const tool = mcp?.tools.find((one) => one.catalog === "mcp:fal/wait_for_jobs");
   assert.ok(tool, "the run's wait_for_jobs");
   const [first, second] = await callTwice(tool);
   assertFiledOverTheDisk({ data, agentId: "agent-own", runId: "run-own", disk, key, first, second });
-  await side.release();
   assert.equal(Buffer.from(disk.files.get(inFlight) ?? []).toString("utf8"), "the command's output", "the in-flight command's spill file is still there");
-  assert.equal(sweepsOf(disk, key), 0, `no sweep of the run's spill folder, at the filing's open or at the release: ${JSON.stringify(disk.calls.map((c) => [c.op, c.prefix ?? c.key]))}`);
+  assert.equal(sweepsOf(disk, key), 1, `no sweep of the run's spill folder at the filing: ${JSON.stringify(disk.calls.map((c) => [c.op, c.prefix ?? c.key]))}`);
+  assert.equal(disk.calls.filter((call) => call.op === "listPage" && call.prefix === key && call.recursive === false && call.token === undefined).length, 1, "and no second open of the run's folder");
 });
 
 // The claim's release lets its MCP go first, which stops a call that comes after it, so this pins the whole path; the

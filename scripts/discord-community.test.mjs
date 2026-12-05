@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { discordRequest, notifyStars, releaseEmbed } from './discord-community.mjs';
+import { installLines, packageBreaking, releaseNotes } from './release-notes.mjs';
 
 const repository = 'Parcha-ai/agentrun';
 const repoUrl = `https://api.github.com/repos/${repository}`;
@@ -16,7 +17,6 @@ test('release card includes the source summary and first upgrade note with the f
   assert.match(embed.description, /^New runner controls\./);
   assert.ok(embed.description.includes(releaseUrl));
   assert.deepEqual(embed.fields, [{ name: 'Before you upgrade', value: 'The store stays at version 15.' }]);
-  assert.equal(embed.footer.text, 'GitHub prerelease');
   assert.throws(() => releaseEmbed({ tag, notes, url: '' }), /does not match/);
 });
 
@@ -44,6 +44,43 @@ test('release card takes the first prose upgrade warning before later migration 
 test('an empty upgrade section cannot pick up a note from the next section', () => {
   const notes = 'Summary.\n\n**Upgrading and going back:**\n\n**Known issues:**\n\n- Another note.';
   assert.deepEqual(releaseEmbed({ tag, url: releaseUrl, notes }).fields, []);
+});
+
+test('a long changelog list yields short highlights and the versioned CLI install command', () => {
+  const notes = [
+    '- Deploy shows the destination workspace. ' + 'Details about deploy behavior. '.repeat(55),
+    '  - Nested implementation details stay in the changelog.',
+    '- New command `agentrun whoami`. It checks where your credentials point.',
+    '- Agent races show a scorecard for each run.',
+    '',
+    '**Known issues:**',
+    '- A third-party sandbox can time out.',
+    '',
+    '## Install',
+    '- Server: `npx @parcha/agentrun-serve@0.1.0-beta.56`',
+    '- Launcher and CLI: `npx @parcha/agentrun@0.4.42`',
+  ].join('\n');
+  const embed = releaseEmbed({ tag, url: releaseUrl, notes });
+  assert.match(embed.description, /\*\*What shipped\*\*/);
+  assert.match(embed.description, /Deploy shows the destination workspace\./);
+  assert.match(embed.description, /`agentrun whoami`.*checks where your credentials point/);
+  assert.match(embed.description, /Agent races show a scorecard/);
+  assert.doesNotMatch(embed.description, /Nested implementation details|third-party sandbox/);
+  assert.ok(embed.description.length < 1100);
+  assert.deepEqual(embed.fields, [{ name: 'Install', value: `\`npx @parcha/agentrun@0.4.42\`\n[Full changelog and install options](${releaseUrl})` }]);
+});
+
+test('breaking changes stay visible and a long first sentence is shortened without dropping it', () => {
+  const notes = [
+    '**Breaking:**',
+    '- Deploy stops if the saved agent is gone.',
+    '',
+    '**Changes:**',
+    '- The CLI can wait for a particular message ' + 'while the server is busy '.repeat(30) + 'and then returns the result.',
+  ].join('\n');
+  const embed = releaseEmbed({ tag, url: releaseUrl, notes });
+  assert.match(embed.description, /The CLI can wait for a particular message .*…/);
+  assert.deepEqual(embed.fields, [{ name: 'Before you upgrade', value: 'Deploy stops if the saved agent is gone.' }]);
 });
 
 test('Discord sends an embed without pings and keeps the URL out of transport errors', async () => {
@@ -119,18 +156,52 @@ test('a Discord timeout keeps the reservation and does not replay the announceme
   assert.equal(posts, 1);
 });
 
-test('a release card\'s summary skips a paragraph that is only a block heading: notes opening with the packages\' Breaking block give its first entry', () => {
+test('a release card shows the first package breaking entry and still highlights root changes', () => {
   const entry = '- [`@parcha/agentrun-serve`](https://github.com/Parcha-ai/agentrun/blob/v0.1.0-beta.56/packages/serve/CHANGELOG.md): A server that serves others drops four harnesses by default.';
   const notes = `**Breaking, by package:**\n\n${entry}\n\n**Changes:**\n\n- New runner controls.\n\n## Install\n`;
-  assert.equal(releaseEmbed({ tag, url: releaseUrl, notes }).description, `${entry}\n\n[Read the full release notes and install instructions](${releaseUrl})`);
+  const embed = releaseEmbed({ tag, url: releaseUrl, notes });
+  assert.match(embed.description, /What shipped\*\*\n\n• New runner controls\./);
+  assert.deepEqual(embed.fields, [{
+    name: 'Before you upgrade',
+    value: '`@parcha/agentrun-serve`: A server that serves others drops four harnesses by default.',
+  }]);
 });
 
-test('a release card\'s summary skips the root section\'s own "**Breaking:**" heading the same way', () => {
+test('the generated package breaking list ends before an unheaded root changelog', () => {
+  const version = tag.slice(1);
+  const section = 'Runner improvements.\n\n- New runner controls.';
+  const breaking = packageBreaking({
+    packages: [{
+      directory: 'serve',
+      name: '@parcha/agentrun-serve',
+      text: `## ${version}\n\n**Breaking:**\n\n- Server configuration has changed.`,
+    }],
+    root: `## ${version}\n\n${section}`,
+    version, tag, repository,
+  });
+  const notes = releaseNotes({
+    breaking, section, tag, repository,
+    install: installLines({
+      version, launcher: '0.4.42', python: '0.3.42', connector: '0.1.11',
+      image: `ghcr.io/parcha-ai/agentrun-server:${tag}`, platforms: ['linux/amd64'], chart: 'oci://ghcr.io/parcha-ai/charts/agentrun',
+    }),
+  });
+  const embed = releaseEmbed({ tag, url: releaseUrl, notes });
+  assert.equal(embed.description, 'Runner improvements.\n\n**What shipped**\n\n• New runner controls.');
+  assert.deepEqual(embed.fields, [
+    { name: 'Before you upgrade', value: '`@parcha/agentrun-serve`: Server configuration has changed.' },
+    { name: 'Install', value: `\`npx @parcha/agentrun@0.4.42\`\n[Full changelog and install options](${releaseUrl})` },
+  ]);
+});
+
+test('a release card shows the root changelog breaking entry with its highlights', () => {
   const notes = '**Breaking:**\n\n- `MachineHost.exec` is optional.\n\n**Changes:**\n\n- New runner controls.\n\n## Install\n';
-  assert.equal(releaseEmbed({ tag, url: releaseUrl, notes }).description, `- \`MachineHost.exec\` is optional.\n\n[Read the full release notes and install instructions](${releaseUrl})`);
+  const embed = releaseEmbed({ tag, url: releaseUrl, notes });
+  assert.match(embed.description, /What shipped\*\*\n\n• New runner controls\./);
+  assert.deepEqual(embed.fields, [{ name: 'Before you upgrade', value: '`MachineHost.exec` is optional.' }]);
 });
 
-test('a release card\'s summary of notes with no block heading is their first paragraph, as before', () => {
+test('a release card preserves the first paragraph and highlights of notes with no block heading', () => {
   const notes = 'New runner controls,\nnow on every runner.\n\n- A fix.\n\n## Install\n';
-  assert.equal(releaseEmbed({ tag, url: releaseUrl, notes }).description, `New runner controls, now on every runner.\n\n[Read the full release notes and install instructions](${releaseUrl})`);
+  assert.equal(releaseEmbed({ tag, url: releaseUrl, notes }).description, `New runner controls, now on every runner.\n\n**What shipped**\n\n• A fix.\n\n[Full changelog and install options](${releaseUrl})`);
 });

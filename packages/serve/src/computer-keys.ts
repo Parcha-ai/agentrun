@@ -29,6 +29,8 @@ export interface ProviderSetting {
   readonly name: string;
   readonly option: string;
   readonly default?: string;
+  /** No default, and the provider can't be made without it: a server that names none has it not set up. */
+  readonly required?: true;
 }
 
 /** The server's settings that are no key, by their names in the descriptors (modalApp): what fills each setting. */
@@ -65,9 +67,18 @@ export function keyTableOf(entries: readonly Pick<ProviderEntry, "id" | "label" 
   return {
     keys: Object.fromEntries(entries.map((entry) => [entry.id, entry.keys.map(({ name, option, required, picked }) => ({ name, option, required, ...(picked ? { picked } : {}) }))])),
     labels: Object.fromEntries(entries.map((entry) => [entry.id, entry.label])),
-    settings: Object.fromEntries(entries.map((entry) => [entry.id, (entry.settings ?? []).map(({ name, option, default: fallback }) => ({ name, option, ...(fallback === undefined ? {} : { default: fallback }) }))])),
+    settings: Object.fromEntries(entries.map((entry) => [entry.id, (entry.settings ?? []).map(({ name, option, default: fallback, required }) => ({ name, option, ...(fallback === undefined ? {} : { default: fallback }), ...(required ? { required } : {}) }))])),
   };
 }
+
+/** The names of `settings`' required ones (a descriptor's, ProviderSetting.required) that the server's `given` names no
+ *  value for: each one leaves its provider not set up. */
+export const missingSettings = (settings: readonly ProviderSetting[] | undefined, given: ProviderSettings = {}): string[] =>
+  (settings ?? []).filter((setting) => setting.required && !(Object.prototype.hasOwnProperty.call(given, setting.name) && given[setting.name]?.trim())).map((setting) => setting.name);
+
+/** Why a provider with required settings unset is not set up, in words naming them (the region of Archil's sandboxes). */
+export const missingSettingsWords = (label: string, missing: readonly string[]): string =>
+  `${label} needs its ${missing.join(" and ")} setting${missing.length > 1 ? "s" : ""}, and this server names none`;
 
 /** Serve's table: every provider the computer package declares. */
 export const KEY_TABLE: KeyTable = keyTableOf(PROVIDERS);
@@ -80,6 +91,14 @@ export const COMPUTER_KEY_NAMES: readonly string[] = [...new Set(PROVIDERS.flatM
 const has = (record: object, key: string): boolean => Object.prototype.hasOwnProperty.call(record, key);
 const labelOf = (providerId: string, table: KeyTable): string => (has(table.labels, providerId) ? table.labels[providerId]! : providerId);
 const refused = (code: string, message: string): { ok: false; error: { code: string; message: string } } => ({ ok: false, error: { code, message } });
+
+/** Why provider `providerId` is not set up, in words naming each required setting the server's `settings` give no value
+ *  for (missingSettingsWords), or undefined: what providerOptions refuses it for, and what GET /v2/computers and the
+ *  boxes say of it, so no view shows ready a provider no computer can be made of. */
+export function unsetSettingsWhy(providerId: string, settings: ProviderSettings = {}, table: KeyTable = KEY_TABLE): string | undefined {
+  const unset = missingSettings(table.settings && has(table.settings, providerId) ? table.settings[providerId] : undefined, settings);
+  return unset.length > 0 ? missingSettingsWords(labelOf(providerId, table), unset) : undefined;
+}
 
 /**
  * Provider `providerId`'s create() options from its saved keys (by its descriptor's names) and the server's settings
@@ -100,6 +119,8 @@ export function providerOptions(providerId: string, keys: Readonly<Record<string
   if (missing.length > 0) {
     return refused("missing_key", `${label} needs ${missing.join(" and ")} saved: save ${missing.length > 1 ? "them" : "it"} in Settings → Computers (PUT /v2/computers/${providerId}/keys)`);
   }
+  const unset = unsetSettingsWhy(providerId, settings, table);
+  if (unset !== undefined) return refused("missing_setting", unset);
   return { ok: true, options: { ...options, ...settingOptions(providerId, settings, table) } };
 }
 
