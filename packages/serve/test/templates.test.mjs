@@ -685,7 +685,7 @@ test("market-monitor's schedule is a cron line and a time zone, shown in the lis
   assert.match(help, /equal to the gap between runs/);
 });
 
-test("every package this server ships applies on a server with nothing saved: no key, no MCP server, no box; what it lacks is a warning, and no tool it grants needs a key; one with a shell is refused in words, nothing made", { timeout: 120_000 }, async (t) => {
+test("every package this server ships applies on a server with nothing saved: no key, no MCP server, no box; what it lacks is a warning, and no tool it grants needs a key; one with a shell is refused in words, nothing made, and so is one naming a key in its secrets that the server lacks", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["PARALLEL_API_KEY", "MONID_API_KEY", "BROWSERBASE_API_KEY", "KERNEL_API_KEY", "TYPESAFE_API_KEY"]);
   const { api } = await serve(t);
   const parameters = {
@@ -702,9 +702,14 @@ test("every package this server ships applies on a server with nothing saved: no
   const listed = (await api("GET", "/templates")).body.templates;
   assert.deepEqual(listed.map((x) => x.name), Object.keys(parameters), "a new package gets its parameters here");
   assert.deepEqual(listed.filter((x) => x.tools?.includes("bash")).map((x) => x.name), ["agent-scout", "code-review", "kyb"], "the packages with a shell");
-  for (const { name, mcp, tools } of listed) {
+  for (const { name, mcp, tools, secrets } of listed) {
     const before = (await api("GET", "/agents")).body.agents.length;
     const applied = await api("POST", `/templates/${name}/apply`, { parameters: parameters[name] });
+    // A key the package names in `secrets` and this server lacks is refused too: 409, nothing made.
+    if (secrets.length) {
+      assert.deepEqual([applied.status, applied.body.error?.code, (await api("GET", "/agents")).body.agents.length], [409, "agent_not_runnable", before], `${name}: ${JSON.stringify(applied.body)}`);
+      continue;
+    }
     // An MCP server a package cannot work without is the one refusal: 409 naming it, nothing made.
     const required = mcp.filter((need) => need.required).map((need) => `mcp.${need.toolkit}`);
     if (required.length) {
