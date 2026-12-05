@@ -300,9 +300,15 @@ export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
   const sibling = map && !collects(map) && e.item !== null ? g.nodes[map]?.items?.find((it) => it.status === "failed" && it.index !== e.item) : undefined;
   if (map && sibling) return item(map, sibling.index);
   // Within the cut call's own item a failure did stop it (a parallel's failed branch cuts its sibling before the map
-  // collects the item), so only a collecting map's other items are passed over.
+  // collects the item), so only a collecting map's other items are passed over. The same item is the same run of it:
+  // its execution path up to its `/items/N`, so an earlier loop turn's failure of the same index is not this one's.
+  const itemRun = (x: { executionPath: string; item: number | null }) => {
+    const at = x.item === null ? undefined : [...x.executionPath.matchAll(/\/items\/(\d+)(?=\/|$)/g)].filter((m) => Number(m[1]) === x.item).pop();
+    return at ? x.executionPath.slice(0, at.index + at[0].length) : undefined;
+  };
+  const mine = itemRun(e);
   const failed = [...g.effects.filter((x) => x !== e && x.status === "failed"), ...g.decisions.filter((d) => d.status === "failed")]
-    .find((x) => { if (!x.node) return false; const m = mapOf(x.node); return !collects(m) || (m === map && e.item !== null && x.item === e.item); });
+    .find((x) => { if (!x.node) return false; const m = mapOf(x.node); return !collects(m) || (m === map && mine !== undefined && itemRun(x) === mine); });
   if (!failed) return undefined;
   const label = g.graph.nodes.find((n) => n.path === failed.node)?.label ?? failed.node!;
   return `"${label}"${failed.item !== null ? ` on item ${failed.item + 1}` : ""}`;

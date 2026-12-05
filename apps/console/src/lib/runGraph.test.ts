@@ -176,6 +176,12 @@ describe("what stopped a cut call", () => {
     const p: RunGraph = { ...run([cutFetch, inItem(draw, 1, "failed"), inItem(draw, 0, "failed")]), workflow: both, graph: bg,
       nodes: { "/root/steps/0": { status: "done", items: [{ index: 0, status: "failed", executionPath: "/root/steps/0/items/0" }, { index: 1, status: "failed", executionPath: "/root/steps/0/items/1" }] } } };
     expect(stoppedBy(p, cutFetch)).toBe('"draw" on item 1');
+    // The same item index in another run of the map (an earlier turn of a loop around it) is another item: its failure
+    // stopped nothing here.
+    const turn = (x: Effect, n: number): Effect => ({ ...x, executionPath: x.executionPath.replace("/root/steps/0", `/root/turns/${n}/steps/0`) });
+    const later = turn(cutFetch, 1);
+    expect(stoppedBy({ ...p, effects: [later, turn(inItem(draw, 0, "failed"), 0)] }, later)).toBeUndefined();
+    expect(stoppedBy({ ...p, effects: [later, turn(inItem(draw, 0, "failed"), 1)] }, later)).toBe('"draw" on item 1');
     const ok = call(a, "done");
     expect(stoppedBy(run([ok, call(b, "failed")]), ok)).toBeUndefined();
   });
