@@ -129,34 +129,35 @@ test("an agent whose computer is an e2b sandbox with no key saved is refused in 
   assert.doesNotMatch(said.started[2], PLACE_WORDS);
 });
 
-test("a vendor's box follows its keys saved or removed in Settings → Computers, and Archil's settings, with no restart: capabilities' boxes and a run's place check read it again", async (t) => {
+test("a vendor's box follows its keys saved or removed in Settings → Computers, and Archil's settings, with no restart: capabilities' boxes and a new agent's place check read it again", async (t) => {
+  // No Docker box listed, so a new agent with bash and no place is refused (Mode 1), told which boxes it may name.
   const api = await server(t, { env: { AGENTRUN_BOXES: "e2b,archil" } });
   const boxes = async () => Object.fromEntries((await api("GET", "/capabilities")).body.places.boxes.filter((box) => box.id === "e2b" || box.id === "archil").map((box) => [box.id, [box.available, box.reason]]));
+  /** The boxes a new agent that needs a shell and names no place is told it may name (place.ts placeToName). */
+  const named = async () => {
+    const made = await api("POST", "/agents", { definition: { id: "shell", version: 1, name: "shell", instructions: "Answer.", skills: [], tools: ["bash"] } });
+    assert.equal(made.status, 422, JSON.stringify(made.body));
+    const place = made.body.error.fields.find((one) => one.field === "definition.place");
+    return /box: <([^>]*)>/.exec(place?.fix ?? "")?.[1];
+  };
   assert.deepEqual(await boxes(), { e2b: [false, "needs E2B_API_KEY"], archil: [false, "needs ARCHIL_API_KEY"] }, "neither box's keys are set at the start");
-  // Archil on, its account key saved with its settings: its box is offered (its key and its region), E2B's still not.
+  assert.equal(await named(), "none is set up");
+  // E2B's key saved: its box is offered, and a new agent is told to name it, with no restart.
+  assert.equal((await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: "fake-test-key" })).status, 200);
+  assert.deepEqual(await boxes(), { e2b: [true, "configured; not probed at start"], archil: [false, "needs ARCHIL_API_KEY"] }, "E2B's key saved: its box is offered");
+  assert.equal(await named(), "one of: e2b");
+  // Its key removed (null): the box is not offered again.
+  assert.equal((await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: null })).status, 200);
+  assert.deepEqual(await boxes(), { e2b: [false, "needs E2B_API_KEY"], archil: [false, "needs ARCHIL_API_KEY"] }, "E2B's key removed: its box is not offered");
+  assert.equal(await named(), "none is set up");
+  // Archil on, its account key saved with its settings: its box is offered (its key and its region); off, it has no
+  // region again.
   assert.equal((await api("PUT", "/workspace/archil", ARCHIL)).status, 200);
   assert.deepEqual(await boxes(), { e2b: [false, "needs E2B_API_KEY"], archil: [true, "configured; not probed at start"] }, "Archil's settings saved: its box is offered");
-  // An agent whose old place is E2B's box keeps the box check (runnable.ts): refused at its run's start for its place.
-  const made = await api("POST", "/agents", { definition: { id: "boxed", version: 1, name: "boxed", instructions: "Answer.", skills: [], tools: [], place: { mode: "sandbox", box: "e2b" } } });
-  assert.equal(made.status, 201, JSON.stringify(made.body));
-  const placeRefusal = async () => {
-    const started = await api("POST", "/agents/boxed/runs", { input: { content: "Answer." } });
-    return (started.body?.error?.fields ?? []).filter((one) => one.field === "definition.place").map((one) => one.message);
-  };
-  const refused = await placeRefusal();
-  assert.equal(refused.length, 1, "refused for its place before E2B's key is saved");
-  assert.match(refused[0], /needs E2B_API_KEY/);
-  // E2B's key saved: its box is offered, and the run's place check takes it, with no restart.
-  assert.equal((await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: "fake-test-key" })).status, 200);
-  assert.deepEqual(await boxes(), { e2b: [true, "configured; not probed at start"], archil: [true, "configured; not probed at start"] }, "E2B's key saved: its box is offered");
-  assert.deepEqual(await placeRefusal(), [], "its run is not refused for its place once the key is saved");
-  // Its key removed (null): the box is unavailable again, and so is the place.
-  assert.equal((await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: null })).status, 200);
-  assert.deepEqual(await boxes(), { e2b: [false, "needs E2B_API_KEY"], archil: [true, "configured; not probed at start"] }, "E2B's key removed: its box is not offered");
-  assert.match((await placeRefusal())[0] ?? "", /needs E2B_API_KEY/);
-  // Archil off: its box has no region again.
   assert.equal((await api("DELETE", "/workspace/archil")).status, 200);
-  assert.deepEqual((await boxes()).archil[0], false, "Archil off: its box is not offered");
+  const off = (await boxes()).archil;
+  assert.equal(off[0], false, "Archil off: its box is not offered");
+  assert.match(off[1], /archilRegion/, "naming its region");
 });
 
 /** A Daytona sandbox ready in Mode 2: warned of nothing at its save, never refused for its computer at its run's start. */
