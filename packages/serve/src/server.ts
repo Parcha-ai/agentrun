@@ -8015,7 +8015,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const path = `samples/${decodeURIComponent(second!)}`;
         if (!pkg?.readSample || !pkg.samples?.some((sample) => sample.files.some((file) => file.path === path))) throw new ApiError("not_found", `no sample file ${path} in template ${id}: GET /v2/templates/{template} lists its samples`);
         const bytes = pkg.readSample(path);
-        res.writeHead(200, { "content-type": typeOf(path) ?? "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": `attachment; filename="${path.slice("samples/".length).replace(/["\\\r\n]/g, "_")}"` });
+        // An ASCII stand-in for old clients, and the real name as filename* (RFC 6266), so a header never carries a raw non-Latin-1 byte.
+        const name = path.slice("samples/".length);
+        res.writeHead(200, { "content-type": typeOf(path) ?? "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}` });
         return void res.end(bytes);
       }
       case "deleteTemplate":
