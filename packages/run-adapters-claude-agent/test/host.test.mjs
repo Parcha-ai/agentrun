@@ -793,8 +793,8 @@ test("a Messages request thinking at budget_tokens 8,192 whose short thinking su
 /** A Claude request with adaptive thinking (its budget its whole output, 128,000 tokens), whose provider has sent
  *  message_start and nothing more when its client goes `ms` in (a person's Esc): what the proxy tells the host, and how it
  *  ended. */
-async function escAfter(model, ms, rate) {
-  const thinker = anthropicPolicy({ model, tools: [], maxOutputTokens: 128_000, ...(rate === undefined ? {} : { outputTokensPerSecondMost: rate }) });
+async function escAfter(model, ms, rate, session = { model }) {
+  const thinker = anthropicPolicy({ ...session, tools: [], maxOutputTokens: 128_000, ...(rate === undefined ? {} : { outputTokensPerSecondMost: rate }) });
   const start = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_e', type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 2_000, output_tokens: 1 } } })}\n\n`;
   const streaming = async (_url, init) => new Response(new ReadableStream({
     start(controller) {
@@ -841,6 +841,11 @@ test("a Claude request a person stops 1.5 s in, its adaptive thinking never stre
 test("a stopped request of a model that is not Claude's, on the same policy, counts its whole unseen budget: its speed is not one the policy states", { timeout: 30_000 }, async () => {
   const { ended } = await escAfter('kimi-k3', 200);
   assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as before');
+});
+
+test("a stopped request on a Claude session's small model that is not Claude's counts its whole unseen budget: the speed is read from each request's model", { timeout: 30_000 }, async () => {
+  const { ended } = await escAfter('kimi-k3', 200, undefined, { model: 'claude-opus-5-5', smallModel: 'kimi-k3' });
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as for any model whose speed no one states');
 });
 
 test("a Claude policy told no speed (outputTokensPerSecondMost null) counts a stopped request's whole unseen budget", { timeout: 30_000 }, async () => {

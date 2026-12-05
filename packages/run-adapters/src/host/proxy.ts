@@ -186,11 +186,12 @@ export interface ProviderPolicy {
    *  summary of its reasoning, or none): its effort's or its thinking's budget, else its output limit when it reasons at
    *  an effort the body does not say. A stopped request counts them beside what streamed. Absent or 0: none. */
   reasoningHidden?(body: Record<string, unknown>): number | undefined;
-  /** The most output tokens a second, reasoning included, the policy's model can stream: a stopped request, or an answer
-   *  that ended with no usage, counts of its reasoning budget that never streamed at most this many for each second it
-   *  was open (sent to the provider until its client left, or its answer ended), never past the budget. Absent: the
-   *  budget whole, as for a model whose speed no one states. */
-  readonly outputTokensPerSecondMost?: number;
+  /** The most output tokens a second, reasoning included, the body's model can stream (read from each request's own
+   *  model: a session's small model may be another's): a stopped request, or an answer that ended with no usage, counts
+   *  of its reasoning budget that never streamed at most this many for each second it was open (sent to the provider until
+   *  its client left, or its answer ended), never past the budget. Absent, or undefined for a body: the budget whole, as
+   *  for a model whose speed no one states. */
+  outputTokensPerSecondMost?(body: Record<string, unknown>): number | undefined;
   /** The bytes of reasoning one whole server-sent event of the response carries (a reasoning summary's or a thinking
    *  delta's text, UTF-8), 0 for any other event. A stopped request subtracts what reached its client from the budget
    *  `reasoningHidden` reads, so reasoning that streamed is not counted twice, and answer text never stands in for it. */
@@ -2589,7 +2590,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // second in counts a second's reasoning, never the whole budget.
       const reasonedBytes = sentOf.bytes("reasoning");
       const unseen = Math.max(0, hiddenTokens - reasonedBytes);
-      const rate = policy.outputTokensPerSecondMost;
+      const rate = policy.outputTokensPerSecondMost?.(body);
       const openMs = sentAt === undefined ? undefined : Math.max(0, (leftAt ?? clock()) - sentAt);
       // Only for a streamed answer: a whole JSON body's content is not counted from it (contentBytesOf reads events), so
       // one cut or with no usage keeps its budget and its hold.

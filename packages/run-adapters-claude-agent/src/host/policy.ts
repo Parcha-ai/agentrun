@@ -78,8 +78,9 @@ export interface AnthropicPolicyOptions {
   /** The session's model, and the one the CLI's small background calls use (default: the session's). */
   model: string;
   smallModel?: string;
-  /** The most output tokens a second the model streams (ProviderPolicy.outputTokensPerSecondMost): default
-   *  CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST for a Claude model, none for another; null: none. */
+  /** The most output tokens a second the session's models stream (ProviderPolicy.outputTokensPerSecondMost). Default,
+   *  read from each request's model: CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST for a Claude model, none for another. A
+   *  figure: that one for every request; null: none. */
   outputTokensPerSecondMost?: number | null;
   /** The session's own tool names (`spec.tools`): every other tool definition is dropped. */
   tools: readonly string[];
@@ -524,11 +525,17 @@ export const CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
 const isClaudeModel = (model: string): boolean => /(^|\/)claude-/i.test(model);
 
 export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy {
-  // A Claude model's speed, unless the caller states another (null: none, the whole budget counted).
-  const rate = options.outputTokensPerSecondMost === undefined ? (isClaudeModel(options.model) ? CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST : undefined) : options.outputTokensPerSecondMost ?? undefined;
+  // Each request's model's speed: a Claude model's, unless the caller states one for the session (null: none, the whole
+  // budget counted). Read from the body's model, so a small model that is not Claude's is told none.
+  const stated = options.outputTokensPerSecondMost;
+  const rateOf = (body: Record<string, unknown>): number | undefined => {
+    if (stated !== undefined) return stated ?? undefined;
+    const model = typeof body.model === "string" ? body.model : options.model;
+    return isClaudeModel(model) ? CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST : undefined;
+  };
   return {
     id: "anthropic",
-    ...(rate === undefined ? {} : { outputTokensPerSecondMost: rate }),
+    outputTokensPerSecondMost: rateOf,
     routes: CLAUDE_MESSAGES_ROUTES,
     addNote: addAnthropicNote,
     keyOf: (headers) => {
