@@ -12,9 +12,10 @@ import { refusedError } from "./custody.js";
  *  included). */
 const V4_PRIVATE: ReadonlyArray<readonly [number, number]> = [[0x00000000, 8], [0x0a000000, 8], [0x64400000, 10], [0x7f000000, 8], [0xa9fe0000, 16], [0xac100000, 12], [0xc0000000, 24], [0xc0a80000, 16], [0xc6120000, 15], [0xe0000000, 4], [0xf0000000, 4]];
 /** ::/8 reserved by the IETF (the unspecified and loopback addresses, IPv4-compatible ones, and the NAT64 prefixes
- *  64:ff9b::/96 and 64:ff9b:1::/48), fc00::/7 unique-local, fe80::/10 link-local, fec0::/10 site-local and ff00::/8
- *  multicast. An IPv4-mapped address (::ffff:0:0/96) is checked as the IPv4 address it carries. */
-const V6_PRIVATE: ReadonlyArray<readonly [string, number]> = [["::", 8], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]];
+ *  64:ff9b::/96 and 64:ff9b:1::/48), 2001::/32 Teredo (a relay delivers it to the IPv4 address its last 32 bits hide,
+ *  so it is refused whole), fc00::/7 unique-local, fe80::/10 link-local, fec0::/10 site-local and ff00::/8 multicast.
+ *  An IPv4-mapped address (::ffff:0:0/96) is checked as the IPv4 address it carries. */
+const V6_PRIVATE: ReadonlyArray<readonly [string, number]> = [["::", 8], ["2001::", 32], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]];
 const v4 = (ip: string) => ip.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
 /** An IPv6 address's eight 16-bit groups, read through the URL parser's canonical form; null when it does not parse
  *  (a zone index among them). */
