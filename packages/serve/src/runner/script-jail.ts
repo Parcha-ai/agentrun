@@ -272,7 +272,12 @@ export class ScriptChild {
       }
       if (line === null || typeof line !== "object" || Array.isArray(line)) return this.kill("the script's sandbox sent a line that is not an object");
       if (!this.handler) return this.kill("the script's sandbox sent a line nothing waited for");
-      this.handler(line as Line);
+      // A handler that throws on what the child sent stops the child, never the run's process.
+      try {
+        this.handler(line as Line);
+      } catch (error) {
+        return this.kill(`the script's sandbox sent a line the runner could not read (${error instanceof Error ? error.name : "an error"})`);
+      }
       if (this.endWhy !== undefined) return;
     }
     const rest = chunk.subarray(start);
@@ -358,6 +363,15 @@ export function scriptChildDone(child: ScriptChild, binary: string, cpuSeconds: 
   warm = next;
 }
 
+/** A value a child sent, in the parent's words: a number, boolean or null as it is, a string quoted and cut, else only
+ *  its kind. Never JSON.stringify of a child's array or object: nested deep enough, it overflows the stack. */
+function shown(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value.slice(0, 80));
+  if (value === null || typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return "an array";
+  return typeof value === "object" ? "an object" : `a ${typeof value}`;
+}
+
 /** Why a batch of the JavaScript host's messages is not one pi-codemode's VM sends, or undefined: each call's id the
  *  next (1, 2, ...), the output within the VM's own caps. pi-codemode's Execution checks the rest of the bridge. */
 function jsChecks(): (messages: readonly unknown[]) => string | undefined {
@@ -372,7 +386,7 @@ function jsChecks(): (messages: readonly unknown[]) => string | undefined {
       const m = message as Record<string, unknown>;
       switch (m.type) {
         case "call":
-          if (m.id !== nextCall) return `a call numbered ${JSON.stringify(m.id)} where ${nextCall} was next`;
+          if (m.id !== nextCall) return `a call numbered ${shown(m.id)} where ${nextCall} was next`;
           nextCall += 1;
           if (typeof m.name !== "string" || m.name.length > 1024 || (m.target !== "tool" && m.target !== "global") || (m.args !== undefined && typeof m.args !== "string")) return "a malformed call";
           break;
@@ -395,7 +409,7 @@ function jsChecks(): (messages: readonly unknown[]) => string | undefined {
           break;
         }
         default:
-          return `a message of type ${JSON.stringify(m.type)}`;
+          return `a message of type ${shown(m.type)}`;
       }
     }
     return undefined;

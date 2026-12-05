@@ -195,6 +195,9 @@ for (const [name, language, body, says] of [
   ["a JavaScript call out of order", "javascript", 'send({ t: "x", k: 1, m: [{ type: "call", id: 7, name: "read_file", target: "tool", args: "{}" }] });', /a call numbered 7 where 1 was next/],
   ["two JavaScript calls in one exchange", "javascript", 'send({ t: "x", k: 1, m: [{ type: "call", id: 1, name: "read_file", target: "tool", args: "{}" }, { type: "call", id: 2, name: "send_email", target: "tool", args: "{}" }] });', /two calls in one exchange/],
   ["a JavaScript line of no kind", "javascript", 'send({ t: "end?" });', /a line of no kind it has/],
+  // Nested 20,000 deep: it parses, but JSON.stringify of it overflows the stack, so the parent never formats it.
+  ["a JavaScript call numbered by a deep array", "javascript", 'raw(\'{"t":"x","k":1,"m":[{"type":"call","id":\' + "[".repeat(20000) + "]".repeat(20000) + \',"name":"read_file","target":"tool","args":"{}"}]}\\n\');', /a call numbered an array where 1 was next/],
+  ["a JavaScript message whose type is a deep array", "javascript", 'raw(\'{"t":"x","k":1,"m":[{"type":\' + "[".repeat(20000) + "]".repeat(20000) + \'}]}\\n\');', /a message of type an array/],
   ["a Python call of a tool it wasn't offered", "python", 'send({ t: "call", id: 0, name: "rm_rf", args: {} });', /a malformed call/],
   ["a Python call whose id goes back", "python", 'send({ t: "call", id: 3, name: "read_file", args: {} }); setTimeout(() => send({ t: "call", id: 2, name: "send_email", args: {} }), 100);', /a malformed call/],
   ["a Python image that is no image", "python", 'send({ t: "image", images: [{ data: 1 }] });', /a malformed image/],
