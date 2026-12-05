@@ -39,3 +39,38 @@ test("template.delete(id, options) still passes its options; template.delete(id,
     "DELETE /v2/templates/upload%3Anotes",
   ]);
 });
+
+test("runs.pause(id, options) and runs.resume(id, options) still pass their options; (id, {Idempotency-Key}, options) sends the key and its options", { timeout: 60_000 }, async (t) => {
+  const held = [];
+  const server = await listener(t, (req, res) => {
+    if (req.url.startsWith("/v2/runs/slow/")) return void held.push(res);
+    return [200, { "content-type": "application/json" }, JSON.stringify({ run_id: "r1", paused: req.url.endsWith("/pause"), status: "running" })];
+  });
+  t.after(() => held.forEach((res) => res.destroy()));
+  const client = new AgentRun({ baseUrl: server.base, apiKey: "test-key", maxRetries: 0 });
+
+  for (const [verb, call] of [["pause", (...args) => client.runs.pause(...args)], ["resume", (...args) => client.runs.resume(...args)]]) {
+    const before = server.requests.length;
+    // Options second, as shipped: the 200 ms timeout holds (the client's own is 60 s), and a signal aborts.
+    const started = Date.now();
+    await assert.rejects(call("slow", { timeoutMs: 200 }), (error) => error instanceof AgentRunUnreachable && /\(timeout\)/.test(error.message));
+    assert.ok(Date.now() - started < 10_000, `${verb}: the timeout given second was used`);
+    const aborted = new AbortController();
+    const pending = call("slow", { signal: aborted.signal });
+    while (held.length < 2 * (verb === "pause" ? 1 : 2)) await new Promise((resolve) => setTimeout(resolve, 10));
+    aborted.abort(new Error("stopped by the caller"));
+    await assert.rejects(pending, /stopped by the caller/);
+    // The key second, the options third; the key alone; neither.
+    assert.equal((await call("r1", { "Idempotency-Key": `${verb}-1` }, { timeoutMs: 5_000 })).run_id, "r1");
+    await call("r1", { "Idempotency-Key": `${verb}-2` });
+    await call("r1");
+    const sent = server.requests.slice(before);
+    assert.deepEqual(sent.map((r) => `${r.method} ${r.url} ${r.headers["idempotency-key"] ?? "-"}`), [
+      `POST /v2/runs/slow/${verb} -`,
+      `POST /v2/runs/slow/${verb} -`,
+      `POST /v2/runs/r1/${verb} ${verb}-1`,
+      `POST /v2/runs/r1/${verb} ${verb}-2`,
+      `POST /v2/runs/r1/${verb} -`,
+    ]);
+  }
+});

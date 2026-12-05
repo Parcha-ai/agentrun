@@ -21,7 +21,8 @@
   "emit": ["customer", "owner"],
   "machineKept": ["cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun", "getCliLearningRun", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync", "importRemoteHistory", "importRemoteTarget", "pollRemoteConnector", "publishSourceSync", "receiveHook_composio", "registerRemoteConnector", "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun"],
   "omit": {
-    "getCaller": "`agentrun whoami` reads it once both backends serve it (capabilities features.caller); until then whoami checks the key on the agents list, and no command or client method of its own is made."
+    "getCaller": "`agentrun whoami` reads it once both backends serve it (capabilities features.caller); until then whoami checks the key on the agents list, and no command or client method of its own is made.",
+    "revokeCaller": "`agentrun logout` sends it with the key it kept, where capabilities features.caller_revoke says the server serves it; no command or client method of its own is made."
   },
   "commands": {
     "getCapabilities": ["server", "capabilities"],

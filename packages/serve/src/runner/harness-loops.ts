@@ -24,7 +24,7 @@ import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
-import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES } from "./adapter-run-spec.js";
+import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES, runAndRevision } from "./adapter-run-spec.js";
 import { createAdapterLoop } from "./adapter-loop.js";
 import { savedModelKeys, withModelKeys } from "./claim-secrets.js";
 import { withRequestMetadata } from "../request-metadata.js";
@@ -168,9 +168,8 @@ async function savedNamesOver(deps: AdapterSpecDeps): Promise<NodeJS.ProcessEnv>
 /** The loop a claimed run runs on, over `deps` (the saved gateway laid over its environment). */
 async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch, runId: string): Promise<LoopFactory | undefined> {
   // A workflow revision runs on the workflow loop whatever the harness its body names (its default is pi): read the
-  // revision to tell it apart from an agentic pi run.
-  const run = await deps.store.runs.get(runId);
-  const revision = run ? await deps.store.agents.revision(run.revisionId) : undefined;
+  // revision to tell it apart from an agentic pi run (in a run's own process, its runner's claim read).
+  const { revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
   if (revision) launch = await underServerCeilings(deps, launch, revision as unknown as Revision);
   if (revision && isWorkflowRevision(revision)) {

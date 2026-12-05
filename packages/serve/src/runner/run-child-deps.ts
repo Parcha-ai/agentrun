@@ -12,7 +12,7 @@ import { remoteSaveSlots } from "./save-slots.js";
 import { runEnv } from "./run-env.js";
 import { heldHands, type ComputerHold, type HoldAsk, type HoldEvent, type HoldState } from "../workspace/computer-hold.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
-import type { AdapterSpecDeps } from "./adapter-run-spec.js";
+import type { AdapterSpecDeps, ClaimRead } from "./adapter-run-spec.js";
 import type { Store } from "../store/store.js";
 import { postedTracing } from "../otel/tracer.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
@@ -47,6 +47,10 @@ export interface ChildInit {
   /** The runner found that its server serves its owner alone (serves-others.ts, from its AdapterSpecDeps.serverFacts).
    *  Absent, this process counts it as serving others (claude-skill-args.ts KNOWS_NOTHING). */
   readonly servesOwner?: true;
+  /** What its runner read of the claim's run at the claim, after its seed was read again (learning-reseed.ts): its launch's
+   *  body (not its sealed bytes), its row and its revision, each as the process's own read of it would answer. The
+   *  dispatch's launch read, its loop's choice and its spec take them from here (AdapterSpecDeps.claimRead). */
+  readonly read?: ClaimRead & { readonly launchBody: unknown };
 }
 
 /** The person's hold on the claim's computer (computer-hold.ts), as the run's loop reads it here: the runner's hold, where
@@ -179,6 +183,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     toolCheck: (question) =>
       (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
     ...(init.plane ? { claimedPlane: init.plane } : {}),
+    ...(init.read ? { claimRead: { run: init.read.run, revision: init.read.revision } } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),
     ...(init.githubWeb ? { githubWeb: init.githubWeb } : {}),
     ...(init.githubMcpOrigin ? { githubMcpOrigin: init.githubMcpOrigin } : {}),

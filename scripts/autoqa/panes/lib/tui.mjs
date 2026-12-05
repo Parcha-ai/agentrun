@@ -29,6 +29,19 @@ export function tuiKit(o, out, tag) {
   };
   const until = async (s, test, ms = 120_000, from = now()) => { for (const end = now() + ms; now() < end;) { if (test(screen(s, 300))) return Math.round(now() - from); await sleep(100); } return null; };
   const keys = (s, ...k) => tmux("send-keys", "-t", s, ...k);
+  // Leaves as a person does: the kind's leave keys one at a time, none once the CLI has left (its `left` words, or the
+  // launcher's EXIT= line). A key sent after it left reaches the launcher's shell: a TUI that quits on the first Ctrl+C
+  // (Codex 0.172) would take the second as the shell's SIGINT, and the session would close with its exit text. Whether
+  // it left.
+  const leave = async (s, leaveKeys, left = /EXIT=/, ms = 3_000) => {
+    const gone = (t) => left.test(t) || /EXIT=/.test(t);
+    for (const k of leaveKeys) {
+      if (gone(screen(s, 300))) return true;
+      keys(s, k);
+      if ((await until(s, gone, ms)) !== null) return true;
+    }
+    return gone(screen(s, 300));
+  };
   // Enter is sent apart from the text, and again while the text still sits in the composer's last line: under load a
   // TUI (Codex's paste-burst guard) can take an Enter that lands with the typed text as a newline, not a submit.
   const typeLine = async (s, text) => {
@@ -46,7 +59,7 @@ export function tuiKit(o, out, tag) {
   };
   const has = (word) => spawnSync(node, [cli, word, "--help"], { encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENTRUN_BASE_URL: o.base } }).status === 0;
   const killAll = () => { for (const s of sessions) tmux("kill-session", "-t", s); };
-  return { launch, tmux, screen, save, start, until, keys, typeLine, has, killAll };
+  return { launch, tmux, screen, save, start, until, keys, leave, typeLine, has, killAll };
 }
 
 /** One kind's TUI walk. */
@@ -114,7 +127,7 @@ export async function tuiScenario(x, kit, dir) {
   kit.save(A.s, name("07-first-after-join"));
   kit.save(B.s, name("07b-second-sees-first"));
   // B leaves; the exit text says how to come back.
-  for (const k of m.leaveKeys) { kit.keys(B.s, k); await sleep(80); }
+  await kit.leave(B.s, m.leaveKeys, m.left);
   const bExit = await kit.until(B.s, (t) => /EXIT=/.test(t), 20_000);
   const bTxt = kit.screen(B.s, 100);
   x.R.check(sc, "leave_says_how_to_return", bExit !== null && /--run/.test(bTxt), bTxt.split("\n").filter((l) => /agentrun/.test(l)).slice(-2).join(" | "), K);
@@ -125,9 +138,9 @@ export async function tuiScenario(x, kit, dir) {
     x.R.under(sc, "run_flag_first_draw", rDraw, x.T.tuiJoinDraw, "", K);
     await sleep(2000);
     kit.save(R.s, name("09-run-flag"));
-    for (const k of m.leaveKeys) { kit.keys(R.s, k); await sleep(80); }
+    await kit.leave(R.s, m.leaveKeys, m.left);
   }
-  for (const k of m.leaveKeys) { kit.keys(A.s, k); await sleep(80); }
+  await kit.leave(A.s, m.leaveKeys, m.left);
   await kit.until(A.s, (t) => /EXIT=/.test(t), 10_000);
   if (runId) await x.c.api("POST", `/runs/${runId}/stop`, {});
 }
@@ -145,5 +158,5 @@ export async function parkScenario(x, kit, dir, runId) {
   for (let t = now(); now() - t < 60_000;) { if ((await x.c.api("GET", `/runs/${runId}`)).json?.claim) { claimedAt = Math.round(now() - W.t0); break; } await sleep(300); }
   x.R.check(sc, "claimed_again", claimedAt !== null, `${claimedAt} ms`, K);
   kit.save(W.s, `${x.k.name}-10-wake`);
-  for (const k of x.k.tui.leaveKeys) { kit.keys(W.s, k); await sleep(80); }
+  await kit.leave(W.s, x.k.tui.leaveKeys, x.k.tui.left);
 }

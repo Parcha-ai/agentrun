@@ -32,7 +32,7 @@ with the reason). A missing screen that report.json does not explain is a fail.
   For pi and Codex that means one conversation. For Claude Code and agy, each terminal is its own conversation, so
   the second one starts empty and that is right; the first must keep what it had. A screen that shows a conversation
   the session no longer holds is a fail.
-- **R7 Exits.** Leaving (`08-leave`: Ctrl+D for pi, Ctrl+C twice for Codex, Ctrl+] for Claude Code and agy) says how
+- **R7 Exits.** Leaving (`08-leave`: Ctrl+D for pi, Ctrl+C for Codex (a second only where the first did not leave), Ctrl+] for Claude Code and agy) says how
   to attach again and how to end the run, and the command it shows is right (`agentrun <kind> --run RUN_ID`).
 - **R8 Layout.** At 90x30 (`05-resized-90x30`), nothing overlaps, no line is cut mid-word where that hides meaning, and
   the input line and footer stay visible. Box-drawing rules span the width.
@@ -48,7 +48,7 @@ with the reason). A missing screen that report.json does not explain is a fail.
 |---|---|---|---|---|
 | Wire | RPC (JSON lines) | app-server JSON-RPC | terminal (PTY_WIRE 1) | terminal (PTY_WIRE 1) |
 | Second terminal | same conversation | same thread | its own conversation | its own conversation |
-| Leave keys | Ctrl+D | Ctrl+C twice | Ctrl+] | Ctrl+] |
+| Leave keys | Ctrl+D | Ctrl+C (twice where one does not leave) | Ctrl+] | Ctrl+] |
 | Person's shell | `!cmd` | none (SKIP) | `!cmd` | `!cmd` |
 | Resume picker | pi's own (graded under R3 and R8) | none | Claude Code's own | agy's own |
 

@@ -172,7 +172,8 @@ test("on the pinned OpenCode, the stated base input is at or under what its firs
   assert.deepEqual(first.tools ?? [], [], "no tool of its own is offered");
   const system = first.input.filter((item) => item.role === "system" || item.role === "developer").map((item) => (typeof item.content === "string" ? item.content : JSON.stringify(item.content))).join("\n");
   assert.ok(system.includes(PROMPT), "the agent's prompt is in the system text");
-  const measured = await o200kTokens(system.replace(PROMPT, "").replace(io.cwd, ""));
+  // The working directory is OpenCode's project root too: its path is in two lines.
+  const measured = await o200kTokens(system.replace(PROMPT, "").replaceAll(io.cwd, ""));
   assert.ok(OPENCODE_BASE_INPUT_TOKENS <= measured && measured - OPENCODE_BASE_INPUT_TOKENS <= 16, `stated ${OPENCODE_BASE_INPUT_TOKENS}, measured ${measured}`);
 });
 

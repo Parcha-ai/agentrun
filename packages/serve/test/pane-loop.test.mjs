@@ -1367,6 +1367,46 @@ test("a capped pane's request that finds the cap's room held by one in flight wa
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+for (const [how, instructions, ends, rule] of [
+  ["its CLI drops part way (an Esc, a side request it no longer needs)", "Code. [fake: 2 requests together] [fake: the first request dropped after 1000 ms]", false, "stopped"],
+  ["whose stream ends with no usage", "Code. [fake: 2 requests together]", true, "answered"],
+]) {
+  test(`a capped pane's request in flight ${how} lets its hold go at once: booked at most its hold, and the request that waited for its room is judged on what the run spent, never held for it`, { timeout: 120_000 }, async (t) => {
+    // The first request's answer starts and never completes: the gateway holds it open until the CLI drops it, or ends
+    // the stream a second in with no usage. The second, sent 50 ms after it, waits for the room the first holds.
+    const answer = (res, n) => {
+      if (n !== 1) return false;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+      if (ends) setTimeout(() => res.end(), 1_000);
+    };
+    const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 0.02 } });
+    const said = () => logged.join("\n");
+    const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+    await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+    await until(() => requests.length === 1, "the first request reached the model");
+    const first = (await entries()).find((e) => e.kind === "runner.request");
+    assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${await state()}`);
+    assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+    // The first ends a second in. Its hold is let go at once: it is booked, at a figure at most its hold, and the waiting
+    // request is judged again on what the run has spent, here refused for the cap it took (an answer cut part way may
+    // cost all it held), in words of spend, never of holds for steps still running, and long before a wait's stall bound.
+    const booked = await until(async () => (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn), "the first request booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    assert.equal(booked.data.rule, rule, `booked by the rule of a request that ${how}: ${JSON.stringify(booked.data)}`);
+    assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= first.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
+    await until(() => /spend_cap_reached/.test(said()), "the waiting request judged again once the first was booked", 10_000).catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    assert.match(said(), /this run has spent \$[0-9.]+ of its \$0\.02 cap/, "refused in words of what the run spent");
+    assert.doesNotMatch(said(), /for steps still running/, "never for a hold still counted");
+    const asked = (await entries()).filter((e) => e.kind === "runner.request");
+    const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+    assert.deepEqual(asked.map((e) => e.data.turn), turns.map((e) => e.data.turn), `every request admitted is booked, none left holding: ${await state()}`);
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
+
 test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {
   // The first request's gateway times out; every later one is answered whole.
   const answer = (res, n) => (n === 1 ? void res.writeHead(504, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "upstream timed out" } })) : false);
