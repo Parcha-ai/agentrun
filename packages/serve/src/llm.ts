@@ -5,6 +5,10 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 
 export const LLM_TOOL = "llm";
 const MAX_PROMPT = 400_000;
+/** The most tokens a call may ask the answer to take, and the tiers it may name: what `completer` checks and what
+ *  llm's `input_schema` serves. */
+const MAX_TOKENS = 64_000;
+const TIERS = ["fast", "default", "strong"] as const;
 
 export type LlmAnswer = { text: string; model: string; usage: { input_tokens: number; output_tokens: number; cached_input_tokens: number } | null; cost_usd: number | null };
 /** LlmAnswer as JSON Schema, served as llm's `output_schema` in capabilities.tools (tools.ts): open, as PDF_PAGES_OUTPUT_SCHEMA. */
@@ -20,15 +24,15 @@ export const LLM_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freez
 });
 
 /** What a call node gives llm (its `args`), as JSON Schema, served as llm's `input_schema` in capabilities.tools
- *  (tools.ts): the bounds `completer` checks. */
+ *  (tools.ts): the bounds `completer` checks, from the same constants. */
 export const LLM_INPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
   type: "object",
   required: ["prompt"],
   properties: {
     prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT, description: "What the model is asked." },
     system: { type: "string", description: "The system prompt." },
-    maxTokens: { type: "integer", minimum: 1, maximum: 64_000, description: "The most tokens the answer may take." },
-    tier: { type: "string", enum: ["fast", "default", "strong"], description: "The model tier to answer on; the default tier where none is named." },
+    maxTokens: { type: "integer", minimum: 1, maximum: MAX_TOKENS, description: "The most tokens the answer may take." },
+    tier: { type: "string", enum: [...TIERS], description: "The model tier to answer on; the default tier where none is named." },
   },
 });
 
@@ -49,8 +53,8 @@ export function completer(models: Models, pick: (tier: string | undefined) => { 
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("llm: prompt is a non-empty string");
     if (prompt.length > MAX_PROMPT) throw new Error(`llm: prompt is at most ${MAX_PROMPT} characters`);
     if (system !== undefined && typeof system !== "string") throw new Error("llm: system is a string");
-    if (maxTokens !== undefined && (typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 64_000)) throw new Error("llm: maxTokens is an integer from 1 to 64000");
-    if (tier !== undefined && !["fast", "default", "strong"].includes(tier as string)) throw new Error("llm: tier is fast, default or strong");
+    if (maxTokens !== undefined && (typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > MAX_TOKENS)) throw new Error(`llm: maxTokens is an integer from 1 to ${MAX_TOKENS}`);
+    if (tier !== undefined && !(TIERS as readonly unknown[]).includes(tier)) throw new Error("llm: tier is fast, default or strong");
     // Only a call that names no tier gets the default: a tier the run has no model for is refused, never answered by
     // another tier's model.
     const ref = pick(tier as string | undefined);

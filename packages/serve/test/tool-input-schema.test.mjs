@@ -1,12 +1,14 @@
 // A call node's tool that declares the args it takes serves them as `input_schema` in capabilities.tools, so an editor
 // can draw a call's args as a form rather than a JSON box. Only pdf_pages and llm declare one. Each schema takes the
-// args the tool takes, and its bounds are the tool's own: a value it refuses is one the schema refuses.
+// args the tool takes, and its bounds are the tool's own (the check reads the same constants): pinned here at each
+// bound, a value just inside taken by both and one just outside refused by both.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
 import { schemaCheck } from "../dist/answer-json.js";
 import { openapiDocument } from "../dist/openapi.js";
+import { completer } from "../dist/llm.js";
 import { pdfPages } from "../dist/pdf-pages.js";
 import { capabilities } from "../dist/server.js";
 import { toolsView } from "../dist/tools.js";
@@ -38,14 +40,28 @@ test("pdf_pages's input_schema refuses the args pdf_pages refuses, and takes the
     assert.notDeepEqual(compiled.misses(args), [], JSON.stringify(args));
     await assert.rejects(pdfPages(args, { work }), /pdf_pages: (maxPages|dpi) is an integer/, JSON.stringify(args));
   }
-  assert.deepEqual(compiled.misses({ path: "a.pdf", maxPages: 50, dpi: 36 }), []);
+  // Each bound the schema takes, pdf_pages takes too.
+  for (const args of [{ path: "a.pdf", maxPages: 1, dpi: 36 }, { path: "a.pdf", maxPages: 50, dpi: 300 }, { path: "a.pdf" }]) {
+    assert.deepEqual(compiled.misses(args), [], JSON.stringify(args));
+    assert.equal((await pdfPages(args, { work })).pageCount, 1, JSON.stringify(args));
+  }
   assert.notDeepEqual(compiled.misses({ maxPages: 1 }), [], "path is required");
 });
 
-test("llm's input_schema takes a prompt with its options, and refuses a tier the tool refuses", () => {
+test("llm's input_schema takes what llm takes and refuses what it refuses, at each bound", async () => {
   const compiled = schemaCheck(byName().llm.input_schema);
-  assert.deepEqual(compiled.misses({ prompt: "Say yes.", system: "Be brief.", maxTokens: 64000, tier: "fast" }), []);
-  for (const args of [{ prompt: "" }, { prompt: "x", tier: "huge" }, { prompt: "x", maxTokens: 0 }, { prompt: "x", maxTokens: 64001 }, {}]) assert.notDeepEqual(compiled.misses(args), [], JSON.stringify(args));
+  // A completer on a model that answers "yes", so llm's own check is all that can refuse.
+  const models = { getModel: () => ({}), completeSimple: async () => ({ content: [{ type: "text", text: "yes" }] }) };
+  const complete = completer(models, () => ({ provider: "p", modelId: "m" }), "off");
+  const signal = new AbortController().signal;
+  for (const args of [{ prompt: "Say yes.", system: "Be brief.", maxTokens: 1, tier: "fast" }, { prompt: "x", maxTokens: 64000, tier: "default" }, { prompt: "x", tier: "strong" }]) {
+    assert.deepEqual(compiled.misses(args), [], JSON.stringify(args));
+    assert.equal((await complete(args, signal)).text, "yes", JSON.stringify(args));
+  }
+  for (const args of [{ prompt: "" }, { prompt: "x", tier: "huge" }, { prompt: "x", maxTokens: 0 }, { prompt: "x", maxTokens: 64001 }, { prompt: "x", maxTokens: 1.5 }, {}]) {
+    assert.notDeepEqual(compiled.misses(args), [], JSON.stringify(args));
+    await assert.rejects(complete(args, signal), /^Error: llm: /, JSON.stringify(args));
+  }
 });
 
 test("openapi: capabilities.tools[] declares input_schema, an optional object", () => {
