@@ -332,7 +332,8 @@ export const CODEX = {
   async run({ values, args, env, io, cli }) {
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
-    if (values.new === true && args[0] === "resume") throw cli.fail(REFUSED, "agentrun codex takes --new or resume, not both.");
+    // Anywhere among Codex's arguments: its flags (-C DIR, -m MODEL) may come before its resume.
+    if (values.new === true && args.includes("resume")) throw cli.fail(REFUSED, "agentrun codex takes --new or resume, not both.");
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
     const effort = values.run === undefined ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
