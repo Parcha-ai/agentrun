@@ -153,6 +153,14 @@ const LABEL_PARAMETER: Json = {
   "x-agentrun-serve": "runlabels/1",
 };
 
+/** fetchgroup/1: a run start's fetch group (fetch-group.ts), which its web_fetch reads are counted under with other runs'. */
+const FETCH_GROUP_PARAMETER: Json = {
+  name: "AgentRun-Fetch-Group", in: "header", required: false,
+  description: "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header.",
+  schema: { type: "string", pattern: "^[A-Za-z0-9:._-]{1,128}$" },
+  "x-agentrun-serve": "fetchgroup/1",
+};
+
 /** replayonly/1: a run create sent as a read of the answer its Idempotency-Key holds. */
 const REPLAY_ONLY_PARAMETER: Json = {
   name: "AgentRun-Replay-Only", in: "header", required: false,
@@ -2723,7 +2731,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "createInlineRun", tags: ["runs"], summary: "Start a run of an agent another system owns, given inline",
       description: "Starts a run as POST /agents/{agent_id}/runs does, with that route's run fields, checks and answer, of an agent given inline: `definition` (with `skills` and `note`) as POST /agents takes one and checked as it checks one, in its words, and `external`, the agent's reference in the system that owns it. The agent here is one per `external` source, kind and id, made by its first run; its revision is one per `external.version`, made by that version's first run and made current then, which also brings the agent's name and description up to it. A later run of a version reuses its revision and changes nothing. A version's definition never changes here: another definition under a version already run is `409 external_body_conflict`, nothing written, and the source publishes a new version. Two first runs at once make one agent and one revision. The agent is read-only here (its edits, current revision and archive are `403 forbidden`); it is read, run, learns and is triggered as any agent. `revision` is not taken: the run runs its version's. The run reads, on every read route, as a run of an agent made with POST /agents.",
-      parameters: [ref("parameters/IdempotencyKey"), REPLAY_ONLY_PARAMETER],
+      parameters: [ref("parameters/IdempotencyKey"), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER],
       requestBody: { required: true, content: { "application/json": { schema: ref("schemas/RunCreateInline") } } },
       responses: {
         "202": { description: "The run, accepted, as POST /agents/{agent_id}/runs answers it. Follow it on its timeline. With `AgentRun-Replay-Only: true`, the run the key holds.", headers: { Location: ref("headers/Location"), "Idempotent-Replayed": ref("headers/IdempotentReplayed") }, content: { "application/json": { schema: ref("schemas/Run") } } },
@@ -5096,7 +5104,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       items: {
         type: "object", additionalProperties: false, required: ["name", "summary", "nodes", "calls", "available", "harnesses", "permission", "default_permission", "permissions"],
         properties: {
-          name: { type: "string" }, summary: { type: "string" }, blurb: { type: "string", description: "One short line for people (the editor's Tools grid); the model never sees it. Absent for an MCP server's tool.", "x-agentrun-serve": "tool-blurb/1" }, nodes: { type: "boolean" }, calls: { type: "boolean" }, output_schema: { type: "object", additionalProperties: true, description: "The JSON Schema of what a workflow's call node gets back from this tool, for a tool that declares one (pdf_pages, llm): a call node's `out` made from it keeps the result's fields readable by later steps. Absent for any other tool, and on an older server.", "x-agentrun-serve": "tool-output-schema/1" }, call_only: { type: "boolean", description: "Only a workflow's call node runs it (pdf_pages, llm): no agentic revision or model node names it." }, meta: { type: "boolean", description: "A host tool over the run's own tools (tools_search, tools_call, codemode): no revision, model node or call node names it, so it is no grant; Settings → Tools sets it (allow or deny: a deny is not offered)." }, sandbox_only: { type: "boolean", description: "Only an agent whose place is a sandbox names it (bash, and the background tools bash_background, bash_output, bash_input, bash_signal and bash_list): it runs in the box, and a runner has no shell, except in Mode 2, where bash alone runs on Archil's serverless exec." }, runner_only: { type: "boolean", description: "Only an agent whose place is the runner (on the server) names it (the browser, which files the run's work from the server by path): a revision that names it in a sandbox place is refused (its blocker's reason `not_an_option`)." }, available: { type: "boolean" }, reason: { type: "string", description: "Why the tool is unavailable here, present whenever `available` is false: a provider pick's own words (`web_search is turned off in settings`, `parallel picked, no PARALLEL_API_KEY`), or `Needs` and the variables it is missing; for a sandbox-only tool (bash, the background tools) that no box this server has can run, `no box is set up on this server: …` with each box's own reason (`places.boxes`); in Mode 2 bash is available with no box." }, missing: { type: "array", items: { type: "string" }, description: "The variables it needs that are not set where the server starts. A tool that runs on any one of several (fal: AGENT_MODEL_BASE_URL or FAL_KEY) lists them all, and setting one makes it available." },
+          name: { type: "string" }, summary: { type: "string" }, blurb: { type: "string", description: "One short line for people (the editor's Tools grid); the model never sees it. Absent for an MCP server's tool.", "x-agentrun-serve": "tool-blurb/1" }, nodes: { type: "boolean" }, calls: { type: "boolean" }, output_schema: { type: "object", additionalProperties: true, description: "The JSON Schema of what a workflow's call node gets back from this tool, for a tool that declares one (pdf_pages, llm): a call node's `out` made from it keeps the result's fields readable by later steps. Absent for any other tool, and on an older server.", "x-agentrun-serve": "tool-output-schema/1" }, input_schema: { type: "object", additionalProperties: true, description: "The JSON Schema of the `args` a workflow's call node gives this tool, for a tool that declares one (pdf_pages, llm): an editor draws a call's args as a form from it. Absent for any other tool, and on an older server.", "x-agentrun-serve": "tool-input-schema/1" }, call_only: { type: "boolean", description: "Only a workflow's call node runs it (pdf_pages, llm): no agentic revision or model node names it." }, meta: { type: "boolean", description: "A host tool over the run's own tools (tools_search, tools_call, codemode): no revision, model node or call node names it, so it is no grant; Settings → Tools sets it (allow or deny: a deny is not offered)." }, sandbox_only: { type: "boolean", description: "Only an agent whose place is a sandbox names it (bash, and the background tools bash_background, bash_output, bash_input, bash_signal and bash_list): it runs in the box, and a runner has no shell, except in Mode 2, where bash alone runs on Archil's serverless exec." }, runner_only: { type: "boolean", description: "Only an agent whose place is the runner (on the server) names it (the browser, which files the run's work from the server by path): a revision that names it in a sandbox place is refused (its blocker's reason `not_an_option`)." }, available: { type: "boolean" }, reason: { type: "string", description: "Why the tool is unavailable here, present whenever `available` is false: a provider pick's own words (`web_search is turned off in settings`, `parallel picked, no PARALLEL_API_KEY`), or `Needs` and the variables it is missing; for a sandbox-only tool (bash, the background tools) that no box this server has can run, `no box is set up on this server: …` with each box's own reason (`places.boxes`); in Mode 2 bash is available with no box." }, missing: { type: "array", items: { type: "string" }, description: "The variables it needs that are not set where the server starts. A tool that runs on any one of several (fal: AGENT_MODEL_BASE_URL or FAL_KEY) lists them all, and setting one makes it available." },
           harnesses: { type: "array", items: { type: "string", pattern: HARNESS_ID_PATTERN, examples: [...HARNESSES] }, description: "The harnesses that run the tool here, ids of capabilities' `harnesses`: a host tool, every one; another tool, pi and any harness an owner's harness module adds without adapter facts (it runs pi's tools). A revision naming it on another harness saves with a warning and its runs are 409 agent_not_runnable.", "x-agentrun-serve": "tool-harness/1" },
           providers: { type: "array", items: { type: "string" }, description: "A tool with a provider choice: the providers offered for it, its default first.", "x-agentrun-serve": "providers/1" },
           provider: { type: "string", description: "A tool with a provider choice: the server's, its default where it sets none.", "x-agentrun-serve": "providers/1" },
@@ -5287,6 +5295,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       description: "Workspaces: how a backend in front of this server keeps each of its tenants to its own rows.",
       "x-agentrun-serve": "workspaces/1",
+    },
+    fetch_budget: {
+      type: "object", additionalProperties: false, required: ["header", "groups"],
+      properties: {
+        header: { const: "AgentRun-Fetch-Group", description: "The request header a run's start names its fetch group in." },
+        groups: { const: true, description: "Whether a run's start takes a fetch group (`header`) from a server token: an opaque name its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together, and under the same counter as the workspace of that name. A run in a workspace is counted under the workspace. A server of an earlier build leaves this feature out and ignores the header: its runs in no workspace are each counted alone." },
+      },
+      description: "web_fetch's budget of new pages from one host, a run's and a workspace's (or fetch group's) runs' together: how a backend that starts its tenants' runs on agents of no workspace has each tenant's runs share one.",
+      "x-agentrun-serve": "fetchgroup/1",
     },
     api_keys: {
       type: "object", additionalProperties: false, required: ["routes", "limit", "at_rest"],
@@ -5711,8 +5728,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // A run create's key is kept with its run in the agent store (its origin), so it replays that run past the key's day.
   const createRun = (doc.paths["/agents/{agent_id}/runs"] as Json).post as Json;
   createRun.description = `${String(createRun.description).trimEnd()}\nHere a create's \`Idempotency-Key\` is also kept with the run it started, written in the agent store with the run itself: the same key and body replays that run, as it reads now, for as long as the run exists (after any restart, and past \`limits.idempotency_ttl_s\`, which bounds the other creates' keys); another body under the key is \`409 idempotency_mismatch\`.\n`;
-  // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own).
-  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER];
+  // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own);
+  // fetchgroup/1: the run's fetch group, a header after it.
+  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER];
   // pane/2 (EXPERIMENTAL, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): one live pane per agent. A pane start while the agent has a
   // pane that has not ended answers that pane: 200, the run as the 202 sends it, with `existing: true` (Run.existing).
   (createRun.responses as Record<string, Json>)["200"] = {
@@ -5720,7 +5738,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     headers: { Location: ref("headers/Location") },
     content: { "application/json": { schema: ref("schemas/Run") } },
   };
-  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", responses: "pane/2" };
+  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", responses: "pane/2", "AgentRun-Fetch-Group": "fetchgroup/1" };
   changed.push("POST /agents/{agent_id}/runs");
   // models/2: capabilities' `models.source` takes on the values this server answers with that the contract's enum (managed,
   // chatgpt, env, faux) lacks, `gateway` and `providers`. A client that validates against the contract's enum refuses them,

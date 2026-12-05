@@ -425,6 +425,30 @@ test("Orgo release delete: DELETE, then waits until Orgo no longer has it; a com
 	assert.equal(foreign.deleted, false);
 });
 
+// Live (12-05, a bench's five computers deleted at once, three rounds): Orgo answered 500 "Failed to delete computer"
+// to 8 of the 14 DELETEs, and each of those 8 was still running afterwards, holding the workspace's memory until the
+// next create was refused 403 for it; one DELETE each then answered 200.
+test("Orgo release delete: a DELETE Orgo answers 5xx is tried again, and the computer is deleted; one that keeps failing fails as vendor after the tries", async () => {
+	let failing = 2;
+	const flaky = setup({}, { api: { deleteRefused: () => (failing-- > 0 ? { status: 500, error: "Failed to delete computer" } : undefined) } });
+	const { ref, record } = seeded(flaky);
+	assert.deepEqual(await flaky.provider.release(ref, "delete"), { ok: true, value: undefined });
+	assert.equal(record.deleted, true);
+	assert.equal(flaky.api.routes().filter((route) => route === `DELETE /computers/${ref.id}`).length, 3, "two 500s, then the DELETE that deleted it");
+	const broken = setup({}, { api: { deleteRefused: () => ({ status: 503, error: "Service Unavailable" }) } });
+	const stuck = seeded(broken);
+	const released = await broken.provider.release(stuck.ref, "delete");
+	assert.equal(released.ok, false);
+	assert.equal(released.error.code, "vendor", released.error.message);
+	assert.equal(broken.api.routes().filter((route) => route === `DELETE /computers/${stuck.ref.id}`).length, 5, "tried a bounded number of times");
+	assert.equal(stuck.record.deleted, false);
+	// A refusal is never sent again.
+	const refusing = setup({}, { api: { deleteRefused: () => ({ status: 403, error: "Forbidden" }) } });
+	const kept = seeded(refusing);
+	assert.equal((await refusing.provider.release(kept.ref, "delete")).error.code, "denied");
+	assert.equal(refusing.api.routes().filter((route) => route === `DELETE /computers/${kept.ref.id}`).length, 1);
+});
+
 test("Orgo is janitor-ended: the janitor's sweep deletes a computer past the deadline its name carries, with nothing run inside, and keeps one before it", async () => {
 	const fakes = setup();
 	const past = seeded(fakes, { deadline: new Date(Date.now() - 60_000).toISOString() });

@@ -44,6 +44,22 @@ export const PDF_PAGES_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object
   },
 });
 
+/** The bounds and defaults of pdf_pages's two numbers: what `drawn` checks and what its `input_schema` serves, one
+ *  constant each, so the two never differ. */
+const MAX_PAGES_ARG = Object.freeze({ type: "integer", minimum: 1, maximum: MAX_PAGES, default: 3, description: "How many pages to draw, from the first." });
+const DPI_ARG = Object.freeze({ type: "integer", minimum: 36, maximum: 300, default: 110, description: "The resolution to draw at, lowered so a page's long side is at most 1568 px." });
+/** What a call node gives pdf_pages (its `args`), as JSON Schema, served as pdf_pages's `input_schema` in
+ *  capabilities.tools (tools.ts): the bounds `drawn` checks, from the same constants. */
+export const PDF_PAGES_INPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
+  type: "object",
+  required: ["path"],
+  properties: {
+    path: { type: "string", pattern: "\\S", description: "The document: a path in the run's work directory (an attached file is inputs/<name>) or the server's documents." },
+    maxPages: MAX_PAGES_ARG,
+    dpi: DPI_ARG,
+  },
+});
+
 /** Where pdf_pages reads and draws: the run's Workspace, the server's documents directory when it has one. */
 export type PdfWhere = { work: Workspace; documents?: string | undefined; signal?: AbortSignal };
 
@@ -100,9 +116,10 @@ export function pagesStem({ base, rel }: Pick<Located, "base" | "rel">): string 
   return `${readable}-${createHash("sha256").update(`${base}:${path}`).digest("hex").slice(0, 12)}`;
 }
 
-const integer = (value: unknown, fallback: number, min: number, max: number, name: string) => {
-  if (value === undefined || value === null) return fallback;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) throw new Error(`pdf_pages: ${name} is an integer from ${min} to ${max}`);
+/** `value`, an integer within `arg`'s bounds, or `arg`'s default where it is absent. */
+const integer = (value: unknown, arg: { minimum: number; maximum: number; default: number }, name: string) => {
+  if (value === undefined || value === null) return arg.default;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < arg.minimum || value > arg.maximum) throw new Error(`pdf_pages: ${name} is an integer from ${arg.minimum} to ${arg.maximum}`);
   return value;
 };
 
@@ -119,8 +136,8 @@ export async function pdfPages(args: Record<string, unknown>, where: PdfWhere): 
 async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: string): Promise<PdfPages> {
   const located = await locate(args.path, where, scratch);
   const { file, name } = located;
-  const maxPages = integer(args.maxPages, 3, 1, MAX_PAGES, "maxPages");
-  const dpi = integer(args.dpi, 110, 36, 300, "dpi");
+  const maxPages = integer(args.maxPages, MAX_PAGES_ARG, "maxPages");
+  const dpi = integer(args.dpi, DPI_ARG, "dpi");
   const ext = extname(name).toLowerCase();
   const stem = pagesStem(located);
   const signal = where.signal;

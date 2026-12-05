@@ -209,9 +209,9 @@ describe("NodeForm, its edits", () => {
   it("writes a JSON field once its text parses", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/4", { onDoc });
-    await type(textControl(host, "images"), '{ "page": "{facts}", "more": "{notes.summary}" }');
-    await leave(textControl(host, "images"));
-    const expected = setField(allKinds, "/root/steps/4", "images", { page: "{facts}", more: "{notes.summary}" });
+    await type(textControl(host, "metadata"), '{ "owner": "{facts}", "more": "{notes.summary}" }');
+    await leave(textControl(host, "metadata"));
+    const expected = setField(allKinds, "/root/steps/4", "metadata", { owner: "{facts}", more: "{notes.summary}" });
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
   });
   it("leaves an untouched field alone when the focus leaves it", async () => {
@@ -402,16 +402,16 @@ describe("NodeForm, what it refuses", () => {
   it("refuses text that is not JSON in a JSON field, there, and keeps what was typed", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/4", { onDoc });
-    await type(textControl(host, "images"), '{ "page": ');
-    await leave(textControl(host, "images"));
+    await type(textControl(host, "metadata"), '{ "owner": ');
+    await leave(textControl(host, "metadata"));
     expect(onDoc).not.toHaveBeenCalled();
-    expect(errorOf(host, "images")).toMatch(/^Not JSON/);
-    expect(textControl(host, "images").value).toBe('{ "page": ');
-    expect(textControl(host, "images").getAttribute("aria-invalid")).toBe("true");
-    await type(textControl(host, "images"), "[1, 2]");
-    await leave(textControl(host, "images"));
+    expect(errorOf(host, "metadata")).toMatch(/^Not JSON/);
+    expect(textControl(host, "metadata").value).toBe('{ "owner": ');
+    expect(textControl(host, "metadata").getAttribute("aria-invalid")).toBe("true");
+    await type(textControl(host, "metadata"), "[1, 2]");
+    await leave(textControl(host, "metadata"));
     expect(onDoc).not.toHaveBeenCalled();
-    expect(errorOf(host, "images")).toBe("Images takes a JSON object.");
+    expect(errorOf(host, "metadata")).toBe("Metadata takes a JSON object.");
   });
   it("refuses a number its schema does not take, there", async () => {
     const onDoc = vi.fn<Edit>();
@@ -608,6 +608,60 @@ describe("NodeForm, choices from the server", () => {
     await type(labelled(off, "Items path, typed") as HTMLInputElement, "item.pages");
     await enter(labelled(off, "Items path, typed")!);
     expect(at(onDoc.mock.calls.at(-1)![0], "/root/steps/5").itemsPath).toBe("item.pages");
+  });
+  it("draws a tool call's args as a field for each argument its tool's input schema lists, each picked or typed", async () => {
+    const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." }, maxPages: { type: "integer", minimum: 1, maximum: 50, default: 3 }, dpi: { type: "integer", minimum: 36, maximum: 300 } } };
+    const served = { ...capabilities, tools: [...capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: PAGES_IN } : tool)] };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const args = fieldOf(host, "args");
+    expect([args.getAttribute("data-choice"), args.querySelector("textarea")]).toEqual(["args", null]);
+    expect([...args.querySelectorAll("[data-arg]")].map((row) => row.getAttribute("data-arg"))).toEqual(["path", "maxPages", "dpi"]);
+    expect(args.querySelector('[data-arg="maxPages"]')!.textContent).toContain("From 1 to 50. Default 3.");
+    const path = picker(args, "path argument")!;
+    expect(wordsOf(path)).toBe("Pick one");
+    expect((await optionsOf(path)).map((option) => option.value)).toEqual(expect.arrayContaining(["{topic}", "{items}", "*"]));
+    await pick(path, "{topic}");
+    let next = setField(doc, CALL, "args", { path: "{topic}" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    await pick(picker(fieldOf(host, "args"), "maxPages argument")!, "*");
+    await type(labelled(host, "maxPages argument, typed") as HTMLInputElement, "1");
+    await enter(labelled(host, "maxPages argument, typed")!);
+    next = setField(next.doc, CALL, "args", { path: "{topic}", maxPages: 1 });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    // A number out of the tool's bounds is refused there, and nothing is written.
+    await pick(picker(fieldOf(host, "args"), "dpi argument")!, "*");
+    await type(labelled(host, "dpi argument, typed") as HTMLInputElement, "500");
+    await enter(labelled(host, "dpi argument, typed")!);
+    expect(errorOf(host, "args")).toBe("dpi takes a number of at most 300.");
+    expect(onDoc).toHaveBeenCalledTimes(2);
+    drop(host);
+    // Args the schema does not describe, and a tool that serves no input schema, keep the JSON box.
+    const odd = mount(setField(doc, CALL, "args", { path: "a.pdf", other: 1 }).doc, CALL, { options: { capabilities: served } });
+    expect(fieldOf(odd, "args").querySelector("textarea")).toBeTruthy();
+    drop(odd);
+    expect(fieldOf(mount(allKinds, CALL, { options: { capabilities: served } }), "args").querySelector("textarea")).toBeTruthy();
+  });
+  it("keeps a typed text argument's line breaks: an llm prompt is a box of several lines, Enter breaking the line", async () => {
+    const LLM_IN = { type: "object", required: ["prompt"], properties: { prompt: { type: "string", pattern: "\\S" }, maxTokens: { type: "integer", minimum: 1 } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "llm" ? { ...tool, input_schema: LLM_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "llm").doc, CALL, "args", { prompt: "First line.\nSecond line." }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const prompt = labelled(host, "prompt argument, typed") as HTMLTextAreaElement;
+    expect([prompt.tagName, prompt.value]).toEqual(["TEXTAREA", "First line.\nSecond line."]);
+    await type(prompt, "First line.\nSecond line.\nThird line.");
+    await enter(prompt);
+    expect(onDoc).not.toHaveBeenCalled();
+    await leave(prompt);
+    const next = setField(doc, CALL, "args", { prompt: "First line.\nSecond line.\nThird line." });
+    expect(onDoc.mock.calls).toEqual([[next.doc, next]]);
+    // A number stays one line, written on Enter.
+    await pick(picker(fieldOf(host, "args"), "maxTokens argument")!, "*");
+    expect((labelled(host, "maxTokens argument, typed") as HTMLElement).tagName).toBe("INPUT");
   });
   it("keeps the plain field where the server offers nothing to choose", () => {
     const none: NonNullable<NodeFormOptions["capabilities"]> = { tools: [{ name: "read", available: true, calls: false }], workflows: { node_tools: [], decisions: { providers: [] } } };
@@ -1000,9 +1054,9 @@ describe("NodeForm, the names a node reads", () => {
     expect(describe.value).toBe("for {notes.summary.short} now");
   });
   it("completes inside a JSON field's strings", async () => {
-    const host = mount(allKinds, "/root/steps/4");
-    await type(textControl(host, "images"), '{ "page": "{fa');
-    expect(options()).toEqual(["facts"]);
+    const host = mount(allKinds, "/root/steps/9/branches/0");
+    await type(textControl(host, "args"), '{ "id": "{to');
+    expect(options()).toEqual(["topic"]);
   });
   it("offers nothing in a field the run does not fill, such as instructions", async () => {
     const host = mount(allKinds, "/root/steps/2");
@@ -1786,6 +1840,46 @@ describe("NodeForm, a node's state", () => {
     expect(names(referenced({ properties: { "first-name": { type: "string" }, "a.b": { type: "string" }, ok: { type: "string" } } }))).toEqual(["call.ok"]);
     const wide = Object.fromEntries(Array.from({ length: 30 }, (_, n) => [`f${n}`, { type: "object", properties: Object.fromEntries(Array.from({ length: 30 }, (_, m) => [`g${m}`, { type: "string" }])) }]));
     expect(names(referenced({ properties: wide }))).toHaveLength(60);
+  });
+  it("edits a decision node's images as rows, a token and the image it names picked among the paths, and offers each token to its state", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(paged, READ, { onDoc });
+    const images = fieldOf(host, "images");
+    expect([images.getAttribute("data-choice"), images.querySelector("textarea")]).toEqual(["images", null]);
+    await press(buttonNamed(images, "Add an image"));
+    await act(async () => labelled(images, "new image token")!.focus());
+    await type(labelled(images, "new image token") as HTMLInputElement, "page_1");
+    await enter(labelled(images, "new image token")!);
+    let next = setField(paged, READ, "images", { page_1: "" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    const image = picker(fieldOf(host, "images"), "page_1 image")!;
+    const offered = (await optionsOf(image)).map((option) => option.value);
+    expect(offered).toEqual(expect.arrayContaining(["{call.pages.0.image}", "*"]));
+    expect(offered).not.toContain("#");
+    await pick(image, "{call.pages.0.image}");
+    next = setField(next.doc, READ, "images", { page_1: "{call.pages.0.image}" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    // The token is a value the node's state can hold as it is, where the image belongs.
+    const page = valueOf(host, "page")!;
+    expect((await optionsOf(page)).find((option) => option.value === '"page_1')?.text).toContain("The image page_1");
+    await pick(valueOf(host, "page")!, '"page_1');
+    next = setField(next.doc, READ, "state", { text: "", page: "page_1" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    expect(wordsOf(valueOf(host, "page"))).toBe("page_1");
+    expect(typedOf(host, "page")).toBeNull();
+    // The last image removed removes the field, which takes no empty map.
+    await press(labelled(fieldOf(host, "images"), "Remove page_1"));
+    next = setField(next.doc, READ, "images", undefined);
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    drop(host);
+    // A token that is the picker's own value for Other… or JSON… is still a token picked, and written as it is.
+    const starred = mount(setField(paged, READ, "images", { "*": "{call.pages.0.image}", "#": "{call.pages.0.image}" }).doc, READ, { onDoc });
+    for (const token of ["*", "#"]) {
+      await pick(picker(fieldOf(starred, "state"), "page value")!, `"${token}`);
+      expect((at(onDoc.mock.calls.at(-1)![0], READ).state as Record<string, unknown>).page).toBe(token);
+      expect(wordsOf(picker(fieldOf(starred, "state"), "page value"))).toBe(token);
+    }
+    drop(starred);
   });
 });
 

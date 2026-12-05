@@ -24,8 +24,8 @@
 // run with the turn it works and its attempt at it (run_attempts, RUN_ATTEMPTS) are added the same way, and so is the
 // learning ledger (learning_ledger, learning_spend: LEARNING_LEDGER, LEARNING_SPEND), and each agent's, run's and imported
 // package's workspace (WORKSPACE_ADDED), what the launch hook told a firing's host (trigger_firings.hooked,
-// TRIGGER_FIRINGS_HOOKED), and the firing opening a trigger's conversation (trigger_conversations.opener,
-// TRIGGER_CONVERSATIONS_OPENER). Each imported package is keyed by its workspace and id (IMPORTED_TEMPLATES_KEYS), so each
+// TRIGGER_FIRINGS_HOOKED), the firing opening a trigger's conversation (trigger_conversations.opener,
+// TRIGGER_CONVERSATIONS_OPENER), and the fetch group a run's start named (runs.fetch_group, RUNS_FETCH_GROUP). Each imported package is keyed by its workspace and id (IMPORTED_TEMPLATES_KEYS), so each
 // workspace's package name is its own: the server makes the table again without the key on its id alone, at its open to
 // a store an earlier build of this version made (uploadKeysUpgrade). No runner reads or writes the table.
 // Conventions: every time is INTEGER epoch milliseconds; JSON is TEXT checked by json_valid; money is REAL US dollars;
@@ -187,6 +187,12 @@ export const WORKSPACE_ADDED: Readonly<Record<"agents" | "runs" | "imported_temp
   runs: "ALTER TABLE runs ADD COLUMN workspace TEXT",
   imported_templates: "ALTER TABLE imported_templates ADD COLUMN workspace TEXT",
 };
+/** The fetch group a run's start named in the AgentRun-Fetch-Group header (fetch-group.ts): the name its web_fetch reads
+ *  are counted under with other runs' when it is in no workspace (Runs.fetchScope), null for a run started without one
+ *  (every run before it). It scopes nothing: no read, list or write is held to it. In STORE_DDL, and added at a server open
+ *  to a store an earlier build of this version made, as TRIGGER_FIRINGS_HOOKED is. A runner reads it at each claim, so a
+ *  runner of this build waits for the server that adds it. */
+export const RUNS_FETCH_GROUP = "ALTER TABLE runs ADD COLUMN fetch_group TEXT";
 /** A workspace's agents and runs in the lists' order (Agents.list, Runs.listed with a workspace). */
 export const WORKSPACE_INDEXES: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS agents_by_workspace ON agents (workspace, created_at)",
@@ -728,7 +734,9 @@ export const STORE_DDL: readonly string[] = [
     -- given or did gone and its cost kept, which no list shows and every total still sums. Null: not purged.
     purged_at INTEGER,
     -- WORKSPACE_ADDED.
-    workspace TEXT
+    workspace TEXT,
+    -- RUNS_FETCH_GROUP: the fetch group its start named, which its web_fetch reads are counted under; scopes nothing.
+    fetch_group TEXT
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS runs_by_agent ON runs (agent_id, started_at)`,
   `CREATE INDEX IF NOT EXISTS runs_by_revision ON runs (revision_id, started_at)`,
