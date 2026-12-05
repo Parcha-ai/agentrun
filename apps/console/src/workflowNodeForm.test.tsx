@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { EditError, editableFields, insert, placeholderNode, rename, renameBranch, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, insert, placeholderNode, wrap, rename, renameBranch, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
   const edit = await actual<typeof import("@dsl/edit")>();
@@ -577,6 +577,37 @@ describe("NodeForm, choices from the server", () => {
     const expected = setField(allKinds, path, "tool", "mcp:crm/find");
     expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
     expect(picker(fieldOf(host, "tool"), "Tool")!.getAttribute("data-value")).toBe("mcp:crm/find");
+  });
+  it("offers a map's items path among the input's lists once Wrap in map leaves it empty, with another path typed", async () => {
+    const wrapped = wrap(allKinds, ["/root/steps/0"], "map").doc;
+    expect(at(wrapped, "/root/steps/0").itemsPath).toBe("");
+    const onDoc = vi.fn<Edit>();
+    const host = mount(wrapped, "/root/steps/0", { onDoc });
+    expect(fieldOf(host, "itemsPath").getAttribute("data-choice")).toBe("one");
+    const items = picker(fieldOf(host, "itemsPath"), "Items path")!;
+    expect(wordsOf(items)).toBe("Pick one");
+    const options = await optionsOf(items);
+    expect(options.map((option) => option.value)).toEqual(["items", "*"]);
+    expect(options[0]!.text).toContain("A list of the workflow's input");
+    await pick(items, "items");
+    const expected = setField(wrapped, "/root/steps/0", "itemsPath", "items");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    drop(host);
+    // An input list whose name no path can name (a `.` reads a key inside another; `*` is the typed choice's) is not
+    // offered; any other name is, read as the key it is.
+    const odd = setSchema(wrapped, "In", { type: "object", properties: { items: { type: "array" }, "document.pages": { type: "array" }, "*": { type: "array" }, "source files": { type: "array" }, "document-pages": { type: "array" }, "": { type: "array" }, "  ": { type: "array" } } }).doc;
+    const oddHost = mount(odd, "/root/steps/0");
+    expect((await optionsOf(picker(fieldOf(oddHost, "itemsPath"), "Items path")!)).map((option) => option.value)).toEqual(["items", "source files", "document-pages", "*"]);
+    drop(oddHost);
+    // A path off the list is kept, picked, saying so; another is typed under its own choice.
+    const off = mount(setField(allKinds, "/root/steps/5", "itemsPath", "nowhere").doc, "/root/steps/5", { onDoc });
+    const kept = picker(fieldOf(off, "itemsPath"), "Items path")!;
+    expect(kept.getAttribute("data-value")).toBe("nowhere");
+    expect((await optionsOf(kept)).find((option) => option.value === "nowhere")?.text).toContain("Not a list of the workflow's input.");
+    await pick(kept, "*");
+    await type(labelled(off, "Items path, typed") as HTMLInputElement, "item.pages");
+    await enter(labelled(off, "Items path, typed")!);
+    expect(at(onDoc.mock.calls.at(-1)![0], "/root/steps/5").itemsPath).toBe("item.pages");
   });
   it("keeps the plain field where the server offers nothing to choose", () => {
     const none: NonNullable<NodeFormOptions["capabilities"]> = { tools: [{ name: "read", available: true, calls: false }], workflows: { node_tools: [], decisions: { providers: [] } } };
