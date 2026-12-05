@@ -63,7 +63,7 @@ const LEAD_TRIGGERS = [{ trigger_id: "trg_hook", name: "lead-webhook", kind: "we
 
 // A saved MCP server as the list reads it: its name, and the source and toolkit a need is matched on.
 type Saved = { name: string; source: "composio" | "github" | "url"; toolkit: string | null };
-type Fake = { onDelete?: (id: string) => void; apply?: (name: string, body: unknown, key: string) => Promise<unknown>; servers?: Saved[]; serversDown?: { now: boolean }; templates?: TemplateView[]; triggers?: Record<string, unknown>; stallTriggers?: boolean; triggersAfter?: Promise<void>; imported?: (source: string, options: { dryRun?: boolean; trustPublisher?: boolean }) => Promise<unknown>; install?: string; playground?: boolean; marketplace?: () => Promise<MarketplaceList>; templatesDown?: { now: boolean } };
+type Fake = { agent?: (id: string) => unknown; onDelete?: (id: string) => void; apply?: (name: string, body: unknown, key: string) => Promise<unknown>; servers?: Saved[]; serversDown?: { now: boolean }; templates?: TemplateView[]; triggers?: Record<string, unknown>; stallTriggers?: boolean; triggersAfter?: Promise<void>; imported?: (source: string, options: { dryRun?: boolean; trustPublisher?: boolean }) => Promise<unknown>; install?: string; playground?: boolean; marketplace?: () => Promise<MarketplaceList>; templatesDown?: { now: boolean } };
 async function open(name?: string, fake: Fake = {}) {
   const went: string[] = [];
   const sent: { name: string; body: { parameters?: Record<string, unknown>; grants?: string[]; servers?: Record<string, string>; overrides?: Record<string, unknown> }; key: string }[] = [];
@@ -80,6 +80,7 @@ async function open(name?: string, fake: Fake = {}) {
     },
     importTemplate: async (source: string, options: { dryRun?: boolean; trustPublisher?: boolean } = {}) => { imports.push({ source, options }); return fake.imported!(source, options); },
     deleteTemplate: async (id: string) => { deleted.push(id); fake.onDelete?.(id); },
+    getAgent: async (id: string) => ({ agent: await fake.agent!(id), etag: '"r1"' }),
     listMcpServers: async () => {
       if (fake.serversDown?.now) throw new ClientError(503, "unavailable", "The store is not answering.");
       return { servers: (fake.servers ?? [{ name: "github", source: "github", toolkit: "github" }]).map((s) => ({ ...s, url: `https://${s.name}.example/mcp`, auth: { type: "none" }, tools: [], credential: null })) };
@@ -381,6 +382,37 @@ describe("installing a template from GitHub", () => {
 });
 
 describe("applying a template", () => {
+  it("lists a workflow package's samples, and after Apply offers Run with samples, which opens the run dialog on the new agent with them", async () => {
+    const samples = [{ name: "clean", title: "A clean certificate", files: [{ path: "samples/clean.pdf", size: 2048 }, { path: "samples/bank.pdf", size: 1024 }], input: { documents: ["inputs/clean.pdf", "inputs/bank.pdf"] } }];
+    const workflow = { v: 2, name: "checks", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { documents: { type: "array", items: { type: "string" } } } } }, root: { node: "chain", steps: [] } };
+    const CHECKS: TemplateView = { ...NOTES, name: "checks", display_name: "Certificate check", workflow: "checks.workflow.json", harness: null, model: null, samples };
+    const t = await open("checks", { templates: [CHECKS], playground: false, agent: (id) => ({ agent_id: id, revision: "r1", kind: "workflow", definition: { name: "Certificate check", workflow } }) });
+    expect(t.host.querySelector("[data-samples]")?.textContent).toContain("clean: A clean certificate, 2 files, 3.0 KB");
+    await t.click(t.button(/^Apply$/));
+    expect(t.went).toEqual([]);
+    await t.click(t.button(/^Run with samples$/));
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Run Certificate check");
+    expect(picker(document, "Sample")).toBeTruthy();
+  });
+
+  it("reads the agent once for Run with samples: the button waits while it reads, so a closed run dialog never opens again", async () => {
+    const samples = [{ name: "clean", title: "A clean certificate", files: [{ path: "samples/clean.pdf", size: 2048 }], input: { documents: ["inputs/clean.pdf"] } }];
+    const workflow = { v: 2, name: "checks", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { documents: { type: "array", items: { type: "string" } } } } }, root: { node: "chain", steps: [] } };
+    const CHECKS: TemplateView = { ...NOTES, name: "checks", display_name: "Certificate check", workflow: "checks.workflow.json", harness: null, model: null, samples };
+    const reads: (() => void)[] = [];
+    const agent = (id: string) => new Promise((resolve) => { reads.push(() => resolve({ agent_id: id, revision: "r1", kind: "workflow", definition: { name: "Certificate check", workflow } })); });
+    const t = await open("checks", { templates: [CHECKS], playground: false, agent });
+    await t.click(t.button(/^Apply$/));
+    await t.click(t.button(/^Run with samples$/));
+    expect(t.button(/^Run with samples$/)!.disabled).toBe(true);
+    await t.click(t.button(/^Run with samples$/));
+    expect(reads).toHaveLength(1);
+    await act(async () => { reads.splice(0).forEach((go) => go()); });
+    await t.click([...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel")!);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(t.button(/^Run with samples$/)!.disabled).toBe(false);
+  });
+
   it("says before Apply that the github server is not set up, and links to adding it as a GitHub App; set up, it says nothing", async () => {
     const missing = await open("pr-reviewer", { servers: [] });
     const note = missing.host.querySelector('[data-missing-mcp="github"]')!;

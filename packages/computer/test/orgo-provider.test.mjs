@@ -82,6 +82,15 @@ test("Orgo: the provider takes its key and workspace as options, reads no enviro
 	assert.deepEqual(api.requests, [], "building a provider calls nothing");
 });
 
+test("Orgo create with no daemon at daemonPath is no_daemon, naming the file and how this checkout builds it, before Orgo is called", async () => {
+	const daemonPath = join(dir, "computerd-never-built");
+	const { api, channel, provider } = setup({ daemonPath });
+	const made = await provider.create(SPEC, newRequest());
+	assert.equal(made.ok, false);
+	assert.deepEqual([made.error.code, made.error.message], ["no_daemon", `no daemon binary at ${daemonPath}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``]);
+	assert.deepEqual([api.requests, channel.calls], [[], []], "nothing asked of Orgo");
+});
+
 test("Orgo testConnection: one read of the workspace, which makes nothing; ok with the count; a refused key is unauthorized, in words without it", async () => {
 	const fakes = setup();
 	seeded(fakes);
