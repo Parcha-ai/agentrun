@@ -12,11 +12,11 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
-import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type GateCall, type HostSkill, type HostTool, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
+import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { type BinaryProbe, checkedOnce, checkedOnceAsync, hostHeaderProblems, type ModelProxyOptions, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { bridgeTool, capCutOf, keptCapCuts, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
@@ -271,6 +271,28 @@ export async function verifyClaudeAgentCliAsync(path: string | undefined, pins =
   return checkedOnceAsync(path, JSON.stringify(pins), () => checkCli(path, pins), (result) => !(result instanceof Error));
 }
 
+/** A host's check of the CLI at `path` (verifyClaudeAgentCliAsync: its sha256, then `claude --version`) for a process of
+ *  its own to keep (keepClaudeAgentCliVouch): the CLI's identity (the kernel's binaryIdentity: path, device, inode, size,
+ *  change times, pins) when the check passed against a sha256 pin and the CLI is the same file after it as before. A host
+ *  that lives long checks each CLI once while it stays that file (the kernel keeps the pass), and again once it is
+ *  replaced or touched. Undefined where the check failed, the CLI changed during it, or no sha256 is pinned for this
+ *  platform: there `--version` is the only check, and each process runs it itself. */
+export async function claudeAgentCliVouch(path: string, pins = claudeAgentCliPins()): Promise<string | undefined> {
+  if (!pins.sha256) return undefined;
+  const text = JSON.stringify(pins);
+  const before = binaryIdentity(path, text);
+  if (before === undefined) return undefined;
+  const result = await verifyClaudeAgentCliAsync(path, pins);
+  return !(result instanceof Error) && binaryIdentity(path, text) === before ? before : undefined;
+}
+
+/** A host's claudeAgentCliVouch of the CLI at `path`, kept in this process: verifyClaudeAgentCli answers its pass at
+ *  once, with no read and no `--version`, while the CLI is the file the host checked. False, and nothing kept, when it is
+ *  not that file now or no sha256 is pinned: the check then runs here as before. */
+export function keepClaudeAgentCliVouch(path: string, vouch: string, pins = claudeAgentCliPins()): boolean {
+  return pins.sha256 !== undefined && keepPassed(path, JSON.stringify(pins), vouch, { path });
+}
+
 /** The CLI at `path` against `pins`' sha256 and version, as the steps it reads (the kernel's BinaryCheck). */
 function* checkCli(path: string, pins: { sha256?: string; version: string }): Generator<BinaryProbe, { path: string } | ClaudeAgentPinMismatch | ClaudeAgentNotInstalled, string> {
   try {
@@ -460,6 +482,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const budget = windowBudget(spec.contextWindow ?? options.contextWindow, spec.system);
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : [])];
+      // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
+      const capCuts = keptCapCuts(io.models);
       const acquire = localMachine({
         dir,
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
@@ -467,7 +491,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(options.confine ? { confine: options.confine } : {}),
         // On a login, no proxy: the CLI calls Anthropic itself.
         ...(provider ? { proxy: {
-          hooks: io.models,
+          hooks: capCuts.hooks,
           ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn } : {}),
           tools: tools.map((t) => t.name),
           ...(builtins.length ? { builtins } : {}),
@@ -492,6 +516,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const sdk = withStopEndingPrompts(thinkingAt(options.sdk ?? (await import("@anthropic-ai/claude-agent-sdk")) as unknown as ClaudeAgentSdk, thinkingOf(spec, thinking)), () => drive.signal);
       const harness = claudeCodeHarness({
         name: CLAUDE_AGENT_ID,
+        capCut: capCuts.capCut,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).
@@ -581,8 +606,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         running = (async () => {
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose final answer the model cut at its output limit, the CLI's recovery of it spent, says so on its
-          // turn_end: stopReason "length", with the output tokens its result reports.
-          let stop: { stopReason?: "length"; outputTokens?: number } = {};
+          // turn_end: stopReason "length", with the output tokens its result reports, and the cap's figures when the run's
+          // cap limited that answer's output.
+          let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
+          capCuts.reset();
           for (let attempt = 0; !outcome; attempt += 1) {
             const current = drive;
             try {
@@ -590,8 +617,11 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               // A steer written as the drive's inbox closed (the turn was ending) is pending, and no turn of the drive
               // sends it: the turn goes on with it, as the harness's own steer placed while a turn ends does.
               while (!current.signal.aborted && pendingSubmissions(current.state()).length > 0) await harness.drive(current);
-              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown } | undefined;
-              if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}) };
+              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
+              if (ended?.stopReason === "length") {
+                const capCut = capCutOf(ended.capCut);
+                stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCut ? { capCut } : {}) };
+              }
               outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
             } catch (error) {
               // Stopped by the session or its host: interrupted. Halted by anything else (a spend cap, the mirror, a refused

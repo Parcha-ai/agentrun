@@ -210,11 +210,12 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) gran
 
 const { claimModelKey, serverKeyless } = await import("../dist/runner/claim-secrets.js");
 
-/** `store` as a claim reads it, each saved key's row it asks for (store.sealedKeys.get, the one read a saved key is
- *  opened from) put on `reads` by name. */
+/** `store` as a claim reads it, each saved key's row it asks for (store.sealedKeys.get, or getMany's names: the reads a
+ *  saved key is opened from) put on `reads` by name. */
 function counted(store, reads) {
   const sealedKeys = Object.create(store.sealedKeys);
   sealedKeys.get = (name) => (reads.push(name), store.sealedKeys.get(name));
+  sealedKeys.getMany = (names) => (reads.push(...names), store.sealedKeys.getMany(names));
   return { sealedKeys, runs: store.runs };
 }
 
@@ -291,7 +292,9 @@ const ANSWER = {
  *  store holding the gateway's key and OpenAI's saved, claimed through workflowSpecOf by a runner of `env` on that
  *  gateway. What the claim read: the saved model keys' rows it opened (store.sealedKeys.get), and whether the run's own
  *  key reached the runner's redactor, which holds each key the claim opens (holdRunKey). The server's other sealed
- *  secrets are held apart (holdStored); none is kept here, so the redactor sees only what the claim opened. */
+ *  secrets are held apart (holdStored); none is kept here, so the redactor sees only what the claim opened. The run
+ *  has no folder on this machine, so its claim makes its work folder under this test's own temporary folder
+ *  (oldWorkRoot), never the machine's, where another run-1's may already be. */
 async function workflowClaim(t, own, env) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claim-secrets-wf-"));
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -308,12 +311,14 @@ async function workflowClaim(t, own, env) {
   const redact = heldRedactor(keepText);
   const hold = redact.hold;
   redact.hold = (values) => { held.push(...values); hold(values); };
-  const runner = { ...counted(store, reads), agents: store.agents, settings: store.settings, sealedSecrets: { all: async () => [] }, flush: async () => store.flush?.() };
+  // Its journal too: a claim with no run folder reads it to tell a run that began in the shared temporary folder
+  // (workflow-spec.ts begun).
+  const runner = { ...counted(store, reads), agents: store.agents, settings: store.settings, sealedSecrets: { all: async () => [] }, readJournal: (runId) => store.readJournal(runId), flush: async () => store.flush?.() };
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"o"}`,
     policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: () => 0, capModel: { id: "faux-priced", api: "anthropic-messages", price: null, outputCeiling: null },
   });
-  const spec = await workflowSpecOf({ store: runner, sealKey: KEY, env: { AGENT_MODEL_BASE_URL: GATEWAY_BASE, ...env }, providerOf })({ runId: "run-1" }, { redact });
+  const spec = await workflowSpecOf({ store: runner, sealKey: KEY, env: { AGENT_MODEL_BASE_URL: GATEWAY_BASE, ...env }, providerOf, oldWorkRoot: dir })({ runId: "run-1" }, { redact });
   await spec.release();
   return { read: reads.filter((name) => MODEL_KEY_NAMES.includes(name)).sort(), runKeyHeld: held.includes(RUN_KEY) };
 }

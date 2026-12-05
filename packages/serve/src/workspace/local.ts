@@ -47,6 +47,7 @@ import {
   GREP_TIME_MS, type GrepMatch, type GrepOptions, type GrepResult, READ_MAX, type Stat, type Workspace, WorkspaceError,
   type WorkspaceErrorCode,
 } from "./workspace.js";
+import { serveFile } from "../serve-file.js";
 
 const { O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY } = constants;
 const LINUX = process.platform === "linux";
@@ -57,7 +58,7 @@ const DIR_FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
 const PIPE_GRACE_MS = 500;
 /** git's rule for a binary file: a NUL in its first 8000 bytes. */
 const BINARY_PROBE = 8000;
-const GREP_WORKER = new URL("./grep-worker.js", import.meta.url);
+const GREP_WORKER = serveFile("dist/workspace/grep-worker.js");
 
 const show = (path: string): string => JSON.stringify(path === "" ? "." : path);
 const errno = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;

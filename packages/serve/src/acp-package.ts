@@ -21,6 +21,14 @@ export type AcpPackage = {
   readonly GOOSE_NOT_INSTALLED: string;
   readonly cursorFacts: AdapterFacts;
   readonly CURSOR_PIN: AcpPin;
+  /** Antigravity's agy: its facts, pin, install line, not-installed code, the gateway's Gemini models it runs (the first
+   *  its default) and its adapter. Absent from a package older than it. */
+  readonly agyFacts?: AdapterFacts;
+  readonly AGY_PIN?: AcpPin;
+  readonly AGY_INSTALL?: string;
+  readonly AGY_NOT_INSTALLED?: string;
+  readonly AGY_MODELS?: readonly string[];
+  agyAdapter?(options: Record<string, unknown>): AgentAdapter;
   readonly CURSOR_INSTALL: string;
   readonly CURSOR_CODES: { readonly headlessDisabled: string; readonly notInstalled: string };
   readonly CURSOR_LIMITS: { readonly maxTurns: number; readonly maxToolCalls: number };
@@ -76,6 +84,26 @@ function withDebug(pkg: AcpPackage): AcpPackage {
     made[name] = (options: Record<string, unknown>) => factory({ ...options, ...debugOption() });
   }
   return Object.freeze(made) as AcpPackage;
+}
+
+/** The package's harness facts alone (its `harness-facts` entry): what the harness table lists at load. */
+export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts">;
+let facts: AcpFacts | null | undefined;
+
+/** The ACP harnesses' facts, or undefined where the package is not installed beside serve: from its `harness-facts`
+ *  entry, so a process that lists the harnesses (a run's own, through the harness table) loads no adapter. The whole
+ *  package where it is already loaded, or where it is older than that entry. */
+export function acpFacts(): AcpFacts | undefined {
+  if (facts === undefined) {
+    let entry = true;
+    try {
+      requireHere.resolve(`${ACP_PACKAGE}/harness-facts`);
+    } catch {
+      entry = false;
+    }
+    facts = loaded === undefined && entry ? (requireHere(`${ACP_PACKAGE}/harness-facts`) as AcpFacts) : (acpPackage() ?? null);
+  }
+  return facts ?? undefined;
 }
 
 /** The package, or undefined where it is not installed beside serve. Only its absence is: a package that is there and

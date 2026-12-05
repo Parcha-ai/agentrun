@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { codeOfError } from "../dist/hosted/process.js";
 import * as registry from "../dist/providers.js";
-import { API_URL, fakeAgent37, fakeRest, KEY, keyPair, MAX_SESSIONS, PROXY } from "./fake-agent37.mjs";
+import { API_URL, fakeAgent37, fakeRest, isKill, KEY, keyPair, killsExited, MAX_SESSIONS, PROXY } from "./fake-agent37.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
 
 const agent37 = await import("../dist/agent37.js");
@@ -339,7 +339,7 @@ test("exec's stdin: written in order, then ended; a write after the end is refus
 });
 
 test("kill ends the process and every process under it, one that left its process group too, with stdin ended or held open, and wait answers -1", async (t) => {
-	const { host } = await setup(t);
+	const { fake, host } = await setup(t);
 	const value = await host.create(request(), CTX);
 	for (const [stdin, script] of [
 		[false, "sleep 300 & echo $!; sleep 301 & echo $!; wait"],
@@ -363,6 +363,8 @@ test("kill ends the process and every process under it, one that left its proces
 		await proc.kill();
 		assert.equal(await proc.wait(), -1);
 		await reading;
+		// The kill's walk over /proc can outlast the adapter's grace on a loaded host: its end is waited for, then the 5 s.
+		assert.ok(await killsExited(fake.sshd), "the kill command exited");
 		assert.ok(await until(() => !pids.some(alive)), `every sleep is gone (stdin ${stdin})`);
 	}
 	// A kill after the process ended is nothing.
@@ -508,6 +510,7 @@ test("past 10 channels at once (OpenSSH's MaxSessions) a second connection opens
 	const pids = sleeps.map(({ seen }) => Number(seen.text.trim()));
 	await Promise.all(sleeps.map(({ proc }) => proc.kill()));
 	assert.deepEqual(await Promise.all(sleeps.map(({ proc }) => proc.wait())), Array(MAX_SESSIONS).fill(-1));
+	assert.ok(await killsExited(fake.sshd), "every kill command exited");
 	assert.ok(await until(() => !pids.some(alive)), "every killed group is gone");
 });
 
@@ -523,6 +526,50 @@ test("an exec that joins another's handshake keeps its own bound: when the share
 	assert.equal(fake.ws.opened.length, 2, "the hung one, then the late call's own");
 });
 
+/** A process's state letter (T stopped), or "gone". */
+function stateOf(pid) {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+	} catch {
+		return "gone";
+	}
+}
+
+test("a kill whose walk outlasts the grace, on an sshd that hangs up a closed channel's command, still ends every process it stopped: none is left stopped", async (t) => {
+	// The kill is held mid-walk past the adapter's 2 s grace, as a loaded host's scheduler held it (2.6-6.1 s at nice 19),
+	// so its channel is closed under it, and this sshd hangs up the command of a channel that closes. The kill stays
+	// stopped until that hangup reaches it (10 s at the latest), so it can't finish before the hangup it must survive.
+	const fake = await fakeAgent37({ hangup: true, holdKills: 10_000 });
+	t.after(() => fake.sshd.close());
+	const host = new Agent37Provider(fake.options).host;
+	const value = await host.create(request(), CTX);
+	const { proc, seen } = await started(host, value.id, ["sh", "-c", "sleep 304 & echo $!; setsid sleep 305 & echo $!; wait"], false);
+	assert.ok(await until(() => seen.text.trim().split("\n").filter(Boolean).length === 2), "the sleeps started");
+	const pids = seen.text.trim().split("\n").map(Number);
+	// A red run leaves these stopped: ended here by their own pids, whatever the case found.
+	t.after(() => {
+		for (const pid of pids) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// Gone.
+			}
+		}
+	});
+	await proc.kill();
+	assert.equal(await proc.wait(), -1);
+	assert.equal(fake.sshd.state.held, 1, "the kill was held mid-walk, past the grace");
+	assert.ok(await until(() => fake.sshd.state.hungUpHeld === 1, 15_000), "the held kill was hung up while still stopped");
+	// The command's own sh, the pid the kill was given (its last two words: pid and start time), which it stops first.
+	const kill = fake.sshd.runs.find(({ command }) => isKill(command));
+	const sh = Number(/ (\d+) \d+$/.exec(kill.command)[1]);
+	pids.push(sh);
+	assert.ok(await killsExited(fake.sshd), "the kill command exited");
+	const gone = await until(() => !pids.some(alive));
+	assert.ok(gone, `every process is gone, none left stopped (the sh, then the sleeps): ${[sh, ...pids.slice(0, -1)].map((pid) => `${pid} ${stateOf(pid)}`).join(", ")}`);
+});
+
 test("kill closes its own channel and leaves another exec on the same connection running", async (t) => {
 	const { fake, host } = await setup(t);
 	const value = await host.create(request(), CTX);
@@ -532,6 +579,7 @@ test("kill closes its own channel and leaves another exec on the same connection
 	const pid = Number(killed.seen.text.trim());
 	await killed.proc.kill();
 	assert.equal(await killed.proc.wait(), -1);
+	assert.ok(await killsExited(fake.sshd), "the kill command exited");
 	assert.ok(await until(() => !alive(pid)), "the killed group is gone");
 	await kept.proc.write(Buffer.from("still here"));
 	assert.ok(await until(() => kept.seen.text === "still here"), "the other exec still runs");

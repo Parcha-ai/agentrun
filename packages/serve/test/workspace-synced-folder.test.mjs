@@ -137,7 +137,7 @@ test("a put the disk refuses fails the call in words: it ran, but the run's fold
   const result = await client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 });
   assert.equal(result.ok, false);
   // Archil's failure in serve's words; its own ("the disk is away") is the runner log's.
-  assert.match(result.error.message, /^exec\.run ran, but the run's folder could not be made durable: 1 of the folder's changes did not land, and are sent again at the next sync: out\.txt: put "out\.txt": Archil couldn't be reached\. Try again, or pick another place in Settings\./);
+  assert.match(result.error.message, /^exec\.run ran, but the run's folder could not be made durable: 1 of the folder's changes did not land, and are sent again at the next sync: out\.txt: put "out\.txt": Archil answered with an error \(HTTP 503\)\. Try again in a minute\. The server log has its answer\./);
   assert.doesNotMatch(result.error.message, /the disk is away/);
   assert.equal(disk.files.has(`${ROOT}/out.txt`), false);
   // The next call that may change the folder sends it again.
@@ -237,7 +237,7 @@ test("recordMeta: Archil's 402 or 429 on the sync.json write fails the save in s
 // A claim on an Archil mount empties the folder's sync.json first (emptyMeta). The disk's store already said a failed
 // write in serve's words, and logged Archil's on one line; the claim's failure passes those words on and logs nothing more.
 test("a claim on an Archil mount whose sync.json can't be emptied fails in serve's words, Archil's on exactly one runner log line", async () => {
-  const DOWN = "Archil couldn't be reached. Try again, or pick another place in Settings.";
+  const DOWN = "Archil answered with an error (HTTP 503). Try again in a minute. The server log has its answer.";
   const disk = new FakeArchilDisk();
   disk.files.set(META, Buffer.from(JSON.stringify({ modes: { "bin/run": 0o755 }, links: {} })));
   const put = disk.putObject.bind(disk);
@@ -270,13 +270,14 @@ test("a kept computer whose folder's listing Archil fails (401, 503) fails the c
   const KEY = ["ghp_", "z".repeat(36)].join("");
   for (const [status, code, cls, sentence] of [
     [401, "Unauthorized", "key", "Archil refused its key. Check the Archil key in Settings."],
-    [503, "ServiceUnavailable", "down", "Archil couldn't be reached. Try again, or pick another place in Settings."],
+    [503, "ServiceUnavailable", "down", "Archil answered with an error (HTTP 503). Try again in a minute. The server log has its answer."],
   ]) {
     const disk = new FakeArchilDisk();
     disk.files.set(`${ROOT}/notes.md`, Buffer.from("kept"));
     disk.listPage = async () => { throw new FakeDiskError(status, code, `listing ${ROOT} refused for this account; auth ${KEY}`); };
     const lines = [];
-    const tell = { runId: "r1", log: (line) => void lines.push(line) };
+    // The claim's step marks (step-marks.ts: its computer's launch, before the folder fails) are no failure's line.
+    const tell = { runId: "r1", log: (line) => void (/ event=step /.test(line) || lines.push(line)) };
     const workspace = archilWorkspace(disk, ROOT, { tell });
     const computer = loopback(scratch());
     const released = [];

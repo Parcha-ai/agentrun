@@ -425,6 +425,10 @@ function replyTo(context, faux) {
   // Responses API's incomplete answer, Chat Completions' finish_reason, and the Messages API's refusal with no explanation.
   const filtered = /Stop on the content filter \((responses|completions|anthropic)\)/.exec(first)?.[1];
   if (filtered) return faux.message("", { stopReason: "error", errorMessage: { responses: "Response incomplete: content_filter", completions: "Provider finish_reason: content_filter", anthropic: "The model refused to complete the request" }[filtered] });
+  // A provider's refusal on a safety policy, in pi-ai's words for a Responses stream that ended response.failed: the
+  // error's code, then the provider's words (content-filter.test.mjs pins them on pi-ai itself).
+  const policy = /Stop on the safety policy \((cyber_policy|bio_policy|server_error)\)/.exec(first)?.[1];
+  if (policy) return faux.message("", { stopReason: "error", errorMessage: `${policy}: This content was flagged for possible risk. Apply for an access program before retrying.` });
   // pi-ai's words for a provider that refused the key (401), as a model request on any tier would end.
   if (first.includes("Fail with a refused key")) return faux.message("", { stopReason: "error", errorMessage: '401: {"message":"User not found","code":401}' });
   // A final stop of the model's own with no text (turn-record.test.mjs): one empty text block (and an empty thinking

@@ -8,6 +8,7 @@ import type { RouteNode, Workflow, WorkflowDeps, WorkflowNode } from "../workflo
 import { desugarWorkflow, isItemFailure } from "../workflow.js";
 import { setLongTimeout, type LongTimer } from "../long-timer.js";
 import { isRecord } from "../record.js";
+import { getPath } from "../predicates.js";
 import { chainStep, childrenOf, completedIteration, enclosingChains, enclosingIterations, isWithin, mapItemOf, nodeAt, topLevelCompletion } from "./execution-path.js";
 import { bindingDigests, LEDGER_FORMAT } from "./binding.js";
 import { canonicalHash as hash } from "./canonical-hash.js";
@@ -757,7 +758,8 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
       if (doneOf(frame).has(at)) throw pathFault(at, "A committed path was asked for again after its state was released");
       // A map that starts, or starts again, names the base its items are kept against: the state it starts from.
       if ((layoutV4 || moving) && node.node === "map") {
-        const list = String(node.itemsPath).split(".").reduce<unknown>((value, key) => (value as Record<string, unknown> | null | undefined)?.[key], state);
+        // Read as the interpreter reads it (getPath: own keys, an array by its positions), so both count the same items.
+        const list = getPath(state, String(node.itemsPath));
         maps.set(at, { length: Array.isArray(list) ? list.length : 0, items: maps.get(at)?.items ?? 0, base: digestOf(state), baseState: state });
       }
       // A node started in an earlier process starts again from the same state, or not at all. The
@@ -1046,6 +1048,19 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
     },
     /** A request `admitDecision` admitted is no longer in flight. */
     decisionSettled() { settled(); },
+    /** Work the host does for a running step outside the driver's records (a model node's request to its model), in
+     *  flight until the returned release: a pause waits for it, as for an effect, and is taken once it is released. A stop
+     *  already taken refuses it. Released once; a second release does nothing. */
+    hold(): () => void {
+      guard();
+      inFlight += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        settled();
+      };
+    },
     /** A decision request's one outcome, with its spend (null when unknown), in the driver's next commit, together with
      *  whatever `alongside` records (the answer's spend, a route's decision): no commit holds the one without the other.
      *  It never applies a stop: a request the run asked ends whatever stops the run. */

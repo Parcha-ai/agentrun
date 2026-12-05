@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { changelogGains, cutOffMain, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
+import { BURST } from './release-ci-gate.mjs';
+import { changelogGains, cutFromPullRequest, cutOffMain, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), 'release-gated-cut.mjs');
 const A = 'a'.repeat(40);
@@ -19,6 +20,21 @@ test('the gated cut is the last "Gated cut:" line of the release pull request', 
   assert.throws(() => gatedCut(`Gated cut: ${A.slice(0, 10)}`), /no "Gated cut: <40-hex sha>" line/, 'a short sha names nothing');
   assert.throws(() => gatedCut(`see Gated cut: ${A}`), /no "Gated cut: <40-hex sha>" line/, 'only a line of its own');
   assert.throws(() => gatedCut(`Gated cut: ${A.toUpperCase()}`), /no "Gated cut: <40-hex sha>" line/, 'as git prints it');
+});
+
+test('the release pull request that names the gated cut is read through a burst of 5xx answers', async () => {
+  const waited = [];
+  const answers = [502, 502, 503, 429, 502, 504, [{ number: 9, merge_commit_sha: A, merged_at: '2026-12-04T00:00:00Z', body: `Release.\n\nGated cut: ${B}\n` }]];
+  const urls = [];
+  const fetchImpl = async url => {
+    urls.push(url);
+    const next = answers.shift();
+    return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next };
+  };
+  assert.equal(await cutFromPullRequest(A, { repository: 'o/r', token: 't', fetchImpl, wait: async ms => { waited.push(ms); } }), B);
+  assert.equal(urls.length, 7);
+  assert.ok(urls.every(url => url === `https://api.github.com/repos/o/r/commits/${A}/pulls`));
+  assert.deepEqual(waited, BURST);
 });
 
 const change = (path, status, before, after, modes = ['100644', '100644']) => ({ path, status, before, after, modes });
@@ -83,8 +99,8 @@ test('the verdict: the same tree passes, the release\'s own files pass, anything
   assert.match(slipped.say, /packages\/computer\/src\/e2b\.ts/);
   assert.match(slipped.say, /1 commit the gate never saw:\n  ed0942bf7a fix\(computer\): a REST retry/);
   const unfolded = verdict({ ...base, tagTree: 'c'.repeat(40), changes: [], fragments: ['changes/late.md'] });
-  assert.equal(unfolded.pass, true, 'a fragment in the gated tree was gated; the publish job folds it into the release');
-  assert.match(unfolded.say, /1 changes\/ fragment at the tag, unfolded, which the publish job folds into the release: changes\/late\.md/);
+  assert.equal(unfolded.pass, true, 'a fragment in the gated tree was gated; the verify job folds it into the release');
+  assert.match(unfolded.say, /1 changes\/ fragment at the tag, unfolded, which the verify job folds into the release: changes\/late\.md/);
 });
 
 test('a release that leaves the connector at its development version is its own files alone: the connector asks nothing of the cut', () => {
@@ -168,14 +184,14 @@ test("a gate on main before the bump passes when the tag adds only the release's
   assert.match(out.stdout, /only in the release's own files/);
 });
 
-test("a re-gate of the merge commit itself passes, its late fragments named for the publish job's fold", t => {
+test("a re-gate of the merge commit itself passes, its late fragments named for the verify job's fold", t => {
   const repo = repository(t);
   const cut = cutRelease(repo);
   repo.commit('feat: a provider (#2)', { 'src/b.js': 'b\n', 'changes/provider.md': '---\n---\nA provider.\n' });
   const tag = squash(repo, cut);
   const out = repo.run('--tag', 'v0.1.0-beta.68', '--cut', tag);
   assert.equal(out.status, 0, out.stdout + out.stderr);
-  assert.match(out.stdout, /are the same\.\n1 changes\/ fragment at the tag, unfolded, which the publish job folds into the release: changes\/provider\.md/);
+  assert.match(out.stdout, /are the same\.\n1 changes\/ fragment at the tag, unfolded, which the verify job folds into the release: changes\/provider\.md/);
 });
 
 test('without a cut or a repository to ask, it stops and says what it needs', t => {

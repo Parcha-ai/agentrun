@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-computer
+kind: fix
+---
+A computer on a child host (Daytona, E2B and the rest whose vendor agent is the machine's first process) starts faster. After the daemon's upload, installing it, closing `/tmp`'s session buses and starting init are now one command in the machine, not three. The daemon is moved into place only once it reads the uploaded sha256. A failed install or a bus that stays open still starts nothing, and each failure keeps its own words. An Archil computer keeps its install as a command of its own, marked `install`, because its folder is mounted before init starts. On Daytona, an exit code the session listing hasn't shown yet is read again after 20 ms, with each pause doubling up to `pollMs`, where before it waited a fixed `pollMs` (1 s by default). A command whose exit was read no longer waits for its session's removal. That removal is still sent, a failed one is reported through `onNote`, and the sandbox's delete waits for removals still in flight.

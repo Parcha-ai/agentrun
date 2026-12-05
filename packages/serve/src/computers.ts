@@ -9,7 +9,7 @@
 // fills. A run's claim is refused by the workspace's resolver (workspace/resolve-computer.ts resolveComputer).
 import { type ComputerProvider, connectOf, type GpuCapability, type HostCommand, imagesOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { BOX_ALLOW_ENV, boxAllowOf } from "./box-settings.js";
-import { KEY_TABLE, type KeyChoice, keyChoices, type KeyTable, type ProviderFactories, type ProviderSettings, providerOptions, settingOptions, testConnection } from "./computer-keys.js";
+import { KEY_TABLE, type KeyChoice, keyChoices, type KeyTable, type ProviderFactories, type ProviderSettings, providerOptions, settingOptions, testConnection, unsetSettingsWhy } from "./computer-keys.js";
 import { COMPUTER_KINDS, type ComputerKind, type ComputerSetting, kindSettings, recordOf, type RecordView } from "./computer-setting.js";
 import { inArchilMode } from "./archil-settings.js";
 import { daemonUp, type DockerDaemon, noDockerWords } from "./docker-daemon.js";
@@ -17,13 +17,13 @@ import { ApiError, invalid } from "./errors.js";
 import { commandOnPath } from "./host-command.js";
 import { gpuRefused } from "./gpu-words.js";
 import { redacted } from "./key-refusal.js";
-import { type KeyEnv, type KeyMeta, keyMetaOf, envValue } from "./key-meta.js";
+import { type KeyEnv, type KeyMeta, keyMetaOf, envValue, keyReader } from "./key-meta.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
-import { getSealedKey, putSealedKey, removeSealedKey } from "./server-keys.js";
+import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import type { PairedComputerRow, Store } from "./store/index.js";
 import type { PairedView } from "./computer-attach.js";
 import { dialApartWords, RUNNER_APART_WORDS, withPaired } from "./workspace/attached-computers.js";
-import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf } from "./workspace/resolve-computer.js";
+import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
 import { restartWith } from "./start-switches.js";
 
 // Every request to a computer's keys is a secret write (secret-writes.ts), whatever its body (a value, a null, an empty
@@ -65,8 +65,9 @@ export interface ComputerRoutesOptions {
   readonly kinds: KindRegistry;
   /** Each provider module's create(), by provider id (the computer package's): what a test and a claim make. */
   readonly factories: ProviderFactories;
-  /** The server's settings that go to a provider's options but are no key (the Modal app). */
-  readonly settings?: ProviderSettings;
+  /** The server's settings that go to a provider's options but are no key (the Modal app), or how to read them at each
+   *  call (Archil's region, which Mode 2's settings name and the owner may change at any time). */
+  readonly settings?: ProviderSettings | (() => Promise<ProviderSettings>);
   /** The map from a provider's key names to its options: serve's own unless given (--faux gives its own). */
   readonly keyTable?: KeyTable;
   /** The model-visible tools a kind brings, by name (server.ts kindTools). */
@@ -183,7 +184,7 @@ export function modeRefusal(kind: ComputerKind, provider: ProviderEntry, mode: F
     return `${provider.label} can't mount this server's run folders (they are on its own disk): ${archil}set this agent's computer to sandbox on Docker, or none (Settings → Computers)`;
   }
   if (mode === "disk" && folderKindOf(provider, 2) === undefined) {
-    const why = [provider.unmounted?.archil, provider.unmounted?.sync].filter((one) => one !== undefined).join("; ");
+    const why = unmountedWhy(provider);
     return `${provider.label} can't mount the owner's disk this server keeps run folders on${why ? ` (${why})` : ""}: set this agent's computer to a sandbox that mounts it, or none (Settings → Computers)`;
   }
   return undefined;
@@ -222,15 +223,16 @@ const local = (provider: ProviderEntry): boolean => provider.mounts.includes("bi
  *  /v2/computers/{provider}/test (test), GET /v2/computers/{provider}/choices (choices), and the provider of an agent's
  *  own computer (providerFor). */
 export function createComputerRoutes(options: ComputerRoutesOptions) {
-  const { store, sealKey, kinds, factories, settings = {}, keyTable = KEY_TABLE, tools, env = {}, answers = daemonUp, hostWhy = {} } = options;
+  const { store, sealKey, kinds, factories, keyTable = KEY_TABLE, tools, env = {}, answers = daemonUp, hostWhy = {} } = options;
   const providerOf = (id: string) => kinds.PROVIDERS.find((one) => one.id === id);
   const hostOf = (provider: ProviderEntry): string | undefined => (Object.hasOwn(hostWhy, provider.id) ? hostWhy[provider.id] : undefined);
   const modeNow = async (): Promise<FolderMode> => (typeof options.mode === "function" ? options.mode() : options.mode);
+  const settingsNow = async (): Promise<ProviderSettings> => (typeof options.settings === "function" ? options.settings() : (options.settings ?? {}));
   /** Why no run here can use `provider`'s computers, on a server whose runner runs in a process of its own: its machines
    *  dial this server (connectOf, with the connect its settings give), or it is a paired computer (`paired`), so the
    *  server's attach hub takes its socket, which the runner never reaches. Either reaches a runner that relays
    *  (`relayed`, read by relaysNow), so it is null there. Null where its runs can use it. */
-  const runsRefused = (provider: Pick<ProviderEntry, "id" | "label" | "connect">, relays: boolean, paired = false): string | null =>
+  const runsRefused = (provider: Pick<ProviderEntry, "id" | "label" | "connect">, relays: boolean, settings: ProviderSettings, paired = false): string | null =>
     options.runnerApart !== true || relays ? null : paired ? RUNNER_APART_WORDS : connectOf(provider, settingOptions(provider.id, settings, keyTable)) === "dial" ? dialApartWords(provider.label) : null;
   const relaysNow = async (): Promise<boolean> => options.runnerApart === true && options.relayed !== undefined && (await options.relayed());
   /** Why a computer of `kind` on `provider` can't be had for its daemon (a provider that binds a folder of this machine,
@@ -244,11 +246,12 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
    *  of a request in a workspace, which never sees the operator's paired computers. */
   async function view({ scoped = false }: { scoped?: boolean } = {}): Promise<{ kinds: KindView[]; paired: PairedView[] }> {
     const mode = await modeNow();
+    const settings = await settingsNow();
     // The paired computers, each one more provider of its kind; one not attached now is not ready, saying so.
     const rows = options.paired && !scoped ? await options.paired.rows() : [];
     const listed = withPaired(options.kinds, rows);
     const relays = await relaysNow();
-    const paired = await Promise.all(rows.map((row) => options.paired!.viewOf(row, listed.PROVIDERS.find((provider) => provider.id === row.id)?.kinds ?? [], runsRefused({ id: row.id, label: row.name }, relays, true))));
+    const paired = await Promise.all(rows.map((row) => options.paired!.viewOf(row, listed.PROVIDERS.find((provider) => provider.id === row.id)?.kinds ?? [], runsRefused({ id: row.id, label: row.name }, relays, settings, true))));
     const offline = new Map(rows.flatMap((row, at) => (paired[at]!.online ? [] : [[row.id, `${row.name} is not attached now: open its driver on that computer, which dials this server`] as const])));
     const pairedIds = new Set(rows.map((row) => row.id));
     // Every provider's keys in one read: each a SecretMeta named for its provider, set by the environment or the store row
@@ -276,7 +279,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
         const providers = serving.map((provider): ProviderView => {
           const missing = missingKeys(provider, saved);
           const daemon = daemons.get(provider.id);
-          const why = offline.get(provider.id) ?? unusable(kind, provider) ?? (daemon ? daemonWhy(kind, daemon, mode) : undefined) ?? hostOf(provider) ?? (missing.length ? keysWhy(provider, missing) : undefined);
+          // A provider whose required setting this server names none for (Archil's region) is not set up here at all: its
+          // claim and its options refuse it so (computer-keys.ts providerOptions), so it says that first.
+          const why = offline.get(provider.id) ?? unsetSettingsWhy(provider.id, settings, keyTable) ?? unusable(kind, provider) ?? (daemon ? daemonWhy(kind, daemon, mode) : undefined) ?? hostOf(provider) ?? (missing.length ? keysWhy(provider, missing) : undefined);
           // The images an agent's computer.image may name for this kind: those of its configurations that serve it.
           const serving = provider.capabilities.filter((one) => kinds.servingRefusals(one, kind).length === 0);
           const images = imagesOf(serving, provider.defaultImage?.[kind]);
@@ -288,7 +293,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
           const keptImages = images.filter((image) => keeping.some((one) => (one.image ?? provider.defaultImage?.[kind]) === image));
           const persistent = keeping.length === 0 ? undefined : images.length > 0 ? { images: keptImages } : {};
           const picked = provider.keys.filter((key) => key.picked).map((key) => secretName("computer", provider.id, key.name));
-          return { id: provider.id, name: provider.label, metered: provider.metered, secrets: provider.keys.map((key) => metas.get(secretName("computer", provider.id, key.name))!), required: provider.keys.filter((key) => key.required).map((key) => secretName("computer", provider.id, key.name)), ...(picked.length > 0 ? { picked } : {}), ready: why === undefined, ...(why ? { why } : {}), runs_refused: runsRefused(provider, relays, pairedIds.has(provider.id)), folder: folderOf({ kind, provider: provider.id } as ComputerSetting), ...(network ? { network } : {}), ...(images.length > 0 ? { images } : {}), ...(persistent ? { persistent } : {}), ...(gpu ? { gpu: gpuView(gpu, provider, mode) } : {}), ...choice({ kind, provider: provider.id } as ComputerSetting) };
+          return { id: provider.id, name: provider.label, metered: provider.metered, secrets: provider.keys.map((key) => metas.get(secretName("computer", provider.id, key.name))!), required: provider.keys.filter((key) => key.required).map((key) => secretName("computer", provider.id, key.name)), ...(picked.length > 0 ? { picked } : {}), ready: why === undefined, ...(why ? { why } : {}), runs_refused: runsRefused(provider, relays, settings, pairedIds.has(provider.id)), folder: folderOf({ kind, provider: provider.id } as ComputerSetting), ...(network ? { network } : {}), ...(images.length > 0 ? { images } : {}), ...(persistent ? { persistent } : {}), ...(gpu ? { gpu: gpuView(gpu, provider, mode) } : {}), ...choice({ kind, provider: provider.id } as ComputerSetting) };
         });
         const offered = kind === "none" || serving.some((provider) => unusable(kind, provider) === undefined);
         const why = offered ? undefined
@@ -324,8 +329,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
   async function keysOf(provider: ProviderEntry): Promise<Record<string, string>> {
     const keys: Record<string, string> = {};
     for (const key of provider.keys) {
-      // The environment's value wins over a saved one (source "env").
-      const value = envValue(env, key.name) ?? (await getSealedKey(store, sealKey, key.name));
+      // The environment's value wins over a saved one (source "env"); a key the server keeps under another row (Archil's
+      // account key, key-meta.ts) is read there as the claim reads it.
+      const value = await keyReader(store, sealKey, env)(key.name);
       if (value !== undefined) keys[key.name] = value;
     }
     return keys;
@@ -340,7 +346,8 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     if (!provider) return undefined;
     // A dial provider on a server whose runner runs apart: its account would pass here, in the server's process, while
     // every run's create refuses at the runner. No key fixes that, so it is said first, with no vendor call.
-    const apart = runsRefused(provider, await relaysNow());
+    const settings = await settingsNow();
+    const apart = runsRefused(provider, await relaysNow(), settings);
     if (apart) return { ok: false, why: apart };
     const keys = await keysOf(provider);
     const missing = missingKeys(provider, new Set(Object.keys(keys)));
@@ -358,6 +365,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const provider = providerOf(providerId);
     if (!provider) return undefined;
     const keys = await keysOf(provider);
+    const settings = await settingsNow();
     const missing = missingKeys(provider, new Set(Object.keys(keys)));
     const cut = (text: string): string => redacted(text, Object.values(keys));
     const views: KeyChoicesView[] = [];
@@ -383,7 +391,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
   async function providerFor(providerId: string, image: string | undefined): Promise<Pick<ComputerProvider, "release">> {
     const entry = providerOf(providerId);
     if (!entry) throw new Error(`this server has no computer provider ${JSON.stringify(providerId)}`);
-    const options = providerOptions(providerId, await keysOf(entry), settings, keyTable);
+    const options = providerOptions(providerId, await keysOf(entry), await settingsNow(), keyTable);
     if (!options.ok) throw new Error(options.error.message);
     const make = Object.hasOwn(factories, providerId) ? factories[providerId] : undefined;
     if (typeof make !== "function") throw new Error(`this server cannot make ${aLabel(entry.label)} provider`);

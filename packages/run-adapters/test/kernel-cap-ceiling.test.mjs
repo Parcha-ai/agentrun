@@ -1,0 +1,82 @@
+// A run with a ceiling (its host's `ceiling_usd`): the cap is where the run parks, the ceiling how far its host may raise
+// that cap without asking anyone. The wrap-up counts what is left against the higher of the two, so a run whose host
+// grows its cap in steps is not told to finish at each step. And a run's model key that its host grows with each raise
+// (a run with a ceiling) is no longer final: a request the key cannot hold parks the run for room, with figures, so the
+// host can raise the key and the cap together, where without a ceiling it fails the run for good.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { beforeRequestOf, capReachOf, createCap, noteFor, parkOf, runCap } from "../dist/kernel/cap/index.js";
+import { modelRequest, SONNET } from "./kernel-cap-support.mjs";
+
+test("a cap's reach is the higher of the cap and the ceiling; no ceiling, or one below the cap, is the cap", () => {
+  assert.equal(capReachOf(1, 5), 5);
+  assert.equal(capReachOf(1, undefined), 1);
+  assert.equal(capReachOf(3, 2), 3);
+  assert.equal(capReachOf(undefined, 5), undefined, "no cap, no reach");
+  assert.equal(capReachOf(1, Number.NaN), 1, "a ceiling that is no figure is none");
+});
+
+test("the wrap-up counts what is left against the ceiling: due at $0.95 of $1 alone, not when the host may go to $5", () => {
+  const request = modelRequest(SONNET, 10_000, 4_096);
+  const state = { capUsd: 1, spentUsd: 0.95, heldUsd: 0, costs: [0.05, 0.05], told: false };
+  const alone = noteFor(request, state);
+  assert.ok(alone, "due at its cap");
+  assert.equal(noteFor(request, { ...state, ceilingUsd: 5 }), undefined, "not due under its ceiling");
+  const near = noteFor(request, { ...state, spentUsd: 4.95, capUsd: 5, ceilingUsd: 5 });
+  assert.ok(near && Math.abs(near.leftUsd - 0.05) < 1e-9, `due at the ceiling: ${JSON.stringify(near)}`);
+  assert.deepEqual(noteFor(request, { ...state, ceilingUsd: 0.5 }), alone, "a ceiling below the cap changes nothing");
+});
+
+test("a cap of its own ledger reads its ceiling too: the note waits for the ceiling, the admission stops at the cap", async () => {
+  let ceilingUsd = 5;
+  const cap = createCap({ capUsd: () => 0.1, ceilingUsd: () => ceilingUsd });
+  const request = modelRequest(SONNET, 10_000, 4_096);
+  assert.equal(cap.note(request), undefined, "nothing to wrap up for while the host may raise to $5");
+  ceilingUsd = 0.1;
+  assert.ok(cap.note(request), "the host lowered its ceiling to the cap: due");
+});
+
+/** Gemini 4 Neon at $3.30 in, $16.50 out. */
+const NEON = Object.freeze({ id: "gemini-4-neon", api: "gemini-generate", price: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 }, outputCeiling: 32_000 });
+const asked = { model: NEON.id, key: "s", label: "s", turn: 1, maxTurns: null, inFlight: [], inputTokensMax: 20_000, outputTokensAsked: 32_000, outputTokensLeast: 1_024, spentUsd: 1 };
+
+test("a key its host grows with a raise refuses for room with the run's figures, so the run parks for the host's raise", async () => {
+  // $3 cap, its key $1.05, $1 spent on model requests: the key has $0.05, less than the request's least ($0.083).
+  const judge = (grows) => beforeRequestOf({ capUsd: () => 3, modelOf: () => NEON, modelKeyUsd: () => 1.05, ...(grows === undefined ? {} : { keyGrows: () => grows }) })(asked);
+  const final = await judge(undefined);
+  assert.equal(final.forGood, true, `without a host that grows it, for good: ${JSON.stringify(final)}`);
+  assert.equal((await judge(false)).forGood, true, "a host that will not grow it now: for good");
+  const room = await judge(true);
+  assert.equal(room.forGood, false, JSON.stringify(room));
+  assert.match(room.refuse, /budget for model requests \(\$1\.05\) has \$0\.05 left/);
+  assert.doesNotMatch(room.refuse, /does not add to it/);
+  const park = parkOf({ message: room.refuse, forGood: room.forGood, figures: room.figures }, 3);
+  assert.equal(park.outcome, "parked", JSON.stringify(park));
+  assert.equal(park.pending.cap_usd, 3);
+  assert.equal(park.pending.spent_usd, 1, "what the run spent");
+  assert.ok(park.pending.needs_usd > 0.05, JSON.stringify(park.pending));
+  assert.ok(park.pending.least_cap_usd > 3, `the least cap that sends it is past the cap by what the key lacks: ${park.pending.least_cap_usd}`);
+  assert.ok(park.pending.suggested_cap_usd > 3);
+});
+
+test("a key already past its budget (a cache miss priced expected) asks a raise that covers what it is over by too", async () => {
+  // $3 cap, its key $1, $1.50 spent on model requests: the key is $0.50 over. The least cap that sends the request gives
+  // the key that $0.50 and the request's least, never the least alone.
+  const room = await beforeRequestOf({ capUsd: () => 3, modelOf: () => NEON, modelKeyUsd: () => 1, keyGrows: () => true })({ ...asked, spentUsd: 1.5 });
+  assert.equal(room.forGood, false, JSON.stringify(room));
+  assert.match(room.refuse, /has \$0 left/, "the words say none left, never a negative figure");
+  const short = 0.5 + room.figures.needsUsd;
+  assert.ok(room.figures.leastCapUsd >= 3 + short - 0.01, `least cap ${room.figures.leastCapUsd} covers $0.50 over and ${room.figures.needsUsd}`);
+});
+
+test("on the run's cap, a key its host grows parks the run at once with nothing in flight, never waits", async () => {
+  const store = memorySessionStore();
+  const run = runCap({ sessions: store, capUsd: () => 3, modelOf: (id) => (id === NEON.id ? NEON : undefined), modelKeyUsd: () => 0.05, keyGrows: () => true, waitStallMs: 60_000 });
+  const began = Date.now();
+  const verdict = await run.before({ ...asked, key: "chat", label: "chat", spentUsd: 0 });
+  assert.ok(Date.now() - began < 1_000, "refused without waiting");
+  assert.ok(verdict && "refuse" in verdict, JSON.stringify(verdict));
+  assert.equal(verdict.forGood, false, JSON.stringify(verdict));
+  assert.equal(parkOf({ message: verdict.refuse, forGood: verdict.forGood, figures: verdict.figures }, 3).outcome, "parked");
+});

@@ -15,14 +15,16 @@
 // the tier, as its provider bills it), and its cost is that catalog entry, tiers included, for the cap's judgement.
 import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
-import type { ThinkingLevelMap } from "../port-models.js";
-import type { Wire } from "@parcha/agentrun-kernel";
+import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
+import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
-import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier } from "../model.js";
+import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, type Provider, providerFor } from "../provider.js";
+import { type KeyHeard, type KeyWatch, keyWatchOf } from "../key-refusals.js";
+import { anthropicKeyIsServers } from "../run-model-key.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "../uncut-fetch.js";
 import { keepText, type Redact, runnerSecrets, secretRedactor } from "./redact.js";
 import { type EdgeAsks, responsesFetch } from "./responses-fetch.js";
@@ -47,7 +49,10 @@ export interface ModelRoute {
   /** `plan`: a ChatGPT plan's route (provider.ts billing "plan"), billed to the plan: no price, its rules on the wire.
    *  Whether its answers state what they cost is the proxy's to read from `origin` (statesUsageCost): OpenRouter's, or
    *  this route's own translation of one (ROUTE_ORIGIN). */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void> };
+  /** `key`: the server's own key the route sends (model.ts MODEL_KEYS' id), never a run's model key or a gateway's: what
+   *  its provider says of that key a run's proxy tells the runner (key-refusals.ts), through `watch` once the run's spec
+   *  gives it one (watchedRoute). */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch };
   readonly model: string;
   /** The model as the run names it (`provider/model-id`, chooseModel's): what the `llm` tool's answer says it ran on,
    *  never the session provider the runner reaches it through. */
@@ -65,6 +70,11 @@ export interface ModelRoute {
    *  session's window (SessionSpec.contextWindow), which each tool result is held to its share of. Absent when the
    *  catalog names none. */
   readonly contextWindow?: number;
+  /** Whether the model reasons, and the effort each of its thinking levels asks for, from the catalog entry, on every
+   *  wire: the model's own, where `like` says them only on a wire that carries them. A pi pane's session takes them where
+   *  `like` says none (pi-attach.ts piModels), so a person is offered the model's own thinking levels. */
+  readonly reasoning?: boolean;
+  readonly thinkingLevelMap?: ThinkingLevelMap;
   /** A request's price from its usage (the proxy's booking reads it): pi-ai's calculateCost, tiers included. */
   readonly price?: (model: string, usage: RouteUsage) => number | null;
   /** The upstream fetch: the route's own, for a model that does not speak Messages. Absent: the network. */
@@ -129,13 +139,15 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     const by = to ? routeChargedBy(to, chosenId) : primaryModelProvider(chosenId);
     return by === undefined ? {} : { chargedBy: by };
   };
-  const route = { model: chosen.model.modelId, named: chosenId, price, cost: target.cost, ...(unpriced.has(chosen.model.modelId) ? { unpriced: true } : {}), outputCeiling: target.maxTokens ?? null, ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), like: sees };
+  const route = { model: chosen.model.modelId, named: chosenId, price, cost: target.cost, ...(unpriced.has(chosen.model.modelId) ? { unpriced: true } : {}), outputCeiling: target.maxTokens ?? null, ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), ...(target.reasoning !== undefined ? { reasoning: target.reasoning } : {}), ...(target.thinkingLevelMap ? { thinkingLevelMap: target.thinkingLevelMap } : {}), like: sees };
   // An Anthropic model speaks Messages itself: the network, at its catalog origin, its key read by name per request.
   // Its requests name the claim's run, turn and attempt only where that origin is serve's own gateway (gatewayHeadersAt).
   if (chosen.model.provider === "anthropic") {
     const origin = target.baseUrl ?? "https://api.anthropic.com";
     const headers = gatewayHeadersAt(env, origin);
-    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}) } };
+    // The server's own Anthropic key, unless the model gateway fills ANTHROPIC_API_KEY (a run's model key, or the gateway's).
+    const own = env.ANTHROPIC_API_KEY && anthropicKeyIsServers(env) ? { key: "anthropic" } : {};
+    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}), ...own } };
   }
   // A Claude model of serve's gateway (model.ts gatewayWire), for a caller that speaks Messages: the gateway itself, on
   // Messages, so the prompt cache marks pi-ai puts on the request reach it (provider.ts).
@@ -163,11 +175,34 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // catalog), and its session also takes the model's window and ceiling and replays unsigned reasoning.
   // An Ollama model's session also takes its window, the context every request asks Ollama for (num_ctx), so pi compacts
   // before Ollama would cut the prompt.
+  // Every other model's session (OpenRouter's) takes its window as translatedWindow says, and so does its tool-result share.
   const local = target.provider === OLLAMA_PROVIDER;
-  const like = target.provider === "particle" ? { ...settings, ...TRANSLATED_THINKING, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? TRANSLATED_THINKING : {}) } : target.reasoning ? { ...sees, ...TRANSLATED_THINKING } : undefined;
+  const own = target.provider === "particle" || local ? undefined : translatedWindow(target);
+  const window = own === undefined ? {} : { contextWindow: own };
+  const like = target.provider === "particle" ? { ...settings, ...TRANSLATED_THINKING, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? TRANSLATED_THINKING : {}) } : target.reasoning ? { ...sees, ...window, ...TRANSLATED_THINKING } : own === undefined ? undefined : { ...sees, ...window };
   // Where pi-ai sends the translated requests (its model's baseUrl), for the run's trace: none under the faux model.
   const upstreamOrigin = target.provider !== FAUX_PROVIDER && target.baseUrl ? { upstreamOrigin: target.baseUrl } : {};
-  return { ...route, ...heldOn(), ...(like ? { like } : {}), ...(local ? { local: true } : {}), ...upstreamOrigin, provider: { api: "anthropic-messages", origin: ROUTE_ORIGIN, credential: () => "model-route" }, fetch: messagesFetch(models as unknown as PiModels, target, redact ?? secretRedactor(runnerSecrets(env)), upstream, env) };
+  return { ...route, ...window, ...heldOn(), ...(like ? { like } : {}), ...(local ? { local: true } : {}), ...upstreamOrigin, provider: { api: "anthropic-messages", origin: ROUTE_ORIGIN, credential: () => "model-route" }, fetch: messagesFetch(models as unknown as PiModels, target, redact ?? secretRedactor(runnerSecrets(env)), upstream, env) };
+}
+
+/** The context window pi's session takes for `target`, a model the route translates (pi-ai's entry, its id `vendor/model`
+ *  on OpenRouter): its own, never past the stand-in pi takes for one that names none (STAND_IN_WINDOW), so no conversation
+ *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1, gpt-6.2) takes its own under its
+ *  first price tier, as there (272k). None when the entry names none. */
+function translatedWindow(target: PiModel): number | undefined {
+  const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  if (!whole(target.contextWindow)) return undefined;
+  const segments = target.id.split("/");
+  const raised = windowRaised(segments.length > 1 ? segments.at(-2) : undefined, segments.at(-1)!);
+  const tiers = (target.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter(whole);
+  return raised ? Math.min(target.contextWindow, ...tiers) : Math.min(target.contextWindow, STAND_IN_WINDOW);
+}
+
+/** `route` whose proxies tell `heard` what its provider says of the server's own key it sends (`provider.key`: a refusal, or
+ *  a request taken; key-refusals.ts), else `route` as it is: a route on no server key of its own (a run's model key, the
+ *  gateway, a translation) is never watched. */
+export function watchedRoute<R extends { readonly provider: ModelRoute["provider"] }>(route: R, heard: KeyHeard | undefined): R {
+  return heard && route.provider.key ? { ...route, provider: { ...route.provider, watch: keyWatchOf(heard, route.provider.key) } } : route;
 }
 
 /** Whether pi-ai sends `target`'s requests to OpenRouter (pi-ai's own test, utils/openrouter-cost.js isOpenRouterModel). */
@@ -580,13 +615,20 @@ export function forMessagesClients(route: typeof fetch): typeof fetch {
  *  own Messages fetch (messagesFetch), as a Messages client asks it (forMessagesClients). OpenAI's Responses: that same
  *  fetch under a Responses edge (responsesFetch). provider.ts routedProvider reads it; a wire with no entry has no
  *  translation, whatever TRANSLATED says. */
-export const TRANSLATORS: Readonly<Partial<Record<Wire, (model: string, env: NodeJS.ProcessEnv) => Promise<typeof fetch>>>> = Object.freeze({
+export const TRANSLATORS: Readonly<Partial<Record<ProxyWire, (model: string, env: NodeJS.ProcessEnv) => Promise<typeof fetch>>>> = Object.freeze({
   "anthropic-messages": async (model: string, env: NodeJS.ProcessEnv) => forMessagesClients((await routeOf(model, env)).fetch!),
   // OpenAI's Responses: the same Messages fetch under a Responses edge (responses-fetch.ts), a model that reasons asked its
   // effort by name as on Messages.
   "openai-responses": async (model: string, env: NodeJS.ProcessEnv) => {
     const route = await routeOf(model, env);
     return responsesFetch(route.fetch!, { reasons: route.like?.reasoning === true });
+  },
+  // Gemini's API: an OpenRouter model (`openrouter/google/gemini-...`) through OpenRouter's chat completions on the
+  // server's own OpenRouter key (gemini-chat-fetch.ts), with AgentRun's attribution unless `env` turns it off.
+  "gemini-generate": async (model: string, env: NodeJS.ProcessEnv) => {
+    if (!model.startsWith("openrouter/")) throw new Error(`The model route translates only OpenRouter's models onto Gemini's API, not ${model}.`);
+    const { geminiChatFetch } = await import("./gemini-chat-fetch.js");
+    return geminiChatFetch({ model: model.slice("openrouter/".length), key: () => env.OPENROUTER_API_KEY, headers: openRouterAttribution(env), redact: secretRedactor(runnerSecrets(env)) });
   },
 });
 

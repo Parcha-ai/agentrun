@@ -7,6 +7,7 @@
 // never holds a process open: it is unref'd, and a cut waiting on it is held by its own timer.
 import type { CutJob, CutReply } from "./cut-worker.js";
 import { WorkerPool } from "./worker-pool.js";
+import { serveFile } from "./serve-file.js";
 
 /** How long a run file read waits for its cut before refusing it (503): under a template eval grader's 10 s per read. */
 export const CUT_MS = 5_000;
@@ -36,7 +37,7 @@ export class CutPool {
   }
 }
 
-const pool = new CutPool(new URL("./cut-worker.js", import.meta.url));
+const pool = new CutPool(serveFile("dist/cut-worker.js"));
 
 /** `text` cut as redactSecrets cuts it, in the server's one cut worker, or CutUnserved past `timeMs`. */
 export function cutInWorker(text: string, values: readonly string[], max: number, held: readonly (readonly [number, number])[] = [], timeMs = CUT_MS): Promise<string> {

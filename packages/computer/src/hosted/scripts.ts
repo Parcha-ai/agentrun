@@ -1,14 +1,15 @@
 // The scripts the shared machine-host adapter (./provider.ts) sends into a machine, exactly, and the read-back of the
 // daemon it started: the same for every vendor. A child host (the vendor's own agent is the machine's first process:
-// E2B's envd, Daytona's toolbox) gets the daemon through its upload, installs it, and starts init detached (start);
+// E2B's envd, Daytona's toolbox) gets the daemon through its upload, then installs it and starts init detached in one
+// command (boot; an Archil computer's install and start are two, its folder mounted between them);
 // a pid1 host's machine runs the entrypoint as its main process, which waits for the daemon and becomes init. Every
 // connection runs stdio. Each is one argv, `sh -c '<script>' sh <args>`; shellCommand gives it as one string for a
 // vendor whose exec takes a shell line.
 import { PassThrough } from "node:stream";
-import { DAEMON_IN_COMPUTER, helloDrift, SOCKET_DIR, WORK } from "../drift.js";
-import { readOwnNetwork, TOOL_USER } from "../isolation.js";
+import { DAEMON_IN_COMPUTER, helloDrift, type ProbeReport, SOCKET_DIR, WORK } from "../drift.js";
+import { readNetworkGate, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { WORKSPACE } from "../mount.js";
-import type { ComputerCapabilities, ComputerConnection } from "../provider.js";
+import type { ComputerCapabilities, ComputerConnection, NetworkSpec } from "../provider.js";
 import { fail, ok, type Result } from "../result.js";
 
 const PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -17,14 +18,17 @@ const CAPS = ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"];
 /** Root for what follows: the command's own user when it is root, else passwordless sudo, which the install checked. */
 export const ROOT = 'p=; [ "$(id -u)" = 0 ] || p="sudo -n"';
 
+/** held()'s words when the daemon's path is not root's alone: missing, another owner's, or writable by another user. */
+export const NOT_HELD = "is not root's alone:";
+
 /** Whether the daemon at d is root's alone: the binary and every directory above it owned by root and writable by no
  *  group or other user (and so no symbolic link, no ACL). Else a user who could rename an entry on the path could put
  *  another binary there, which init and every bridge would run as root. Only root can change an owner or a mode, so a
  *  path that holds once holds until root changes it. Prints why it does not, and fails. `ls -ldn` is in BusyBox and
  *  coreutils alike; a trailing `.` (an SELinux label) is allowed, a `+` (an ACL) is not. */
-const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d is not root\'s alone: $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
+const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d ' + NOT_HELD + ' $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
 
-/** Installs the uploaded daemon root-owned and read-only to its user, makes its home and socket directory (init gives
+/** Installs the uploaded daemon (its gzip, unpacked here: gzip is needed on the machine, as sha256sum is) root-owned and read-only to its user, makes its home and socket directory (init gives
  *  them to the daemon's user), and prints who installed it and the installed binary's sha256. As root, or through passwordless sudo; else
  *  it says why. The daemon's directory is made root's (0755) even when the image already had it, a stale entry at
  *  the daemon's path is removed first, and the whole path is held to `held` before and after; a path another user can
@@ -45,7 +49,9 @@ const INSTALL_SCRIPT = [
 	'[ -d "${b%/*}" ] || $p mkdir -p -m 0755 "${b%/*}" || { echo "installing the daemon at $d failed"; exit 5; }',
 	'held "${b%/*}" || exit 6',
 	'[ ! -L "$b" ] || { echo "the daemon at $d is not root\'s alone: $b is a symbolic link"; exit 6; }',
-	'$p mkdir -p "$b" "$h" "$r" && $p chown 0:0 "$b" && $p chmod 0755 "$b" && $p rm -f "$d" "$t" "$d.installed" && $p install -m 0755 -o 0 -g 0 "$s" "$t" || { echo "installing the daemon at $d failed"; exit 5; }',
+	// The upload is the daemon's gzip: unpacked by root into a file of root's alone that the noclobber makes new, then
+	// made 0755. One that fails to unpack (cut short, corrupted, no gzip on the machine) leaves nothing of it behind.
+	`$p mkdir -p "$b" "$h" "$r" && $p chown 0:0 "$b" && $p chmod 0755 "$b" && $p rm -f "$d" "$t" "$d.installed" && $p sh -c 'umask 077 && set -C && gzip -dc < "$1" > "$2"' sh "$s" "$t" && $p chown 0:0 "$t" && $p chmod 0755 "$t" || { $p rm -f "$t"; echo "installing the daemon at $d failed"; exit 5; }`,
 	'[ -z "$k" ] || { [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; exit 8; }',
 	'if [ -n "$a" ] && [ -n "$e" ]; then w=$($p sha256sum "$t" | cut -c1-64); [ "$w" = "$e" ] || { echo "sha256 $w"; echo "the daemon written to $t reads sha256 $w, not $e, so it is not moved into place"; $p rm -f "$t"; exit 7; }; fi',
 	'[ "$t" = "$d" ] || $p mv -f "$t" "$d" || { echo "installing the daemon at $d failed"; exit 5; }',
@@ -56,6 +62,9 @@ const INSTALL_SCRIPT = [
 	'echo "installer $(id -u) $(id -un 2>/dev/null || echo unnamed)${p:+ sudo}"',
 	'echo "sha256 $($p sha256sum "$d" | cut -c1-64)"',
 ].join("\n");
+
+/** A line of install's own output on success: who installed the daemon, and the sha256 the installed binary reads. */
+export const INSTALL_LINE = /^(?:installer \d+ \S+(?: sudo)?|sha256 [0-9a-f]{64})$/;
 
 /** Who ran install, from its output's `installer <uid> <name>[ sudo]` line, in words; undefined when it has none. */
 export function installerOf(output: string): string | undefined {
@@ -108,11 +117,60 @@ export const AGENTRUN_DIAL = "/usr/local/bin/agentrun-dial";
 export const INIT_LOG = `${SOCKET_DIR}-init.log`;
 
 /**
- * Starts init detached from the call that starts it: in a session of its own (setsid), its output to the log, its stdin
- * none, so the vendor's call ends at once and nothing of it holds init. As root, or through passwordless sudo, under
- * umask 077, so the log is root's alone whatever the vendor's umask.
+ * `shut <pattern>`: takes others' access off every path unix socket the pattern (a shell pattern with no space) names,
+ * as root ($p): the owner's and group's access stays, so the vendor's own service keeps its socket; the computer's user
+ * is neither. A link is never followed. Says `closed <path>` for each socket it closed and `failed <path>` for one it
+ * could not, which sets failed=1.
  */
-const START_SCRIPT = ["# agentrun-computer: start", "l=$1; shift", ROOT, `exec $p sh -c 'umask 077; exec >"$0" 2>&1 </dev/null; setsid "$@" &' "$l" "$@"`].join("\n");
+const SHUT = [
+	"shut() {",
+	"\tfor s in $1; do",
+	'\t\t[ -S "$s" ] && [ ! -L "$s" ] || continue',
+	'\t\tif $p chmod o-rwx "$s"; then echo "closed $s"; else echo "failed $s"; failed=1; fi',
+	"\tdone",
+	"}",
+];
+
+/** What start says, after the `failed <path>` lines, when a session bus would not close: init is then never started. */
+export const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
+
+/**
+ * A child's start, one command: [k, k patterns, log, init's argv]. First the session buses the patterns name are closed
+ * to others (shut), as the sockets script closes them; one that will not close starts nothing, and start says so
+ * (START_REFUSED) and fails. Then init starts detached from the call that starts it: in a session of its own (setsid),
+ * its output to the log, its stdin none, so the vendor's call ends at once and nothing of it holds init. As root, or
+ * through passwordless sudo, under umask 077, so the log is root's alone whatever the vendor's umask. One command, not
+ * one for the buses and one for init: on a vendor whose command costs round trips (Daytona's session commands), each
+ * is time before the computer answers.
+ */
+const START_SCRIPT = [
+	"# agentrun-computer: start",
+	ROOT,
+	"failed=0",
+	...SHUT,
+	"k=$1; shift",
+	'while [ "$k" -gt 0 ]; do shut "$1"; shift; k=$((k - 1)); done',
+	`[ "$failed" = 0 ] || { echo "${START_REFUSED}"; exit 1; }`,
+	"l=$1; shift",
+	`exec $p sh -c 'umask 077; exec >"$0" 2>&1 </dev/null; setsid "$@" &' "$l" "$@"`,
+].join("\n");
+
+/** What boot says, after install's own words, when the install failed: nothing of start's then runs. */
+export const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
+
+/**
+ * A child's boot, one command after the daemon's upload: [install's nine arguments, then start's]. The install (atomic:
+ * the daemon moved into place only once it reads the upload's sha256), then start (the session buses closed, then init).
+ * An install that fails starts nothing, and boot says so (INSTALL_REFUSED) and fails with its code. Each keeps its own
+ * words: install's `installer` and `sha256` lines, then start's. One command where there were two: on a vendor whose
+ * command costs round trips (Daytona's session commands), each is time before the computer answers.
+ */
+const BOOT_SCRIPT = [
+	"# agentrun-computer: boot",
+	`sh -c ${quote(INSTALL_SCRIPT)} sh "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" || { c=$?; echo "${INSTALL_REFUSED}"; exit $c; }`,
+	"shift 9",
+	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
+].join("\n");
 
 /** Where read-stage leaves its copies: a directory root's alone (0700) in /run, which no other user can write. */
 export const READ_COPIES = `${SOCKET_DIR}-read`;
@@ -182,24 +240,11 @@ export const treeStage = (uid: string, gid: string, path: string, copy: string, 
 export const SESSION_BUSES: readonly string[] = ["/tmp/dbus-*"];
 
 /**
- * Takes others' access off every path unix socket the patterns ($@, each a shell pattern with no space) name, as
- * root: what init does itself under /run (daemon/internal/isolate CloseSystemSockets), for a vendor's socket
- * elsewhere. The owner's and group's access stays, so the vendor's own service keeps its socket; the computer's user
- * is neither. A link is never followed. Prints `closed <path>` for each socket it closed and `failed <path>` for one
- * it could not; any failure fails the script, and create then refuses the computer.
+ * Takes others' access off every path unix socket the patterns ($@) name, as root (shut): what init does itself under
+ * /run (daemon/internal/isolate CloseSystemSockets), for a vendor's socket elsewhere. Any failure fails the script.
+ * dialLaunch's step; on exec a child's start closes them itself, in the command that starts init.
  */
-const SOCKETS_SCRIPT = [
-	"# agentrun-computer: sockets",
-	ROOT,
-	"failed=0",
-	'for g in "$@"; do',
-	"\tfor s in $g; do",
-	'\t\t[ -S "$s" ] && [ ! -L "$s" ] || continue',
-	'\t\tif $p chmod o-rwx "$s"; then echo "closed $s"; else echo "failed $s"; failed=1; fi',
-	"\tdone",
-	"done",
-	"exit $failed",
-].join("\n");
+const SOCKETS_SCRIPT = ["# agentrun-computer: sockets", ROOT, "failed=0", ...SHUT, 'for g in "$@"; do shut "$g"; done', "exit $failed"].join("\n");
 
 /**
  * Makes each path ($@) root's alone, as root, and for a directory everything under it (no link is followed): root owns
@@ -230,6 +275,75 @@ export function closedSocketsOf(output: string): string[] {
 
 /** The last words init wrote to its log, as root; nothing when it wrote none. */
 const LOG_SCRIPT = ["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
+
+/**
+ * verify: [d, e, n, k, u]. A machine started from a baked image (one with the daemon already at d, put there by install
+ * in a seed: ./bake.ts) holds the daemon to this create's expected sha256 before anything starts it: the path root's
+ * alone (`held`), then the binary's sha256, printed as install prints it, and compared with e. A daemon that is not
+ * there, not root's alone, or reads another sha256 fails it with its words (exit 6, or 7 for the sha256), and nothing
+ * else is done. Then, as install does: k, when set, a synced folder's directory, made u's (uid:gid), 0700; n, when set,
+ * this create's nonce, written to the marker a pid1 entrypoint waits for, so the entrypoint starts the daemon only once
+ * it was read back here.
+ */
+const VERIFY_SCRIPT = [
+	"# agentrun-computer: verify",
+	// Not x: held() assigns x.
+	"d=$1; e=$2; n=${3-}; k=${4-}; u=${5-}",
+	ROOT,
+	HELD,
+	'held "$d" || exit 6',
+	'w=$(sha256sum "$d" | cut -c1-64)',
+	'echo "sha256 $w"',
+	'[ -n "$e" ] && [ "$w" = "$e" ] || { echo "the daemon at $d reads sha256 $w, not ${e:-none}, so it is not started"; exit 7; }',
+	'[ -z "$k" ] || { [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; exit 8; }',
+	`[ -z "$n" ] || { printf '%s\\n' "$n" | $p tee "$d.installed" >/dev/null; } || { echo "the daemon at $d was read back, but its marker was not written"; exit 5; }`,
+].join("\n");
+
+/**
+ * ready: a child's whole start from a baked image, one command: [r, r root-only paths, init's home and socket folder,
+ * verify's five arguments, then start's arguments]. The host's root-only paths made root's alone (when r is above 0),
+ * the daemon read back (verify), init's home and socket folder made as install makes them (an image a vendor built
+ * from a Dockerfile holds neither: no install ran in it), then start (the session buses closed, then init), each step
+ * only once the one before it passed: a daemon that reads another sha256 starts and makes nothing. Each keeps its words
+ * (verify's `sha256` line, start's `closed` lines and START_REFUSED). One command where the upload path runs boot after
+ * the upload: on a vendor whose command is a round trip, each is time before the computer answers. A root-only path
+ * holds no space.
+ */
+const READY_SCRIPT = [
+	"# agentrun-computer: ready",
+	'c=$1; shift; r=; while [ "$c" -gt 0 ]; do r="$r $1"; shift; c=$((c - 1)); done',
+	// Split on spaces alone, never expanded here: root-only reads its paths as given.
+	"set -f",
+	`[ -z "$r" ] || sh -c ${quote(ROOT_ONLY_SCRIPT)} sh $r || exit $?`,
+	"set +f",
+	'h=$1; s=$2; shift 2',
+	`sh -c ${quote(VERIFY_SCRIPT)} sh "$1" "$2" "$3" "$4" "$5" || exit $?`,
+	"shift 5",
+	ROOT,
+	'$p mkdir -p "$h" "$s" || { echo "making $h and $s failed"; exit 5; }',
+	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
+].join("\n");
+
+/** What ready-stdio says on stderr once ready passed, before the bridge: init was started. */
+export const READY_DONE = "ready: the daemon read back and init started";
+
+/**
+ * ready-stdio: [d, r, then ready's arguments]. A host whose bridge carries ready (HostFacts.readyInBridge): ready, then
+ * the bridge (stdio's d and r), in one command, joined by && alone, so a ready that fails runs no bridge and the command
+ * exits with ready's code. Every word ready says goes to stderr, none to stdout, where the protocol's first frame is the
+ * first byte the client reads. Once ready passed it says READY_DONE (init was started: a bridge that then ends before
+ * hello is the bridge's, and is tried again as stdio alone, never ready twice), then waits, bounded, for init's socket,
+ * since stdio dials once and init has only just started.
+ */
+const READY_STDIO_SCRIPT = [
+	"# agentrun-computer: ready-stdio",
+	"d=$1; r=$2; shift 2",
+	ROOT,
+	`sh -c ${quote(READY_SCRIPT)} sh "$@" >&2 &&`,
+	`\techo "${READY_DONE}" >&2 &&`,
+	'\t{ i=0; until $p test -S "$r/computerd.sock" || [ "$i" -ge 100 ]; do sleep 0.05 2>/dev/null || sleep 1; i=$((i + 1)); done; } &&',
+	`\texec sh -c ${quote(STDIO_SCRIPT)} sh "$d" "$r"`,
+].join("\n");
 
 /**
  * A pid1 machine's main process: waits, bounded, for the daemon this create installed to be moved into place executable
@@ -271,10 +385,13 @@ export const ARCHIL_GATE = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.las
 
 /** The scripts the adapter runs, each one argv (see the file's head). */
 export interface HostedCommands {
+	/** The daemon's install alone: a pid1 host's, and an Archil child's, whose folder is mounted before init starts. */
 	install: string[];
-	/** child: init's start, detached; it answers once init is started. */
+	/** child: the session buses in /tmp (SESSION_BUSES) closed to others, then init's start, detached, one command; it answers once init is started. */
 	start: string[];
-	/** child: the session buses in /tmp (SESSION_BUSES) closed to others, run before start. */
+	/** child, with no Archil mount: install (atomic, held to sha256, no marker), then start, one command after the upload. */
+	boot: string[];
+	/** The session buses alone, as dialLaunch closes them before agentrun-dial. */
 	sockets: string[];
 	/** Write taken off every user but root on the host's rootOnly paths, run before the daemon's upload. */
 	rootOnly: string[];
@@ -282,14 +399,21 @@ export interface HostedCommands {
 	log: string[];
 	/** pid1: the machine's command. */
 	entrypoint: string[];
+	/** pid1, from a baked image: the daemon there read back and held to sha256, then the marker the entrypoint waits for. */
+	verify: string[];
+	/** child, from a baked image: rootOnly, the daemon read back (verify, no marker), the session buses, then init: one command. */
+	ready: string[];
+	/** child, from a baked image, on a host whose bridge carries ready: ready && the bridge, ready's words on stderr. */
+	readyStdio: string[];
 }
 
 /**
  * The adapter's commands for one computer. Init's flags are the child's (childCommands) for both modes: --own-network
  * always, the display and the most deadline.extend may move the deadline to when given. waitS bounds a pid1 entrypoint's
  * wait for the daemon (and gate, for an Archil computer); with atomic, install moves the daemon into place last, and only
- * once it reads sha256, when given, then writes nonce, when given, to the marker the entrypoint waits for. sockets are
- * the patterns a child's sockets command closes (default SESSION_BUSES); rootOnly the paths its root-only command takes
+ * once it reads sha256, when given, then writes nonce, when given, to the marker the entrypoint waits for; boot's install
+ * is always atomic and held to sha256, with no marker. sockets are
+ * the patterns a child's start closes before init (default SESSION_BUSES); rootOnly the paths its root-only command takes
  * others' write off (default none). With workspace, install makes WORKSPACE the user's, 0700: a synced folder's.
  */
 export function hostedCommands({
@@ -313,9 +437,17 @@ export function hostedCommands({
 	const init = initScriptArgs({ deadline, user, display, maxDeadline, network, windowManager, publicEgress });
 	const initArgs = ["init", ...initFlags({ deadline, user, maxDeadline, network, windowManager, publicEgress })];
 	const atomicArgs = atomic ? ["1", sha256, nonce] : workspace ? ["", "", ""] : [];
+	const folder = workspace ? [WORKSPACE, user] : ["", ""];
+	const startArgs = [String(sockets.length), ...sockets, INIT_LOG, ...argvOf(INIT_SCRIPT, init)];
+	// A child has no entrypoint waiting on a marker: no nonce.
+	const readyArgs = [String(rootOnly.length), ...rootOnly, WORK, SOCKET_DIR, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs];
 	return {
 		install: argvOf(INSTALL_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, ...atomicArgs, ...(workspace ? [WORKSPACE, user] : [])]),
-		start: argvOf(START_SCRIPT, [INIT_LOG, ...argvOf(INIT_SCRIPT, init)]),
+		verify: argvOf(VERIFY_SCRIPT, [DAEMON_IN_COMPUTER, sha256, nonce, ...folder]),
+		ready: argvOf(READY_SCRIPT, readyArgs),
+		readyStdio: argvOf(READY_STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR, ...readyArgs]),
+		start: argvOf(START_SCRIPT, startArgs),
+		boot: argvOf(BOOT_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, "1", sha256, "", ...folder, ...startArgs]),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),
 		log: argvOf(LOG_SCRIPT, [INIT_LOG]),
 		sockets: argvOf(SOCKETS_SCRIPT, sockets),
@@ -340,6 +472,21 @@ export function dialLaunch({ rootOnly = [], attach }: { rootOnly?: readonly stri
 		shellLine(hostedCommands().sockets),
 		`${attach === undefined ? "" : `AGENTRUN_ATTACH_URL=${quote(attach)} `}exec ${AGENTRUN_DIAL}`,
 	].join(" && ");
+}
+
+/** Where a built bake's image holds its entrypoint (bakedStart): beside the daemon, in the directory that is root's alone. */
+export const BAKED_START = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.lastIndexOf("/"))}/baked-start`;
+
+/**
+ * A built bake's entrypoint (MachineBake.build): it idles, and starts nothing. A machine of the image waits as it is,
+ * in the vendor's warm pool or not, with no env (a pool serves no create that has one), until a create runs ready in
+ * it: the daemon held root's alone and its sha256 compared with the create's, inside, before init starts (the same
+ * start as any baked image's). A sleep, exec'd, so the vendor's first process is the one that holds the machine up;
+ * 2147483647 s, not `infinity`, which BusyBox's sleep does not take. Its sha256 is a part of the bake's name, so
+ * another entrypoint is another image.
+ */
+export function bakedStart(): string {
+	return ["#!/bin/sh", "# agentrun-computer: baked-start", "exec sleep 2147483647"].join("\n");
 }
 
 export interface ChildCommandOptions {
@@ -423,15 +570,34 @@ export interface DaemonExpected {
 const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringify(value));
 
 /**
+ * daemonDrift's four reads from inside, sent together: its /proc/self/status, its network (with a gate, the gate's
+ * probe), its working directory and its binary, each bounded by timeoutMs and the signal from now. None tries an outside
+ * address. Started on their own, they may go with the bridge's hello (openBridge early), and daemonDrift reads them.
+ */
+export function daemonReads(client: ComputerConnection["client"], timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec) {
+	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
+	return Promise.all([
+		client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
+		gate !== undefined ? readNetworkGate(client, gate, timeoutMs, bounded()) : readOwnNetwork(client, timeoutMs, bounded()).then((read) => (read.ok ? ok({ drift: read.value, report: undefined as ProbeReport | undefined }) : read)),
+		client.call("files.stat", { path: "/proc/self/cwd" }, { signal: bounded() }),
+		client.call("files.stat", { path: "/proc/self/exe" }, { signal: bounded() }),
+	]);
+}
+
+/** daemonReads' answers, before daemonDrift holds them to what was declared. */
+export type DaemonReads = ReturnType<typeof daemonReads>;
+
+/**
  * What the daemon reports of itself, read back through it: hello, its credentials (no capability in any set,
  * no_new_privs, no groups, a seccomp filter), its network (its own loopback alone, from its /proc/self/net/dev), its
- * working directory and binary. Each read is bounded by timeoutMs and the caller's signal.
+ * working directory and binary, the four sent together. Each read is bounded by timeoutMs and the caller's signal. `gate`: the network of a
+ * computer just started, whatever it is, whose probe is the network gate too (isolation.ts readNetworkGate: no route
+ * out, no resolver it can reach), its report the value's `probe`, so the first call never goes out before it passed.
  */
-export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal): Promise<Result<string[]>> {
+export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec, reads?: DaemonReads): Promise<Result<string[]> & { probe?: ProbeReport }> {
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
-	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
-	const status = await connection.client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() });
+	const [status, net, cwd, exe] = await (reads ?? daemonReads(connection.client, timeoutMs, signal, gate));
 	if (!status.ok) return fail(status.error.code === "aborted" && !signal?.aborted ? "timeout" : status.error.code, `reading the daemon's /proc/self/status: ${status.error.message}`);
 	const fields = new Map<string, string>();
 	for (const line of Buffer.from(status.value.data, "base64").toString("utf8").split("\n")) {
@@ -453,19 +619,19 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 		if (value === undefined || !/^0+$/.test(value)) found.push(`daemon ${set}: declared no capabilities, read back ${show(value)}`);
 	}
 	if (fields.get("Seccomp") !== "2") found.push(`daemon seccomp: declared 2 (the filter that refuses vsock and io_uring), read back ${show(fields.get("Seccomp"))}`);
-	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe).
-	const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
+	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe);
+	// with a gate, also no way out (readNetworkGate), its report the value's probe.
 	if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
-	found.push(...net.value);
-	for (const [path, want, what] of [
-		["/proc/self/cwd", WORK, "working directory"],
-		["/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
+	found.push(...net.value.drift);
+	const probe = net.value.report;
+	for (const [stat, path, want, what] of [
+		[cwd, "/proc/self/cwd", WORK, "working directory"],
+		[exe, "/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
 	] as const) {
-		const stat = await connection.client.call("files.stat", { path }, { signal: bounded() });
 		if (!stat.ok) return fail(stat.error.code === "aborted" && !signal?.aborted ? "timeout" : stat.error.code, `reading the daemon's ${path}: ${stat.error.message}`);
 		if (stat.value.target !== want) found.push(`daemon ${what}: declared ${want}, read back ${show(stat.value.target)}`);
 	}
-	return ok(found);
+	return probe === undefined ? ok(found) : { ...ok(found), probe };
 }
 
 /** The echo of the running sh's pid and start time: PID_WRAPPER's line on stderr, and Groundbox's pid record in a file. */
@@ -486,8 +652,14 @@ export const PID_WRAPPER = ["sh", "-c", `${PID_ECHO} >&2; exec "$@"`, "sh"];
  * killed. When the pid leads its own process group (field 5), as a command an sshd starts does, every process in that
  * group is taken too: a background job whose parent exited is under no process the walk finds, but still in the group.
  * A pid that leads no group of its own is let be past its tree, so a kill never reaches what it didn't start.
+ * Once it starts it finishes, whatever becomes of the channel that started it: the walk can outlast the adapter's grace
+ * on a loaded machine, which then closes that channel, and an sshd may hang up its command (SIGHUP) or close its pipes.
+ * So it ignores SIGHUP and SIGPIPE and writes nowhere, and never leaves what it stopped stopped. (A SIGKILL mid-walk
+ * still can: nothing in the walk outlives it.)
  */
 export const PID_KILL = [
+	'trap "" HUP PIPE',
+	"exec </dev/null >/dev/null 2>&1",
 	"pid=$1 start=$2",
 	'read -r s 2>/dev/null <"/proc/$pid/stat" || exit 0',
 	'set -- ${s##*") "}',

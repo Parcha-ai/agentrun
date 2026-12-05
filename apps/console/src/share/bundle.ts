@@ -1,6 +1,6 @@
 // The `agentrun.share/1` bundle as serve's run-export.ts writes it (GET /v2/runs/{id}/export), and where the share page
 // reads it from. The page renders the bundle alone: what it shows is what a share host would store and show.
-import type { RunGraph } from "@/lib/runGraph";
+import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import type { Run, TimelineRow } from "@/lib/v2";
 
 export const SHARE_FORMAT = "agentrun.share/1";

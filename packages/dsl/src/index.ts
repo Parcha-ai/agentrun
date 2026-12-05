@@ -19,7 +19,7 @@ export type {
   LlmNode, JudgeNode, PickNode, SiftNode, RouteNode, RouteByJudgmentNode, RouteByValueNode, WorkflowInvocation,
   ArtifactNode, ArtifactState, CallNode, CodeNode, CallRetryClass, EffectFailureCode, CallPredicate, PollClause,
   ModelTier, AgentContext, WorkflowEffort, WorkflowThinking, VerifyClause,
-  AskPredicate, DecisionEvidenceMode, DecisionImages, MechanicalPredicate, Predicate, ValidationCode, ValidationIssue, ValidateWorkflowOptions,
+  AskPredicate, DecisionEvidenceMode, DecisionImages, MechanicalPredicate, Predicate, ReservedName, ValidationCode, ValidationIssue, ValidateWorkflowOptions,
 } from "./workflow.js";
 export { dryRunWorkflow, SYNTHESIS_BUDGET, SynthesisTooLarge, synthesizeInstance, type SynthesisBudget } from "./dry-run.js";
 export type { DryRunOptions, DryRunResult } from "./dry-run.js";
@@ -54,8 +54,9 @@ export {
   // Interpolation's placeholders in a string and its lookup order for one, for a host check of what a step reads.
   placeholderValue, placeholdersOf,
 } from "./workflow.js";
-export { compileTransform, compileTransformSyntax, deniedGlobalReferences } from "./code-exec.js";
+export { compileTransform, compileTransformSyntax, deniedGlobalReferences, type TransformOutcome, transformScript } from "./code-exec.js";
 export { resolveSchemaForWorkflow } from "./schema-references.js";
+export { formatPointerWarning, parsePointerWarning, type PointerWarning } from "./pointer-warning.js";
 export { patternRisk, PATTERN_SCREEN_LIMITS } from "./pattern-screen.js";
 export { submitParameters } from "./submit-envelope.js";
 export { getPath, predicateMatches } from "./predicates.js";

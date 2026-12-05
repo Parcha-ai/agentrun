@@ -4,7 +4,7 @@
 // changed line is moved by the release's own versions, changelogs that only gain lines, and changes/ fragments deleted. Any
 // other difference stops the release, naming the files and the commits under the tag the gate never saw: the merge queue
 // can put pull requests ahead of the release pull request (beta.68 carried 11). The cure is a gate on the tag's commit itself:
-// its fragments, at the tag and unfolded, are the publish job's fold's to write into the release, so they are named, not refused.
+// its fragments, at the tag and unfolded, are the verify job's fold's to write into the release, so they are named, not refused.
 //   node scripts/release-gated-cut.mjs --tag <tag> [--cut <sha>]
 // Without --cut it reads the line from the pull request merged as the tag's commit (GITHUB_REPOSITORY, GH_TOKEN). It
 // fetches the cut by its sha when the checkout lacks it: a squash-merged release pull request's head is not on main.
@@ -13,7 +13,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { posix } from 'node:path';
-import { getJson, onMain } from './release-ci-gate.mjs';
+import { BURST, getJson, onMain } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
 
 const LINE = /^Gated cut: ([0-9a-f]{40})\s*$/;
@@ -85,7 +85,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 export function verdict({ cut, tag, cutTree, tagTree, changes, fragments, commits }) {
   const trees = `the tag ${short(tag)} (tree ${short(tagTree)}) and the gated cut ${short(cut)} (tree ${short(cutTree)})`;
   const late = fragments.length
-    ? `\n${plural(fragments.length, 'changes/ fragment')} at the tag, unfolded, which the publish job folds into the release: ${fragments.join(', ')}`
+    ? `\n${plural(fragments.length, 'changes/ fragment')} at the tag, unfolded, which the verify job folds into the release: ${fragments.join(', ')}`
     : '';
   if (cutTree === tagTree) return { pass: true, say: `The release is the tree the gate ran on: ${trees} are the same.${late}` };
   const moves = versionMoves(changes);
@@ -131,13 +131,13 @@ export function cutOffMain({ tag, contained, parents }) {
   return parents[0];
 }
 
-async function cutFromPullRequest(sha) {
-  const repo = process.env.GITHUB_REPOSITORY;
-  if (!repo) {
+/** The gated cut the release pull request merged as `sha` names, read from GitHub. */
+export async function cutFromPullRequest(sha, { repository = process.env.GITHUB_REPOSITORY, token = process.env.GH_TOKEN, fetchImpl, wait } = {}) {
+  if (!repository) {
     console.error('Name the gated cut with --cut <sha>, or set GITHUB_REPOSITORY (and GH_TOKEN) to read it from the release pull request.');
     process.exit(2);
   }
-  const pulls = await getJson(`https://api.github.com/repos/${repo}/commits/${sha}/pulls`, { token: process.env.GH_TOKEN });
+  const pulls = await getJson(`https://api.github.com/repos/${repository}/commits/${sha}/pulls`, { token, fetchImpl, wait, waits: BURST });
   const merged = (Array.isArray(pulls) ? pulls : []).filter(pull => pull?.merge_commit_sha === sha && pull.merged_at);
   if (merged.length !== 1) throw new Error(`no one pull request was merged as ${sha}, so no release pull request names its gated cut`);
   console.log(`The release pull request: #${merged[0].number}.`);

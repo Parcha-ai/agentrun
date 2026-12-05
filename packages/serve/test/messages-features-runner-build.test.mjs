@@ -1,0 +1,101 @@
+// features.messages.said and .learn (GET /capabilities) say what every live runner's build knows, not this server's alone.
+// A message's `said` and `learn: false` are read by the runner that ends its run (runner/learning-end.ts), never by the
+// server. A host whose deploy rolls the server before its runners (runners in processes of their own, a server started
+// with --no-runner) has, for the roll, a new server beside runners of an earlier build: one that does not know `said`
+// keeps the message's whole `content` in the run's learning, silently. So each field is true only while every runner seen
+// within RUNNER_STALE_MS (Runners.live, refusing or not: a refusing runner claims again once its words clear) runs a
+// build that knows it: a release of its floor or later (SAID_FLOOR 0.1.0-beta.64 for said, LEARN_FLOOR 0.1.0-beta.70
+// for learn), or a canary of this server's own build, the rule learn: false's 503 reads (presence.ts knowsLearn). A
+// runner whose row went stale (it died without its close) does not count. With no live runner both are true: nothing
+// runs until one comes, and learn: false is taken then too (refuseLearnWhileEarlierRunner). The other fields of
+// features.messages stay as they were.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { RUNNER_STALE_MS } from "../dist/store/store.js";
+import { sleep } from "./learn-support.mjs";
+import { storeOn, T0 } from "./store-helpers.mjs";
+import { serve } from "./support.mjs";
+
+const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const OTHERS = { steer: true, answer: true, follow_up: true, steer_workflow_runs: false };
+const OLD = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+const NEW = { runner: "runner-new", incarnation: "i-new", refused: null, slots: 4 };
+
+/** features.messages as GET /capabilities says it now. */
+async function messages(api) {
+  const caps = await api("GET", "/capabilities");
+  assert.equal(caps.status, 200, JSON.stringify(caps.body).slice(0, 400));
+  return caps.body.features.messages;
+}
+
+/** features.messages with `said` and `learn` as given, the rest as always. */
+const want = (said, learn) => ({ ...OTHERS, said, learn });
+
+test("a server with runners of their own (--no-runner): said and learn are true with no runner there; false while any live runner's build is below the field's floor (a refusing one too); true once every live runner's build knows it", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  assert.deepEqual(await messages(api), want(true, true), "no runner there yet: nothing runs until one comes");
+  // A release before said (0.1.0-beta.63): it knows neither.
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.63" });
+  assert.deepEqual(await messages(api), want(false, false), "a runner of 0.1.0-beta.63 knows neither");
+  // The first release with said, before learn.
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.64" });
+  assert.deepEqual(await messages(api), want(true, false), "0.1.0-beta.64 knows said, not learn");
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.69" });
+  assert.deepEqual(await messages(api), want(true, false), "0.1.0-beta.69 knows said, not learn");
+  // No build said on its row (a build before runners.version), build metadata, another pre-release tag: none knows either.
+  for (const version of [null, "0.1.0-beta.70+local", "0.1.0-rc.1", "dev"]) {
+    await store.runners.put({ ...OLD, version });
+    assert.deepEqual(await messages(api), want(false, false), `a runner of ${version ?? "no version"} knows neither`);
+  }
+  // The first release with learn.
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.70" });
+  assert.deepEqual(await messages(api), want(true, true), "0.1.0-beta.70 knows both");
+  // Two runners: one rolled, one not. Every live runner counts, whichever would end the run.
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.63" });
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.71" });
+  assert.deepEqual(await messages(api), want(false, false), "one runner of 0.1.0-beta.63 beside one of 0.1.0-beta.71");
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.66" });
+  assert.deepEqual(await messages(api), want(true, false), "0.1.0-beta.66 beside 0.1.0-beta.71: said alone");
+  // A refusing runner of an earlier build still counts: it claims again once its words clear.
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.63", refused: "this runner claims nothing for now." });
+  assert.deepEqual(await messages(api), want(false, false), "a refusing runner of 0.1.0-beta.63 counts");
+  // It went (its close removed its row): the rolled runner alone.
+  await store.runners.remove(OLD.runner, OLD.incarnation);
+  assert.deepEqual(await messages(api), want(true, true), "the runner of 0.1.0-beta.71 alone");
+});
+
+test("a server with its runner beside it (no --no-runner): said and learn are true, that runner's row saying this build", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  for (let i = 0; !(await store.runners.live(RUNNER_STALE_MS)).length; i++) {
+    assert.ok(i < 600, "the runner beside the server says it is there");
+    await sleep(50);
+  }
+  assert.deepEqual((await store.runners.live(RUNNER_STALE_MS)).map((row) => row.version), [VERSION], "the one runner there says this build");
+  assert.deepEqual(await messages(api), want(true, true));
+});
+
+test("messageFieldsKnown: every runner seen within RUNNER_STALE_MS on the store's clock counts, and a row gone stale (a runner that died without its close) does not; a canary knows both only as the server's own build", async (t) => {
+  const { messageFieldsKnown, SAID_FLOOR, LEARN_FLOOR } = await import("../dist/runner/presence.js");
+  assert.equal(typeof messageFieldsKnown, "function", "presence.js says which message fields every live runner knows");
+  assert.equal(SAID_FLOOR, "0.1.0-beta.64", "the first release that carries messagesaid/1");
+  assert.equal(LEARN_FLOOR, "0.1.0-beta.70", "the first release that carries messagelearn/1");
+  const clock = { now: T0 };
+  const { store } = await storeOn(t, { clock });
+  const server = "0.1.0-beta.83";
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: true, learn: true }, "no runner");
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.63" });
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: false, learn: false }, "a live runner of 0.1.0-beta.63");
+  // Still there at the edge of RUNNER_STALE_MS.
+  clock.now = T0 + RUNNER_STALE_MS;
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.71" });
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: false, learn: false }, "the earlier runner at RUNNER_STALE_MS still counts");
+  // One past it: the earlier runner died without its close. Its row is kept (a day), and counts no more.
+  clock.now = T0 + RUNNER_STALE_MS + 1;
+  assert.equal((await store.runners.list()).length, 2, "its row is still in the store");
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: true, learn: true }, "a stale row does not count");
+  // A canary: the server's own build knows both; another build's (one before said sorts above every beta) neither.
+  await store.runners.put({ ...NEW, version: "0.1.0-canary.7.gabc1234" });
+  assert.deepEqual(await messageFieldsKnown(store.runners, "0.1.0-canary.7.gabc1234"), { said: true, learn: true }, "a canary of the server's own build");
+  assert.deepEqual(await messageFieldsKnown(store.runners, "0.1.0-canary.8.gdef5678"), { said: false, learn: false }, "a canary of another build");
+});

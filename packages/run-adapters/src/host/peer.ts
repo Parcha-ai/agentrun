@@ -10,8 +10,10 @@
 //    pin starts holds a copy of every descriptor of the pin's, the socket's too, from fork until exec closes it (it is
 //    close-on-exec): a scan that lands in that window looks again, a little later each time, for about a second, while
 //    every holder that is no pin is a pin's own child still running the pin's own program (not exec'd yet, so only the
-//    pin's code has run in it). A child that still holds it then (a fork that keeps it) is refused, and a holder that is
-//    anything else, a child that has exec'd and kept it included, is refused at once.
+//    pin's code has run in it), or is in the middle of its exec: the kernel gives it the new program before it closes
+//    its close-on-exec descriptors, and until the new program's words are laid out (/proc/<pid>/cmdline reads empty)
+//    only the kernel has run in it. A child that still holds it then (a fork that keeps it) is refused, and a holder
+//    that is anything else, a child that has exec'd and kept it included, is refused at once.
 //  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
 //    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
 //    (this process and its parents aside). A pin of another session that hides its files counts: it could be the caller.
@@ -20,7 +22,7 @@
 // A socket of another user is admitted on its key alone: its holders can't be read from here (the open files of another
 // user's process are closed to this one), and that user can't read the harness's environment either.
 import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { open, readdir, readFile, readlink } from "node:fs/promises";
 import { endianness } from "node:os";
 
 /** A process, pinned: its pid and its start time (in clock ticks since boot, /proc/<pid>/stat field 22), which a later
@@ -54,16 +56,26 @@ export async function pinOf(pid: number): Promise<ProcessPin | undefined> {
   return stat ? { pid, start: stat.start } : undefined;
 }
 
-/** Whether this host has the /proc files the check reads. */
+/** Whether this host has the /proc files the check reads: each opens and reads. Only the head of the TCP table is read:
+ *  the kernel writes the table as it is read, a row per socket of the namespace, and on a host of many thousands of
+ *  sockets writing all of it to learn that it reads costs tens of milliseconds at every session's start. */
 export async function peerCheckable(): Promise<boolean> {
   try {
-    await readFile("/proc/self/net/tcp", "utf8");
+    const table = await open("/proc/self/net/tcp", "r");
+    try {
+      await table.read(Buffer.alloc(TABLE_HEAD), 0, TABLE_HEAD, 0);
+    } finally {
+      await table.close();
+    }
     await readFile("/proc/self/stat", "utf8");
     return true;
   } catch {
     return false;
   }
 }
+
+/** The bytes of the TCP table peerCheckable reads: its header line and a little more. */
+const TABLE_HEAD = 256;
 
 /** One end of a TCP connection: its address as Node gives it (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) and its port. */
 export interface Endpoint {
@@ -282,8 +294,60 @@ async function hostChain(): Promise<ProcessPin[]> {
   return chain;
 }
 
+/** O_CLOEXEC, in the octal flags /proc/<pid>/fdinfo/<fd> shows. */
+const O_CLOEXEC = 0o2000000;
+
+/** What /proc shows of a holder that runs another program than its pin: the bytes its cmdline reads (undefined: not read),
+ *  whether each of its descriptors of the socket is close-on-exec, and whether it is in this process's user namespace. */
+export interface ExecProbe {
+  readonly cmdline: number | undefined;
+  readonly cloexec: readonly boolean[];
+  readonly userNs: boolean;
+}
+
+/**
+ * Whether a holder that runs another program than its pin is in the middle of its exec, and will close the socket by
+ * itself. The kernel gives the process its new program (its exe, its memory) before it closes the close-on-exec
+ * descriptors, and lays out the new program's words only after that: until then its cmdline reads empty. A process
+ * cannot empty its own words once its program runs without a capability (prctl PR_SET_MM, or PR_SET_MM_MAP in a user
+ * namespace of its own), so the holder must be in this process's user namespace too. Every copy of the socket it holds
+ * must be close-on-exec: a copy that is not survives the exec.
+ */
+export function midExec(probe: ExecProbe): boolean {
+  return probe.cmdline === 0 && probe.userNs && probe.cloexec.length > 0 && probe.cloexec.every(Boolean);
+}
+
+/** The ExecProbe of `pid` for the socket `link` (socket:[inode]), read from /proc. */
+async function execProbe(pid: number, link: string): Promise<ExecProbe> {
+  let cmdline: number | undefined;
+  try {
+    cmdline = (await readFile(`/proc/${pid}/cmdline`)).length;
+  } catch {
+    cmdline = undefined;
+  }
+  const cloexec: boolean[] = [];
+  let fds: string[] = [];
+  try {
+    fds = readdirSync(`/proc/${pid}/fd`);
+  } catch {}
+  for (const fd of fds) {
+    try {
+      if (readlinkSync(`/proc/${pid}/fd/${fd}`) !== link) continue;
+      const flags = /^flags:\s+([0-7]+)$/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, "utf8"))?.[1];
+      cloexec.push(flags !== undefined && (Number.parseInt(flags, 8) & O_CLOEXEC) !== 0);
+    } catch {
+      // Closed while it was read.
+    }
+  }
+  let userNs = false;
+  try {
+    userNs = readlinkSync(`/proc/${pid}/ns/user`) === readlinkSync("/proc/self/ns/user");
+  } catch {}
+  return { cmdline, cloexec, userNs };
+}
+
 /** The waits, in milliseconds, before each look again at a socket a pin's own child holds too: about a second in all, for
- *  a child between fork and exec on a loaded host. */
+ *  a child between fork and exec, or in the middle of its exec, on a loaded host. */
 const SETTLE_MS = [1, 2, 5, 10, 25, 50, 100, 200, 300, 500];
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -359,9 +423,10 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     return { held, stranger: held.length < found.length || held.some((pin) => !live.some((own) => samePin(own, pin))) };
   };
   /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
-   *  exec'd yet: only the pin's code has run in it), or has let go of the socket since, or is gone. A child that runs
-   *  another program and still holds the socket kept it across exec: it is refused at once, even if it lets go later. One
-   *  that runs another program and holds it no more exec'd after the scan read it, and its exec closed it. */
+   *  exec'd yet: only the pin's code has run in it), is in the middle of its exec (midExec), or has let go of the socket
+   *  since, or is gone. A child that runs another program and still holds the socket kept it across exec: it is refused
+   *  at once, even if it lets go later. One that runs another program and holds it no more exec'd after the scan read
+   *  it, and its exec closed it. */
   const pinsChildren = async (found: number[]): Promise<boolean> => {
     for (const pid of found) {
       const stat = await statOf(pid);
@@ -370,7 +435,13 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
       if (!live.some((own) => own.pid === stat.ppid)) return false;
       const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
       if (its !== undefined && its === parents) continue;
-      const holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      if (holds === true) {
+        if (midExec(await execProbe(pid, `socket:[${inode}]`))) continue;
+        // Not in the middle of its exec when the probe read it: its exec may have ended since it was read holding the
+        // socket, and closed it. It is read again, as it is now.
+        holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      }
       if (holds === null || (holds === undefined && exited(pid))) continue;
       if (holds !== false) return false;
     }

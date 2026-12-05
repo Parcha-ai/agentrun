@@ -27,6 +27,9 @@ const { notAuditableOf } = await import("../dist/runner/audit.js");
 const { lastOwnRuns } = await import("../dist/learn/compile.js");
 const { pastRunsOverStore } = await import("../dist/store-reads/learning.js");
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 const TIMING = { leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 const WAIT_MS = 30_000;
@@ -53,7 +56,7 @@ test("a run's disk is kept on its row from its launch: a named disk by its id, i
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
   await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
-  const base = { input: { content: "Q" }, title: "t", place: { mode: "runner" } };
+  const base = { input: { content: "Q" }, title: "t", place: { mode: "runner" }, caller: CALLER };
   const made = async (id, launch) => store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ ...base, ...launch }) });
   assert.equal((await made("on-a", launchDisk("disk-a"))).disk, "disk-a");
   assert.equal((await made("on-b", launchDisk("disk-b"))).disk, "disk-b");
@@ -70,7 +73,7 @@ test("a run's disk is kept on its row from its launch: a named disk by its id, i
 
 /** What a run's purge keeps of its spend (store Runs.purge PurgeKept). */
 const KEPT = { meters: null, spend: { usd: 0.1, basis: "list" }, learning: null };
-const BASE = { input: { content: "Q" }, title: "t", place: { mode: "runner" } };
+const BASE = { input: { content: "Q" }, title: "t", place: { mode: "runner" }, caller: CALLER };
 /** Run `id` of agent-1 on the launch `launch` gives it, ended, then purged: its tombstone. */
 async function purgedRun(store, id, launch) {
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ ...BASE, ...launch }) });
@@ -165,7 +168,7 @@ test("a runner runs a named-disk launch with no seed, no # Learned section and n
   // A start made before its run's disk was read (a run queued before this build, or reopened): the default disk's
   // corrections and workflows in a named-disk run's body.
   const learning = { seed: "a".repeat(40), section: `# Learned\n- ${MARK.default}`, workflows: ["answer"], model: "m-1", use: true, settings: { compile_after: 1, audit_every: 2 } };
-  const base = { input: { content: "Q" }, title: "t", place: { mode: "runner" }, learning };
+  const base = { input: { content: "Q" }, title: "t", place: { mode: "runner" }, caller: CALLER, learning };
   const stored = launchBody({ ...base, ...launchDisk("disk-b") });
   // What the runner's dispatch hands the harness it picks: the launch as the run runs it.
   const ran = async (body) => {
@@ -201,7 +204,7 @@ async function world(t) {
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: { compile_after: 2 } } });
   const run = async (runId, { disk, content, learns = false }) => {
     const seed = learns ? (await server.learning.seed("agent-1")).save.id : undefined;
-    const launch = { input: { content }, title: "t", place: { mode: "runner" }, ...launchDisk(disk), ...(learns ? { learning: { seed, section: "" } } : {}) };
+    const launch = { input: { content }, title: "t", place: { mode: "runner" }, caller: CALLER, ...launchDisk(disk), ...(learns ? { learning: { seed, section: "" } } : {}) };
     await server.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody(launch) });
     const store = await openSqliteStore({ dataDir: local, role: "runner" });
     open.push(() => store.close());
@@ -256,7 +259,7 @@ test("the cost page's revision ledger is the default disk's: a named disk's repl
   const A = "a".repeat(16);
   const end = async (id, disk, cost, metrics, extra = {}) => {
     clock.now += 60_000;
-    const launch = { input: { content: "Q" }, title: "t", place: { mode: "runner" }, learning: { seed: "a".repeat(40), section: "" }, ...launchDisk(disk), ...extra };
+    const launch = { input: { content: "Q" }, title: "t", place: { mode: "runner" }, caller: CALLER, learning: { seed: "a".repeat(40), section: "" }, ...launchDisk(disk), ...extra };
     await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody(launch) });
     const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
     await store.runs.update(claim, { state: "ended", costUsd: cost, metrics });

@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
 import { DAYTONA, DOCKER, MODAL, mountsOf, ORGO, PHONE_HARNESS } from "../dist/index.js";
 import { HostedProvider } from "../dist/hosted/provider.js";
+import { hostedCommands } from "../dist/hosted/scripts.js";
 import { fakeDialHost } from "./fake-dial-host.mjs";
 import { fakeHost } from "./fake-host.mjs";
 
@@ -81,7 +82,8 @@ test("a hosted create of a synced folder: install makes /workspace the computer 
 	const [m] = fake.machines.values();
 	assert.deepEqual(m.box.workspace, { path: "/workspace", type: "dir", owner: "2510:2510", mode: 0o700 }, "install made it the computer user's");
 	const runs = fake.events.filter((event) => event.machine === m.id).map(({ what }) => what);
-	assert.ok(runs.indexOf("run install") < runs.indexOf("run start"), runs.join(", "));
+	assert.ok(runs.includes("run boot") && !runs.includes("run install"), `made by the install in the one command that then starts init: ${runs.join(", ")}`);
+	assert.deepEqual(hostedCommands({ workspace: true }).boot.slice(11, 13), ["/workspace", "2510:2510"], "boot gives install the synced folder and its user");
 	assert.equal(m.labels["agentrun.mount"], JSON.stringify(SYNC));
 	assert.equal(m.request.egress, false, "no egress: nothing in the computer reaches a disk");
 	assert.deepEqual(fake.rootRuns, [], "no Archil step");

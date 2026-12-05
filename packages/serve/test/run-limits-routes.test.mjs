@@ -103,10 +103,30 @@ test("a trigger's target takes limits: its runs start with them, capped at their
   await follow(api, first.run_id, ["completed"]);
 });
 
-test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split", async (t) => {
+test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split, which paid tools' providers an allowance may name, and that a run may be started never to be raised, priced expected, given a ceiling or given rates", async (t) => {
   const { api } = await serve(t, { runner: false });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.budgets, { limits: false, allowances: true });
+  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal", "monid"], raises: true, cap_pricing: true, ceiling: true, rates: true });
+});
+
+test("an inline run takes an allowance for fal, the paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  const limits = { time_usd: 0, other_usd: 0.5, allowances: [{ provider: "fal", usd: 0.25 }] };
+  const created = await api("POST", "/runs", INLINE({ limits }, "limits-fal"));
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.deepEqual(created.body.cost.limits, limits);
+  assert.deepEqual((await launchOf(store, created.body.run_id)).limits.allowances, [{ provider: "fal", usd: 0.25 }]);
+  await follow(api, created.body.run_id, ["completed"]);
+});
+
+test("an inline run takes an allowance for monid, the other paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  const limits = { time_usd: 0, other_usd: 0.5, allowances: [{ provider: "monid", usd: 0.25 }] };
+  const created = await api("POST", "/runs", INLINE({ limits }, "limits-monid"));
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.deepEqual(created.body.cost.limits, limits);
+  assert.deepEqual((await launchOf(store, created.body.run_id)).limits.allowances, [{ provider: "monid", usd: 0.25 }]);
+  await follow(api, created.body.run_id, ["completed"]);
 });
 
 test("the OpenAPI document's capabilities describe budgets.allowances as a required boolean", async (t) => {
@@ -115,6 +135,7 @@ test("the OpenAPI document's capabilities describe budgets.allowances as a requi
   const budgets = doc.components.schemas.Capabilities.properties.budgets;
   assert.deepEqual(budgets.required, ["limits", "allowances"]);
   assert.equal(budgets.properties.allowances.type, "boolean");
+  assert.equal(budgets.properties.tool_providers.type, "array", "optional: a server before it takes an allowance for no paid tool");
   assert.equal(budgets.properties.limits.type, "boolean");
 });
 

@@ -1,0 +1,405 @@
+// The step marks of a run's first tool call (src/step-marks.ts), each piece of time from the model's tool_use to the
+// command's result that had no mark of its own:
+// - the gate before the call's intent, whole (loop.gate) and its parts: the kernel's beforeIntent hooks
+//   (loop.gate.intent), the cap's wrap-up read of the run's spend (loop.gate.wrap_up) and the run's own gate
+//   (loop.gate.spec);
+// - from the gate's allow to the host's call (loop.tool.checkpoint: pi's execute checkpoint commit and its execute's
+//   reads), the flush before a side effect (loop.tool.flush), the call's COMPUTER_CALLS commit (loop.tool.calls), the
+//   kernel's beforeResult point (loop.tool.before_result) and from the host's answer to the next model request
+//   (loop.tool.result: pi's afterTool and its result commit);
+// - the run process's ask to make its sandbox, across the channel to the runner (computer.hop), the synced folder's
+//   listing on the disk (computer.stored: its pages and entries), each read of the machine by its provider
+//   (computer.provider_attach: its ordinal in the claim and its caller) and each sync of the synced folder
+//   (computer.sync: the call that asked it, the entries listed and put, whether it answers more than one call).
+// The loop's steps are said once, for the claim's first tool call; the computer's each time. Their fields are counts,
+// ordinals and fixed words: never a path, a file's name, a key or the command.
+//
+// A Mode 2 run in a process of its own (run-child-host.ts childLoops), on a loopback Daytona sandbox that holds the run's
+// folder as a synced folder over the Archil fake, its model a loopback gateway that asks one bash call and then answers;
+// the claim's second read of its machine (the runner's folder for the MCP's files, attachedIn) and a remake's, at the
+// claim's own seam; the sync's fields at syncingClient over syncOf.
+import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { readBackOf, syncingClient } from "@parcha/agentrun-computer";
+import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+import { memoryIntervals } from "./memory-intervals.mjs";
+
+// No host model setting or model key from this process reaches the run below: its model is the loopback gateway's.
+for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_)/.test(name)) delete process.env[name];
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
+const { archilWorkspace, computerForClaim, runKey, ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
+const { childLoops } = await import("../dist/runner/run-child-host.js");
+const { routeOf } = await import("../dist/runner/model-route.js");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { bookedIn } = await import("../dist/paid-calls.js");
+const { attachedIn, runHands } = await import("../dist/workspace/run-tools.js");
+const { syncOf } = await import("../dist/workspace/synced-folder.js");
+const { stepMarks } = await import("../dist/step-marks.js");
+const { stepMarksOf } = await import("../scripts/run-steps.mjs");
+
+const RUN = "run-1";
+const AGENT = "agent-1";
+const SEAL_KEY = Buffer.alloc(32, 7);
+const DISK = { diskId: "dsk-0000000000000005", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+/** Keys of the run's: fakes, never a real key's shape. */
+const SEALED = "fake-test-key-start-marks-model-0001";
+const DAYTONA_KEY = "fake-test-key-start-marks-daytona-0001";
+const ARCHIL_KEY = "fake-test-key-start-marks-archil-0001";
+const PROMPT = "List the start-marks folder please.";
+const COMMAND = "echo start-marks-command-body";
+/** The files the run's disk holds before its claim: their names never reach a mark. */
+const FILES = ["start-marks-alpha.txt", "start-marks-beta.txt", "start-marks-dir/start-marks-gamma.txt"];
+const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
+after(closeOpenSessions);
+
+const dirs = [];
+after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+const scratch = (name) => {
+  const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), name)));
+  dirs.push(dir);
+  return dir;
+};
+
+const until = async (done, what, ms = 60_000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
+
+/** Each step's fields as `name=value`, every one a label, a count or an ordinal: never a path, a name or a key. */
+const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|put=\d+|coalesced=[01]|failed=1)$/;
+
+/** The computerd calls a sync is asked by (mount-archil.ts syncingClient): one that may change the folder, or a read that
+ *  saw its process end; `claim`, the claim's own (its release's final one). */
+const SYNC_WHY = new Set(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "tar.push.write", "exec.run", "process.start", "process.write", "process.signal", "process.wait", "process.read", "claim"]);
+
+/** A Daytona sandbox vendor on loopback: each create a fake computer over a folder of its own, holding the run's folder
+ *  as a synced folder read back under the claim's epoch (its labels'). */
+function syncedVendor() {
+  const held = new Map();
+  const provider = {
+    id: "fake",
+    version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [],
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    async list(labels) {
+      const listed = [...held.values()].filter((one) => Object.entries(labels).every(([name, value]) => one.labels[name] === value));
+      return { ok: true, value: listed.map((one) => ({ ref: one.ref, labels: one.labels, state: "running", network: "none" })) };
+    },
+    async create(spec, context) {
+      context.mark?.("create", 0);
+      assert.deepEqual(spec.mount, { kind: "sync" }, "the run's folder is synced into it");
+      const ref = { id: `c${held.size + 1}`, name: `c${held.size + 1}` };
+      const epoch = Number(spec.labels["agentrun.epoch"]);
+      held.set(ref.id, { ref, labels: spec.labels, computer: fakeComputer(scratch("start-marks-box-"), { readBack: { kind: "sync", epoch } }) });
+      return { ok: true, value: ref };
+    },
+    async connect(ref) {
+      const one = held.get(ref.id);
+      return { ok: true, value: { client: one.computer.client, hello: HELLO, close: async () => {} } };
+    },
+    async attach(ref) {
+      const one = held.get(ref.id);
+      if (!one) return { ok: false, error: { code: "not_found", message: `no fake computer has the id ${ref.id}` } };
+      const read = await one.computer.readBack();
+      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+    },
+    async release(ref) {
+      held.delete(ref.id);
+      return { ok: true, value: undefined };
+    },
+  };
+  return { provider, held };
+}
+
+/** run-1 in Mode 2 on a synced Daytona sandbox, in a process of its own, its model asking one bash call and then
+ *  answering: until it rests. The log (every line the runner, its loops and the run's process said, in order), the
+ *  gateway, the run's row and the disk. */
+async function bashRun(t) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "start-marks-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const lines = [];
+  const log = (line) => lines.push(line);
+  let asked = 0;
+  const gw = await startFauxGateway({
+    call: (request) => (request.path.endsWith("/v1/messages") && (asked += 1) === 1 ? { name: "bash", input: { command: COMMAND } } : undefined),
+    text: "done",
+  });
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await gw.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: AGENT, name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "daytona" }, tools: ["bash"] } });
+  await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", SEALED);
+  await putSealedKey(server, SEAL_KEY, "DAYTONA_API_KEY", DAYTONA_KEY);
+  // Mode 2: the agent's Archil disk, the in-memory fake, its folder holding FILES.
+  await saveArchilSettings(server, DISK);
+  await storeAgentDisk(server, AGENT, { diskId: DISK.diskId });
+  await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), ARCHIL_KEY));
+  const disk = new FakeArchilDisk();
+  disk.id = DISK.diskId;
+  for (const name of FILES) disk.files.set(`${runKey(AGENT, RUN)}/${name}`, Buffer.from(`held ${name}`));
+  const control = archilControlFetch();
+  await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: { input: { content: PROMPT }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
+  await server.flush?.();
+  const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, AGENTRUN_TELEMETRY: "0", NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
+  const vendor = syncedVendor();
+  const computerDeps = { kinds: KINDS, providers: { daytona: () => vendor.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim, computerDeps, log, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
+  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
+  }, "the run rests");
+  return { lines, gw, row, disk };
+}
+
+/** The new steps of a first tool call on a synced sandbox, in the order their lines are said (each as its step ends),
+ *  among the computer's steps they sit between: the gate's parts and the whole, pi's checkpoint and the flush; inside the
+ *  call, the hop to the runner, the folder's listing, the image, the folder pushed in, the provider's read of the
+ *  machine under the attach, the attach and the scratch folder; then the call's COMPUTER_CALLS commit (a Mode 2 run's
+ *  computer calls come back from the runner's Workspace into the run's process as the tool call's, so they are recorded
+ *  on its row), the beforeResult point and the result. */
+const FIRST_CALL = [
+  "loop.gate.intent",
+  "loop.gate.wrap_up",
+  "loop.gate.spec",
+  "loop.gate",
+  "loop.tool.checkpoint",
+  "loop.tool.flush",
+  "computer.hop",
+  "computer.stored",
+  "computer.image",
+  "computer.folder",
+  "computer.provider_attach",
+  "computer.attach",
+  "computer.scratch",
+  "loop.tool.calls",
+  "loop.tool.before_result",
+  "loop.tool.result",
+];
+
+test("a Mode 2 run on a synced sandbox in a process of its own: its first bash call says each step from the gate to its result once, in order, with its fields; each sync of the folder is said with why it ran", { timeout: 120_000 }, async (t) => {
+  const { lines, gw, row, disk } = await bashRun(t);
+  assert.equal(row.state, "ended", `the run ran: ${JSON.stringify(row)}\n${lines.join("\n")}`);
+  const answered = gw.requests.filter((request) => request.path.endsWith("/v1/messages")).at(-1);
+  assert.ok(JSON.stringify(answered?.body?.messages ?? []).includes("tool_result"), "the bash call ran and its result went back to the model");
+  const steps = lines.filter((line) => /(?:^|\s)event=step(?:\s|$)/.test(line));
+  const marks = stepMarksOf(steps.join("\n"));
+  assert.equal(marks.length, steps.length, `every step line parses:\n${steps.join("\n")}`);
+  assert.ok(marks.every((mark) => mark.run === RUN), `each line its run's:\n${steps.join("\n")}`);
+  const said = marks.map((mark) => mark.step).filter((step) => FIRST_CALL.includes(step));
+  assert.deepEqual(said, FIRST_CALL, `each step once, in order:\n${steps.join("\n")}`);
+  const one = (step) => marks.find((mark) => mark.step === step);
+  // The folder's listing on the disk: every page its recursive listing read, and the entries it found.
+  const listed = disk.calls.filter((call) => call.op === "listPage" && call.recursive && call.prefix === `${runKey(AGENT, RUN)}/`).length;
+  const stored = one("computer.stored").fields;
+  assert.deepEqual(Object.keys(stored), ["pages", "entries"], "the listing's pages and its entries");
+  assert.equal(stored.pages, String(listed), "every page of the disk's listing of the folder");
+  assert.ok(listed >= 2, `the listing took pages: ${listed}`);
+  assert.ok(Number(stored.entries) >= FILES.length + 1, `the entries it listed, the three files and the folder above one among them: ${stored.entries}`);
+  assert.deepEqual(one("computer.provider_attach").fields, { ordinal: "1", caller: "setup" }, "the claim's first read of its machine, by the sandbox's set-up");
+  assert.deepEqual(one("computer.hop").fields, {}, "the hop says its length alone");
+  // The syncs inside the call: each after the scratch folder (set up unsynced) and before its beforeResult point.
+  const at = (step) => marks.findIndex((mark) => mark.step === step);
+  const syncs = marks.slice(at("computer.scratch"), at("loop.tool.before_result")).filter((mark) => mark.step === "computer.sync");
+  assert.ok(syncs.length >= 2, `the bash call's process calls synced the folder at least twice:\n${steps.join("\n")}`);
+  for (const sync of syncs) {
+    assert.ok(SYNC_WHY.has(sync.fields.why), `a sync says the call that asked it: ${JSON.stringify(sync.fields)}`);
+    assert.match(sync.fields.listed, /^\d+$/, "the entries it listed");
+    assert.match(sync.fields.put, /^\d+$/, "the entries it put");
+    assert.match(sync.fields.coalesced, /^[01]$/, "whether it answers more than one call");
+  }
+  assert.ok(Number(syncs[0].fields.put) >= 1, "the first sync puts the scratch folder the set-up made unsynced");
+  // Only labels, counts and ordinals: never a key, the prompt, the command, a file's name or a path.
+  for (const line of lines) for (const key of [SEALED, DAYTONA_KEY, ARCHIL_KEY]) assert.ok(!line.includes(key), `a line carries a key: ${line}`);
+  for (const line of steps) for (const word of [PROMPT, COMMAND, "start-marks-command-body", "Work.", gw.url, "start-marks-", runKey(AGENT, RUN), "/workspace", DISK.diskId]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
+  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, FIELD, `a step's fields are labels, counts and ordinals: ${name}=${value}`);
+});
+
+test("every call a sync can say it was asked by passes the field check, a tar push's three words included", () => {
+  for (const why of SYNC_WHY) assert.match(`why=${why}`, FIELD, `why=${why}`);
+  assert.doesNotMatch("why=tar.push.", FIELD, "a word ends each dot");
+});
+
+/** The server's settings in memory, as the store keeps them. */
+function memorySettings() {
+  const rows = new Map();
+  return {
+    get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),
+    put: async (key, value) => void rows.set(key, structuredClone(value)),
+    putIfAbsent: async (key, value) => structuredClone(rows.has(key) ? rows.get(key) : (rows.set(key, structuredClone(value)), value)),
+    replaceIf: async (key, was, value) => rows.has(key) && JSON.stringify(rows.get(key)) === JSON.stringify(was) && (rows.set(key, structuredClone(value)), true),
+    removeIf: async (key, was) => rows.has(key) && JSON.stringify(rows.get(key)) === JSON.stringify(was) && rows.delete(key),
+    remove: async (key) => void rows.delete(key),
+    all: async (filter) => [...rows].filter(([key]) => !filter?.prefix || key.startsWith(filter.prefix)).map(([key, value]) => ({ key, value: structuredClone(value) })),
+  };
+}
+
+/** A Mode 2 claim (epoch 3) of a synced Daytona sandbox at the claim's own seam (computerForClaim), over the Archil fake
+ *  `disk` holding three files: made at the run's first call of it. `lose(id, method)`: the provider deletes that machine
+ *  at that call. The runner's log is `lines`. */
+async function syncedClaim(lines) {
+  const keys = new Map();
+  const store = {
+    agents: { revision: async () => undefined },
+    sealedKeys: { get: async (name) => keys.get(name), put: async (name, sealed) => void keys.set(name, sealed), remove: async () => {}, all: async () => [], clock: async () => Date.now() },
+    computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
+    computerIntervals: memoryIntervals(),
+    settings: memorySettings(),
+  };
+  const sealKey = Buffer.alloc(32, 9);
+  await putSealedKey(store, sealKey, "DAYTONA_API_KEY", DAYTONA_KEY);
+  const disk = new FakeArchilDisk();
+  const folder = runKey("acme", "r1");
+  for (const name of ["a.txt", "b.txt", "c.txt"]) disk.files.set(`${folder}/${name}`, Buffer.from(name));
+  const record = { lose: () => false };
+  const held = new Map();
+  let made = 0;
+  const provider = {
+    id: "fake", version: "0", capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }), check: () => [],
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    list: async () => ({ ok: true, value: [] }),
+    async create() {
+      const id = `c${(made += 1)}`;
+      held.set(id, fakeComputer(scratch("start-marks-claim-"), { readBack: { kind: "sync", epoch: 3 } }));
+      return { ok: true, value: { id, name: id } };
+    },
+    async connect(ref) {
+      const client = {
+        async call(method, params) {
+          if (!held.has(ref.id)) return { ok: false, error: { code: "gone", message: `the connection to ${ref.id} ended` } };
+          if (record.lose(ref.id, method)) {
+            held.delete(ref.id);
+            return { ok: false, error: { code: "gone", message: `the connection to ${ref.id} ended` } };
+          }
+          return held.get(ref.id).client.call(method, params);
+        },
+        close() {},
+      };
+      return { ok: true, value: { client, hello: HELLO, close: async () => {} } };
+    },
+    async attach(ref) {
+      const one = held.get(ref.id);
+      if (!one) return { ok: false, error: { code: "not_found", message: `no fake computer has the id ${ref.id}` } };
+      const read = await one.readBack();
+      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+    },
+    async release(ref) {
+      held.delete(ref.id);
+      return { ok: true, value: undefined };
+    },
+  };
+  const workspace = archilWorkspace(disk, folder);
+  const answer = await computerForClaim({ runId: RUN, epoch: 3, computer: { kind: "sandbox", provider: "daytona" } }, store, {
+    mode: 2, kinds: KINDS, sealKey, providers: { daytona: () => provider },
+    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+    workspace, check: { readBackOf, epoch: 3 }, log: (line) => void lines.push(line),
+    launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
+  });
+  const inTool = (body) => bookedIn({ call: "toolu_1", pause: async () => {} }, body);
+  return { answer, workspace, record, inTool, held };
+}
+
+test("each read of the claim's machine by its provider is said with its ordinal in the claim and its caller: the set-up's, then the runner's folder that follows the sandbox (attachedIn), then a remake's", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const { answer, workspace, record, inTool } = await syncedClaim(lines);
+  t.after(() => answer.release().catch(() => {}));
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT, mark: stepMarks(RUN, (line) => void lines.push(line)) });
+  await inTool(() => hands.workspace.write("one.txt", "1\n"));
+  const reads = () => stepMarksOf(lines.join("\n")).filter((mark) => mark.step === "computer.provider_attach").map((mark) => mark.fields);
+  assert.deepEqual(reads(), [{ ordinal: "1", caller: "setup" }], `the first call made it, its set-up's attach reading it:\n${lines.join("\n")}`);
+  await inTool(() => hands.workspace.write("two.txt", "2\n"));
+  assert.equal(reads().length, 1, "a later call of the run's tools reads nothing again");
+  const filed = await attachedIn(workspace, answer.computer);
+  await filed.write("filed.txt", "filed\n");
+  assert.deepEqual(reads(), [{ ordinal: "1", caller: "setup" }, { ordinal: "2", caller: "following" }], `the runner's folder for the MCP's files reads it again:\n${lines.join("\n")}`);
+  // Lost: the next call starts a new one in its place, whose folder is read back before it serves the call.
+  record.lose = (id, method) => id === "c1" && method === "files.stat";
+  const client = answer.computer.computer.client;
+  assert.equal((await inTool(() => client.call("files.stat", { path: "/workspace" }))).ok, false, "the call the loss cut fails");
+  const next = await inTool(() => client.call("files.stat", { path: "/workspace" }));
+  assert.equal(next.ok, true, `the next runs on the new one: ${JSON.stringify(next)}\n${lines.join("\n")}`);
+  assert.deepEqual(reads(), [{ ordinal: "1", caller: "setup" }, { ordinal: "2", caller: "following" }, { ordinal: "3", caller: "remake" }], `the remake reads its new machine:\n${lines.join("\n")}`);
+  // Its folder listed on the disk at the first call (three files, in two pages of the fake's two), and again at the remake,
+  // the files written since among it.
+  const stored = stepMarksOf(lines.join("\n")).filter((mark) => mark.step === "computer.stored").map((mark) => mark.fields);
+  assert.equal(stored.length, 2, "the claim's listing and the remake's");
+  assert.deepEqual(stored[0], { pages: "2", entries: "3" }, "the claim's listing: three files in two pages");
+  assert.ok(Number(stored[1].entries) > 3 && Number(stored[1].pages) >= 2, `the remake's listing holds what was written since: ${JSON.stringify(stored[1])}`);
+  for (const line of lines.filter((one) => / event=step /.test(one))) for (const word of ["a.txt", "one.txt", "filed.txt", "acme", "/workspace"]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
+});
+
+test("each sync of a synced folder is said: the call that asked it, the entries it listed and put, and whether it answers more than one call; a failed one says so; the claim's own says claim", async () => {
+  const lines = [];
+  const mark = stepMarks(RUN, (line) => void lines.push(line));
+  const gates = [];
+  let fails = false;
+  const folder = {
+    async sync(options = {}) {
+      options.listed?.(5);
+      await new Promise((resolve) => gates.push(resolve));
+      return fails ? { ok: false, error: { code: "refused", message: "the disk refused a put of /workspace/secret-name.txt" } } : { ok: true, value: { put: 2, mkdir: 1, removed: 0, meta: false } };
+    },
+  };
+  const raw = { call: async () => ({ ok: true, value: {} }), close() {} };
+  const sync = syncOf({ folder }, mark);
+  const client = syncingClient(raw, sync);
+  const syncs = () => stepMarksOf(lines.join("\n")).filter((one) => one.step === "computer.sync").map((one) => one.fields);
+  // One call, one sync.
+  const first = client.call("files.write", { path: "/workspace/x", data: "" });
+  await until(() => gates.length === 1, "the first sync runs");
+  // Two calls while it runs share one more.
+  const second = client.call("files.mkdir", { path: "/workspace/d" });
+  const third = client.call("files.remove", { path: "/workspace/y" });
+  gates.shift()();
+  await first;
+  await until(() => gates.length === 1, "the shared sync runs");
+  gates.shift()();
+  await Promise.all([second, third]);
+  assert.deepEqual(syncs(), [
+    { why: "files.write", listed: "5", put: "3", coalesced: "0" },
+    { why: "files.mkdir", listed: "5", put: "3", coalesced: "1" },
+  ]);
+  // A failed one, and the claim's own (its release's final sync, asked by no call).
+  fails = true;
+  const failing = client.call("process.start", { argv: ["true"] });
+  await until(() => gates.length === 1, "the failing sync runs");
+  gates.shift()();
+  await failing;
+  fails = false;
+  const final = sync();
+  await until(() => gates.length === 1, "the claim's sync runs");
+  gates.shift()();
+  assert.equal((await final).ok, true);
+  assert.deepEqual(syncs().slice(2), [
+    { why: "process.start", listed: "5", coalesced: "0", failed: "1" },
+    { why: "claim", listed: "5", put: "3", coalesced: "0" },
+  ]);
+  for (const line of lines) assert.ok(!line.includes("secret-name") && !line.includes("/workspace"), `a sync line carries a path: ${line}`);
+});

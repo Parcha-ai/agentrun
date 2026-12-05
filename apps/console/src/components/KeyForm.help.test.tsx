@@ -9,7 +9,7 @@ import type { ToolKey } from "@/lib/v2";
 // key row's id (serve's MODEL_KEYS). Any other row gets neither, and still renders.
 // The format hints are built here at run time, never written as a key-shaped literal.
 const shape = (...parts: string[]) => [...parts, "…"].join("-");
-const row = (id: string, label: string, field: string): ToolKey => ({ id: id as ToolKey["id"], kind: "model", label, fields: [{ name: field, set: false, source: null }], secrets: [], check: null, unlocks: [], harnesses: ["pi"] });
+const row = (id: string, label: string, field: string): ToolKey => ({ id: id as ToolKey["id"], kind: "model", label, fields: [{ name: field, set: false, source: null }], secrets: [], check: null, run_refusal: null, unlocks: [], harnesses: ["pi"] });
 const html = (k: ToolKey) => renderToStaticMarkup(createElement(KeyForm, { tool: k, fields: k.fields, onSave: async () => null, onCancel: () => {} }));
 const link = (h: string) => /<a [^>]*>Get a key<\/a>/.exec(h)?.[0] ?? "";
 const placeholder = (h: string) => /<input [^>]*placeholder="([^"]*)"/.exec(h)?.[1];

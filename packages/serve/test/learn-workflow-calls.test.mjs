@@ -181,6 +181,32 @@ test("a call whose record says refused is refused only while nothing was booked 
   assert.deepEqual(outcomes([allowed("c1"), start("c1"), kept("c1", { ended: "failed" }), end("c1"), allowed("c1"), start("c1"), kept("c1", refused), end("c1")]), [["agent", "failed", 0]]);
 });
 
+test("an agent's call its gate let go that a crash cut before it kept any record, never issued again, is one of the run's calls: failed, its $ unknown, so a run whose other calls were refused is no all-refused run", () => {
+  const refused = { ended: "failed", refused: true };
+  /** The mark as the gate keeps it now: the call, and the workflow and digest it names (adapter-loop.ts learnedEntry). */
+  const named = (call, workflow = "b", digest = "e".repeat(16)) => ({ kind: LEARNED_ALLOWED, conversationId: ROOT, data: { call, workflow, digest } });
+  // c1 refused at its gate; c2 let go, its node booked, then a crash: no record of c2, and it was never issued again.
+  const entries = [start("c1"), kept("c1", refused), end("c1"), named("c2"), start("c2"), ...node(2, 0.25)];
+  const calls = workflowCallsOf(entries);
+  assert.deepEqual(calls, [
+    { workflow: "a", digest: D, caller: "agent", outcome: "refused", usd: 0 },
+    { workflow: "b", digest: "e".repeat(16), caller: "agent", outcome: "failed", usd: null },
+  ]);
+  // What the run's path reads (store-reads/learning.ts runPathOverStore): every call refused would make the run the agent's.
+  assert.equal(calls.every((call) => call.outcome === "refused"), false, "an attempt that may have run and spent keeps the run off the all-refused path");
+  // Marked twice (let go, cut, let go again, cut again): one call.
+  assert.equal(workflowCallsOf([named("c2"), start("c2"), named("c2"), start("c2")]).length, 1);
+  // A call with any record of its own is that record's, as before: the mark adds nothing.
+  assert.deepEqual(workflowCallsOf([named("c2"), start("c2"), kept("c2", { workflow: "b", ended: "complete" }), end("c2")]).map((call) => call.outcome), ["answered"]);
+  // In journal order with the recorded calls: a call to b cut before its record, then a call to a the agent made after
+  // it and completed, reads b then a, so the run's last call (runPathOverStore) is a's.
+  assert.deepEqual(workflowCallsOf([named("c2"), start("c2"), ...node(2, 0.25), start("c3"), kept("c3", { ended: "complete" }), end("c3")]).map(({ workflow, outcome }) => [workflow, outcome]), [["b", "failed"], ["a", "answered"]]);
+  // And after one recorded before it.
+  assert.deepEqual(workflowCallsOf([start("c3"), kept("c3", { ended: "complete" }), end("c3"), named("c2"), start("c2")]).map(({ workflow }) => workflow), ["a", "b"]);
+  // A mark kept before marks named their workflow (only `call`) can't name it: left out, as before.
+  assert.deepEqual(workflowCallsOf([allowed("c2"), start("c2"), ...node(2, 0.25)]), []);
+});
+
 test("a CLI's own side request in a refused call's window (its title or summary helper on another model) is no proof the call spent: it stays refused at $0", () => {
   const refused = { ended: "failed", refused: true };
   const outcomes = (entries) => workflowCallsOf(entries).map(({ caller, outcome, usd }) => [caller, outcome, usd]);
