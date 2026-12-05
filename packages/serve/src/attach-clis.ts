@@ -26,14 +26,26 @@ export const CLAUDE_CLI: AttachCli = "claude";
 /** The harness whose pinned Claude Code CLI a Claude Code pane runs: claude-agent's, read from its facts (its install,
  *  harness-install.ts, and its model policy). */
 export const CLAUDE_HARNESS = claudeFacts.id;
+/** agy's attach CLI (Antigravity's): its harness's id (harness-agy.ts AGY_ID). Like Claude Code, its terminal UI is the
+ *  CLI: it runs whole on the runner under the pane's terminal host (runner/agy-attach.ts), and `agentrun agy` is a
+ *  terminal of it. */
+export const AGY_CLI: AttachCli = "agy";
+/** The harness each pane CLI's process is: what this server must offer (harness-allow.ts) for a pane of it to start and to
+ *  be claimed, whatever the agent's own harness is. agy's pane is the agy harness's pinned CLI, Claude Code's is
+ *  claude-agent's, and Codex's and pi's are their harnesses'. */
+export const PANE_HARNESS: Readonly<Record<AttachCli, string>> = { [CODEX_CLI]: codexFacts.id, [PI_CLI]: PI_CLI, [CLAUDE_CLI]: CLAUDE_HARNESS, [AGY_CLI]: AGY_CLI } as Record<AttachCli, string>;
+/** The harness a pane of `cli` runs (PANE_HARNESS). */
+export const paneHarnessOf = (cli: AttachCli): string => PANE_HARNESS[cli];
+
 /** The CLIs a pane runs. */
-export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI, CLAUDE_CLI];
+export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI, CLAUDE_CLI, AGY_CLI];
 
 /** Each CLI as a person says it, and the command on their machine that attaches to its pane. */
 export const PANE_CLI_WORDS: Readonly<Record<AttachCli, { readonly name: string; readonly command: string; readonly where: string }>> = {
   [CODEX_CLI]: { name: "Codex", command: `agentrun ${CODEX_CLI}`, where: "in Codex" },
   [PI_CLI]: { name: "pi", command: `agentrun ${PI_CLI}`, where: "in its pi session" },
   [CLAUDE_CLI]: { name: "Claude Code", command: "agentrun claude", where: "in its Claude Code session" },
+  [AGY_CLI]: { name: "agy", command: "agentrun agy", where: "in its agy session" },
 } as Record<AttachCli, { name: string; command: string; where: string }>;
 /** A CLI's words, Codex's for one no pane runs (as before there were others). */
 const wordsOf = (cli: unknown) => (PANE_CLI_WORDS as Record<string, (typeof PANE_CLI_WORDS)[AttachCli] | undefined>)[String(cli)] ?? PANE_CLI_WORDS[CODEX_CLI];

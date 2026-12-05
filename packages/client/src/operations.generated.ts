@@ -1040,7 +1040,7 @@ export type RunCreateInline = {
     ask?: boolean;
     reason?: string;
   }>;
-  pane?: "codex" | "pi" | "claude";
+  pane?: "codex" | "pi" | "claude" | "agy";
 };
 
 export type ExternalRef = {
@@ -1151,7 +1151,7 @@ export type RunCreate = {
     ask?: boolean;
     reason?: string;
   }>;
-  pane?: "codex" | "pi" | "claude";
+  pane?: "codex" | "pi" | "claude" | "agy";
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;

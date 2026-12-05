@@ -1,7 +1,7 @@
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
-import { type AttachCli, CODEX_TUI_FLAG, paneIssues } from "./attach-clis.js";
+import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -77,7 +77,7 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
-import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
+import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
@@ -2047,9 +2047,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (mine === probes) probing = from;
       const started = performance.now();
       const next = await harnessOffers(offersEnvOf(env));
-      log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started) }));
       // Only the harnesses this server offers (harness-allow.ts): one it does not is in no list it shows.
       const allowed = await harnessesAllowed();
+      // The operator's log says which are off for serving others and the setting that offers them: the API's refusal
+      // names neither (harnessRefusal).
+      const off = "dropped" in allowed ? [...allowed.dropped] : [];
+      log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started), ...(off.length ? { off_serving_others: off.join(","), offered_by: SERVE_HARNESSES_ENV } : {}) }));
       if (mine !== probes) return;
       [offers, offersFrom, offeredNow] = [allowedOnly(allowed, next, (offer) => offer.id), from, allowed];
       recompose();
@@ -4145,7 +4148,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  `carried`: the names of the tool keys the run carries (run-keys.ts), each read as one this host holds. `held`: the
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
    *  returned for its launch, its start to answer it (computer-held.ts). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string } = {}): Promise<HeldRefusal | undefined> {
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<HeldRefusal | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -4162,6 +4165,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A harness this server does not offer (harness-allow.ts), first: every start (a run's create, an inline run, a
     // trigger's or a schedule's firing) comes through here before anything is queued.
     await refuseHarness(harnessOfBody(revision.body as { harness?: string }));
+    // A pane's process is its CLI's harness (attach-clis.ts PANE_HARNESS), whatever the agent's is: offered too, or no pane.
+    if (pane !== undefined) await refuseHarness(paneHarnessOf(pane));
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };

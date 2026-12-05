@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
-import { StateMirror, STATE_BUDGET, stateBudgetPassed, stateFiles, restoreState } from '../dist/state.js';
+import { readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BUDGET, stateBudgetPassed, stateFiles, restoreState } from '../dist/state.js';
 import { fakeEvents, fakeRecipe, openSession, resolvedRecords, scratch, sessionBytes, streamRecords, transcript } from './helpers.mjs';
 
 /** The bytes records hold in the journal, as their JSON. */
@@ -99,6 +99,60 @@ test('a store that grows by appending costs each take its new bytes, never a who
   const files = stateFiles(j.records);
   assert.deepEqual([...files.keys()], ['.agent/store.db-wal'], 'the -shm is never mirrored');
   assert.ok(files.get('.agent/store.db-wal').equals(fs.readFileSync(join(dir, 'store.db-wal'))), 'the WAL comes back byte for byte');
+});
+
+test('a store and its WAL are read as one pair: the WAL first, the store, then the WAL\'s header again; a restart between the reads is read again, and a pair that keeps moving is none', () => {
+  const header = (salt) => Buffer.concat([Buffer.alloc(24, salt), Buffer.alloc(8, 0), Buffer.from('frames')]);
+  const reads = [];
+  // The first pair: the WAL restarts (a new salt) after the store was read. The second: it holds.
+  const script = [header(1), Buffer.from('db-old'), header(2), header(2), Buffer.from('db-new'), header(2)];
+  const pair = readSqlitePair('/x/store.db', '/x/store.db-wal', SQLITE_PAIR_TRIES, (path) => (reads.push(path), script.shift()));
+  assert.deepEqual(reads, ['/x/store.db-wal', '/x/store.db', '/x/store.db-wal', '/x/store.db-wal', '/x/store.db', '/x/store.db-wal'], 'the WAL before the store, each time');
+  assert.equal(pair.db.toString(), 'db-new');
+  assert.ok(pair.wal.equals(header(2)));
+  let salt = 0;
+  const moving = readSqlitePair('/x/store.db', '/x/store.db-wal', 3, (path) => (path.endsWith('-wal') ? header(++salt) : Buffer.from('db')));
+  assert.equal(moving, undefined, 'a WAL that restarts between every read gives no pair');
+});
+
+test('a SQLite store that keeps moving while the mirror reads it is left as last recorded: never marked deleted, never a store and WAL of different moments; the next take records it', (t) => {
+  const home = join(scratch(), 'home');
+  const dir = join(home, '.agent');
+  mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(join(dir, 'store.db'));
+  t.after(() => db.close());
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE turns (n INTEGER)');
+  db.prepare('INSERT INTO turns VALUES (1)').run();
+  const j = journal();
+  const logged = [];
+  const mirror = new StateMirror(home, ['.agent'], new Set(), [], (message) => logged.push(message));
+  mirror.take(j);
+  const first = j.records.length;
+  db.prepare('INSERT INTO turns VALUES (2)').run();
+  // Every read of the WAL sees a header of its own: a restart between each read of the pair.
+  let salt = 0;
+  const restore = patchFs(t, 'readFileSync', (original) => (path, ...rest) => {
+    const bytes = original(path, ...rest);
+    if (!String(path).endsWith('store.db-wal') || !Buffer.isBuffer(bytes)) return bytes;
+    const moved = Buffer.from(bytes);
+    moved.writeUInt32BE(++salt, 16);
+    return moved;
+  });
+  mirror.take(j);
+  restore();
+  const held = j.records.slice(first);
+  assert.ok(!held.some((r) => typeof r.path === 'string' && (r.path === '.agent/store.db' || r.path === '.agent/store.db-wal')), JSON.stringify(held.map((r) => r.path)));
+  assert.ok(logged.some((m) => /kept changing/.test(m)), logged.join('\n'));
+  mirror.take(j);
+  const next = join(scratch(), 'home');
+  restoreState(next, j.records);
+  const again = new DatabaseSync(join(next, '.agent', 'store.db'));
+  try {
+    assert.equal(again.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.equal(again.prepare('SELECT count(*) AS n FROM turns').get().n, 2, 'the next take records it');
+  } finally {
+    again.close();
+  }
 });
 
 test("a SQLite store in WAL mode comes back usable after SQLite rewrote its WAL from the start (a checkpoint), and after a kill between takes", () => {
