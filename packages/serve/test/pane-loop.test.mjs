@@ -29,11 +29,13 @@ const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
-const { viewOverStore } = await import("../dist/store-view.js");
+const { paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { paidRequest } = await import("../dist/paid-calls.js");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
@@ -839,6 +841,64 @@ test("a pane's web call runs when the run's settings allow it, journaled done", 
   assert.deepEqual(ran, ["web_search"]);
   assert.match(answer, /found/);
   assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "done"]);
+});
+
+/** A capped pane whose stand-in calls web_search once, the search sending one paid request per fee of `fees` (each
+ *  through paidRequest, as the web tools' providers do): each request's outcome (its charge, or the refusal's words), what
+ *  each send was told, the call's id, and the run's entries and view once the pane has stopped. */
+async function paidSearch(t, { capUsd, fees }) {
+  const outcomes = [];
+  const sent = [];
+  const stub = {
+    web_search: async () => {
+      for (const fee of fees) {
+        try {
+          outcomes.push(await paidRequest(fee, async (heldUsd) => (sent.push(heldUsd), { billed: true })));
+        } catch (error) {
+          outcomes.push({ refused: error.message });
+        }
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: capUsd }, hosted: { paneWeb: () => stub } });
+  const said = () => logged.join("\n");
+  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
+  const callId = (await entries()).find((e) => e.kind === KINDS.callStart)?.data.callId;
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  // The run read's cost.tools_usd (server.ts, through runCostOverStore): null while the run is at work, its paid tool
+  // spend once it has ended.
+  const parts = await paidPartsOverStore(server, RUN);
+  return { outcomes, sent, callId, entries: await entries(), parts, row: await server.runs.get(RUN) };
+}
+
+test("a pane's paid web request is admitted on the run's cap, booked on the run's ledger under its call, and shows in tools_usd once the run has ended", { timeout: 120_000 }, async (t) => {
+  const fee = parallelSearchFee(10);
+  const { outcomes, sent, callId, entries, parts, row } = await paidSearch(t, { capUsd: 5, fees: [fee] });
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].refused, undefined, `admitted, not refused: ${JSON.stringify(outcomes[0])}`);
+  assert.deepEqual(sent, [fee.usd], "sent once, at its price");
+  // Its request on the run's paid-tools ledger, under the pane's call that made it.
+  const asked = entries.filter((e) => e.kind === "runner.request" && e.data?.paid === true);
+  assert.equal(asked.length, 1, `one paid request booked: ${JSON.stringify(asked.map((e) => e.data))}`);
+  assert.equal(asked[0].data.call, callId, "booked under the call that sent it");
+  assert.equal(asked[0].data.model, `paid:${fee.name}`);
+  const key = entries.find((e) => e.kind === KINDS.sessionKey && e.data?.key === "paid-tools");
+  assert.ok(key && String(asked[0].conversationId) === String(key.data.conversation), "in the run's paid-tools session, the one tools_usd reads");
+  const tools = parts.tools_usd;
+  assert.ok(typeof tools === "number" && Math.abs(tools - fee.usd) < 1e-9, `tools_usd is the search's price once the run has ended: ${JSON.stringify(parts)}`);
+  assert.ok(typeof row.costUsd === "number" && row.costUsd >= tools - 1e-9, `the run's cost holds its tool spend: ${row.costUsd} >= ${tools}`);
+});
+
+test("a pane's paid web requests count against the run's cap: one past what the cap has left is refused in the cap's words and never sent", { timeout: 120_000 }, async (t) => {
+  const fee = { name: "Test search", by: "parallel", usd: 3, basis: "a test's price" };
+  const { outcomes, sent } = await paidSearch(t, { capUsd: 5, fees: [fee, fee] });
+  assert.equal(outcomes[0].refused, undefined, `the first fits under $5: ${JSON.stringify(outcomes[0])}`);
+  assert.equal(typeof outcomes[1].refused, "string", `the second, past what the first left, is refused: ${JSON.stringify(outcomes[1])}`);
+  assert.doesNotMatch(outcomes[1].refused, /no run to book/, "by the run's cap, not for want of a ledger");
+  assert.deepEqual(sent, [3], "the refused one was never sent");
 });
 
 test("a pane's web call the server's settings deny is refused in the gate's words and never sent", { timeout: 120_000 }, async (t) => {

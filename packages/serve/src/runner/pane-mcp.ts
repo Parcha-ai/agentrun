@@ -109,8 +109,9 @@ export interface PaneMcpOptions {
    *  being let go until the push ends. Told undefined, or absent: `repo`'s. */
   readonly pushFrom?: <T>(push: (from: Pick<PushOptions, "workspace" | "where"> | undefined) => Promise<T>) => Promise<T>;
   /** The web, reached by the server: a search (web_search's arguments) and one page read (web_fetch's), each answering
-   *  the text the model reads and whether it was done. Absent: neither tool is offered. */
-  readonly web?: { readonly [tool in WebTool]: (args: Record<string, unknown>, signal: AbortSignal) => Promise<{ ok: boolean; text: string }> };
+   *  the text the model reads and whether it was done. Each is told its call's id as journaled (`callId`), which its paid
+   *  requests are booked under on the run's ledger (pane-loop.ts bookedWeb). Absent: neither tool is offered. */
+  readonly web?: { readonly [tool in WebTool]: (args: Record<string, unknown>, signal: AbortSignal, callId: string) => Promise<{ ok: boolean; text: string }> };
   /** Asked before each web call and each call of an agent's server runs, once its start is journaled, by the name the
    *  run's gate knows the tool by (web_search, web_fetch, or the server tool's `catalog`): undefined runs it; words
    *  refuse it, in those words, nothing sent (the run's tool settings read now, a deny saved since among them, and its
@@ -267,7 +268,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
         return call(tool, given, ctx.mcpReq.signal, async (callId) => {
           const refused = await opts.gate?.(tool, given, callId);
           if (refused !== undefined) return { ok: false, refused: true, text: refused };
-          return web![tool](given, ctx.mcpReq.signal);
+          return web![tool](given, ctx.mcpReq.signal, callId);
         }) as never;
       });
     }
