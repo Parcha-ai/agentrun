@@ -304,6 +304,62 @@ test("a create that throws not found after boxd made the machine finds it by its
 	assert.ok(Math.abs(seconds - (Date.parse(req.backstopAt) - Date.now()) / 1000) <= 2, `the timer create asked for, at the request's backstop: ${seconds}`);
 });
 
+test("a found machine whose step before its timer is set is refused, and whose delete fails too, is left to the adapter's sweep by name: it has no timer to end it", async () => {
+	for (const step of ["waitUntilReady", "setDeleteAfter"]) {
+		let mine;
+		const { rec, host } = setup(
+			{},
+			{
+				create: (params) => {
+					mine = machine({ name: params.name, labels: params.labels });
+					return Promise.reject(MADE_THEN_NOT_FOUND());
+				},
+				list: () => [mine],
+				waitUntilReady: () => mine,
+				[step]: () => Promise.reject(named("RateLimitError")),
+				delete: () => Promise.reject(named("APIConnectionError")),
+			},
+		);
+		await assert.rejects(host.create(request(), { timeoutMs: 5_000 }), (error) => {
+			assert.equal(host.errorCode(error), "vendor", `${step}: a code the adapter sweeps on, not limit: ${error.name}: ${error.message}`);
+			assert.match(error.message, /RateLimitError/, "the step's own words");
+			assert.match(error.message, /m-1 it made could not be deleted \(APIConnectionError\)/);
+			assert.match(error.message, /no delete timer/);
+			return true;
+		});
+		assert.deepEqual(rec.calls.filter(([name]) => name === "delete"), [["delete", "m-1"]], step);
+	}
+	// Its timer set, the machine ends at the backstop whatever the delete answers: a later refused step keeps its own code.
+	let mine;
+	const timed = setup(
+		{},
+		{
+			create: (params) => {
+				mine = machine({ name: params.name, labels: params.labels });
+				return Promise.reject(MADE_THEN_NOT_FOUND());
+			},
+			list: () => [mine],
+			waitUntilReady: () => mine,
+			setEgressAllow: () => Promise.reject(named("RateLimitError")),
+			delete: () => Promise.reject(named("APIConnectionError")),
+		},
+	);
+	await assert.rejects(timed.host.create(request(), { timeoutMs: 5_000 }), (error) => timed.host.errorCode(error) === "limit" && /could not be deleted/.test(error.message));
+	// And a delete that worked keeps the step's code: the machine is gone.
+	const gone = setup(
+		{},
+		{
+			create: (params) => {
+				mine = machine({ name: params.name, labels: params.labels });
+				return Promise.reject(MADE_THEN_NOT_FOUND());
+			},
+			list: () => [mine],
+			waitUntilReady: () => Promise.reject(named("RateLimitError")),
+		},
+	);
+	await assert.rejects(gone.host.create(request(), { timeoutMs: 5_000 }), (error) => gone.host.errorCode(error) === "limit" && /m-1 it made was deleted$/.test(error.message));
+});
+
 test("a create that throws not found and lists no machine of its name for its whole bound is a timeout, left to the adapter's sweep by name", async () => {
 	const { rec, host } = setup({}, { create: () => Promise.reject(MADE_THEN_NOT_FOUND()), list: [] });
 	await assert.rejects(host.create(request(), { timeoutMs: 1_200 }), (error) => {

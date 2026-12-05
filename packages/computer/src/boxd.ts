@@ -256,12 +256,19 @@ class BoxdHost implements MachineHost {
 		}
 		try {
 			await this.#ready(made.id, ms, ctx.signal);
-			if (!timer) await this.machines.setDeleteAfter(made.id, deleteAfter());
+			if (!timer) {
+				await this.machines.setDeleteAfter(made.id, deleteAfter());
+				timer = true;
+			}
 			await this.machines.setEgressAllow(made.id, ["none"]);
 			await this.machines.setAutoHibernateTimeout(made.id, 0);
 		} catch (error) {
 			if (mayHaveMade(codeOfError(this, error))) throw error;
-			throw await this.#unmade(made.id, error);
+			const unmade = await this.#unmade(made.id, error);
+			// A found machine with no delete timer yet that could not be deleted has nothing to end it: a refusal's code
+			// would tell the adapter the create made nothing, so it is a vendor failure, which the adapter sweeps by name.
+			if (!timer && !unmade.deleted) throw new HostError("vendor", `${unmade.error instanceof Error ? unmade.error.message : String(unmade.error)}, and it has no delete timer yet: left to the sweep by its name`);
+			throw unmade.error;
 		}
 		return { id: made.id };
 	}
@@ -329,16 +336,17 @@ class BoxdHost implements MachineHost {
 		}
 	}
 
-	/** The machine a failed create made, deleted by its id; the step's own error comes back, the delete's outcome in its message. */
-	async #unmade(id: string, error: unknown): Promise<unknown> {
-		let outcome: string;
+	/**
+	 * The machine a failed create made, deleted by its id; the step's own error comes back, the delete's outcome in its
+	 * message, and whether the delete went through.
+	 */
+	async #unmade(id: string, error: unknown): Promise<{ error: unknown; deleted: boolean }> {
 		try {
 			await this.delete(id);
-			outcome = `the machine ${id} it made was deleted`;
+			return { error: withWords(error, `; the machine ${id} it made was deleted`), deleted: true };
 		} catch (failed) {
-			outcome = `the machine ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)})`;
+			return { error: withWords(error, `; the machine ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)})`), deleted: false };
 		}
-		return withWords(error, `; ${outcome}`);
 	}
 
 	/** machines.get takes an id alone, so a machine of another org is none of this provider's. Not found is none (adapter). */
