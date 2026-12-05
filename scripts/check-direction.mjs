@@ -57,6 +57,7 @@ const CONSOLE_SERVE = [
   `@timeline: ${CONSOLE_SOURCE[0]}; @agentrun/tool-names: tool-names.ts is import-free (pinned by packages/serve/test/tool-names.test.mjs 'tool-names.ts imports nothing, so the console bundles the grammar without the server'): the grammar serve and the console must agree on`,
   `@timeline: ${CONSOLE_SOURCE[1]}; @agentrun/tool-names: none; the alternative is a copy plus a text-reading drift test`,
 ];
+const CONSOLE_VIEWS = ['the console compiles the workflow views from the package\'s source through a path alias (tsconfig paths and the Vite alias), and Tailwind reads their class names there', 'the console installs the built @parcha/agentrun-workflow-ui'];
 const LAUNCHER_SERVER = ['the launcher installs the server at its own version and runs its start script', 'the server package carries its own start command'];
 
 /** Today's wrong edges: [file, the package it reaches, how many edges, why it is there, the change that removes it]. The
@@ -77,10 +78,13 @@ export const EXCEPTIONS = [
   ['apps/console/tsconfig.json', 'packages/pi-browser', 1, ...CONSOLE_SOURCE],
   ['apps/console/tsconfig.json', 'packages/serve', 2, ...CONSOLE_SERVE],
   ['apps/console/tsconfig.json', 'packages/web', 2, ...CONSOLE_SOURCE],
+  ['apps/console/tailwind.config.ts', 'packages/workflow-ui', 1, ...CONSOLE_VIEWS],
+  ['apps/console/tsconfig.json', 'packages/workflow-ui', 1, ...CONSOLE_VIEWS],
   ['apps/console/vite.config.ts', 'packages/dsl', 1, ...CONSOLE_SOURCE],
   ['apps/console/vite.config.ts', 'packages/pi-browser', 1, ...CONSOLE_SOURCE],
   ['apps/console/vite.config.ts', 'packages/serve', 2, ...CONSOLE_SERVE],
   ['apps/console/vite.config.ts', 'packages/web', 2, ...CONSOLE_SOURCE],
+  ['apps/console/vite.config.ts', 'packages/workflow-ui', 1, ...CONSOLE_VIEWS],
   ['packages/agentrun/package.json', 'packages/serve', 1, ...LAUNCHER_SERVER],
   ['packages/agentrun/lib/start.mjs', 'packages/serve', 1, ...LAUNCHER_SERVER],
 ];
