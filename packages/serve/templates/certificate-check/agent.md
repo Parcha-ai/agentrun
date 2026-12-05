@@ -11,4 +11,17 @@ tags: [kyb, documents, jev, decision-workflow]
 workflow: certificate.workflow.json
 secrets: [TYPESAFE_API_KEY]
 budget: { per_run_usd: 0.25 }
+samples:
+  - name: clean
+    title: A clean Delaware certificate of incorporation
+    files: [samples/coi-bramblewick-tidal-instruments.pdf]
+    input: { documents: [inputs/coi-bramblewick-tidal-instruments.pdf], as_of: "2026-10-30" }
+  - name: altered
+    title: White-out over the filing date, retyped in another font
+    files: [samples/coi-ashgrove-vireo-labs.pdf]
+    input: { documents: [inputs/coi-ashgrove-vireo-labs.pdf], as_of: "2026-10-30" }
+  - name: wyoming
+    title: Clean Wyoming articles of incorporation
+    files: [samples/coi-marrowfield-bakeworks.pdf]
+    input: { documents: [inputs/coi-marrowfield-bakeworks.pdf], as_of: "2026-10-30" }
 ---
