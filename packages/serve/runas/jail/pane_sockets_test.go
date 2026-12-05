@@ -276,7 +276,7 @@ func poll(fds []pollFd, ms int) (int, error) {
 // signal there must never answer a socket() with a descriptor the caller already holds. One answered 0 is the caller's
 // stdin: Codex's app-server made it non-blocking as its new socket's, read EAGAIN on it, and ended.
 func TestASocketAnsweredWhileTheJailIsSignaledIsANewTCPSocket(t *testing.T) {
-	const calls = 5000
+	const calls, bound = 5000, 3 * time.Second
 	// The jail's side: each call taken (RECV) and answered by answerSocket, as servePaneSockets does, on a thread of its
 	// own that this test ends: it waits in poll, never in RECV, so it sees the test's end (a RECV with no call to come
 	// waits for good).
@@ -326,7 +326,9 @@ func TestASocketAnsweredWhileTheJailIsSignaledIsANewTCPSocket(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				syscall.Tgkill(os.Getpid(), jail, syscall.SIGURG) // the Go runtime's own signal, taken with SA_RESTART
+				// The Go runtime's own signal, taken with SA_RESTART. Through Syscall, not Tgkill's RawSyscall: each send
+				// lets the scheduler run another goroutine, so this loop never starves the jail's thread of a P.
+				syscall.Syscall(syscall.SYS_TGKILL, uintptr(os.Getpid()), uintptr(jail), uintptr(syscall.SIGURG))
 			}
 		}
 	}()
@@ -340,8 +342,12 @@ func TestASocketAnsweredWhileTheJailIsSignaledIsANewTCPSocket(t *testing.T) {
 			return err
 		}
 		listeners <- listener
-		for i := 0; i < calls && len(wrong) < 5; i++ {
-			fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+		// At most `calls`, or for `bound`: the old jail answered a held descriptor within a quarter second here.
+		end := time.Now().Add(bound)
+		for i := 0; i < calls && len(wrong) < 5 && time.Now().Before(end); i++ {
+			// Syscall, not RawSyscall: blocked in the kernel until the jail answers, this thread gives up its P, so the
+			// jail's thread can run on a host with few CPUs (GOMAXPROCS 1 or 2).
+			fd, _, e := syscall.Syscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 			if e != 0 {
 				wrong = append(wrong, fmt.Sprintf("call %d: %s", i, errText(e)))
 				continue
