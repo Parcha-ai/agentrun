@@ -24,7 +24,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { CUT_AT_HOLD, type InFlight, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { beforeRequestOf, checkRaise, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
@@ -46,7 +46,7 @@ import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, toolCalls } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
-import { bookedSpend } from "./metrics.js";
+import { bookedCapSpend, bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
@@ -441,8 +441,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             };
             const rule = beforeRequestOf({ capUsd: () => capUsd, modelOf: () => capModel });
             const flying = new Map<number, InFlight>();
-            // What the run spent: every booked request but this claim's in flight, which the rule counts at their holds.
-            const spentNow = () => bookedSpend(booked.filter((e) => !(e.kind === RUNNER_RECORDS.request && flying.has(turnOf(e.data) as number))) as never, "model").usd;
+            // What the run spent as its cap reads it (bookedCapSpend, the kernel's sessionSpendOf: each request at the figure it
+            // was booked at, a lost or unpriced answer's among them, whose cost alone is unknown), every booked request but
+            // this claim's in flight, which the rule counts at their holds.
+            const spentNow = () => bookedCapSpend(booked.filter((e) => !(e.kind === RUNNER_RECORDS.request && String(e.conversationId) === String(ROOT) && flying.has(turnOf(e.data) as number))) as never);
             let admitting: Promise<unknown> = Promise.resolve();
             const hooks: ModelProxyHooks = {
               beforeRequest: async (request) => {
@@ -467,10 +469,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 admitting = admit.catch(() => undefined);
                 return admit;
               },
-              afterRequest: async (usage, ticket) => {
+              afterRequest: async (usage, ticket, ended) => {
                 const at = (ticket as { turn?: number } | undefined)?.turn ?? turn;
                 try {
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true });
+                  // Booked by the one rule every run's requests take (the kernel's bookRequest), at what the cap held for it:
+                  // one its client stopped part way (a person's Esc, the CLI gone) or lost counts at most its hold, never an
+                  // unknown, which would refuse every later request of a capped pane.
+                  const held = flying.get(at)?.holdUsd;
+                  const booking = ended ? bookRequest(ended, held === undefined ? {} : { hold: held }) : undefined;
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true, ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : {}) } : {}) });
                 } finally {
                   flying.delete(at);
                   clock.work.end(Date.now());
