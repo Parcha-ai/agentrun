@@ -4489,20 +4489,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  the agent's own, kept from its creation, and its description is the agent's as it is now (an edit may have changed
    *  it; the package's never overwrites it); a package that names no tools gets those its agent's place
    *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. An agent
-   *  whose workflow package became agentic again has no box of its own (its workflow ran on the runner): it is placed as a
-   *  fresh apply places a new agent (createAgentOf's fallbackPlace), with that place's tools. */
+   *  whose workflow package became agentic again (becameAgentic) has no box of its own (its workflow ran on the runner):
+   *  it is placed as a fresh apply places a new agent (createAgentOf's fallbackPlace, createAgent's fresh), on the tools
+   *  the package names or, naming none, the box's, so a package naming a shell tool goes in the box as one naming none
+   *  does; where there is no box it keeps no place, and its save refuses it as the fresh apply's does (toolsUnnamed). */
   const updateDefinition = async (entry: AgentEntry, definition: Json): Promise<Json> => {
     const kept = Object.fromEntries(Object.entries(definition).filter(([key]) => key !== "name" && key !== "description"));
     const current = (entry.revision?.body ?? {}) as { place?: unknown };
-    const unnamed = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined;
-    if (unnamed && kept.place === undefined && entry.revision?.kind === "workflow") {
-      const place = await fallbackPlace("agentic", NEW_AGENT_TOOLS);
+    if (becameAgentic(entry, kept)) {
+      if (kept.place !== undefined || kept.computer !== undefined || isObject(kept.sdk) || isObject(kept.cli_learning) || isObject(kept.native)) return kept;
+      const place = await fallbackPlace("agentic", kept.tools === undefined ? NEW_AGENT_TOOLS : Array.isArray(kept.tools) ? kept.tools : []);
       const tools = defaultToolsAt(place);
-      return tools ? { ...kept, place, tools: [...tools] } : kept;
+      return place.mode === "sandbox" && tools ? { ...kept, place, ...(kept.tools === undefined ? { tools: [...tools] } : {}) } : kept;
     }
-    const tools = unnamed ? defaultToolsAt(kept.place ?? current.place) : undefined;
+    const tools = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined ? defaultToolsAt(kept.place ?? current.place) : undefined;
     return tools ? { ...kept, tools: [...tools] } : kept;
   };
+  /** Whether a package's `definition`, applied onto agent `entry`, turns its workflow revision into an agentic one. */
+  const becameAgentic = (entry: AgentEntry, definition: Json): boolean => entry.revision?.kind === "workflow" && !isObject(definition.workflow);
 
   /** POST /agents' body made into its agent, as that route makes one, with what this host still lacks for it. A new agent
    *  that names no place is given this server's box (place.ts defaultPlaceOf), stamped on its revision, when it names no
@@ -4530,16 +4534,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  it; then its computer reconciled. `template`: the package an apply with agent_id wrote it from; `fromPackage`: the
    *  body is that package's whole definition, so what it leaves out that the package owns is gone (commitAgent). Its MCP
    *  servers are the agent's workspace's, whoever edits it: the ones its runs call. */
-  async function reviseAgentOf(entry: AgentEntry, body: Json, options: { contract?: boolean; ifCurrent?: string | null; template?: TemplatePackage; fromPackage?: boolean } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
+  async function reviseAgentOf(entry: AgentEntry, body: Json, options: { contract?: boolean; ifCurrent?: string | null; template?: TemplatePackage; fromPackage?: boolean; toolsUnnamed?: boolean } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
     let warnings: InputIssue[] = [];
     const workspace = (await store.agents.workspace(entry.agent.id)) ?? null;
     // A workflow edit that names no tools warns of none its call nodes use, as a create naming none does (saveRefusals).
-    // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed.
+    // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed, except an apply's update
+    // of a package that became agentic again naming no tools (options.toolsUnnamed), whose place is checked as its fresh
+    // apply's is (createAgentOf).
     const unnamed = isObject(body.definition) && body.definition.tools === undefined;
     const check = async (revision: NewRevision, on: RevisionRow | null) => {
       // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
       // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: unnamed && revision.kind === "workflow" });
+      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: (unnamed && revision.kind === "workflow") || (options.toolsUnnamed === true && revision.kind === "agentic") });
       warnings = saved.warnings;
       return saved.stamp;
     };
@@ -4673,7 +4679,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A workflow package's workflow, its parameters filled, is checked there as its save checks it (saveRefusals'
       // workflowIssues): a parameter can make a workflow its save refuses (two nodes of one label), and the plan says so first.
       const workspace = p.onto ? (await store.agents.workspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
-      await saveRefusals(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? false : p.toolsUnnamed, workspace, asker: "package" });
+      await saveRefusals(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json) : p.toolsUnnamed, workspace, asker: "package" });
     }
     // A skip's `code` is the apply's warning's for it: not_set_up_here for one this server makes once it is set up (a
     // connection, a feed's URLs, a launch hook), not_an_option for one it never makes.
@@ -4951,7 +4957,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // agent's own: the package's never replace them), but what the package owns and leaves out is gone (fromPackage); only onto the
     // revision it read, else 412 with nothing changed. A fresh apply makes the agent as POST /agents does.
     const { entry, warnings } = onto
-      ? await reviseAgentOf(onto, { ...made.agent, definition: await updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null }).catch((error: unknown) => {
+      ? await reviseAgentOf(onto, { ...made.agent, definition: await updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null, toolsUnnamed: toolsUnnamed && becameAgentic(onto, made.agent.definition as Json) }).catch((error: unknown) => {
         if (error instanceof ApiError && error.code === "precondition_failed") throw new ApiError("precondition_failed", `The agent ${onto.agent.id} changed while this apply of the ${pkg.name} template read it (an edit, or another apply, wrote a revision): nothing was changed. Apply it with agent_id again to update the agent as it is now.`);
         throw error;
       })
