@@ -7,6 +7,8 @@ import type { Client } from "@/lib/client";
 import type { Sample } from "@/lib/templateSamples";
 import type { Upload, UploadedFile } from "@/lib/uploads";
 import { pick, picker } from "@/test/picker";
+import batchText from "../../../../packages/serve/templates/document-review-batch/batch.workflow.json?raw";
+import certificateText from "../../../../packages/serve/templates/certificate-check/certificate.workflow.json?raw";
 
 // A workflow's Run dialog: the files attached to it land in the run's inputs/ (at inputs/<name>, a name taken already
 // suffixed), and their paths go into the input's list-of-paths field: the one there is, or the one the person picks
@@ -192,5 +194,43 @@ describe("WorkflowRunDialog", () => {
     expect(startButton().disabled).toBe(true);
     await pick(picker(document, "Sample")!, "");
     expect(startButton().disabled).toBe(false);
+  });
+
+  it("puts the attached files in place of the example's placeholder paths, other fields kept: certificate-check, one file", async () => {
+    const page = open(JSON.parse(certificateText));
+    expect(JSON.parse(page.input().value).documents).toEqual(["inputs/coi-bramblewick-tidal-instruments.pdf"]);
+    await page.attach("acme-coi.pdf");
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ documents: ["inputs/acme-coi.pdf"], as_of: "2026-10-30" });
+    await page.click(/^Start run$/);
+    expect(page.startRun).toHaveBeenCalledWith("wf", { input: { documents: ["inputs/acme-coi.pdf"], as_of: "2026-10-30" }, revision: "wf-r1", file_ids: ["file_1"] }, expect.any(String));
+  });
+
+  it("puts the attached files in place of the example's placeholder paths: document-review-batch's twenty, three files", async () => {
+    const page = open(JSON.parse(batchText));
+    expect(JSON.parse(page.input().value).documents.length).toBeGreaterThan(3);
+    await page.attach("a.pdf", "b.pdf", "c.pdf");
+    await page.sent(0);
+    await page.sent(1);
+    await page.sent(2);
+    const input = JSON.parse(page.input().value);
+    expect(input.documents).toEqual(["inputs/a.pdf", "inputs/b.pdf", "inputs/c.pdf"]);
+    expect(input.as_of).toBe("2026-10-30");
+  });
+
+  it("runs certificate-check's sample on its own files, its paths in the input and nothing else", async () => {
+    const samples: Sample[] = [
+      { name: "clean", title: "A clean Delaware certificate of incorporation", files: [{ path: "samples/coi-bramblewick-tidal-instruments.pdf", size: 4 }], input: { documents: ["inputs/coi-bramblewick-tidal-instruments.pdf"], as_of: "2026-10-30" } },
+      { name: "altered", title: "White-out over the filing date", files: [{ path: "samples/coi-ashgrove-vireo-labs.pdf", size: 4 }], input: { documents: ["inputs/coi-ashgrove-vireo-labs.pdf"], as_of: "2026-10-30" } },
+    ];
+    const fetchSample = async (_t: string, path: string) => new File(["%PDF"], path.slice("samples/".length), { type: "application/pdf" });
+    const page = open(JSON.parse(certificateText), { samples: { template: "certificate-check", list: samples }, fetchSample });
+    await pick(picker(document, "Sample")!, "altered");
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ documents: ["inputs/coi-ashgrove-vireo-labs.pdf"], as_of: "2026-10-30" });
+    await pick(picker(document, "Sample")!, "clean");
+    await act(async () => { await Promise.resolve(); });
+    await page.sent(1);
+    expect(JSON.parse(page.input().value)).toEqual({ documents: ["inputs/coi-bramblewick-tidal-instruments.pdf"], as_of: "2026-10-30" });
   });
 });

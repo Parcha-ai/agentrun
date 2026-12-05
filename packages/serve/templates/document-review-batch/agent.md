@@ -13,7 +13,7 @@ secrets: [TYPESAFE_API_KEY]
 budget: { per_run_usd: 2.00 }
 samples:
   - name: mixed
-    title: A small batch, three clean documents and one with its filing date whited out
-    files: [samples/coi-bramblewick-tidal-instruments.pdf, samples/ein-quarry-lantern-software.pdf, samples/bank-osterby-orchard-supply.pdf, samples/coi-ashgrove-vireo-labs.pdf]
-    input: { documents: [inputs/coi-bramblewick-tidal-instruments.pdf, inputs/ein-quarry-lantern-software.pdf, inputs/bank-osterby-orchard-supply.pdf, inputs/coi-ashgrove-vireo-labs.pdf], as_of: "2026-10-30" }
+    title: Seven documents, three clean and four with a defect a reviewer can see on page 1
+    files: [samples/coi-bramblewick-tidal-instruments.pdf, samples/ein-quarry-lantern-software.pdf, samples/bank-osterby-orchard-supply.pdf, samples/coi-ashgrove-vireo-labs.pdf, samples/coi-quillmere-harbor-robotics.pdf, samples/ein-hollowmere-textiles.pdf, samples/bank-quorvane-medical-devices.pdf]
+    input: { documents: [inputs/coi-bramblewick-tidal-instruments.pdf, inputs/ein-quarry-lantern-software.pdf, inputs/bank-osterby-orchard-supply.pdf, inputs/coi-ashgrove-vireo-labs.pdf, inputs/coi-quillmere-harbor-robotics.pdf, inputs/ein-hollowmere-textiles.pdf, inputs/bank-quorvane-medical-devices.pdf], as_of: "2026-10-30" }
 ---
