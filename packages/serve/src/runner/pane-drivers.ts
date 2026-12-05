@@ -293,7 +293,12 @@ export const claudeDriver: PaneDriver<ClaudePaneModel, string> = {
   model: async ({ launch, revisionModel, env, host, redact }) => {
     const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", ["anthropic-messages"], undefined, redact);
     const { claudePaneOutputTokens } = await import("./claude-attach.js");
-    return { model: { route, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
+    // A translated route (a Claude model through OpenRouter: model-route.ts messagesFetch) streams every answer; Claude Code
+    // asks some requests whole (a retry, a side request), so it is asked as a Messages client asks it (forMessagesClients),
+    // as the headless harness's is.
+    const { forMessagesClients } = await import("./model-route.js");
+    const asked = route.fetch ? { ...route, fetch: forMessagesClients(route.fetch) } : route;
+    return { model: { route: asked, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
   },
   start: async ({ common, home, previous, restored, model, prepared, mcp, host, run }) => {
     const { startClaudeAttach } = await import("./claude-attach.js");

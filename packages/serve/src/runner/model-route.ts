@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, streamErrorOf } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
@@ -211,15 +211,18 @@ const piOnOpenRouter = (target: PiModel): boolean => target.provider === "openro
 /** How much of an answer's text the error tap keeps: its end, where a stream's error event is. */
 const TAP_WINDOW = 64 * 1024;
 
-/** `upstream` (the network when absent) with the end of each answer's body kept (`kept()`), as it streams by: what the
- *  provider said when pi-ai reports a failure, read for the provider's own error event by its fields (streamErrorOf),
- *  which pi-ai's client drops (it keeps the words alone). The body reaches pi-ai as it came. */
-function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept: () => string } {
+/** `upstream` (the network when absent) with the end of each answer's body kept (`kept()`), as it streams by, and its
+ *  status (`status()`): what the provider said when pi-ai reports a failure, read for the provider's own error by its
+ *  fields (statusErrorOf), which pi-ai's client drops (it keeps the words alone). The body reaches pi-ai as it came. */
+function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept: () => string; status: () => number | undefined } {
   let kept = "";
+  let status: number | undefined;
   const send = upstream ?? globalThis.fetch;
   const fetcher = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    status = undefined;
     const response = await send(input, init);
     kept = "";
+    status = response.status;
     if (!response.body) return response;
     const decoder = new TextDecoder();
     const keep = new TransformStream<Uint8Array, Uint8Array>({
@@ -230,8 +233,31 @@ function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept
     });
     return new Response(response.body.pipeThrough(keep), { status: response.status, statusText: response.statusText, headers: response.headers });
   }) as typeof fetch;
-  return { fetch: fetcher, kept: () => kept };
+  return { fetch: fetcher, kept: () => kept, status: () => status };
 }
+
+/** The provider's own error, read by its fields, from what the tap kept of its last answer: the error event its 200
+ *  stream ended in (streamErrorOf), or its refusal by status (a 4xx or 5xx before any stream: a request it will not take,
+ *  a rate limit), whose body is its error object (OpenRouter's `{error: {code, message}}`, Messages' error) or, unread,
+ *  no words of its own. The model never ran on a refusal by status. Undefined for a failure the provider did not say (a
+ *  transport's). */
+function statusErrorOf(tap: { kept: () => string; status: () => number | undefined }): (StreamError & { status?: number }) | undefined {
+  const streamed = streamErrorOf(tap.kept());
+  if (streamed) return streamed;
+  const status = tap.status();
+  if (status === undefined || (status >= 200 && status < 300)) return undefined;
+  const read = streamErrorOf(`${tap.kept().trim().split(/\r?\n/).map((line) => `data: ${line}`).join("\n")}\n\n`);
+  return { words: read?.words ?? "", rateLimit: status === 429 || read?.rateLimit === true, status };
+}
+
+/** The Messages error type of a provider's error: a rate limit's, a request error's (a 4xx refusal by status: the request
+ *  is not one the provider takes, so a client that reads it does not ask again), else `api_error`. */
+const errorTypeOf = (failed: StreamError & { status?: number }): string =>
+  failed.rateLimit ? "rate_limit_error" : failed.status !== undefined && failed.status >= 400 && failed.status < 500 ? "invalid_request_error" : "api_error";
+
+/** The status a Messages error of `type` is answered with (Anthropic's errors page): a request error's 400, a rate limit's
+ *  429, else 500. */
+const STATUS_OF_ERROR: Readonly<Record<string, number>> = { invalid_request_error: 400, rate_limit_error: 429 };
 
 /** The network for a model on the host's own machine, which says nothing while it loads or reads a long prompt: without
  *  the transport's own bounds (uncut-fetch.ts), so the session's model proxy's stall bound (LOCAL_MODEL_STALL_MS) ends a
@@ -290,22 +316,23 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
           const cost = (used as { cost?: { total?: unknown; totalFromProvider?: unknown } } | undefined)?.cost;
           return cost?.totalFromProvider === true && typeof cost.total === "number" && Number.isFinite(cost.total) && cost.total > 0 ? cost.total : undefined;
         };
-        // The provider's own error inside its 200 stream (the tap's kept end, read by its fields: streamErrorOf) goes as
-        // Messages writes one (`rate_limit_error` for a rate limit, else `api_error`), after the usage the provider reported
-        // before it (`used`, its stated `cost` too) as the message's, so the proxy books it by its one rule for an error in a
-        // stream: those tokens at list (or that cost), else refused at nothing. Its top-level `message` is the same words,
-        // which pi-ai's Messages client reads as the request's error. A failure with no such event (a transport error, a
-        // status) goes as its words alone: the proxy books that as an answer cut short, at an unknown cost. Whatever the
+        // The provider's own error, inside its 200 stream or as its refusal by status (the tap's kept end and status, read
+        // by their fields: statusErrorOf), goes as Messages writes one (`rate_limit_error` for a rate limit, else
+        // `api_error`), after the usage the provider reported before it (`used`, its stated `cost` too) as the message's, so
+        // the proxy books it by its one rule for an error in a stream: those tokens at list (or that cost), else refused at
+        // nothing. Its top-level `message` is the same words, which pi-ai's Messages client reads as the request's error,
+        // and a Messages client (Claude Code) reads its JSON. A failure the provider did not say (a transport error) goes as
+        // its words alone: the proxy books that as an answer cut short, at an unknown cost. Whatever the
         // model wrote that this translation held is sent before either (sendHeld), so an error with no usage after the
         // model began is never read as a refusal.
         const sendError = (words: string, used?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; reasoning?: number }, cost?: number) => {
-          const failed = tap ? streamErrorOf(tap.kept()) : undefined;
+          const failed = tap ? statusErrorOf(tap) : undefined;
           if (failed === undefined) return sendWords(words);
           const tokens = used ? { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead ?? 0, cache_creation_input_tokens: used.cacheWrite ?? 0, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }) } : undefined;
           if ((tokens && tokens.input_tokens + tokens.output_tokens + tokens.cache_read_input_tokens + tokens.cache_creation_input_tokens > 0) || cost !== undefined) {
             send({ type: "message_delta", delta: { stop_reason: null, stop_sequence: null }, usage: { ...(tokens ?? { input_tokens: 0, output_tokens: 0 }), ...(cost === undefined ? {} : { cost }) } });
           }
-          send({ type: "error", message: words, error: { type: failed.rateLimit ? "rate_limit_error" : "api_error", message: words } });
+          send({ type: "error", message: words, error: { type: errorTypeOf(failed), message: words } });
         };
         // Its own id, never the clock's: two answers started in the same millisecond (a stalled stream and the whole one asked
         // again, or two requests side by side) are two messages, and the claude-agent transcript tells them apart by it.
@@ -636,7 +663,8 @@ type StreamBlock = { type: string; text?: string; thinking?: string; signature?:
 
 /** One Messages answer whole, from the events of its stream (`sse`): the message_start's message, each block joined from
  *  its deltas (a tool call's input parsed from its pieces), the last message_delta's stop and usage over the start's. An
- *  error event answers as Messages writes an error, at 500, with its words; so does a stream a part of which is not JSON. */
+ *  error event answers as Messages writes an error, with its words, at its type's status (a request error's 400, a rate
+ *  limit's 429), else 500; so does a stream a part of which is not JSON, at 500. */
 function wholeOf(sse: string): Response {
   try {
     return wholeRead(sse);
@@ -661,13 +689,15 @@ function wholeRead(sse: string): Response {
     if (!kind || !data) continue;
     if (kind === "error") {
       let words = data;
+      let type = "api_error";
       try {
-        const said = JSON.parse(data) as { error?: { message?: unknown }; message?: unknown };
+        const said = JSON.parse(data) as { error?: { message?: unknown; type?: unknown }; message?: unknown };
         words = String(said.error?.message ?? said.message ?? data);
+        if (typeof said.error?.type === "string" && Object.hasOwn(STATUS_OF_ERROR, said.error.type)) type = said.error.type;
       } catch {
         // Its words alone (sendWords), not JSON.
       }
-      return messagesError(words);
+      return messagesError(words, STATUS_OF_ERROR[type] ?? 500, type);
     }
     const event = JSON.parse(data) as { index?: number; message?: Record<string, unknown>; content_block?: StreamBlock; delta?: Record<string, unknown>; usage?: Record<string, unknown> };
     const at = event.index ?? -1;

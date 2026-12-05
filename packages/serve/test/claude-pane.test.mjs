@@ -91,6 +91,32 @@ test("a Claude Code pane: its CLI's words, its driver, its conversations' folder
   assert.match(linkScript("/srv/it's"), /ln -s \/workspace '\/srv\/it'\\''s'/);
 });
 
+test("a Claude pane on a translated route (a Claude model through OpenRouter) answers Claude Code as Messages does: a request with no stream whole, as JSON, never the stream the translation writes", async () => {
+  // The translation streams every answer, whatever the request asked (model-route.ts messagesFetch).
+  const sse = (text) => `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "anthropic/claude-opus-5.5", content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`
+    + `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`
+    + `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}\n\n`
+    + `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`
+    + `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } })}\n\n`
+    + `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`;
+  const translated = { model: "anthropic/claude-opus-5.5", named: "openrouter/anthropic/claude-opus-5.5", price: () => 0, provider: { api: "anthropic-messages", origin: "https://model-route.invalid", credential: () => "model-route" }, fetch: async () => new Response(sse("a title"), { status: 200, headers: { "content-type": "text/event-stream" } }) };
+  const host = { env: {}, routeOf: async () => translated };
+  const { model } = await claudeDriver.model({ launch: {}, revisionModel: undefined, env: {}, host, redact: (text) => text });
+  const ask = (stream) => model.route.fetch("https://model-route.invalid/v1/messages", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: translated.model, max_tokens: 100, messages: [{ role: "user", content: "hi" }], ...(stream ? { stream: true } : {}) }) });
+  const whole = await ask(false);
+  assert.match(whole.headers.get("content-type") ?? "", /application\/json/, "a request with no stream is answered whole");
+  const read = await whole.json();
+  assert.deepEqual([read.type, read.content?.[0]?.text], ["message", "a title"], JSON.stringify(read));
+  const streamed = await ask(true);
+  assert.match(streamed.headers.get("content-type") ?? "", /text\/event-stream/, "a streamed request still streams");
+  await streamed.text();
+  const counted = await model.route.fetch("https://model-route.invalid/v1/messages/count_tokens", { method: "POST", body: JSON.stringify({ model: translated.model, messages: [{ role: "user", content: "hi" }] }) });
+  assert.equal(typeof (await counted.json()).input_tokens, "number", "a token count is answered here, never run as a chat");
+  const direct = { model: MODEL, price: () => 0, provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => "k" } };
+  const onAnthropic = await claudeDriver.model({ launch: {}, revisionModel: undefined, env: {}, host: { env: {}, routeOf: async () => direct }, redact: (text) => text });
+  assert.equal(onAnthropic.model.route.fetch, undefined, "a route on Anthropic's own API keeps the network");
+});
+
 test("a Claude pane's proxy takes the betas the pinned CLI's terminal UI sends (its structured side requests' among them) and still refuses any other", async () => {
   const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
   assert.equal(CLAUDE_PANE_STRUCTURED_BETA, "structured-outputs-2025-12-15");
