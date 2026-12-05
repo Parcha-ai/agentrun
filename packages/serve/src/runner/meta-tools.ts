@@ -31,8 +31,10 @@ import { COMPUTER_OP_TOOL, computerDeclarations, GUI_REACH, STEP_TOOL_OPS } from
 import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "../meta-tool-names.js";
 import { NO_PROGRAMS_WORDS } from "../workspace/computer-ports.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
+import { JailedCodemodeSandbox, missetWords, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
+import { imagesIn } from "./script-values.js";
 
-export { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH };
+export { CODEMODE, imagesIn, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH };
 
 /** How many tools a search answers with when its call names no limit, and the most it may name. */
 export const SEARCH_DEFAULT_LIMIT = 8;
@@ -40,6 +42,8 @@ export const SEARCH_MAX_LIMIT = 25;
 /** A script's whole run, its nested calls' time included, and the memory its VM may take. */
 export const CODEMODE_MS = 600_000;
 export const CODEMODE_MEMORY_BYTES = 256 * 1024 * 1024;
+/** A jailed script's CPU time (the jail's RLIMIT_CPU), a backstop past CODEMODE_MS: the deadline here ends it first. */
+export const CODEMODE_CPU_SECONDS = Math.ceil(CODEMODE_MS / 1000) + 60;
 /** The languages a script may be written in, the first the default. */
 export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
 
@@ -259,14 +263,6 @@ export function shownOf(output: readonly CodemodeOutputItem[], value: unknown): 
   return { text: words.join("\n"), images: [...imagesIn(value), ...shown] };
 }
 
-/** Every image in `value` (`{ type: "image", data }`), in order. */
-export function imagesIn(value: unknown): ToolImage[] {
-  if (Array.isArray(value)) return value.flatMap(imagesIn);
-  if (value === null || typeof value !== "object") return [];
-  const record = value as Record<string, unknown>;
-  if (record.type === "image" && typeof record.data === "string") return [{ data: record.data, mimeType: typeof record.mimeType === "string" ? record.mimeType : "image/png" }];
-  return Object.values(record).flatMap(imagesIn);
-}
 
 /** `value` with each image in it that has no data (`{ type: "image" }`, as a tool's structured value keeps an image whose
  *  data travels in the answer's images) given the data of the next of `images`, in order. */
@@ -320,9 +316,24 @@ export async function scriptStart(tools: readonly HostTool[], nested: NestedCall
  * first one that runs now ends the script with its outcome (Codex's rule), as does any refusal or interrupted call.
  */
 async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, hostName?: (given: string) => string, computer?: ScriptComputer): Promise<ScriptAnswer> {
-  const { start, rerun, kept } = await scriptStart(tools, nested);
+  // AGENTRUN_SCRIPT_JAIL=required: the VM runs in a jailed child (script-jail.ts), or the script doesn't run.
+  const jail = scriptJailOf();
+  if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
+  let child: ScriptChild | undefined;
+  if (jail.mode === "required") {
+    try {
+      child = await scriptChild(jail.binary, "javascript", CODEMODE_CPU_SECONDS, signal);
+    } catch (error) {
+      if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
+      return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
+    }
+  }
+  const { start, rerun, kept } = await scriptStart(tools, nested).catch((error: unknown) => {
+    child?.kill("its script did not start");
+    throw error;
+  });
   const stop = new AbortController();
-  const sandbox = new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES });
+  const sandbox = child ? new JailedCodemodeSandbox(child, { memoryLimitBytes: CODEMODE_MEMORY_BYTES }) : new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES });
   const calls: CodemodeHostCall[] = [];
   const told: { name: string; result: NestedResult }[] = [];
   // The files it wrote on a computer the run's folder is not mounted in, told once it finishes (ownDiskLine).
@@ -391,6 +402,7 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
     return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
   } finally {
     await sandbox.close();
+    if (child && jail.mode === "required") scriptChildDone(child, jail.binary, CODEMODE_CPU_SECONDS);
   }
 }
 

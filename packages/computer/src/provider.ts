@@ -576,8 +576,11 @@ export interface ComputerProvider {
 	 * labels (the computer's spec labels it carries) `mine` answers true for is removed: a host shared by several callers
 	 * has each remove its own alone. `mine` is asked before the provider reads the leftover's computer, so a caller whose
 	 * answer says no create of its own is under way makes that read the last word.
+	 * With `claimsBelow` (`labels` then name one run, RUN_LABEL), a leftover of that run whose epoch label reads below it
+	 * is an ended claim's (releaseOlder: a later claim holds the run, or the run is over), with no create of it under way:
+	 * removed whatever its age. One whose computer is there is never removed, with it or without.
 	 */
-	sweepLeftovers?(context: { labels: Record<string, string>; now: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean> }): Promise<Result<string[]>>;
+	sweepLeftovers?(context: { labels: Record<string, string>; now: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean>; claimsBelow?: number }): Promise<Result<string[]>>;
 	/**
 	 * One account-level read with the provider's keys (a list by label, the vendor's whoami) that never creates a
 	 * computer, so it never spends: Settings' "test connection". ok with words on what it read, or the error: unauthorized

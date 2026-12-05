@@ -307,8 +307,9 @@ function timeOfId(id: string): number {
 }
 
 export interface ArchilUploadsOptions {
-  /** The server's store: its settings (the Archil settings, the server's id, each agent's disk) and sealed keys. */
-  readonly store: Pick<Store, "settings" | "sealedKeys">;
+  /** The server's store: its settings (the Archil settings, the server's id, each agent's disk) and sealed keys, and the
+   *  runs and agents a launch disk's workspace is read from (run-disk.ts runDiskOf). */
+  readonly store: Pick<Store, "settings" | "sealedKeys" | "runs" | "agents">;
   readonly sealKey: Buffer | undefined;
   /** The server's environment: ARCHIL_API_KEY and the Archil settings there win over the saved ones. */
   readonly env?: KeyEnv;

@@ -36,6 +36,15 @@ export class ChannelRefused extends Error {
  *  answer past what a page may hold crosses in pieces its receiver pulls (big-reads.ts). */
 export class FrameTooLarge extends RangeError {
   override name = "FrameTooLarge";
+  /** The bytes of the call or answer the channel did not send, and its cap, when the channel measured them (#send). */
+  declare bytes?: number;
+  declare frame?: number;
+}
+
+/** A turn of the run whose journal commit is past the channel's frame (several full-size images in one turn): the run's
+ *  process fails it in these words (big-reads.ts commitWithin), and the run ends with them (runner.ts TURN_TOO_LARGE). */
+export class TurnTooLarge extends RangeError {
+  override name = "TurnTooLarge";
 }
 
 /** The error classes made again by name on the receiving side, so instanceof holds across the channel. Each side
@@ -253,7 +262,7 @@ export class Channel {
       if (message.t === "call") {
         const pending = this.#pending.get(message.id);
         this.#pending.delete(message.id);
-        pending?.reject(new FrameTooLarge(`a call of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`));
+        pending?.reject(Object.assign(new FrameTooLarge(`a call of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`), { bytes: body.length, frame: this.#maxFrame }));
         return;
       }
       if (message.t === "ok") return this.#send({ t: "err", id: message.id, e: this.#encode(new FrameTooLarge(`an answer of ${body.length} bytes is past the channel's ${this.#maxFrame}`)) });

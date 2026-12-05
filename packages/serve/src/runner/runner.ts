@@ -24,7 +24,8 @@ import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, PlatformEnded, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
-import { FrameTooLarge } from "./run-channel.js";
+import { ReadsBusy } from "./big-reads.js";
+import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { FINAL_STATES, type Fenced, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
@@ -96,6 +97,10 @@ export const RESUME_BACKOFF_MS = 5_000;
 /** The wait before a run whose loop ended interrupted on its own is claimable again, doubling for each such end in a
  *  row, unless told (RunnerOptions.interruptBackoffMs). */
 export const INTERRUPT_BACKOFF_MS = 1_000;
+/** How many claims of a run in a row on one runner may end with a read that found no room for its answer (big-reads.ts
+ *  ReadsBusy) before the run ends failed (READS_BUSY), unless told (RunnerOptions.readsBusyTries). Each such claim
+ *  waited READ_ROOM_MS for room, and each is released with the interrupted backoff, doubling: about ten minutes in all. */
+export const READS_BUSY_TRIES = 5;
 /** A runner's name when none is given: its host, its process and a part of a random id. */
 export const runnerName = (): string => `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 
@@ -105,11 +110,17 @@ const CLAIM_REFUSED = "claim-refused";
  *  its journal is read in pages that fit, so it is one record larger than a frame): every try reads the same record, so
  *  none can go on. */
 const TOO_LARGE = "frame-too-large";
+/** A failed end's code when a turn's journal commit was past the channel's frame (run-channel's TurnTooLarge): it failed
+ *  the run's Session, nothing of the commit written, so the run ends saying what was too large. */
+const TURN_TOO_LARGE = "turn-too-large";
+/** A failed end's code when READS_BUSY_TRIES claims of the run in a row found no room for a read's answer on this runner:
+ *  the run would hold its claim and its hold for as long as the runner stays that busy, so it ends in words instead. */
+const READS_BUSY = "reads-busy";
 /** The failed ends no resume can mend: a parked run that ends with one of these fails, never tries again. */
 /** A failed end's code when the runner ended the run for the machine's cause (PlatformEnded: memory-pressure.ts
  *  memoryEnder): a resume would start the run the runner just ended. */
 const PLATFORM_ENDED = "platform-ended";
-const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, PLATFORM_ENDED]);
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -216,6 +227,9 @@ export interface RunnerOptions {
   /** The wait before a run whose loop ended interrupted on its own (no stop asked of it: its Session closed itself) is
    *  claimable again; each such end of the run in a row waits twice the one before, up to 64 times this. */
   interruptBackoffMs?: number;
+  /** How many claims of a run in a row may end on a read with no room for its answer before the run ends failed
+   *  (READS_BUSY_TRIES). */
+  readsBusyTries?: number;
   /** After a claim or release commit answered Unanswered (it may have landed), the wait before the first re-read of what
    *  this runner holds; each retry of that re-read waits twice the one before, up to UNKNOWN_READS tries, then the lease
    *  settles it. */
@@ -477,6 +491,7 @@ export function startRunner(options: RunnerOptions): Runner {
     resumeTries = 3,
     resumeBackoffMs = RESUME_BACKOFF_MS,
     interruptBackoffMs = INTERRUPT_BACKOFF_MS,
+    readsBusyTries = READS_BUSY_TRIES,
     unknownBackoffMs = 200,
     endWaitMs = 5_000,
     drainMs = 0,
@@ -577,6 +592,8 @@ export function startRunner(options: RunnerOptions): Runner {
   const endOnly = new Set<EndOnly>();
   /** Each run's ends in a row, on this runner, as interrupted on its own: its next release's backoff doubles with them. */
   const interruptedInARow = new Map<string, number>();
+  /** Each run's claims in a row, on this runner, that ended on a read with no room for its answer (ReadsBusy). */
+  const busyInARow = new Map<string, number>();
   let closed = false;
   /** close() is letting its held runs go on to their own ends (drainMs): nothing is claimed, commands still reach them. */
   let draining = false;
@@ -1502,11 +1519,25 @@ export function startRunner(options: RunnerOptions): Runner {
         // good, in words (redact.ts mustSeed). A claim's spec checks again once it has opened the claim's own (holdClaimed).
         if (!(settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed))) mustSeed(redact);
         end = settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed) ? { state: "interrupted" } : await loop.start(claim);
+        busyInARow.delete(claim.runId);
       } catch (error) {
         threw = true;
+        // A read that found no room for its answer (the runner's held answers full for now): the claim ends interrupted,
+        // released with the interrupted backoff, and its next claim reads again; the READS_BUSY_TRIES-th in a row ends
+        // the run failed in words, so a runner that stays busy never holds it (and its hold) for good.
+        const busy = error instanceof ReadsBusy ? (busyInARow.get(claim.runId) ?? 0) + 1 : 0;
+        if (busy > 0 && busy < readsBusyTries) busyInARow.set(claim.runId, busy);
+        else busyInARow.delete(claim.runId);
         // A claim refused before any loop could start (the dispatch's ClaimRefused: a harness this host never holds) is
         // for good: the run fails in its words, whatever woke it.
-        end = error instanceof FrameTooLarge
+        if (busy > 0 && busy < readsBusyTries) threw = false;
+        end = busy > 0 && busy < readsBusyTries
+          ? { state: "interrupted" }
+          : busy > 0
+          ? { state: "failed", error: { code: READS_BUSY, message: `${message(error)}; ${busy} claims in a row found no room for a read's answer, so the run ends` } }
+          : error instanceof TurnTooLarge
+          ? { state: "failed", error: { code: TURN_TOO_LARGE, message: error.message } }
+          : error instanceof FrameTooLarge
           ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
           : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : "loop-threw", message: message(error) } };
       }

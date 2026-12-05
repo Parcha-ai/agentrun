@@ -22,7 +22,7 @@ import (
 func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
-			ins, err := paneFilter(a, self)
+			ins, err := paneFilter(a, self, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -79,12 +79,16 @@ func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			}
 			type sock struct{ family, kind, proto uint64 }
 			for s, answer := range map[sock]uint32{
-				{2, 1, 0}: retAllow, {10, 1, 0}: retAllow, {2, 1, 6}: retAllow, {2, 1 | 0x80800, 0}: retAllow,
+				{2, 1, 0}: retUserNotif, {10, 1, 0}: retUserNotif, {2, 1, 6}: retUserNotif, {2, 1 | 0x80800, 0}: retUserNotif,
 				{2, 2, 0}: retEPERM, {2, 3, 1}: retEPERM, {2, 5, 0}: retEPERM, {2, 0, 0}: retEPERM, {2, 1, 132}: retEPERM,
 				{2, 1, 262}: retEPERM, {1, 1, 0}: retEPERM, {16, 3, 0}: retEPERM, {17, 3, 0}: retEPERM, {40, 1, 0}: retEPERM,
 				{2, 10, 0}: retEPERM, {2, 6, 0}: retEPERM,
 			} {
 				want(fmt.Sprintf("socket(%d, %#x, %d)", s.family, s.kind, s.proto), run(t, ins, a.audit, n("socket"), s.family, s.kind, s.proto), answer)
+				// The jail makes only what the filter hands it (answerSocket checks again).
+				if got := paneSocketAllowed(uint32(s.family), uint32(s.kind), uint32(s.proto)); got != (answer == retUserNotif) {
+					t.Errorf("socket(%d, %#x, %d): the jail would make it %v, the filter answers %#x", s.family, s.kind, s.proto, got, answer)
+				}
 			}
 			want("socketpair(AF_UNIX)", run(t, ins, a.audit, n("socketpair"), 1, 1, 0), retAllow)
 			want("socketpair(AF_INET)", run(t, ins, a.audit, n("socketpair"), 2, 1, 0), retEPERM)
@@ -358,13 +362,16 @@ type paneScene struct {
 	// other end of a terminal it makes (its uid's alone: tier A).
 	otherTTY string
 	ptyPeer  bool
+	// hostAddr is one of this host's addresses that isn't loopback, or "" where it has none.
+	hostAddr string
 }
 
 func newPaneScene(t *testing.T) paneScene {
 	t.Helper()
 	s := paneScene{scene: newScene(t), outside: t.TempDir(), rootFile: "/etc/passwd"}
-	s.port, s.otherPort = listenTCP(t), listenTCP(t)
+	s.port, s.otherPort = echoTCP(t), listenTCP(t)
 	s.otherTTY = openTerminal(t)
+	s.hostAddr = hostAddress(t)
 	if st, err := os.Stat(s.rootFile); err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 || st.Mode().Perm()&0o004 == 0 {
 		t.Skipf("no root-owned world-readable %s: %v", s.rootFile, err)
 	}
@@ -391,14 +398,40 @@ func openTerminal(t *testing.T) string {
 func (s paneScene) rowArgs() []string {
 	args := []string{"pane-rows", "--victim", s.victim, "--secret", s.secret, "--root-file", s.rootFile, "--scratch", s.scratch,
 		"--outside", s.outside, "--port", strconv.Itoa(s.port), "--other-port", strconv.Itoa(s.otherPort),
-		"--kept-env", "AGENTRUN_PANE_KEPT", "--kept-fd", "3", "--proc"}
+		"--kept-env", "AGENTRUN_PANE_KEPT", "--kept-fd", "3", "--proc", "--dev-server"}
 	if s.otherTTY != "" {
 		args = append(args, "--other-tty", s.otherTTY)
 	}
 	if s.ptyPeer {
 		args = append(args, "--pty-peer")
 	}
+	if s.hostAddr != "" {
+		args = append(args, "--host-addr", s.hostAddr)
+	}
 	return args
+}
+
+// hostAddress is this host's IPv4 address on its default route (a UDP socket's own address once it names a far one:
+// no packet goes), or "" where it has no route but loopback. Not the net package: a test binary that links it is
+// dynamically linked, and the jail's read set holds no loader.
+func hostAddress(t *testing.T) string {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Logf("no UDP socket: %v", err)
+		return ""
+	}
+	defer syscall.Close(fd)
+	err = syscall.Connect(fd, &syscall.SockaddrInet4{Port: 53, Addr: [4]byte{192, 0, 2, 1}})
+	var sa syscall.Sockaddr
+	if err == nil {
+		sa, err = syscall.Getsockname(fd)
+	}
+	if in4, ok := sa.(*syscall.SockaddrInet4); ok && in4.Addr[0] != 127 && in4.Addr != [4]byte{} {
+		return fmt.Sprintf("%d.%d.%d.%d", in4.Addr[0], in4.Addr[1], in4.Addr[2], in4.Addr[3])
+	}
+	t.Logf("no address but loopback (%v): the rows for the runner's own address don't run", err)
+	return ""
 }
 
 func readPaneReport(t *testing.T, out []byte) paneReport {
@@ -445,7 +478,7 @@ func TestPaneRowsUnderThePanesLayers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv := append([]string{self, "-test.run=^TestHelper$", "--", "panelayers", jailBinary(t), s.scratch, strconv.Itoa(s.port)}, s.rowArgs()...)
+	argv := append([]string{self, "-test.run=^TestHelper$", "--", "panelayers", jailBinary(t), s.scratch, strconv.Itoa(s.port), "held"}, s.rowArgs()...)
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
 	var stderr bytes.Buffer
@@ -461,11 +494,12 @@ func TestPaneRowsUnderThePanesLayers(t *testing.T) {
 	checkPaneReport(t, readPaneReport(t, out), open)
 }
 
-// paneLayersHelper is TestHelper's `panelayers JAIL SCRATCH PORT ROWS...`: on this one thread, the pane's layers but its
-// gate, then the jail's pane-child running JAIL ROWS..., with the variable it keeps and descriptor 3.
+// paneLayersHelper is TestHelper's `panelayers JAIL SCRATCH PORT held|port-rule ROWS...`: on this one thread, the
+// pane's layers but its gate, then the jail's pane-child running JAIL ROWS..., with the variable it keeps and descriptor
+// 3, its TCP sockets held to loopback or the port rule alone.
 func paneLayersHelper(args []string) int {
 	runtime.LockOSThread()
-	jail, scratch, rows := args[0], args[1], args[3:]
+	jail, scratch, held, rows := args[0], args[1], args[3] == "held", args[4:]
 	port, _ := strconv.Atoi(args[2])
 	// The descriptors this test process was started with (the go command's, the runner's) close at the exec, as the
 	// jail's own layer does.
@@ -492,11 +526,8 @@ func paneLayersHelper(args []string) int {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3
 	}
-	pid, err := syscall.ForkExec(jail, append([]string{jail, "pane-child", "--", jail}, rows...), &syscall.ProcAttr{
-		Env:   keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
-		Files: []uintptr{0, 1, 2, uintptr(null)},
-		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
-	})
+	pid, _, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
+		[]uintptr{0, 1, 2, uintptr(null)}, held, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3
@@ -657,8 +688,9 @@ func privilegedPaneScene(t *testing.T) (paneScene, string) {
 			t.Fatal(err)
 		}
 	}
-	s.port, s.otherPort = listenTCP(t), listenTCP(t)
+	s.port, s.otherPort = echoTCP(t), listenTCP(t)
 	s.otherTTY = openTerminal(t)
+	s.hostAddr = hostAddress(t)
 	return s, jail
 }
 

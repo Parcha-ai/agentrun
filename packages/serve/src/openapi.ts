@@ -2813,6 +2813,12 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json(CALLER, "Who opened this request."), ...errors(400, 401, 403, 429, 500) },
       "x-agentrun-serve": "caller/1",
     },
+    delete: {
+      operationId: "revokeCaller", tags: ["capabilities"], summary: "Revoke the key that carries this request; it opens nothing from now on",
+      description: "The credential this request carries is revoked, as its owner's revoke in the console revokes it: the next request with it is 401. It is what `agentrun logout` sends with the key it kept before it removes its config file. A backend revokes only the kinds it makes revocable here (this server: `workspace_key`); a signed-in session is 403 `forbidden` (it ends when its person signs out), and this server's own token is 409 `key_set_by_server` (it is changed where the server is started), each in words with nothing changed. A request with no credential, or one already revoked, is 401. `capabilities.features.caller_revoke` says a backend serves this route.",
+      responses: { "204": { description: "Revoked." }, ...errors(400, 401, 403, 409, 429, 500) },
+      "x-agentrun-serve": "caller/1",
+    },
   },
   "/capacity": {
     get: {
@@ -3024,17 +3030,19 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/runs/{run_id}/pause": {
     post: {
       operationId: "pauseRun", tags: ["runs"], summary: "Pause a workflow run",
-      description: "What is in flight finishes; no node, model call or decision starts until the run is resumed. The run's status reads `paused`, and stays so across a restart of the server. 501 for an agentic run, 409 not_continuable for an ended one.",
-      parameters: [ref("parameters/RunId")],
+      description: "What is in flight finishes; no node, model call or decision starts until the run is resumed. The run's status reads `paused`, and stays so across a restart of the server. 501 for an agentic run, 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second pause, so it never undoes a resume sent since.",
+      parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
       responses: { "200": json(PAUSED, "The run, paused."), ...errors(401, 404, 409, 429, 500, 501) },
+      "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },
   "/runs/{run_id}/resume": {
     post: {
       operationId: "resumeRun", tags: ["runs"], summary: "Resume a paused workflow run",
-      description: "501 unsupported_here for an agentic run, which never pauses here; 409 not_continuable for an ended one.",
-      parameters: [ref("parameters/RunId")],
+      description: "501 unsupported_here for an agentic run, which never pauses here; 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second resume, so it never undoes a pause sent since.",
+      parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
       responses: { "200": json(PAUSED, "The run, going again."), ...errors(401, 404, 409, 429, 500, 501) },
+      "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
     },
   },
   "/computers": {
@@ -4579,7 +4587,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     archil_disk: {
       type: "object", additionalProperties: false, required: ["disk_id"],
       properties: { disk_id: { type: "string", pattern: "^dsk-[0-9a-f]{16}$", description: "The disk id Archil returned when the disk was made (`dsk-` and 16 hex digits): Archil's API addresses disks by id, not by owner/name. In this server's Archil region (the account key's)." } },
-      description: "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved.",
+      description: "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim.",
       "x-agentrun-serve": "archil/1",
     },
     hold: { type: "boolean", description: `true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after \`hold_minutes\` with no call from the owner: before the start, the run then ends cancelled. The run read's \`computer.held\` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 \`hold\` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and \`computer.held.why\` is \`lost\`.`, "x-agentrun-serve": "held/1" },
@@ -5195,6 +5203,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     thinking: { type: "array", items: { type: "string" }, description: "The thinking levels an agentic revision may name.", "x-agentrun-serve": "serve/1" },
     learning: { enum: [...LEARNING_MODES], description: "This server's learning switch (`--learning`): `on`, a run of an agent whose definition says `learning: true` starts from what its agent learned and adds to it; `off`, no run this server starts does, whatever its agent says, and its `learning` is null.", "x-agentrun-serve": "learning/1" },
     caller: { type: "boolean", description: "Whether GET /caller answers who opened a request (caller/1). Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
+    caller_revoke: { type: "boolean", description: "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
     replay_only: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.", "x-agentrun-serve": "replayonly/1" },
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },

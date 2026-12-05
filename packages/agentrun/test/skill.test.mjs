@@ -181,7 +181,7 @@ test("SKILL.md: its front matter, and each recipe block run in order against the
     }
   });
 
-  await t.test("login: a wrong token is refused, exit 4, nothing written; the right one is kept 0600 in a 0700 folder and used; logout removes it", () => {
+  await t.test("login: a wrong token is refused, exit 4, nothing written; the right one is kept 0600 in a 0700 folder and used; logout removes it", async () => {
     const outputs = [];
     const cli = cliOf(server.env, outputs);
     const config = join(server.dir, ".config", "agentrun", "config.json");
@@ -225,7 +225,17 @@ test("SKILL.md: its front matter, and each recipe block run in order against the
     chmodSync(config, 0o600);
 
     const out = cli(["logout"]);
-    assert.deepEqual([out.code, out.json()], [0, { config_file: config, removed: true }]);
+    // This server's own token is not a key a request can revoke. A server that offers the revoke (DELETE /caller,
+    // features.caller_revoke) refuses it (409), and logout says the token may still open it, exit 1; one that offers none
+    // is said to, exit 0. Either way the file is gone and the token is not revoked.
+    const offers = (await (await fetch(`${server.base}/capabilities`)).json()).features?.caller_revoke === true;
+    if (offers) {
+      assert.deepEqual([out.code, out.json()], [1, { config_file: config, removed: true, revoked: false, revoke: "refused" }]);
+      assert.match(out.err, /^Not revoked: the server at \S+ answered 409, so the key may still open it/);
+    } else {
+      assert.deepEqual([out.code, out.json()], [0, { config_file: config, removed: true, revoked: false, revoke: "not_offered" }]);
+      assert.match(out.err, /^Not revoked: the server at \S+ offers no revoke to a key/);
+    }
     assert.equal(existsSync(config), false);
     assert.equal(cli(["logout"]).json().removed, false);
 

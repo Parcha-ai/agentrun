@@ -10,7 +10,7 @@ import { chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, open
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { SignInError, capabilitiesOf, deviceOffer, deviceSignIn } from "./device.mjs";
-import { CLOUD_URL, entitlementLine, shareBase, toUrl } from "./target.mjs";
+import { CLOUD_URL, consoleOf, entitlementLine, shareBase, toUrl } from "./target.mjs";
 
 /** The config file `login` writes and every command reads (cli.mjs's targetOf, which refuses it unless it is a private
  *  file of this user's): $XDG_CONFIG_HOME/agentrun/config.json, else
@@ -328,8 +328,9 @@ export const LOGIN = {
 export const LOGOUT = {
   command: ["logout"],
   pathParams: [],
-  summary: "Remove the config file login wrote, its address and token (with --share, the share host's entry alone)",
-  help: [["--share", "remove the share host's entry alone (agentrun login --share); the server's address and token stay"]],
+  summary: "Revoke the key login kept on its server, where the server offers that, then remove the config file login wrote (with --share, the share host's entry alone)",
+  route: "DELETE /caller where capabilities.features.caller_revoke says the server serves it, with the kept key",
+  help: [["--share", "remove the share host's entry alone (agentrun login --share); the server's address and token stay, nothing is revoked"]],
   options: { share: { type: "boolean" } },
   async run({ values, env, io, cli }) {
     const file = configFileOf(env);
@@ -355,12 +356,86 @@ export const LOGOUT = {
       print(io, { config_file: file, share: { removed } });
       return 0;
     }
-    const removed = existsSync(file);
-    rmSync(file, { force: true });
-    print(io, { config_file: file, removed });
-    return 0;
+    // The key is revoked on its server first, where that server offers it, and the file goes whatever the answer: a
+    // logout always ends this machine's sign-in. The answer is said as it is, so a key that may still open the server is
+    // never taken for one revoked.
+    const revoke = await revokeOwn(file, cli);
+    // Only the file logout read goes: a login that wrote a new one while the revoke waited on the server keeps its own.
+    // A file gone by then (another logout removed it) is no replacement: there is nothing left to remove.
+    const now = readNow(file, cli);
+    const replaced = revoke.read !== undefined && now !== undefined && now !== revoke.read;
+    const removed = !replaced && existsSync(file);
+    if (!replaced) rmSync(file, { force: true });
+    print(io, { config_file: file, removed, revoked: REVOKED.has(revoke.outcome), revoke: revoke.outcome });
+    if (revoke.words) io.stderr.write(`${revoke.words}\n`);
+    if (replaced) io.stderr.write(`${file} was written by another login while logout ran, so it was left as it is: run agentrun logout again to end that one.\n`);
+    return STILL_OPEN.has(revoke.outcome) || replaced ? 1 : 0;
   },
 };
+
+/** How long logout's revoke may take, each of its two requests. */
+const REVOKE_MS = 10_000;
+/** The outcomes after which the key opens nothing on its server: revoked now, or refused there already (a 401). */
+const REVOKED = new Set(["revoked", "already_invalid"]);
+/** The outcomes after which the key may still open its server: logout exits 1 on them, the file removed all the same. */
+const STILL_OPEN = new Set(["refused", "unreachable"]);
+
+/** Stands for a file that is there but refused by the strict read: never equal to any text logout read. */
+const REFUSED_FILE = Symbol("refused");
+
+/** The file's text as logout reads it, the same strict read: undefined when there is none, REFUSED_FILE when it is
+ *  there but refused (not private, a link). */
+function readNow(file, cli) {
+  try {
+    return cli.privateFile(file);
+  } catch {
+    return REFUSED_FILE;
+  }
+}
+
+/** logout's revoke of the key in the config file `file` on the server it names: DELETE /caller (caller/1) with the key,
+ *  where that server's capabilities say it serves it (`features.caller_revoke`, read with no key). `{ outcome, words, read }`:
+ *  `no_key` (no file, or one with no server and key: nothing to revoke), `revoked` (2xx), `already_invalid` (401: the
+ *  key opens nothing there now), `not_offered` (the server offers no revoke, or its capabilities could not be read),
+ *  `refused` (any other answer) or `unreachable` (no answer). `words` are this CLI's own, never the server's answer, and
+ *  never hold the key. A file refused as a config (not private, not JSON) has its key left unsent: another user could
+ *  have written it, server and all. `read`: the file's text the revoke acted on, so logout removes that file
+ *  alone. An address that is no http(s) URL is `unreachable`: its key was sent nowhere. */
+async function revokeOwn(file, cli) {
+  let text;
+  let config;
+  try {
+    text = cli.privateFile(file);
+    config = JSON.parse(text ?? "null");
+  } catch {
+    return { outcome: "no_key", words: `${file} is not a config file login writes; its key was not sent anywhere to revoke.` };
+  }
+  const read = text;
+  const base = typeof config?.base_url === "string" ? config.base_url : undefined;
+  const token = typeof config?.api_key === "string" ? config.api_key : undefined;
+  if (base === undefined || token === undefined) return { outcome: "no_key", read };
+  // An address that is no URL reaches no server: the key was sent nowhere and may still open the one it was made on.
+  if (!URL.canParse(base) || !/^https?:$/.test(new URL(base).protocol)) return { outcome: "unreachable", read, words: `Not revoked: the server address in ${file} is not an http(s) URL, so the key was sent nowhere and may still open its server. Revoke it in that server's console, under API keys.` };
+  const where = `Revoke it in the console at ${consoleOf(base)}, under API keys.`;
+  let offered;
+  try {
+    offered = (await capabilitiesOf(base))?.features?.caller_revoke === true;
+  } catch {
+    offered = false;
+  }
+  if (!offered) return { read, outcome: "not_offered", words: `Not revoked: the server at ${base} offers no revoke to a key, so it still opens the server until it expires. ${where}` };
+  if (cli.BAD_HEADER.test(token) || /\s/.test(token)) return { read, outcome: "refused", words: `Not revoked: the key in ${file} is not a valid header value, so it was not sent; if it is a key, it may still open ${base}. ${where}` };
+  let response;
+  try {
+    response = await fetch(`${base}/caller`, { method: "DELETE", redirect: "error", headers: { accept: "application/json", authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(REVOKE_MS) });
+    await response.arrayBuffer();
+  } catch (error) {
+    return { read, outcome: "unreachable", words: `Not revoked: could not reach the server at ${base} (${error?.cause?.code ?? error?.name}), so the key may still open it. ${where}` };
+  }
+  if (response.ok) return { read, outcome: "revoked" };
+  if (response.status === 401) return { read, outcome: "already_invalid" };
+  return { read, outcome: "refused", words: `Not revoked: the server at ${base} answered ${response.status}, so the key may still open it. ${where}` };
+}
 
 export const SECRETS = [LOGIN, LOGOUT];
 

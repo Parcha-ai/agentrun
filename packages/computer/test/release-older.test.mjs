@@ -58,8 +58,8 @@ test("releaseOlder passes its signal to list", async () => {
 
 test("releaseOlder of a run with no computers, or only this epoch's, releases nothing", async () => {
 	const { provider, refs, released } = await setup([["a2", "a", 2]]);
-	assert.deepEqual(await releaseOlder(provider, "none", 5), { ok: true, value: { released: [], detached: [], kept: [], unproven: [] } });
-	assert.deepEqual(await releaseOlder(provider, "a", 2), { ok: true, value: { released: [], detached: [], kept: [refs.a2], unproven: [] } });
+	assert.deepEqual(await releaseOlder(provider, "none", 5), { ok: true, value: { released: [], detached: [], kept: [], unproven: [], leftovers: [] } });
+	assert.deepEqual(await releaseOlder(provider, "a", 2), { ok: true, value: { released: [], detached: [], kept: [refs.a2], unproven: [], leftovers: [] } });
 	assert.deepEqual(released(), []);
 });
 
@@ -124,7 +124,7 @@ test("a computer listed with no run label at all is another run's: never release
 	const fake = fakeComputers({ listIgnoresLabels: true });
 	const stray = await fake.provider.create({ ...SPEC, labels: { [EPOCH_LABEL]: "1" } });
 	const result = await releaseOlder(fake.provider, "a", 3);
-	assert.deepEqual(result, { ok: true, value: { released: [], detached: [], kept: [], unproven: [] } });
+	assert.deepEqual(result, { ok: true, value: { released: [], detached: [], kept: [], unproven: [], leftovers: [] } });
 	assert.deepEqual(fake.alive(), [stray.value.name]);
 });
 
@@ -136,7 +136,7 @@ test("an agent's computer of a lower epoch is detached, never deleted: its state
 	assert.equal(owned.ok && run.ok, true, JSON.stringify([owned, run]));
 	const result = await releaseOlder(fake.provider, "a", 3);
 	assert.equal(result.ok, true, JSON.stringify(result));
-	assert.deepEqual(result.value, { released: [run.value], detached: [owned.value], kept: [], unproven: [] });
+	assert.deepEqual(result.value, { released: [run.value], detached: [owned.value], kept: [], unproven: [], leftovers: [] });
 	assert.deepEqual(
 		fake.calls.filter(([what]) => what === "release").map(([, name, how]) => [name, how]),
 		[

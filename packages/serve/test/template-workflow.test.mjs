@@ -361,3 +361,58 @@ test("a workflow package that becomes agentic again updates its agent to what a 
   assert.deepEqual(anew.place, { mode: "sandbox", box: "docker" }, "a fresh apply puts the agentic agent in the box");
   assert.deepEqual([after.place, after.computer, after.tools], [anew.place, anew.computer, anew.tools], "the update's place, computer and tools are a fresh apply's");
 });
+
+/** The agentic version of the triage package, 0.2.0, with `tools` (a YAML list) when given. */
+const agenticTriage = (tools) => `---\nname: triage\nversion: 0.2.0\ndescription: Answers each note that arrives.\nharness: [claude-agent]\n${tools ? `tools: ${tools}\n` : ""}budget: { per_run_usd: 0.5 }\napprovals: never\n---\nAnswer the note.\n`;
+
+/** The agent the workflow version of the triage package made, on `server`, and an upload into it. */
+async function workflowAgent(server) {
+  const owner = asOwner(server);
+  const upload = (files) => owner("POST", "/templates/import", { files: Object.entries(files).map(([path, content]) => ({ path, encoding: "utf8", content })) });
+  const first = await upload({ "agent.md": MANIFEST(), "triage.workflow.json": JSON.stringify(FLOW) });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const made = await owner("POST", `/templates/${encodeURIComponent("upload:triage")}/apply`, {});
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  return { owner, upload, agentId: made.body.agent_id };
+}
+
+test("a workflow package that becomes agentic again naming a shell tool updates its agent into the box a fresh apply puts it in, its tools as named, in its preview as in its apply", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t);
+  const { owner, upload, agentId } = await workflowAgent(server);
+  const id = encodeURIComponent("upload:triage");
+  const stored = await upload({ "agent.md": agenticTriage("[read, bash]") });
+  assert.equal(stored.status, 201, JSON.stringify(stored.body));
+  const plan = await owner("POST", `/templates/${id}/apply`, { agent_id: agentId, dry_run: true });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  assert.equal(plan.body.plan.action, "revise");
+  const updated = await owner("POST", `/templates/${id}/apply`, { agent_id: agentId });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  const after = (await server.api("GET", `/agents/${agentId}`)).body.definition;
+  const fresh = await owner("POST", `/templates/${id}/apply`, {});
+  assert.equal(fresh.status, 201, JSON.stringify(fresh.body));
+  const anew = (await server.api("GET", `/agents/${fresh.body.agent_id}`)).body.definition;
+  assert.deepEqual(anew.place, { mode: "sandbox", box: "docker" }, "a fresh apply puts a package naming bash in the box");
+  assert.deepEqual([after.place, after.computer, after.tools], [anew.place, anew.computer, anew.tools], "the update's place, computer and tools are a fresh apply's");
+  assert.deepEqual(after.tools, ["read", "bash"], "its tools as the package names them");
+});
+
+test("with no Docker box (Mode 1), a workflow package that becomes agentic again naming no tools is refused at its update as its fresh apply is, in its preview as in its apply, nothing saved", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t, { runner: false });
+  const { owner, upload, agentId } = await workflowAgent(server);
+  const id = encodeURIComponent("upload:triage");
+  const stored = await upload({ "agent.md": agenticTriage() });
+  assert.equal(stored.status, 201, JSON.stringify(stored.body));
+  const fresh = await owner("POST", `/templates/${id}/apply`, {});
+  assert.equal(fresh.status, 422, `a fresh apply is refused for want of a box: ${JSON.stringify(fresh.body)}`);
+  const words = (said) => [said.status, said.body.error?.code, said.body.error?.message, said.body.error?.fields?.map((one) => [one.field, one.reason])];
+  const plan = await owner("POST", `/templates/${id}/apply`, { agent_id: agentId, dry_run: true });
+  assert.deepEqual(words(plan), words(fresh), "the update's preview is refused as the fresh apply is");
+  const updated = await owner("POST", `/templates/${id}/apply`, { agent_id: agentId });
+  assert.deepEqual(words(updated), words(fresh), "the update is refused as the fresh apply is");
+  const after = (await server.api("GET", `/agents/${agentId}`)).body;
+  assert.equal(after.revisions, 1, "nothing saved");
+  assert.equal(after.definition.workflow.name, "triage", "the agent is still the workflow");
+});

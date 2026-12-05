@@ -210,6 +210,31 @@ test("tui: the launcher runs a relative --cli from the TUI's directory, every pa
   rmSync(root, { recursive: true, force: true });
 });
 
+test("tui: leaving sends the kind's leave keys only until the CLI has left; a TUI that quits on the first Ctrl+C keeps its session and its exit text", { skip: spawnSync("tmux", ["-V"]).status !== 0 && "no tmux" }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "aq-leave-")));
+  const cli = join(root, "fake-agentrun.mjs");
+  // A CLI that leaves on its first Ctrl+C, as Codex 0.172 does, and says how to come back.
+  writeFileSync(cli, [
+    "process.stdin.setRawMode(true); process.stdin.resume(); process.stdout.write('ready\\n');",
+    "process.stdin.on('data', (b) => { if (b.includes(3)) { process.stdin.setRawMode(false); process.stdout.write('session goes on. To attach again: agentrun fake --run R1\\n'); process.exit(0); } });",
+  ].join("\n"));
+  mkdirSync(join(root, "out", "screens"), { recursive: true });
+  const kit = tuiKit({ cli, node: process.execPath, base: "http://127.0.0.1:9", "token-env": "AQ_TEST_KEY", "tmux-prefix": "aqt-" }, join(root, "out"), `lv${process.pid}`);
+  try {
+    const { s } = kit.start("leave", root, "fake");
+    assert.notEqual(await kit.until(s, (t) => /ready/.test(t), 15_000), null, kit.screen(s));
+    assert.equal(await kit.leave(s, ["C-c", "C-c"], /session goes on/), true);
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.equal(kit.tmux("has-session", "-t", s).status, 0, "the session outlived the leave: no second Ctrl+C reached its shell");
+    const screen = kit.screen(s);
+    assert.match(screen, /agentrun fake --run R1/);
+    assert.match(screen, /EXIT=0/);
+  } finally {
+    kit.killAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("cleanup: what it could not remove is a failed check each, and a step that throws doesn't stop the rest", async () => {
   const { api, calls } = fakeApi((m, p) => {
     if (m === "GET") return { status: 200, json: { runs: [] } };
