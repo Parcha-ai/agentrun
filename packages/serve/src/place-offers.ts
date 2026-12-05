@@ -1,7 +1,7 @@
 // The boxes a place may name, as capabilities show them (places.boxes), read from the computers runs execute on: a
 // sandbox place on box X is a sandbox computer on provider X (computer-setting.ts computerOfPlace), which a run's claim
-// starts (workspace/). Which providers are boxes is their descriptors' facts (isBox), never a list of names. Read once,
-// at the server's start: each fix takes a restart.
+// starts (workspace/). Which providers are boxes is their descriptors' facts (isBox), never a list of names. Read at the
+// server's start; a local box's fix takes a restart, a vendor's keys saved since need none (below).
 //
 // AGENTRUN_BOXES lists the boxes to set up. Not set at all, it is the boxes on this machine's container engine alone
 // (LOCAL_BOXES, Docker's): a plain start probes Docker and offers it when Docker answers, so a new agent lands in its box
@@ -10,7 +10,8 @@
 // that is no box refuses the start. Every reason says what to do next. A local box is probed (`docker version`); a
 // vendor's box is offered when the keys its computer provider requires are set (the server's environment, else saved in
 // Settings → Computers), and is not asked anything at the start: a key the vendor refuses fails the run's computer
-// start, in the vendor's words.
+// start, in the vendor's words. A vendor's box is read again when its keys or Archil's settings are saved (server.ts
+// boxesAgain), with the local box's start-time answer kept (`localOffers`), so a key saved needs no restart.
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -288,11 +289,15 @@ export type PlaceOffersOptions = {
    *  server's check that a Docker computer's daemon is built for it (box-paths.ts dockerComputerRefusal) asks Docker
    *  nothing more. */
   dockerArch?: (arch: string) => void;
+  /** The local boxes' offers an earlier call made, kept as they are in place of asking Docker again: the server's read of
+   *  the boxes after a vendor's keys or Archil's settings are saved (server.ts boxesAgain), which changes no local box.
+   *  The start's checks of Docker ran once, so its answer and reason stand until a restart (dockerAnswers). */
+  localOffers?: readonly BoxOffer[];
 };
 
-/** Every box, in BOX_IDS order, as this server has it at its start (`env`: its environment, its secrets readable): a box
- *  AGENTRUN_BOXES does not list is not enabled; a local box by Docker's probe (or `fauxDocker`); a vendor's by its
- *  provider's required keys. Rejects only for a name in AGENTRUN_BOXES that is no box. No reason holds a key or an
+/** Every box, in BOX_IDS order, as this server has it now (`env`: its environment, its secrets readable): a box
+ *  AGENTRUN_BOXES does not list is not enabled; a local box by Docker's probe (or `fauxDocker`, or as `localOffers` keeps
+ *  it); a vendor's by its provider's required keys. Rejects only for a name in AGENTRUN_BOXES that is no box. No reason holds a key or an
  *  answer's body. */
 export async function placeOffers(env: NodeJS.ProcessEnv, options: PlaceOffersOptions = {}): Promise<BoxOffer[]> {
   const enabled = enabledBoxes(env);
@@ -300,6 +305,8 @@ export async function placeOffers(env: NodeJS.ProcessEnv, options: PlaceOffersOp
   return Promise.all(
     BOX_IDS.map(async (id): Promise<BoxOffer> => {
       const local = LOCAL_BOXES.includes(id);
+      const kept = local ? options.localOffers?.find((offer) => offer.id === id) : undefined;
+      if (kept) return kept;
       // The tests' faux docker stands in whatever AGENTRUN_BOXES lists, as the old faux box did.
       if (local && options.fauxDocker) return { id, available: true, reason: "a faux docker (tests)" };
       if (!enabled.has(id)) return { id, available: false, reason: notEnabled(id, enabled) };
