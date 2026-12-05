@@ -57,7 +57,7 @@ The OSS server supports the same metadata observer protocol as hosted AgentRun. 
 `/api/v2/control/connectors/capabilities`; compatible servers advertise polling and metadata-only OTLP logs.
 Use the Python connector's ordinary `agentrun-connector connect`, not `remote connect`. Observation does not need a
 Node bridge, imported definition or model key. Install the connector with `pipx install parcha-agentrun-connector`
-(or `uv tool install parcha-agentrun-connector`); until it is on PyPI, install it from a checkout of this repository
+(or `uv tool install parcha-agentrun-connector`), or from a checkout of this repository
 with `uv tool install ./connector`. Its command is `agentrun-connector` (or `python -m agentrun_connector`); `agentrun`
 is the Node management CLI. The PyPI package `agentrun-cli` is a different company's product, not this project. Confirm the exact destination and selected sources. Never switch to a hosted
 destination because an older OSS server lacks the receiver; explain that the selected server needs upgrading.
@@ -385,7 +385,9 @@ It writes files only with a tool like `write` in its `tools`; `whoami` lists the
 2. `runs_get` every few seconds, until `status` is `completed`, `failed` or `cancelled`. Never wait on one call.
 3. `input_required` means the agent asked a question: `pending.question` holds it. Answer with `runs_respond`, or leave
    it for the person in the console, then go on polling.
-4. `completed`: the answer is `result.final_answer` (a workflow's is `result.output`). `failed`: `error` says why.
+4. `completed`: the answer is `result.final_answer` (a workflow's is `result.output`). When `result.cut` is there, the
+   model's output limit cut that answer: it is unfinished, and `result.cut.message` says so; tell the person. `failed`:
+   `error` says why.
    `runs_files` lists what it wrote and reads a file; `runs_events` pages its steps.
 5. Tell the person the outcome, and end with the run's `console_url`, where they can see all of it.
 

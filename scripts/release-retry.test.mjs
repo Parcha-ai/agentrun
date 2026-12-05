@@ -16,21 +16,25 @@ const ci = parse(read('ci.yml'));
 const needs = job => [release.jobs[job].needs ?? []].flat();
 const upstream = (name, seen = new Set()) => { for (const dep of needs(name)) if (!seen.has(dep)) { seen.add(dep); upstream(dep, seen); } return seen; };
 
-test('release-retry runs when the release or the checks workflow completes, by their names', () => {
-  assert.deepEqual(Object.keys(retry.on), ['workflow_run']);
+test('release-retry runs when the release or the checks workflow completes, by their names, or when the watchdog dispatches it', () => {
+  assert.deepEqual(Object.keys(retry.on), ['workflow_run', 'workflow_dispatch']);
+  // A run GITHUB_TOKEN cancels (the watchdog's) starts no workflow_run workflow: a dispatch is the one event its token can start.
+  assert.deepEqual(Object.keys(retry.on.workflow_dispatch.inputs), ['run_id']);
+  assert.equal(retry.on.workflow_dispatch.inputs.run_id.required, true);
+  assert.equal(retry.on.workflow_dispatch.inputs.run_id.type, 'string');
   assert.deepEqual(retry.on.workflow_run.types, ['completed']);
   assert.deepEqual([...retry.on.workflow_run.workflows].sort(), [ci.name, release.name].sort(), 'the two workflows, by the names they declare');
   assert.deepEqual(retry.permissions, {}, 'nothing at the workflow level');
 });
 
 // The job's `if`, read as GitHub reads it (==, &&, ||, startsWith, contains over the event), for one workflow_run event.
-const rerunsFor = (run, repository = 'Parcha-ai/agentrun') => {
+const rerunsFor = (run, repository = 'Parcha-ai/agentrun', event_name = 'workflow_run') => {
   const [job] = Object.values(retry.jobs);
   // A missing property reads null, as GitHub reads it: github.event.workflow_run.head_repository.full_name of no head repository.
   const expr = job.if.replace(/==/g, '===').replace(/\bgithub(?:\.[a-z_]+)+/g, path => path.replace(/\./g, '?.'));
   const startsWith = (a, b) => String(a ?? '').toLowerCase().startsWith(String(b).toLowerCase());
   const contains = (a, b) => String(a ?? '').toLowerCase().includes(String(b).toLowerCase());
-  return new Function('github', 'startsWith', 'contains', `return (${expr});`)({ repository, event: { workflow_run: run } }, startsWith, contains);
+  return new Function('github', 'startsWith', 'contains', `return (${expr});`)({ repository, event_name, event: event_name === 'workflow_run' ? { workflow_run: run } : { inputs: { run_id: '42' } } }, startsWith, contains);
 };
 const own = { full_name: 'Parcha-ai/agentrun' };
 const ciPush = { path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_repository: own, run_attempt: 1, conclusion: 'failure' };
@@ -64,25 +68,31 @@ test('it re-runs only a first attempt that failed or was cancelled, of a release
   };
   for (const [what, run] of Object.entries(never)) assert.equal(rerunsFor(run), false, `never re-run: ${what}`);
   assert.equal(rerunsFor(ciPush, 'someone/agentrun'), false, 'in this repository alone');
+  assert.equal(rerunsFor(undefined, 'Parcha-ai/agentrun', 'workflow_dispatch'), true, 'dispatched: the step reads the run itself');
+  assert.equal(rerunsFor(undefined, 'someone/agentrun', 'workflow_dispatch'), false, 'dispatched, in this repository alone');
+  for (const event of ['push', 'pull_request', 'schedule']) assert.equal(rerunsFor(undefined, 'Parcha-ai/agentrun', event), false, `never on ${event}`);
   assert.deepEqual(job.permissions, { actions: 'write' }, 'it can re-run a workflow run, and nothing else');
-  assert.ok(job['timeout-minutes'] <= 5);
+  assert.ok(job['timeout-minutes'] <= 15, 'a dispatched one waits up to 10 minutes for the run to stop');
   const steps = job.steps;
   assert.equal(steps.length, 1);
   assert.equal(steps[0].uses, undefined, 'no action: the gh CLI on the runner');
   assert.equal(steps[0].run.trim().split('\n').at(-1), 'gh run rerun "$RUN_ID" --failed', 'the failed and cancelled jobs, once');
   assert.doesNotMatch(steps[0].run, /\$\{\{/, 'nothing spliced into the script');
-  const { GH_TOKEN, GH_REPO, RUN_ID } = steps[0].env;
-  assert.deepEqual({ GH_TOKEN, GH_REPO, RUN_ID }, { GH_TOKEN: '${{ github.token }}', GH_REPO: '${{ github.repository }}', RUN_ID: '${{ github.event.workflow_run.id }}' },
-    'the run id comes in through the environment');
+  const { GH_TOKEN, GH_REPO, RUN_ID, EVENT } = steps[0].env;
+  assert.deepEqual({ GH_TOKEN, GH_REPO, RUN_ID, EVENT }, { GH_TOKEN: '${{ github.token }}', GH_REPO: '${{ github.repository }}', RUN_ID: '${{ github.event.workflow_run.id || inputs.run_id }}', EVENT: '${{ github.event_name }}' },
+    'the run id comes in through the environment, from the event or the dispatch');
 });
 
 
-// A fake gh on PATH: `gh api` answers jobs.json (or fails), and `gh run cancel` and `gh run rerun` are recorded.
-const withFakeGh = (jobs, apiFails, use) => {
+// A fake gh on PATH: `gh api` answers jobs.json for a run's jobs (or fails), and for the run itself the next of runs (one JSON a
+// line, the last repeating); `gh run cancel`, `gh run rerun` and `gh workflow run` are recorded.
+const withFakeGh = (jobs, apiFails, use, runs = []) => {
   const dir = mkdtempSync(join(tmpdir(), 'release-retry-'));
   try {
     writeFileSync(join(dir, 'jobs.json'), JSON.stringify({ jobs }));
-    writeFileSync(join(dir, 'gh'), `#!/bin/bash\nif [ "$1" = api ]; then ${apiFails ? 'echo "HTTP 502" >&2; exit 1' : 'cat "$FAKE_DIR/jobs.json"'}; elif [ "$1" = run ] && { [ "$2" = cancel ] || [ "$2" = rerun ]; }; then echo "$*" >> "$FAKE_DIR/calls"; else exit 9; fi\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'runs'), runs.map(run => JSON.stringify(run)).join('\n') + (runs.length ? '\n' : ''));
+    writeFileSync(join(dir, 'gh-run'), `#!/bin/bash\nn=$(( $(cat "$FAKE_DIR/reads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_DIR/reads"\nlines=$(wc -l < "$FAKE_DIR/runs"); [ "$lines" -gt 0 ] || { echo "HTTP 404" >&2; exit 1; }\nsed -n "$(( n < lines ? n : lines ))p" "$FAKE_DIR/runs"\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'gh'), `#!/bin/bash\nif [ "$1" = api ]; then ${apiFails ? 'echo "HTTP 502" >&2; exit 1' : 'case "$2" in */jobs*) cat "$FAKE_DIR/jobs.json" ;; *) exec "$FAKE_DIR/gh-run" ;; esac'}; elif { [ "$1" = run ] && { [ "$2" = cancel ] || [ "$2" = rerun ]; }; } || { [ "$1" = workflow ] && [ "$2" = run ]; }; then echo "$*" >> "$FAKE_DIR/calls"; else exit 9; fi\n`, { mode: 0o755 });
     return use(dir, () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8') : ''));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 };
@@ -118,7 +128,7 @@ const runDog = (jobs, { apiFails = false, limit } = {}) => withFakeGh(jobs, apiF
     if (code !== 0) break;
     if (step.id) outputs[step.id] = Object.fromEntries(readFileSync(output, 'utf8').split('\n').filter(Boolean).map(line => line.split(/=(.*)/s).slice(0, 2)));
   }
-  return { code, stdout, cancelled: /^run cancel (\S+)/m.exec(calls())?.[1] ?? null };
+  return { code, stdout, calls: calls(), cancelled: /^run cancel (\S+)/m.exec(calls())?.[1] ?? null };
 });
 
 // The jobs API's shape, with times relative to now (no fractional seconds, as the API writes them). A job that never ran
@@ -129,7 +139,7 @@ const stuck = (minutes = 20) => job('pypi', 'queued', null, { created_at: ago(mi
 const npmJob = (status, conclusion = null, startedMinutesAgo = 19) => job('publish', status, conclusion, { created_at: ago(20), started_at: ago(startedMinutesAgo) });
 const published = (startedMinutesAgo = 19) => npmJob('completed', 'success', startedMinutesAgo);
 const IMAGE_ARM = 'image (linux/arm64, arm64, ubuntu-24.04-arm)';
-const rest = () => ['gate', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
+const rest = () => ['gate', 'verify', 'fresh-install', 'pypi-build', 'pypi-smoke', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
   .map(name => job(name, 'completed', 'success'));
 const writesNpm = () => Object.entries(release.jobs).filter(([, j]) => (j.steps ?? []).some(step => /\bnpm (publish|dist-tag|deprecate|unpublish)\b/.test(step.run ?? ''))).map(([name]) => name);
 
@@ -155,6 +165,9 @@ test('a pypi job still queued 15 minutes on cancels the run only once every npm 
   const cancels = runDog([stuck(), published(), ...rest()]);
   assert.equal(cancels.cancelled, '42', 'pypi queued past the limit, npm published, every other job finished: the run is cancelled');
   assert.equal(cancels.code, 0);
+  // The run it cancels starts no workflow_run workflow (GITHUB_TOKEN's events start none but a dispatch), so it dispatches
+  // release-retry for it first: the cancel stops the watchdog's own step.
+  assert.equal(cancels.calls, 'workflow run release-retry.yml --ref main -f run_id=42\nrun cancel 42\n', 'release-retry dispatched for this run, then the cancel');
   const keeps = {
     'npm is publishing': [stuck(), npmJob('in_progress'), ...rest()],
     'npm is queued': [stuck(), npmJob('queued'), ...rest()],
@@ -222,9 +235,16 @@ test('a cancel stops pypi alone: while any other job has not finished, the watch
 const retryStep = () => Object.values(retry.jobs)[0].steps[0];
 const runRetry = (conclusion, jobs = [], { apiFails = false } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
   const step = retryStep();
-  const out = bash(dir, step.run, { ...step.env, GH_REPO: 'Parcha-ai/agentrun', RUN_ID: '42', RUN_ATTEMPT: '1', CONCLUSION: conclusion });
+  const out = bash(dir, step.run, { ...step.env, EVENT: 'workflow_run', GH_REPO: 'Parcha-ai/agentrun', RUN_ID: '42', RUN_ATTEMPT: '1', CONCLUSION: conclusion });
   return { code: out.status, stdout: out.stdout, rerun: /^run rerun 42 --failed$/m.test(calls()) };
 });
+// The same step dispatched (by the watchdog) for run 42: it reads the run itself, `runs` in turn, then its jobs.
+const runDispatched = (runs, jobs = [], { apiFails = false, runId = '42', wait = '3' } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
+  const step = retryStep();
+  const out = bash(dir, step.run, { ...step.env, EVENT: 'workflow_dispatch', GH_REPO: 'Parcha-ai/agentrun', RUN_ID: runId, RUN_ATTEMPT: '', CONCLUSION: '', POLL_SECONDS: '1', WAIT_SECONDS: wait });
+  const reads = existsSync(join(dir, 'reads')) ? Number(readFileSync(join(dir, 'reads'), 'utf8')) : 0;
+  return { code: out.status, stdout: out.stdout, reads, calls: calls(), rerun: /^run rerun 42 --failed$/m.test(calls()) };
+}, runs);
 
 test('a cancelled release is re-run only when the watchdog cancelled it; a failed one always is', () => {
   const dogJob = (watch, cancel) => job('pypi-watchdog', 'completed', 'cancelled', { steps: [
@@ -260,22 +280,69 @@ test('a cancelled release is re-run only when the watchdog cancelled it; a faile
   assert.equal(watchStep().id, 'watch');
   assert.notEqual(watchStep(), cancelStep(), 'one step decides, another cancels');
   assert.equal(cancelStep().if, `steps.${watchStep().id}.outputs.cancel == 'true'`);
-  assert.equal(cancelStep().run.trim(), 'gh run cancel "$RUN_ID"');
+  assert.equal(cancelStep().run.trim().split('\n').at(-1), 'gh run cancel "$RUN_ID"', 'the cancel, last');
+  assert.doesNotMatch(cancelStep().run, /\$\{\{/, 'nothing spliced into the script');
+});
+
+test('dispatched by the watchdog, it waits for the run to stop and re-runs it only as a watchdog-cancelled first attempt of a beta release', () => {
+  const dogJob = (watch, cancel) => job('pypi-watchdog', 'completed', 'cancelled', { steps: [
+    { name: watchStep().name, status: 'completed', conclusion: watch },
+    { name: cancelStep().name, status: 'completed', conclusion: cancel },
+  ] });
+  const byDog = [dogJob('success', 'cancelled'), job('pypi', 'completed', 'cancelled'), published(), ...rest()];
+  const stopped = { ...releaseRun, id: 42, status: 'completed', conclusion: 'cancelled' };
+  const running = { ...stopped, status: 'in_progress', conclusion: null };
+  const waited = runDispatched([running, running, stopped], byDog);
+  assert.equal(waited.rerun, true, 'the watchdog\'s cancel, once the run has stopped: re-run');
+  assert.equal(waited.reads, 3, 'read until it stopped');
+  assert.equal(waited.code, 0);
+  const never = {
+    'a second attempt': [{ ...stopped, run_attempt: 2 }],
+    'a run that failed (workflow_run re-runs those)': [{ ...stopped, conclusion: 'failure' }],
+    'a run that passed': [{ ...stopped, conclusion: 'success' }],
+    'a checks run': [{ ...ciPush, id: 42, status: 'completed', conclusion: 'cancelled' }],
+    'a release run at a tag that is not a beta': [{ ...stopped, head_branch: 'v0.1.0' }],
+    'a release run at a branch': [{ ...stopped, head_branch: 'main' }],
+    'a release run not dispatched': [{ ...stopped, event: 'push' }],
+    'a fork\'s run': [{ ...stopped, head_repository: { full_name: 'someone/agentrun' } }],
+    'a run with no head repository': [{ ...stopped, head_repository: null }],
+    'another workflow': [{ ...stopped, path: '.github/workflows/docs.yml' }],
+    'a run that has not stopped in time': [running],
+    'a run that cannot be read': [],
+  };
+  for (const [what, runs] of Object.entries(never)) {
+    const out = runDispatched(runs, byDog);
+    assert.equal(out.rerun, false, `never re-run: ${what}`);
+    assert.equal(out.code, 0, `${what}: exits 0`);
+    assert.match(out.stdout, /not re-run/, `${what}: it says so`);
+  }
+  for (const [what, jobs] of Object.entries({ 'a person\'s cancel': [dogJob('cancelled', 'skipped'), ...byDog.slice(1)], 'no watchdog': byDog.slice(1) })) {
+    assert.equal(runDispatched([stopped], jobs).rerun, false, `never re-run: ${what}, dispatched by hand`);
+  }
+  assert.equal(runDispatched([stopped], byDog, { apiFails: true }).rerun, false, 'nothing read, nothing re-run');
+  for (const runId of ['', '42 --repo x', '4e2']) {
+    const out = runDispatched([stopped], byDog, { runId });
+    assert.deepEqual([out.reads, out.calls, out.code], [0, '', 0], `run id ${JSON.stringify(runId)}: nothing read, nothing re-run`);
+    assert.match(out.stdout, /not re-run: .* is not a run id/);
+  }
+  const { env } = retryStep();
+  assert.ok(Number(env.WAIT_SECONDS) * 1 + 60 <= Object.values(retry.jobs)[0]['timeout-minutes'] * 60, 'its wait fits in its job');
 });
 
 test('a failed PyPI upload is tried once more, a minute later, with the same inputs, after the on-PyPI skip', () => {
   const steps = release.jobs.pypi.steps;
-  const probe = steps.findIndex(step => /python-release\.mjs --on-pypi/.test(step.run ?? ''));
+  const probe = steps.findLastIndex(step => /python-release\.mjs .*--on-pypi/.test(step.run ?? ''));
   const uploads = steps.map((step, at) => [step, at]).filter(([step]) => /^pypa\/gh-action-pypi-publish@[0-9a-f]{40}$/.test(step.uses ?? ''));
   assert.equal(uploads.length, 2, 'two upload steps, both pinned by commit');
   const [[first, at1], [second, at2]] = uploads;
   assert.ok(probe < at1 && at1 < at2, 'the probe first, then the upload, then its retry');
   assert.equal(first.id, 'upload');
   assert.equal(first['continue-on-error'], true, 'a failed first upload does not fail the job by itself');
-  assert.equal(first.if, "steps.pypi.outputs.publish == 'true'");
+  assert.equal(first.if, "steps.stage.outputs.publish == 'true'");
   assert.equal(second['continue-on-error'], undefined, 'the retry\'s failure fails the job');
-  assert.equal(second.if, "steps.pypi.outputs.publish == 'true' && steps.upload.outcome == 'failure'");
-  assert.deepEqual(second.with, first.with, 'the same archives');
+  assert.equal(second.if, "steps.stage.outputs.publish == 'true' && steps.upload.outcome == 'failure'");
+  assert.deepEqual(second.with, { ...first.with, 'skip-existing': true }, 'the same archives; a file the first try uploaded before one was refused is not a failure');
+  assert.equal(first.with['skip-existing'], undefined, 'the first try uploads every archive or fails');
   const between = steps.slice(at1 + 1, at2);
   assert.equal(between.length, 1, 'one step between the two uploads');
   assert.equal(between[0].if, second.if, 'it runs only when the retry runs');
@@ -289,9 +356,9 @@ test('the second PyPI upload starts from a directory with no attestation from th
   const between = steps[at + 1];
   const dir = mkdtempSync(join(tmpdir(), 'pypi-retry-'));
   try {
-    const dist = join(dir, 'python-dist');
+    const dist = join(dir, 'pypi-upload');
     mkdirSync(dist);
-    const archives = ['parcha_agentrun-0.4.0-py3-none-any.whl', 'parcha_agentrun-0.4.0.tar.gz'];
+    const archives = ['parcha_agentrun-0.4.0-py3-none-any.whl', 'parcha_agentrun-0.4.0.tar.gz', 'parcha_agentrun_connector-0.1.11-py3-none-any.whl', 'parcha_agentrun_connector-0.1.11.tar.gz'];
     for (const archive of archives) {
       writeFileSync(join(dist, archive), 'archive');
       writeFileSync(join(dist, `${archive}.publish.attestation`), '{}');

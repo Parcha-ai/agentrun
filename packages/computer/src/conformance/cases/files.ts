@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { ComputerClient } from "../../protocol.js";
 import { pullTar, pullTarStream, pushTar, readFile, writeFile } from "../../files.js";
 import { type FileEntry, MAX_LIST_ENTRIES } from "../../protocol.js";
-import { type TarEntry, tarOf, untar } from "../../tar.js";
+import { type TarEntry, tarOf, untar, type WholeTarEntry } from "../../tar.js";
 import type { Capability, Case, CaseContext } from "../types.js";
 import { b64, decode, delay } from "./util.js";
 
@@ -201,7 +201,7 @@ export const filesCases: Case[] = [
 		"tar-round-trip",
 		async (t) => {
 			const dir = await t.dir();
-			const pushed: TarEntry[] = [
+			const pushed: WholeTarEntry[] = [
 				{ name: "./", type: "dir", mode: 0o755 },
 				{ name: "./run.sh", type: "file", mode: 0o755, body: Buffer.from("#!/bin/sh\necho ran from a pushed tar\n") },
 				{ name: "./nested/", type: "dir", mode: 0o750 },

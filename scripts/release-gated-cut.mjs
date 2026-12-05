@@ -4,14 +4,16 @@
 // changed line is moved by the release's own versions, changelogs that only gain lines, and changes/ fragments deleted. Any
 // other difference stops the release, naming the files and the commits under the tag the gate never saw: the merge queue
 // can put pull requests ahead of the release pull request (beta.68 carried 11). The cure is a gate on the tag's commit itself:
-// its fragments, at the tag and unfolded, are the publish job's fold's to write into the release, so they are named, not refused.
+// its fragments, at the tag and unfolded, are the verify job's fold's to write into the release, so they are named, not refused.
 //   node scripts/release-gated-cut.mjs --tag <tag> [--cut <sha>]
 // Without --cut it reads the line from the pull request merged as the tag's commit (GITHUB_REPOSITORY, GH_TOKEN). It
 // fetches the cut by its sha when the checkout lacks it: a squash-merged release pull request's head is not on main.
+// A tag main does not hold is a release cut off main (release-cut.yml): one commit on the main commit CI passed, so that parent is
+// its cut, read without any pull request.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { posix } from 'node:path';
-import { getJson } from './release-ci-gate.mjs';
+import { BURST, getJson, onMain } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
 
 const LINE = /^Gated cut: ([0-9a-f]{40})\s*$/;
@@ -23,8 +25,8 @@ export function gatedCut(body) {
   return found.at(-1);
 }
 
-const VERSION_FILES = [/(^|\/)package(-lock)?\.json$/, /^pnpm-lock\.yaml$/, /^render\.yaml$/, /^deploy\//, /^python\/pyproject\.toml$/, /^python\/agentrun\/__init__\.py$/];
-const isVersionFile = path => VERSION_FILES.some(pattern => pattern.test(path));
+const VERSION_FILES = [/(^|\/)package(-lock)?\.json$/, /^pnpm-lock\.yaml$/, /^render\.yaml$/, /^deploy\//, /^python\/pyproject\.toml$/, /^python\/agentrun\/__init__\.py$/, /^connector\/pyproject\.toml$/, /^connector\/src\/agentrun_connector\/__init__\.py$/];
+export const isVersionFile = path => VERSION_FILES.some(pattern => pattern.test(path));
 const isChangelog = path => posix.basename(path) === 'CHANGELOG.md';
 const isFragment = path => posix.dirname(path) === 'changes' && path.endsWith('.md') && path !== 'changes/README.md';
 
@@ -33,11 +35,11 @@ function versionOf(path, text) {
   if (path.endsWith('package.json')) {
     try { return JSON.parse(text).version; } catch { return undefined; }
   }
-  if (path === 'python/pyproject.toml') return /^version = "([^"]+)"$/m.exec(text)?.[1];
+  if (path === 'python/pyproject.toml' || path === 'connector/pyproject.toml') return /^version = "([^"]+)"$/m.exec(text)?.[1];
   return undefined;
 }
 
-/** The release's version moves, [old, new] once each: from every package.json and the Python client's pyproject whose version changed. */
+/** The release's version moves, [old, new] once each: from every package.json and each Python project's pyproject whose version changed. */
 export function versionMoves(changes) {
   const moves = new Map();
   for (const { path, before, after } of changes) {
@@ -49,7 +51,7 @@ export function versionMoves(changes) {
 
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-function moved(line, moves) {
+export function moved(line, moves) {
   if (!moves.length) return line;
   const olds = moves.map(([from]) => from).sort((a, b) => b.length - a.length);
   const to = new Map(moves);
@@ -83,7 +85,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 export function verdict({ cut, tag, cutTree, tagTree, changes, fragments, commits }) {
   const trees = `the tag ${short(tag)} (tree ${short(tagTree)}) and the gated cut ${short(cut)} (tree ${short(cutTree)})`;
   const late = fragments.length
-    ? `\n${plural(fragments.length, 'changes/ fragment')} at the tag, unfolded, which the publish job folds into the release: ${fragments.join(', ')}`
+    ? `\n${plural(fragments.length, 'changes/ fragment')} at the tag, unfolded, which the verify job folds into the release: ${fragments.join(', ')}`
     : '';
   if (cutTree === tagTree) return { pass: true, say: `The release is the tree the gate ran on: ${trees} are the same.${late}` };
   const moves = versionMoves(changes);
@@ -118,13 +120,24 @@ function treeChanges(cut, tag) {
   return changes;
 }
 
-async function cutFromPullRequest(sha) {
-  const repo = process.env.GITHUB_REPOSITORY;
-  if (!repo) {
+/**
+ * The gated cut of a tag that is not on main (`contained` false): a release cut off main (release-cut.yml) is one commit, the bump and
+ * the fold, on the main commit CI passed, so its one parent is its cut, and the rule above holds the commit to the release's own
+ * files. A tag on main (null here) names its cut in its release pull request. A tag off main with any other number of parents throws.
+ */
+export function cutOffMain({ tag, contained, parents }) {
+  if (contained) return null;
+  if (parents.length !== 1) throw new Error(`${tag} is not on main and has ${parents.length} parents: a release cut has one, the main commit it was cut from`);
+  return parents[0];
+}
+
+/** The gated cut the release pull request merged as `sha` names, read from GitHub. */
+export async function cutFromPullRequest(sha, { repository = process.env.GITHUB_REPOSITORY, token = process.env.GH_TOKEN, fetchImpl, wait } = {}) {
+  if (!repository) {
     console.error('Name the gated cut with --cut <sha>, or set GITHUB_REPOSITORY (and GH_TOKEN) to read it from the release pull request.');
     process.exit(2);
   }
-  const pulls = await getJson(`https://api.github.com/repos/${repo}/commits/${sha}/pulls`, { token: process.env.GH_TOKEN });
+  const pulls = await getJson(`https://api.github.com/repos/${repository}/commits/${sha}/pulls`, { token, fetchImpl, wait, waits: BURST });
   const merged = (Array.isArray(pulls) ? pulls : []).filter(pull => pull?.merge_commit_sha === sha && pull.merged_at);
   if (merged.length !== 1) throw new Error(`no one pull request was merged as ${sha}, so no release pull request names its gated cut`);
   console.log(`The release pull request: #${merged[0].number}.`);
@@ -141,7 +154,14 @@ if (isMain(import.meta)) {
   }
   try {
     const tag = gitText(['rev-parse', `${tagName}^{commit}`]).trim();
-    const cut = flag('--cut') ?? await cutFromPullRequest(tag);
+    let cut = flag('--cut');
+    if (!cut && process.env.GITHUB_REPOSITORY) {
+      const contained = await onMain({ repository: process.env.GITHUB_REPOSITORY, sha: tag, token: process.env.GH_TOKEN });
+      const parents = gitText(['rev-list', '--parents', '-n', '1', tag]).trim().split(' ').slice(1);
+      cut = cutOffMain({ tag: tagName, contained, parents });
+      if (cut) console.log(`${tagName} is a release cut off main: its gated cut is its parent ${cut}, the main commit CI passed.`);
+    }
+    cut ??= await cutFromPullRequest(tag);
     try {
       gitText(['cat-file', '-e', `${cut}^{commit}`]);
     } catch {

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { JEV_MODEL } from "@parcha/agentrun-web";
 import { capabilities, ERROR_STATUS } from "../dist/index.js";
 import { thinkingLevel } from "../dist/model.js";
 import { agent, answerFlow, client, flowAgent, follow, scratch, serve, startRun, startServe, withEnv } from "./support.mjs";
@@ -26,18 +27,18 @@ test("capabilities answer without a credential and say what this server offers: 
   assert.equal(body.features.timeline.live_workflow_rows, false);
   assert.equal(body.features.tool_permissions, true, "a tool setting carries a permission, which the tool gate holds every call to");
   const keyed = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"].filter((name) => !process.env[name]).length === 0 || !!process.env.KERNEL_API_KEY;
-  assert.deepEqual(body.tools.map((t) => [t.name, t.available, t.nodes, t.calls]), [["read", true, true, false], ["write", true, true, false], ["edit", true, true, false], ["bash", false, false, false], ["bash_background", false, false, false], ["bash_output", false, false, false], ["bash_input", false, false, false], ["bash_signal", false, false, false], ["bash_list", false, false, false], ["ask_person", true, false, false], ["web_fetch", true, true, true], ["web_search", true, true, true], ["web_save", true, false, false], ["email_search", true, false, false], ["email_read", true, false, false], ["email_draft", true, false, false], ["email_send", true, false, false], ["email_file", true, false, false], ["calendar_events", true, false, false], ["browser", keyed, false, false], ["subagent", true, false, false], ["pdf_pages", true, false, true], ["llm", true, false, true], ["tools_search", true, false, false], ["tools_call", true, false, false], ["codemode", true, false, false]], "the table, in order: what a revision may name, what a workflow's model node may, and what its call node may run; bash and the background tools run in no box on a server that has none");
+  assert.deepEqual(body.tools.map((t) => [t.name, t.available, t.nodes, t.calls]), [["read", true, false, false], ["write", true, false, false], ["edit", true, false, false], ["bash", false, false, false], ["bash_background", false, false, false], ["bash_output", false, false, false], ["bash_input", false, false, false], ["bash_signal", false, false, false], ["bash_list", false, false, false], ["ask_person", true, false, false], ["web_fetch", true, true, true], ["web_search", true, true, true], ["web_save", true, false, false], ["fal", false, false, false], ["email_search", true, false, false], ["email_read", true, false, false], ["email_draft", true, false, false], ["email_send", true, false, false], ["email_file", true, false, false], ["calendar_events", true, false, false], ["browser", keyed, false, false], ["subagent", true, false, false], ["pdf_pages", true, false, true], ["llm", true, false, true], ["tools_search", true, false, false], ["tools_call", true, false, false], ["codemode", true, false, false]], "the table, in order: what a revision may name, what a workflow's model node may, and what its call node may run; bash and the background tools run in no box on a server that has none");
   assert.ok(body.tools.every((t) => typeof t.summary === "string" && t.summary));
   // The browser runs on either vendor's keys, which no one list of variables says: its reason names both (tool-plane.ts).
   assert.match(body.tools.find((t) => t.name === "browser").reason ?? "", keyed ? /^$/ : /BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID.*KERNEL_API_KEY/, "what browser lacks here, by name");
-  assert.deepEqual(body.workflows.node_tools, ["read", "write", "edit", "web_fetch", "web_search"]);
+  assert.deepEqual(body.workflows.node_tools, ["web_fetch", "web_search"]);
   // This server's environment sets no Jev key (the test clears both): typed questions do not run, and say why.
-  assert.deepEqual({ ...body.workflows, decisions: undefined }, { nodes: ["agent", "decide", "extract", "report"], node_tools: ["read", "write", "edit", "web_fetch", "web_search"], adapters: ["runNode", "runEffect"], decisions: undefined });
+  assert.deepEqual({ ...body.workflows, decisions: undefined }, { nodes: ["agent", "decide", "extract", "report"], node_tools: ["web_fetch", "web_search"], adapters: ["runNode", "runEffect"], decisions: undefined });
   assert.deepEqual(body.workflows.decisions.providers.map((p) => [p.id, p.available]), [["jev", false], ["parallel", false], ["openrouter", false]]);
   // And with TYPESAFE_API_KEY set, they do: runJudge is an adapter, and jev is available.
   process.env.TYPESAFE_API_KEY = "fake-test-key";
   const withJev = (await client((await serve(t)).baseUrl)("GET", "/capabilities")).body.workflows;
-  assert.deepEqual([withJev.adapters, withJev.decisions.providers], [["runNode", "runEffect", "runJudge"], [{ id: "jev", available: true }, { id: "parallel", available: false, reason: withJev.decisions.providers[1]?.reason }, { id: "openrouter", available: false, reason: withJev.decisions.providers[2]?.reason }]]);
+  assert.deepEqual([withJev.adapters, withJev.decisions.providers], [["runNode", "runEffect", "runJudge"], [{ id: "jev", available: true, models: ["jev-latest", JEV_MODEL, "jev-preview"] }, { id: "parallel", available: false, reason: withJev.decisions.providers[1]?.reason }, { id: "openrouter", available: false, reason: withJev.decisions.providers[2]?.reason }]]);
   assert.deepEqual(body.features.thinking, ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(body.features.files, { upload: true, read: true, range: true, during_run: true });
   assert.deepEqual(body.regions, [{ id: "local", jurisdiction: null, state: "live" }]);
@@ -342,11 +343,12 @@ test("a thinking level is one of the levels, exactly; never off", () => {
 test("a tool's missing variables are named, never their values", async () => {
   const { toolsView, TOOLS } = await import("../dist/tools.js");
   assert.ok(Object.isFrozen(TOOLS));
-  assert.deepEqual(toolsView({}).map((t) => [t.name, t.missing]), [["read", undefined], ["write", undefined], ["edit", undefined], ["bash", undefined], ["bash_background", undefined], ["bash_output", undefined], ["bash_input", undefined], ["bash_signal", undefined], ["bash_list", undefined], ["ask_person", undefined], ["web_fetch", undefined], ["web_search", undefined], ["web_save", undefined], ["email_search", undefined], ["email_read", undefined], ["email_draft", undefined], ["email_send", undefined], ["email_file", undefined], ["calendar_events", undefined], ["browser", undefined], ["subagent", undefined], ["pdf_pages", undefined], ["llm", undefined], ["tools_search", undefined], ["tools_call", undefined], ["codemode", undefined]]);
+  assert.deepEqual(toolsView({}).map((t) => [t.name, t.missing]), [["read", undefined], ["write", undefined], ["edit", undefined], ["bash", undefined], ["bash_background", undefined], ["bash_output", undefined], ["bash_input", undefined], ["bash_signal", undefined], ["bash_list", undefined], ["ask_person", undefined], ["web_fetch", undefined], ["web_search", undefined], ["web_save", undefined], ["fal", ["AGENT_MODEL_BASE_URL", "FAL_KEY"]], ["email_search", undefined], ["email_read", undefined], ["email_draft", undefined], ["email_send", undefined], ["email_file", undefined], ["calendar_events", undefined], ["browser", undefined], ["subagent", undefined], ["pdf_pages", undefined], ["llm", undefined], ["tools_search", undefined], ["tools_call", undefined], ["codemode", undefined]]);
   // web_search needs no key: on auto every harness searches keylessly (a harness's own search is an explicit pick);
   // Parallel picked without its key, missing.
   assert.deepEqual(toolsView({}).find((t) => t.name === "web_search").resolves, { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" });
   assert.deepEqual(toolsView({}, { web_search: { provider: "parallel" } }).filter((t) => t.resolves && t.name !== "browser").map((t) => [t.name, t.available, t.missing]), [["web_fetch", true, undefined], ["web_search", false, ["PARALLEL_API_KEY"]]]);
+  assert.deepEqual(toolsView({}, { web_search: { provider: "firecrawl" } }).filter((t) => t.resolves && t.name !== "browser").map((t) => [t.name, t.available, t.missing]), [["web_fetch", true, undefined], ["web_search", false, ["FIRECRAWL_API_KEY"]]]);
   // An unavailable tool always says why: a provider pick's own words, or the variables it needs.
   const off = toolsView({}, { web_search: { provider: "off" } }).find((t) => t.name === "web_search");
   assert.deepEqual([off.available, off.reason], [false, "web_search is turned off in settings"], "off: the server's reason, the one a client shows");

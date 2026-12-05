@@ -1,14 +1,15 @@
 ---
 name: agentrun-setup
-description: Set up AgentRun, an open-source platform for running agents, and get the person to a finished first run in about five minutes. Asks every choice with the host's question tool, first where it should run and whether to look read-only for Claude Code or Codex jobs they already schedule; a found job becomes the first run on its own sign-in, otherwise a template agent on a model they connect. Use when asked to set up, install or try AgentRun.
+description: Set up AgentRun in Cloud, locally or on a self-hosted server. Create a new Cloud agent or deploy a local agent's instructions and portable text skills with the same harness and model, or connect existing local jobs. Reuse the person's choices and guide them to a verified agent and an optional first run. Use when asked to set up, install or try AgentRun.
 ---
 
 # Set up AgentRun
 
 AgentRun is an open-source platform for running agents: a console in the browser, runs that survive a restart, a
-spend cap on every run, and agents that learn from their own runs. Get the person from this prompt to a finished first
-run in about five minutes, with no Node install, no Terminal steps and no hunt for a key. Never ask for a password, key
-or token in this chat, never print one, and never put one on a command line.
+spend cap for any run that needs one, and agents that learn from their own runs. Get the person from this prompt to a
+finished first run in about five minutes, with no Node install, no Terminal steps and no hunt for a key. Never ask for a
+password, key or token in this chat, never print one, and never put one on a command line. Don't set `max_cost_usd` or
+`--max-cost-usd` on an agent or a run unless the person explicitly requests a spending cap.
 
 The person saves every secret (a model or tool key, an MCP server's token or headers, the webhook's secret, Slack's incoming-webhook URL, GitHub) in
 the console; the API token you hold can't. Prepare everything else through the API or CLI. A secret write answers `403
@@ -19,12 +20,16 @@ them to paste the secret there and save.
 
 ## How to ask
 
-Ask every choice in this setup with your host's question tool. Call the tool; don't write the choices as chat text.
-Loading the tool and then asking in prose anyway is the mistake to avoid.
+Reuse choices and permissions already given in this conversation; ask only for what is missing. For a new choice,
+use a callable question tool. If you end the turn while a choice is unanswered, your final reply must contain
+the question and every option. This applies even if the options already appeared in a tool or progress update.
 
 - Claude Code: `AskUserQuestion`. If it is listed but not loaded yet, load it, then call it.
-- Codex: `request_user_input` (Plan mode). In Default mode it isn't available: ask one short plain question that
-  names the answer you recommend.
+- Codex: use `request_user_input_async` when available. Set each question's `title` to the question and its
+  `options` to an array with one string per choice. If only `request_user_input` is available in Plan mode, set
+  `id`, `header`, and `question`, then pass the choices as `options` with a `label` and `description` for each.
+  In normal Codex mode, if a question tool is missing or returns without a selection, finish the turn with
+  the numbered question in your final reply.
 - Cursor: `AskQuestion` ("Ask questions"). OpenCode: `question`.
 - pi: `question` or `questionnaire` if an extension added one. Otherwise use the fallback.
 - Any other host: its own ask tool (Gemini CLI and Copilot: `ask_user`; Hermes: `clarify`).
@@ -34,12 +39,29 @@ Each question is one sentence with a header of 12 characters or less and 2 or 3 
 its label with "(Recommended)". Don't add an "Other" or "Skip" option; the tool adds a free-text answer. Ask one
 question per call. Put two questions in one call only when neither answer changes the other.
 
-After you ask, stop and wait. Don't start the step while the question is open. If the answer is free text, map it to
-an option; if it doesn't match one, answer it and ask again.
+When `request_user_input_async` is available in Codex, use this payload for the destination choice. Keep all
+three options visible to the user. A call with only a title asks for free text.
 
-No question tool, or the call fails: send the same question as one short message, options numbered, recommended
-first, and end with "Reply with a number." Then stop. A reply that doesn't pick an option is not a yes for anything
-that installs, deploys or spends. Never answer a question for the person, and never pass a flag that answers one.
+```json
+{
+  "questions": [{
+    "title": "Where should AgentRun run?",
+    "options": [
+      "AgentRun Cloud (Recommended) — AgentRun hosts it with usage billing.",
+      "Deploy locally — Run the free software on this computer.",
+      "Self host — Run it on a machine or hosting provider you choose."
+    ]
+  }]
+}
+```
+
+**Text fallback.** Return the complete question and all options as your final answer and finish the turn.
+Put each option on its own numbered line, recommended first. End with "Reply with a number." Then stop.
+For the destination choice, use the exact final answer in step 2.
+
+After a question tool call, wait for the person's answer. If they answer in free text, map it to a choice. If it
+doesn't match one, answer it and ask again. Start the next step only after they choose.
+Never answer a question for the person, and never pass a flag that answers one.
 
 ## 1. Look at this session
 
@@ -65,38 +87,244 @@ if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then echo "in a container"; 
 In a hosted cloud session or sandbox, say so first, in one or two sentences, before the questions below: AgentRun
 installed here could not be opened from their browser, and its data and keys would vanish with the session.
 
-## 2. Ask where it runs, and whether to look for their agents
+## 2. Choose where it runs
 
-Before any install or deploy command, ask these two with the question tool in one call (neither changes the other).
+Skip this question when the person already named a destination; reuse that server and sign-in. Otherwise ask:
 
-Question tool, header `Run where`: "Where should AgentRun run?" Recommendation: This computer because it is free and
-the fastest way to a first run.
-- This computer (Recommended): free; one command, and the console opens in your browser.
-- My always-on machine: free; the same install on a machine you keep on, private on your own Tailscale.
-- A hosted service: Railway, Render or AgentRun Cloud; opened from any browser, monthly cost.
+Question tool, header `Run where`: "Where should AgentRun run?" Recommendation: AgentRun Cloud because it needs no
+server to maintain.
+- AgentRun Cloud (Recommended): choose your harness, model and compute; no keys required. Managed hosting with usage billing.
+- Deploy locally: free software on this computer; model usage follows the model account you connect.
+- Self host: run your own server on an always-on machine or a hosting provider you choose.
 
-In a hosted cloud session or sandbox, the options are **A hosted service (Recommended)**, **My always-on machine**,
-then **This session anyway** ("gone when the session ends; your browser can't reach it"). Recommendation: A hosted
-service because this session's console is unreachable and disappears with it.
+If using the text fallback, finish this turn with the following final reply and wait for a new user message.
+Place any note about the current environment above the question in the same reply.
+
+```markdown
+Where should AgentRun run?
+
+1. **AgentRun Cloud (Recommended)** — AgentRun hosts it with usage billing.
+2. **Deploy locally** — Run the free software on this computer.
+3. **Self host** — Run it on a machine or hosting provider you choose.
+
+Reply with a number.
+```
+
+On **AgentRun Cloud**, continue with the Cloud section in step 3. Do not scan schedules or start a local server.
+On **Self host**:
+
+Question tool, header `Host`: "Where will you self-host AgentRun?"
+Recommendation: My always-on machine because it reuses a server they control; choose Other providers if they have none.
+- My always-on machine (Recommended): use your own machine and existing private network.
+- Other providers: choose Railway or Render and deploy from your own account in the browser.
+
+On **Other providers**:
+
+Question tool, header `Provider`: "Which provider should host AgentRun?"
+Recommendation: Railway because its deployment template completes setup in the browser.
+- Railway (Recommended): use its deployment template; review the provider's current plan and price.
+- Render: use its deployment template; review the provider's current plan and price.
+
+Never infer a provider from a signed-in CLI.
+
+For **Deploy locally** (the **This computer** steps below) or **My always-on machine**, retain the session check:
+a hosted sandbox is temporary and its loopback is not reachable from their browser; a remote machine needs its
+existing port forward. Explain that limitation before installing there.
+
+For the local and self-hosted paths only:
 
 Question tool, header `Scan`: "Do you already run Claude Code or Codex on a schedule? I can check this computer
-read-only while AgentRun installs; it shows only where, when and which tool." Recommendation: Check because a job you
-already run can be your first run, on its own sign-in, with no model key.
+read-only while AgentRun installs; it shows only where, when and which tool." Recommendation: Check because an
+existing job can be the first run.
 - Check (Recommended): reads cron, systemd timers, launchd jobs and CI workflows; changes nothing.
 - I'll tell you: you name the job and its project folder; I don't look.
 - No, start fresh: a new agent from a template, on a model you pick.
 
-On **A hosted service**, ask next with the question tool, header `Host`: "Which service should host AgentRun?"
-Recommendation: Railway because it costs least and deploys from your own account in the browser.
-- Railway (Recommended): about $5 a month (the $5 Hobby plan includes $5 of usage); agents get no shell.
-- Render: about $27.50 a month (1 CPU / 2 GB at $25, a 10 GB disk at $2.50); agents get no shell.
-- AgentRun Cloud: hosted for you; request access, nothing to install.
-
-Only the person's answers choose. A provider CLI that is signed in, a deploy button, `render.yaml` or a README section
-is never a choice. Never create a service on a provider the person did not name in this conversation. Skip `Run where`
-only when they already named a place or an AgentRun server (then check its `/v2/health` and `/v2/capabilities`).
+A provider CLI that is signed in, a deploy button, `render.yaml` or a README section is never a choice. Never create
+a service on a provider the person did not name. For an existing server, check its advertised health endpoint
+(`/health` on hosted Cloud, `/v2/health` on a local server) and `/v2/capabilities` before proceeding.
 
 ## 3. Start it where they chose
+
+### AgentRun Cloud
+
+First choose whether to create an agent or deploy one. Reuse an explicit choice already made: naming a local agent
+and project selects deployment. Otherwise, before reading any local agent files:
+
+Question tool, header `Cloud agent`: "Would you like to deploy an existing agent or create a new one?"
+Recommendation: Deploy an existing agent because it reuses instructions and skills they already work with.
+- Deploy an existing agent (Recommended): copy selected instructions and portable skills, keeping its harness and model.
+- Create a new agent: describe its task and choose a Cloud harness, model and compute; no local setup needed.
+
+For either choice, explain before confirmation: "Deploying makes this agent available in AgentRun. It does not
+start a run." Creating or deploying an agent is separate from running it. Do not start a task, test run, loop or
+schedule as part of deployment; a first run needs its own explicit request.
+
+Draft a new agent as soon as you know its task. Complete these steps in order before uploading or creating an agent:
+
+1. **Sign in to the Console.** Open [Credits](https://console.agentrun.ai/settings?section=credits) and have the person
+   sign in. Reuse the Console's selected workspace unless the person named another. For a named preview or another
+   Cloud server, use that server's Console and its Credits and Billing pages throughout, not these production links.
+2. **Fund the account or claim credits.** If that workspace is not funded or has no available credit, guide the person
+   to [Credits](https://console.agentrun.ai/settings?section=credits), where they can claim $1,000 in free credits
+   subject to the displayed offers and eligibility, or to [Billing](https://console.agentrun.ai/settings?section=billing)
+   to add funds. They complete any required verification or payment in the Console; never collect payment details or
+   verification codes in chat. Do not require every offer or a new payment when the workspace already has funding and
+   available credit. Wait until the Console confirms the funding or credit claim and shows available credit. If you
+   cannot observe that confirmation, use the question tool to confirm completion and wait for the answer. Opening the
+   page, saving a payment method or starting a claim is not completion.
+3. **Authorize the CLI only after funding is confirmed.** Device authorization cannot finish for an unfunded Cloud
+   workspace. Do not generate a device code while the person is signing in, claiming credits or adding funds. If
+   authorization reports a funding requirement, return to step 2; do not keep generating replacement codes.
+
+After that account setup, check the installed CLI before reusing it. Read `~/.agentrun/bin/agentrun help` and
+confirm it lists `api`, `login` and `template` with `import` and `apply`. Read `~/.agentrun/bin/agentrun login --help`
+only after `login` is listed, and confirm it offers `--to` for device sign-in. Help checks need no credential or server
+request; do not start sign-in or send a token just to test command support.
+
+If the CLI is absent, cannot run or lacks these commands or the device sign-in option, install or upgrade only the
+command with `curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`, then repeat the help checks. Do not start a
+local server or service for the Cloud path. If the installed release still lacks the required commands, stop the
+CLI flow and direct the person to their chosen Console. Do not retry unsupported commands. Never request a token.
+
+Set `BASE` to the chosen API address ending in `/v2` and use it on every request. A named preview or another server
+stays that destination throughout.
+
+Check the saved login with `~/.agentrun/bin/agentrun api GET /caller --base-url "$BASE"`. It works on CLI releases
+that predate `whoami` and needs neither agent listing nor compute access. Use the authenticated response's
+`workspace.id` and `workspace.name`. If you already ran `~/.agentrun/bin/agentrun whoami --base-url "$BASE"`,
+its `caller.workspace` gives the same information when present. Health and public capabilities describe the server.
+They cannot verify a login or its workspace.
+
+If no credential is saved or the caller check rejects it as unauthenticated, run
+`~/.agentrun/bin/agentrun login --to "$BASE"`, open the device sign-in page and wait for the person to approve it for
+the funded workspace. Then repeat the authenticated caller check. Use the returned workspace as the destination.
+Skip a separate confirmation when it matches their choice. Resolve a mismatch before uploading or creating anything.
+If the server does not serve `/caller` or the workspace cannot be verified, open that server's Console to finish
+setup. Cloud supplies model access. Never request a provider key or transfer a local sign-in.
+
+#### Create a new agent
+
+Reuse the task and result the person already described, or ask for the missing part (free text, one plain message).
+Draft the name, description and instructions for review. Do not scan or copy local setup on this path.
+Read `~/.agentrun/bin/agentrun server capabilities --base-url "$BASE"` and
+`~/.agentrun/bin/agentrun local list-computers --base-url "$BASE"`. Use the question tool to choose its harness,
+exact provider/model and compute, one choice at a time. Offer an available harness and its `ready_models`, not the
+broader model catalogue that may need keys. Take compute providers and images from the returned compute catalogue;
+`none` needs no provider. If discovery is refused or a catalogue is missing, finish through the existing signed-in
+Console creation flow and read back that agent below; do not guess, request broader credentials or create a second copy.
+Explain usage costs and
+recommend the available option that fits the task; do not invent model identifiers or silently accept platform defaults.
+Start with no external tools, repository access or skills unless requested.
+
+Prepare `new-agent.json` with the reviewed `definition`: a unique `id`, `name`, `description`, `instructions`, explicit
+`harness`, `model` and `computer`, and `tools: []`. Review the destination workspace and the complete definition with
+the person. After approval, create it once with `~/.agentrun/bin/agentrun agents create --base-url "$BASE" --body @new-agent.json`.
+If the deployment credential cannot create it, use the person's authorized Console session and its existing
+agent-creation flow; do not request broader credentials. On an uncertain response, read the chosen agent ID rather
+than blindly creating it again. Read the saved agent with `~/.agentrun/bin/agentrun agents get "$AGENT_ID" --base-url "$BASE"`
+and compare its instructions, harness, model, compute and empty tools/skills with the review. Stop on a mismatch or
+run blocker. Share a clickable link to its existing Console page and say "Available in AgentRun; no runs started."
+Then follow the first-run guidance in step 8 below; skip the deployment recipe.
+
+#### Deploy an existing agent
+
+This path creates an ordinary Cloud agent from selected content. Keep the local setup unchanged. It copies the
+instructions and portable text skills with their supporting text files, using the same harness and model. It does
+not copy external tools, MCP connections, repository code, credentials, history, subagent definitions or schedules.
+The new-agent choices do not override an existing agent's harness or model.
+
+1. Reuse the selected local agent and project. If none was selected, ask which one to copy (free text, one plain message). Read only its instruction
+   files, selected skills and the configuration fields needed to identify its harness and exact model; never read
+   authentication files or transcripts. Map Claude Code to `claude-agent`, Codex to `codex`, and Pi to `pi`. Resolve
+   a model alias to its explicit provider/model identifier; if that cannot be established, ask for the exact model (free text, one plain message) rather than guess.
+   Other harnesses, or a model Cloud cannot run on that harness, stop this path; never substitute another.
+2. Prepare a separate package folder containing `agent.md` and `skills/<name>/SKILL.md` plus each selected skill's
+   supporting UTF-8 text files. Preserve those files' bytes and relative paths. A skill folder must match its
+   front-matter `name`. Do not follow links outside the reviewed skill or include hidden files, executable scripts,
+   binary assets or secrets. If a skill needs an omitted tool, subagent or file, explain the limitation before upload;
+   do not silently rewrite it or call it portable. Keep the package within 256 files, 256 KiB per file and 1 MiB total.
+   Over a limit, ask which content to leave out (free text, one plain message); never truncate or silently drop a file.
+3. Give `agent.md` a new package name (lowercase letters, digits and dashes) and the selected instructions as its body.
+   Fill the reviewed name, description and one exact harness into this manifest; only built-in file reading is granted:
+
+   ```yaml
+   ---
+   name: <unique-package-name>
+   version: 1.0.0
+   description: <reviewed-description>
+   harness: [<exact-harness>]
+   tools: [read]
+   computer: [none]
+   ---
+   <reviewed-instructions>
+   ```
+
+   Leave out model preferences, MCP, checkout, secrets, parameters, triggers and learning. The exact model is supplied
+   in the apply request below. Review the destination workspace, harness/model, instruction text, skill names and a
+   manifest of relative paths, byte counts and hashes with the person. Note that the package reader trims whitespace
+   around the instruction body; compare the reviewed body after that trim, without changing the local file.
+4. Confirm that the reviewed destination is the workspace verified at sign-in. If the destination changes, verify its
+   login and workspace before uploading; do not send the package or the old server's credential to a different server.
+5. Encode only the reviewed package as `package.json` with `files: [{path, encoding: "utf8", content}]`, in a private
+   working folder outside the package. Keep the same verified `BASE` on every request.
+   Once copying that content is authorized, store the package and retain its returned `template.id` and `template.sha`:
+
+   ```sh
+   ~/.agentrun/bin/agentrun template import --base-url "$BASE" --body @package.json
+   ```
+
+   Set `TEMPLATE_ID` from that response. Write `apply.json` with those reviewed values:
+
+   ```json
+   {"sha":"<returned SHA>","grants":[],"overrides":{"model":"<exact provider/model>"}}
+   ```
+
+   ```sh
+   ~/.agentrun/bin/agentrun template apply "$TEMPLATE_ID" --base-url "$BASE" --dry-run --body @apply.json
+   ```
+
+   This reads the apply plan without creating an agent. The plan does not expose its resolved harness and model:
+   `overrides.model` and the one-element harness list are required; `model.prefer` can fall back through a gateway.
+   Stop on an unavailable harness/model or other blocker; do not change the model to make the plan pass.
+6. At the deployment confirmation, repeat that this only makes the agent available in AgentRun and starts no run.
+   After the person approves the reviewed copy and plan, create and retain a request UUID as `APPLY_REQUEST_ID`,
+   then apply that same SHA and model once:
+
+   ```sh
+   ~/.agentrun/bin/agentrun template apply "$TEMPLATE_ID" --base-url "$BASE" --body @apply.json --idempotency-key "$APPLY_REQUEST_ID"
+   ```
+
+   Keep the returned agent ID and revision. An update of an agent this flow already created also sends its `agent_id`
+   and freshly read `revision`; never overwrite an unrelated agent. A lost response is an unknown outcome: read the
+   agent with GET if its ID is known, or inspect recent deployments in the Console if it is not. Stop if acceptance
+   cannot be established. Do not repeat an uncertain import or apply blindly.
+7. Set `AGENT_ID` and retain `REVISION` from the accepted apply. Before any run, read the saved agent:
+
+   ```sh
+   ~/.agentrun/bin/agentrun agents get "$AGENT_ID" --base-url "$BASE"
+   ```
+
+   Require the accepted revision and compare its definition's harness, exact model and instruction body with the
+   review. Compare the complete `skills` inventory (`path`, `sha256`, `size_bytes`) with every reviewed skill file;
+   its paths are relative to the package's `skills/` directory. These hashes verify the installed bytes without
+   downloading them. Verify that its tools are only `read`, with no
+   MCP, checkout or triggers added. Any mismatch, missing size/hash or run blocker stops the flow. Share a clickable
+   link to the agent's existing Console page immediately after verification, before offering a first run, and say
+   "Deployed to AgentRun; no runs started." Use the verified public Console URL, never an internal server address
+   or a template's URL in place of the agent link. For requested external tools, open **Settings → Tools** on this
+   same agent and use its connector and tool-selection controls. Configuration belongs in the agent's existing
+   Settings; do not add a separate **Finish setup** or activation step, repeat the upload, or create another copy.
+   When a later run is requested, verify that it can use the saved tools; a successful settings save alone does not
+   prove tool access. Report an unavailable connection or tool as a setup issue instead of claiming it is ready.
+8. Offer a first task using only the copied content. Run it only when requested, on the verified harness and model,
+   with no invented spend cap. The Cloud CLI sign-in grants deployment access, not run access: use the person's
+   authorized Console session, or open the agent page and give them the task to submit with **Run agent**. Follow
+   its result and give the person the Console link and reported cost. Otherwise
+   finish with the verified agent link. Cloud setup ends here: skip the local connection, history and model-key steps
+   below. Do not enable learning or import further content without their request.
+
+### Local or self-hosted setup
 
 On **Check**, run the step 4 scan now, while AgentRun installs; it looks at this computer wherever AgentRun runs. On
 **I'll tell you**, ask for the job and its folder (free text, one plain message), and bring it in at step 5.
@@ -166,15 +394,13 @@ in the background (`~/.agentrun/bin/agentrun stop`) and have them start it in a 
 On a Linux server they rent (Ubuntu or Debian, as root), run `curl -fsSL https://agentrun.ai/install | sh -s -- --vps`
 instead. It runs AgentRun in Docker, gives its agents a shell, keeps it private the same way and prints the setup code.
 
-### A hosted service
+### Other providers
 
 - **Railway:** they open https://railway.com/deploy/agentrun-2 and deploy it from their own Railway account with one
   click. The template sets up the image, a volume at `/data` and a public domain, and makes the API token and the seal
   key for them. Never create the service yourself with a Railway CLI.
 - **Render:** they open https://render.com/deploy?repo=https://github.com/Parcha-ai/agentrun and confirm the plan
   Render shows; it reads the repository's `render.yaml` (the published image, 1 CPU / 2 GB, a 10 GB disk).
-- **AgentRun Cloud:** hosted for you, by request. They request access at https://console.agentrun.ai/ and follow its
-  onboarding; the steps below don't apply. For team onboarding, offer https://calendly.com/d/dtwn-dsp-nx5/agentrun.
 
 ### Open the setup page
 
@@ -335,19 +561,19 @@ Check `agents list` first. Reuse a `release-notes` agent only when `agents get r
 tools; if another agent has that id, use the first free `release-notes-N` (N from 2) in both commands. Otherwise:
 
 ```sh
-~/.agentrun/bin/agentrun agents create --body '{"definition":{"id":"release-notes","name":"Release notes","harness":"pi","tools":[],"max_cost_usd":0.25,"instructions":"Write concise release notes from the changes you are given. Group them under Added, Changed and Fixed. Do not invent changes."}}'
+~/.agentrun/bin/agentrun agents create --body '{"definition":{"id":"release-notes","name":"Release notes","harness":"pi","tools":[],"instructions":"Write concise release notes from the changes you are given. Group them under Added, Changed and Fixed. Do not invent changes."}}'
 ```
 
 With `"tools":[]` it needs no shell, so it runs at once with no container to start; keep the empty list.
 
-Question tool, header `First run`: "Start the first run of release-notes now on <model>, capped at $0.25?" (the model
-from `models.default`, and whether it bills their ChatGPT plan, a key or nothing). Recommendation: Run it now because
-it is the fastest way to a finished result, and the cap bounds the spend.
+Question tool, header `First run`: "Start the first run of release-notes now on <model>?" (the model from
+`models.default`, and whether it bills their ChatGPT plan, a key or nothing). Recommendation: Run it now because it is
+the fastest way to a finished result.
 - Run it now (Recommended): I follow it to the end and give you the link to the finished run.
 - Show me the agent: open it in the console; nothing runs until you press Run.
 
 ```sh
-~/.agentrun/bin/agentrun runs start release-notes --wait --timeout 300 --max-cost-usd 0.25 --body '{"input":{"content":"Write release notes: added CSV export to the runs page; fixed the date filter resetting after refresh; renamed workspace settings to Settings."}}'
+~/.agentrun/bin/agentrun runs start release-notes --wait --timeout 300 --body '{"input":{"content":"Write release notes: added CSV export to the runs page; fixed the date filter resetting after refresh; renamed workspace settings to Settings."}}'
 ```
 
 If they want an agent to use a service such as Sentry, GitHub or Slack, follow [Give an agent tools](https://github.com/Parcha-ai/agentrun/blob/main/docs/connect-tools.md): connect it as an MCP server in the console and give the agent its tools, never a token in the box.

@@ -80,3 +80,30 @@ describe("RunResult, an agentic run with an output schema", () => {
     expect(html).toContain("Only prose here.");
   });
 });
+
+// A completed run whose answer the model's output limit cut (result.cut): the answer as the model wrote it, and a line
+// under it saying it was cut. Nothing of it is written into the answer.
+describe("RunResult, an answer cut at the model's output limit", () => {
+  const cut = { reason: "output_limit", output_tokens: 32000, message: "The answer was cut at the model's output limit (32000 tokens)." };
+  it("says the answer was cut, under the answer", () => {
+    const run = { kind: "agentic", status: "completed", result: { output: null, final_answer: "The report so far: revenue rose 12%, and", cut } } as unknown as Run;
+    const html = renderToStaticMarkup(<RunResult run={run} rows={[]} />);
+    expect(html).toContain("The report so far: revenue rose 12%, and");
+    expect(html).toContain("The answer was cut at the model&#x27;s output limit (32000 tokens).");
+    expect(html.indexOf("revenue rose")).toBeLessThan(html.indexOf("was cut at"));
+  });
+  it("says it beside why a cut answer missed the output schema", () => {
+    const run = { kind: "agentic", status: "completed", result: { output: null, final_answer: "```json\n{\"verdict\": ", output_error: "no json block", cut } } as unknown as Run;
+    const html = renderToStaticMarkup(<RunResult run={run} rows={[]} />);
+    expect(html).toContain("The answer did not match the output schema");
+    expect(html).toContain("was cut at the model");
+  });
+  it("says it alone when the cut left no text to show", () => {
+    const run = { kind: "agentic", status: "completed", result: { output: null, final_answer: "", cut } } as unknown as Run;
+    expect(renderToStaticMarkup(<RunResult run={run} rows={[]} />)).toContain("was cut at the model");
+  });
+  it("says nothing of a cut on an answer that was not cut", () => {
+    const run = { kind: "agentic", status: "completed", result: { output: null, final_answer: "Done." } } as unknown as Run;
+    expect(renderToStaticMarkup(<RunResult run={run} rows={[]} />)).not.toContain("output limit");
+  });
+});

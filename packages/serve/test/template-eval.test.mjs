@@ -338,13 +338,15 @@ test("a $pattern that backtracks without end stops at its limit: the tool_used g
 });
 
 test("a $pattern test waits for its own job's answer: a notify that comes late, after the next test started, never answers that test", async (t) => {
-  // dist/pattern-bound.js loads ./pattern-worker.js beside itself: a copy of it beside the late-notify stand-in runs the
-  // real caller against a worker that wakes it early on every job after its first.
+  // dist/pattern-bound.js loads dist/pattern-worker.js from its package root (serveFile): a copy of it and serve-file.js in
+  // a package whose dist/pattern-worker.js is the late-notify stand-in runs the real caller against a worker that wakes it
+  // early on every job after its first.
   const dir = await scratch(t);
-  writeFileSync(join(dir, "package.json"), '{"type": "module"}\n');
-  cpSync(new URL("../dist/pattern-bound.js", import.meta.url), join(dir, "pattern-bound.js"));
-  cpSync(new URL("./fixtures/pattern-worker-late-notify.mjs", import.meta.url), join(dir, "pattern-worker.js"));
-  const { testPattern } = await import(pathToFileURL(join(dir, "pattern-bound.js")).href);
+  // Named as this package: serveFile finds its root as the nearest package.json that is @parcha/agentrun-serve's.
+  writeFileSync(join(dir, "package.json"), '{"name": "@parcha/agentrun-serve", "type": "module"}\n');
+  for (const file of ["pattern-bound.js", "serve-file.js"]) cpSync(new URL(`../dist/${file}`, import.meta.url), join(dir, "dist", file));
+  cpSync(new URL("./fixtures/pattern-worker-late-notify.mjs", import.meta.url), join(dir, "dist", "pattern-worker.js"));
+  const { testPattern } = await import(pathToFileURL(join(dir, "dist", "pattern-bound.js")).href);
   for (const [source, text, matched] of [["a+", "aaa", true], ["b+", "aaa", false], ["inputs/.*", "inputs/message.md", true], ["src/.*", "inputs/message.md", false]]) {
     const started = Date.now();
     assert.equal(testPattern(source, text), matched, `${source} on ${text}: the job's own answer, after the early wake-up`);
@@ -646,7 +648,7 @@ test("a grader's prompt stays under its cap: the longest results lose their midd
   assert.ok(graderInput(grader, "task", faked).includes(`1. mcp__crm__lookup: ${JSON.stringify(mcp(1).arguments)}`));
 });
 
-test("a grader's prompt cut for room keeps every url a web call answered: snippets and page text give way first, url lists last, and the list says so", () => {
+test("a grader's prompt cut for room keeps every url a web call answered: snippets and other results give way first, a fetched page's text next, url lists last, and the list says so", () => {
   const grader = { file: "g.md", type: "llm", rubric: "Pass only if every item it reports has a link that appears in its search or fetch results." };
   const hits = (q) => Array.from({ length: 10 }, (_, i) => ({ url: `https://vendor.example/${q}/story-${i + 1}`, title: `Story ${i + 1}`, snippet: `Story ${i + 1}: ${"the team closed its books faster ".repeat(94)}`, published: "2026-11-01" }));
   const search = (q) => ({ tool: "web_search", name: "web_search", arguments: { query: q }, status: "success", result: `${JSON.stringify({ provider: "parallel", query: q, results: hits(q) })}\nCite the URL of each result you rely on.` });
@@ -657,7 +659,9 @@ test("a grader's prompt cut for room keeps every url a web call answered: snippe
   const prompt = graderInput(grader, "task", run, 20_000);
   assert.ok(prompt.length <= 20_000, String(prompt.length));
   const calls = prompt.slice(prompt.indexOf("<tool-calls untrusted>"));
-  assert.match(calls, /^<tool-calls untrusted>\n\(Cut to keep this prompt under its cap: each long result keeps its head and tail, its middle cut where marked; a web_search keeps every result's url, title and date, and a web_fetch its url and title, their snippets and page text cut\.\)\n/);
+  assert.match(calls, /^<tool-calls untrusted>\n\(Cut to keep this prompt under its cap: each long result keeps its head and tail, its middle cut where marked; a web_search keeps every result's url, title and date, its snippets cut; a web_fetch keeps its whole page\.\)\n/);
+  // The page is a source the grader checks claims against: its text stays whole while the snippets and the log give way.
+  assert.ok(calls.includes(JSON.stringify(page.text)), "the fetched page's text is whole");
   for (const q of ["a", "b"]) for (let i = 1; i <= 10; i++) assert.ok(calls.includes(`"url":"https://vendor.example/${q}/story-${i}","title":"Story ${i}"`), `${q} ${i}`);
   assert.ok(calls.includes(`"url":"${page.url}","status":200,"title":"${page.title}"`));
   assert.match(calls, /4\. bash \{"command":"cat notes\.md"\} -> success: HEAD-a+ \[\.\.\. \d+ characters cut \.\.\.\] a+-TAIL/);

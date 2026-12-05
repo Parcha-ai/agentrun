@@ -2,7 +2,7 @@
 // (whenFree), then answered home_busy. The agents themselves are over the one store (agents-store.ts).
 import { ApiError } from "./errors.js";
 import { isObject } from "./validate.js";
-import { AgentDeleting, AgentPurged, StoreBusy, StoreDeadline } from "./store/index.js";
+import { AgentDeleting, AgentPurged, StoreBusy, StoreClosed, StoreDeadline } from "./store/index.js";
 
 /** SQLITE_BUSY or SQLITE_LOCKED: another connection holds the database. */
 export const sqliteBusy = (error: unknown) => isObject(error) && error.code === "ERR_SQLITE_ERROR" && typeof error.errcode === "number" && [5, 6].includes(error.errcode & 0xff);
@@ -37,6 +37,11 @@ export const storeBusy = (error: unknown) => sqliteBusy(error) || error instance
 /** The answer to a request the agent store stayed busy for. */
 export const homeBusy = () => new ApiError("home_busy", "the agent store is busy with another write; try again", { retry_after_ms: 500 });
 
+/** The answer to a request whose store closed under it (StoreClosed): only the server's stop closes its store, after it
+ *  ended the request's connection, so the request may be sent again, to the next server. unavailable (503, retryable),
+ *  never a 500 and never a fault in the log or Sentry (logged). */
+export const serverStopping = () => new ApiError("unavailable", "the server is stopping; try again", { retry_after_ms: 1_000 });
+
 /** The answer to a run, a trigger or a write refused because its agent is being deleted (the store's AgentDeleting, read
  *  in the transaction that would start or reopen the run or write the trigger; the server's own check for a write). */
 export const agentDeleting = (agentId: string) =>
@@ -52,15 +57,28 @@ export const purgedAgent = (agent: { id: string; archivedAt: number | null; purg
   });
 
 /** What a request's error answers, over HTTP and through an MCP tool alike (server.ts, mcp.ts dispatch): an ApiError as
- *  it is; a busy store home_busy (409, retryable), never 500; a run of an agent being deleted agent_not_runnable (409);
+ *  it is; a busy store home_busy (409, retryable), never 500; a store the server's stop closed unavailable (503,
+ *  retryable); a run of an agent being deleted agent_not_runnable (409);
  *  a write to a purged agent purged (410); anything else internal, its message kept. */
 export const answerOf = (error: unknown): ApiError =>
   error instanceof ApiError ? error
     : storeBusy(error) ? homeBusy()
+    : error instanceof StoreClosed ? serverStopping()
     : error instanceof AgentDeleting ? agentDeleting(error.agentId)
     : error instanceof AgentPurged ? purgedAgent({ id: error.agentId, archivedAt: error.archivedAt, purgedAt: error.purgedAt })
     : new ApiError("internal", (error as Error)?.message ?? String(error));
 
 /** Whether a request's error goes to the server's log: every fault the server did not answer on purpose. A busy wait
- *  is not one; a transaction past its deadline is (something held the store that long). */
-export const logged = (error: unknown): boolean => !(error instanceof ApiError) && !(error instanceof AgentDeleting) && !(error instanceof AgentPurged) && (!storeBusy(error) || error instanceof StoreDeadline);
+ *  is not one, nor a store the server's own stop closed; a transaction past its deadline is (something held the store
+ *  that long). */
+export const logged = (error: unknown): boolean => !(error instanceof ApiError) && !(error instanceof AgentDeleting) && !(error instanceof AgentPurged) && !(error instanceof StoreClosed) && (!storeBusy(error) || error instanceof StoreDeadline);
+
+/** Whether a request's error is its own client hanging up before its body was read to its end (GREP-3KW): Node's
+ *  `aborted` (ECONNRESET) from the request's abortIncoming, or a premature close of it, met by a body reader (bodyOf,
+ *  Uploads.take and receive, readCapped). No fault, logged or answered: nobody is left to answer, and every reader keeps
+ *  nothing of a body it did not read whole. Any other error of such a request is still the server's own. */
+export const clientGone = (error: unknown, req: { readonly readableAborted: boolean }): boolean => {
+  if (!req.readableAborted) return false;
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === "ECONNRESET" || code === "ERR_STREAM_PREMATURE_CLOSE";
+};

@@ -1,5 +1,6 @@
 // A person's own message can hold a held key (pasted by mistake). The Timeline's row for it and the run's title, which
-// the run list shows, hold none of it; the model still gets the message exactly as it was typed.
+// the run list shows, hold none of it; the model gets the message with the key cut in place ("[redacted]") and the rest
+// of it as typed: a run's model requests carry no secret the runner holds (ModelPort.cutRequest).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -16,7 +17,7 @@ const holdsRun = (text, secret) => {
   return false;
 };
 
-test("a message that holds a held key: its Timeline row and the run's title (its view and the run list) hold none of it, and the model got it as typed", { timeout: 60_000 }, async (t) => {
+test("a message that holds a held key: its Timeline row and the run's title (its view and the run list) hold none of it, and the model got it with the key cut in place", { timeout: 60_000 }, async (t) => {
   withEnv(t, { PARALLEL_API_KEY: KEY });
   const dir = await scratch(t);
   const file = join(dir, "got.txt");
@@ -29,7 +30,7 @@ test("a message that holds a held key: its Timeline row and the run's title (its
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
   await follow(api, runId, ["completed"]);
-  assert.equal(await readFile(file, "utf8"), content, "the model got the message exactly as typed");
+  assert.equal(await readFile(file, "utf8"), content.replaceAll(KEY, "[redacted]"), "the model got the message with the key cut in place, the rest as typed");
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   const own = rows.filter((row) => row.kind === "user_message");
   assert.equal(own.length, 1, JSON.stringify(rows.map((row) => row.kind)));

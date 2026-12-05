@@ -7,7 +7,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { getAgent } from "./agents-store.js";
 import type { ExportReads } from "./run-export.js";
 import { runCutValues } from "./run-cut.js";
-import { listRunFiles, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
+import { listRunFiles, runGraphView, type RunReadsDeps, unlessPurged } from "./run-reads-over-store.js";
 import { servedTimelineRows, type ServedTimelineDeps } from "./run-timeline-served.js";
 import { viewOverStore, type ViewDeps, withheldOverStore } from "./store-view.js";
 import type { Store } from "./store/index.js";
@@ -31,7 +31,9 @@ export function exportReadsOverStore(store: Store, runId: string, deps: ExportSt
     graph: () => runGraphView(store, runId, deps.runReads),
     files: async () => {
       const listed = await listRunFiles(store, runId, deps.runReads);
-      const workspace = listed.files.length ? await deps.runReads.runWorkspace(store, runId) : null;
+      // Opened again to read them, as a purge allows (unlessPurged): one begun since the listing is 410, as the listing's
+      // own. A file's read that fails after is caught where it is read (run-export.ts), the file left out.
+      const workspace = listed.files.length ? await unlessPurged(store, runId, deps.runReads, () => deps.runReads.runWorkspace(store, runId)) : null;
       const files = workspace ? listed.files.map((file) => ({ path: file.path, size: file.size_bytes, ...(file.unreadable ? { unreadable: true } : {}), read: (limit: number) => workspace.read(file.path, { offset: 0, length: limit }) })) : [];
       return { files, truncated: listed.truncated };
     },

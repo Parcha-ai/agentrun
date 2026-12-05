@@ -71,15 +71,35 @@ const UNICODE_16 = process.versions.unicode === "17.0" ? {
 /** Each token's bytes (one char a byte, latin1) to its rank. */
 type Ranks = Map<string, number>;
 let loaded: Promise<Ranks> | undefined;
-/** The vocabulary, read the first time a text is counted (a session that never counts never reads it). */
-const ranks = (): Promise<Ranks> => (loaded ??= readFile(O200K_VOCABULARY, "latin1").then((text) => {
+/** The vocabulary, read the first time a text is counted or o200kLoad asks for it (a session that never counts, and
+ *  never asks, never reads it). A read that failed stays failed: each count meets it. */
+const ranks = (): Promise<Ranks> => (loaded ??= readFile(O200K_VOCABULARY, "latin1").then(ranksOf));
+
+/** Lines of the vocabulary parsed between two turns of the event loop: a few milliseconds of work. */
+const PARSE_SLICE = 8_192;
+
+/** The vocabulary file's `text` as ranks: each line's base64 (atob gives its bytes a char a byte, as latin1 does) and its
+ *  rank. Parsed PARSE_SLICE lines at a time, the event loop let run between slices: read while a session starts
+ *  (o200kLoad), its parse, hundreds of milliseconds in all, never holds up the session's own work for more than a slice. */
+async function ranksOf(text: string): Promise<Ranks> {
   const out: Ranks = new Map();
-  for (const line of text.split("\n")) {
-    const space = line.indexOf(" ");
-    if (space > 0) out.set(Buffer.from(line.slice(0, space), "base64").toString("latin1"), Number(line.slice(space + 1)));
+  for (let at = 0, line = 1; at < text.length; line++) {
+    if (line % PARSE_SLICE === 0) await new Promise((resolve) => setImmediate(resolve));
+    const newline = text.indexOf("\n", at);
+    const end = newline === -1 ? text.length : newline;
+    const space = text.indexOf(" ", at);
+    if (space > at && space < end) out.set(atob(text.slice(at, space)), Number(text.slice(space + 1, end)));
+    at = end + 1;
   }
   return out;
-}));
+}
+
+/** Starts reading the vocabulary now, for a count to come (a model proxy's start: ProviderPolicy.prepare), so the first
+ *  count finds it read, or waits on the read under way, instead of reading it then. Never awaited: a read that fails is
+ *  left for that count, which fails on it as it would on its own read. */
+export function o200kLoad(): void {
+  ranks().catch(() => {});
+}
 
 /** The tokens of each piece counted, by its text: bounded, and emptied when full. */
 const counted = new Map<string, number>();

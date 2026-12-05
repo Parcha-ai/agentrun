@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { complete } from "@earendil-works/pi-ai/compat";
+import { contentFiltered } from "../dist/content-filter.js";
 import { agent, follow, serve } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
@@ -34,6 +36,60 @@ for (const [api, said] of Object.entries(SAID)) {
     assert.ok(errors.some((text) => text?.includes(said)), `the provider's words on the Timeline: ${JSON.stringify(errors)}`);
   });
 }
+
+// OpenAI's refusal on a safety policy (cyber_policy, bio_policy: the kernel's PROVIDER_REFUSAL_CODES) ends a pi run in
+// pi-ai's words for a Responses stream that ended response.failed, `<code>: <the provider's words>`, which tell the reader
+// to apply for OpenAI's access program. Pinned on pi-ai itself, against a local Responses endpoint.
+async function piFailedWith(code, words) {
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const events = [
+        { type: "response.created", response: { id: "resp_1", object: "response", status: "in_progress" } },
+        { type: "response.failed", response: { id: "resp_1", object: "response", status: "failed", error: { code, message: words }, incomplete_details: null, usage: null } },
+      ];
+      res.end(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const model = { id: "gpt-6.1-sol", name: "gpt-6.1-sol", api: "openai-responses", provider: "openai", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 1_000 };
+    const answer = await complete(model, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }, { apiKey: "not-a-secret" });
+    assert.equal(answer.stopReason, "error");
+    return answer.errorMessage;
+  } finally {
+    server.close();
+  }
+}
+
+test("pi: OpenAI's refusal on a safety policy reads as a provider's content-filter stop, from pi-ai's own words for it, by its code alone", { timeout: 30_000 }, async () => {
+  const said = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. Apply for Daybreak access before retrying.";
+  for (const code of ["cyber_policy", "bio_policy"]) {
+    const message = await piFailedWith(code, said);
+    assert.equal(message, `${code}: ${said}`, "pi-ai's words: the code, then the provider's");
+    assert.equal(contentFiltered(message), true, message);
+  }
+  // A guard: any other failed answer, and a refusal's code anywhere but first, stay run_failed.
+  assert.equal(contentFiltered(await piFailedWith("server_error", said)), false);
+  assert.equal(contentFiltered(`the tool said cyber_policy: ${said}`), false);
+  assert.equal(contentFiltered(`Cyber_policy: ${said}`), false);
+});
+
+for (const code of ["cyber_policy", "bio_policy"]) {
+  test(`pi: a run OpenAI refused on its ${code} fails moderated, in plain words, never the provider's; the Timeline keeps the provider's`, { timeout: 60_000 }, async (t) => {
+    const { api } = await serve(t);
+    const { run, errors } = await failedRun(api, `refused-${code.replace("_", "-")}`, {}, `Stop on the safety policy (${code}).`);
+    assert.deepEqual([run.status, run.error?.code, run.error?.message, run.error?.retryable], ["failed", "moderated", WORDS, false], JSON.stringify(run.error));
+    assert.ok(errors.some((text) => text?.startsWith(`${code}: `)), `the provider's words on the Timeline: ${JSON.stringify(errors)}`);
+  });
+}
+
+test("pi: a guard: a failed answer with any other code stays run_failed, in its own words", { timeout: 60_000 }, async (t) => {
+  const { api } = await serve(t);
+  const { run } = await failedRun(api, "failed-server-error", {}, "Stop on the safety policy (server_error).");
+  assert.deepEqual([run.status, run.error?.code], ["failed", "run_failed"], JSON.stringify(run.error));
+});
 
 for (const harness of ["claude-agent", "codex"]) {
   test(`${harness}: a turn the harness ended on the provider's content filter fails the run moderated, in plain words`, { timeout: 60_000 }, async (t) => {

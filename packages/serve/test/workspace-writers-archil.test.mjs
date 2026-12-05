@@ -76,12 +76,12 @@ test("the run's files list from the disk with their times, and a file is served 
   assert.equal(Buffer.concat(res.chunks).toString("utf8"), "# Report\n");
 });
 
-test("a revision's skills and a desktop's kind skill are laid on the disk at the claim and read back for the prompt", async () => {
+test("a revision's skills and a desktop's kind skill are laid on the disk at the claim, and the prompt takes the revision's text", async () => {
   const { disk, work } = fresh();
-  await layOwnSkills(work, { "cite/SKILL.md": "---\nname: cite\ndescription: Cite.\n---\nCite sources.\n", "cite/ref.md": "Primary.\n" }, { computer: "desktop" });
+  const texts = await layOwnSkills(work, { "cite/SKILL.md": "---\nname: cite\ndescription: Cite.\n---\nCite sources.\n", "cite/ref.md": "Primary.\n" }, { computer: "desktop" });
   assert.deepEqual(keysOf(disk), [".agents/skills/cite/SKILL.md", ".agents/skills/cite/ref.md", ".agents/skills/desktop-computer/SKILL.md"]);
-  assert.deepEqual(await skillsOf(["cite/SKILL.md", "cite/ref.md"], work), [{ name: "cite", files: { "SKILL.md": "---\nname: cite\ndescription: Cite.\n---\nCite sources.\n", "ref.md": "Primary.\n" } }]);
-  assert.match(await promptOf("Answer.", ["cite/SKILL.md"], work), /<skill name="cite">/);
+  assert.deepEqual(skillsOf(["cite/SKILL.md", "cite/ref.md"], texts), [{ name: "cite", files: { "SKILL.md": "---\nname: cite\ndescription: Cite.\n---\nCite sources.\n", "ref.md": "Primary.\n" } }]);
+  assert.match(promptOf("Answer.", ["cite/SKILL.md"], texts), /<skill name="cite">/);
 });
 
 test("the browser's evidence and monid's long answer are filed on the disk; a later sink numbers on", async () => {
