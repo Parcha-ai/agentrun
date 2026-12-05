@@ -135,6 +135,25 @@ describe("the issues drawn on nodes", () => {
       "/root/steps/1": { severity: "error", messages: ["one", "one again"] },
     });
   });
+  it("take an issue in a schema to each node that asks or writes that schema, as the issue names the node", () => {
+    const judge = { node: "judge", label: "judge", state: { x: "{a}" }, out: "Judge", as: "judge" };
+    const verified = { node: "extract", label: "pull", instructions: "Pull it.", out: "Pulled", verify: { out: "Judge" } };
+    const doc = { ...flow({ node: "chain", steps: [code("a"), judge, verified, code("b")] }), schemas: { Judge: { type: "object" }, Pulled: { type: "object" } } };
+    const paths = workflowGraph(doc).nodes.map((n) => n.path);
+    // As the DSL gives it: at the schema, the node in its words.
+    const marks = issueMarks([
+      { path: "/schemas/Judge", message: 'root.steps[1] (judge): schema "Judge": property "question": a question needs a description (its instructions)', severity: "error" },
+      { path: "/root/steps/1", message: "interpolates {nosuch.thing}", severity: "warning" },
+    ], paths, doc);
+    expect(marks).toEqual({
+      "/root/steps/1": { severity: "error", messages: ['root.steps[1] (judge): schema "Judge": property "question": a question needs a description (its instructions)', "interpolates {nosuch.thing}"] },
+      "/root/steps/2": { severity: "error", messages: ['root.steps[1] (judge): schema "Judge": property "question": a question needs a description (its instructions)'] },
+    });
+    // A schema no node names is on none; a schema's id is unescaped from its pointer.
+    expect(issueMarks([{ path: "/schemas/Unused", message: "x", severity: "error" }], paths, doc)).toEqual({});
+    const slashed = { ...doc, schemas: { "a/b": { type: "object" } }, root: { node: "chain", steps: [{ ...judge, out: "a/b" }] } };
+    expect(Object.keys(issueMarks([{ path: "/schemas/a~1b/properties/q", message: "x", severity: "error" }], workflowGraph(slashed).nodes.map((n) => n.path), slashed))).toEqual(["/root/steps/0"]);
+  });
   it("take the server's TOOL_NOT_LISTED warning to its call node, and its line to the node's `tool`", () => {
     const call = { node: "call", label: "summary", via: "tool", tool: "llm", args: { prompt: "hi" }, as: "summary", deadline_s: 60 };
     const doc = flow({ node: "chain", steps: [code("a"), call] });
