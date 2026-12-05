@@ -180,7 +180,7 @@ export function recordNudge(options: RecordNudgeOptions): HookRegistration {
       const label = await options.label(api, context);
       if (label === undefined || (state?.attempts ?? 0) >= (options.maxAttempts ?? DELIVERY_ATTEMPTS)) return undefined;
       await options.spend(api.conversationId, context);
-      return { continue: nudgeText(label) };
+      return { kind: "continue", continue: nudgeText(label) };
     },
   });
 }

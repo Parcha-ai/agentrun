@@ -314,7 +314,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       journal.stage({ ...(staged.run ? { run: staged.run, effect: id } : {}), ...(staged.take?.length ? { take: staged.take.map((command) => ({ command, effect: id })) } : {}) });
     }
     const result = await journal.commit([writes], () => {}, context);
-    if (result.stored === 0) throw result.refused;
+    if (result.kind === "refused" && result.stored === 0) throw result.refused;
   };
 
   /** The run's one warning of its workflow's reserved names (reservedNamesNote), a phase row on its root (HOST_PHASE): the

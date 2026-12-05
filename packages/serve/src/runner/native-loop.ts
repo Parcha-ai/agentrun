@@ -92,7 +92,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
      if(!rooted && !(await journal.conversation(ROOT,ctx)))writes.push({type:'conversation',value:{id:ROOT}} as StorageWrite);
      const id=await journal.mintId();writes.push({type:'entry',value:{id,conversationId:ROOT,kind,data,...((kind===KINDS.message||kind===KINDS.endOfRunTurn) && (data as {role?:string})?.role==='person' ? {model:[{role:'user',content:(data as {text:string}).text,timestamp:Date.now()}]}:{})}} as StorageWrite);
      if(patch||also||take!==undefined)journal.stage({effect:id,...(patch?{run:patch}:{}),...(also?{also}:{}),...(take!==undefined?{take:[{command:take,effect:id}]}:{})});
-     const result=await journal.commit([writes],()=>{},ctx);if(!result.stored)throw result.refused;rooted=true;
+     const result=await journal.commit([writes],()=>{},ctx);if(result.kind==='refused'&&!result.stored)throw result.refused;rooted=true;
     };
     const written=sequence.then(write);sequence=written;return written;
    };

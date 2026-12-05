@@ -141,7 +141,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
               if (patch || take !== undefined) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
               const result = await journal.commit([writes], () => {}, writeCtx);
-              if (!result.stored) throw result.refused;
+              if (result.kind === "refused" && !result.stored) throw result.refused;
               rooted = true;
             };
             const written = sequence.then(write);

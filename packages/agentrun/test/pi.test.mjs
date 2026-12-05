@@ -141,10 +141,10 @@ async function pane(t, dir, { extensions = [] } = {}) {
   mkdirSync(agent, { recursive: true });
   mkdirSync(work, { recursive: true });
   writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { agentrun: { baseUrl: `${origin}/v1`, api: "openai-responses", apiKey: "k", models: [{ id: "fake-model", name: "Fake", reasoning: true, contextWindow: 100_000, maxTokens: 4_000, cost: { input: 1, output: 4, cacheRead: 0, cacheWrite: 0 } }] } } }));
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "agentrun", defaultModel: "fake-model", quietStartup: true, enableInstallTelemetry: false }));
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "agentrun", defaultModel: "fake-model", quietStartup: true }));
   const extension = join(dir, "pick.mjs");
   writeFileSync(extension, PICK_EXTENSION);
-  const pi = spawn(process.execPath, [PI_CLI, "--mode", "rpc", "-ne", "-e", extension, ...extensions.flatMap((one) => ["-e", one]), "--no-mcp", "--no-skills", "-np", "--no-themes", "-nc", "--offline", "--no-session"], { cwd: work, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_TELEMETRY: "0" }, stdio: ["pipe", "pipe", "pipe"] });
+  const pi = spawn(process.execPath, [PI_CLI, "--mode", "rpc", "-ne", "-e", extension, ...extensions.flatMap((one) => ["-e", one]), "--no-mcp", "--no-skills", "-np", "--no-themes", "-nc", "--offline", "--no-session"], { cwd: work, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => pi.kill("SIGKILL"));
   let piErr = "";
   pi.stderr.on("data", (chunk) => (piErr += chunk));
