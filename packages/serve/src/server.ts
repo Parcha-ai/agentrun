@@ -2366,16 +2366,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Settings → Computers, and a save of Archil's settings or turning it off, read the boxes again (offersRead, the
   // start's read, the local boxes kept as found), made with the host addresses known now (boxesOf), before the route
   // answers; capabilities are composed again. Taken in turn, so a read that started first never lands over a later
-  // one's: boxOffers is the answer to the latest save.
+  // one's: boxOffers is the answer to the latest save. A read that fails keeps the boxes as they were and logs a warning;
+  // the save it follows has its own answer, which this never replaces.
   let boxesTurn: Promise<void> = Promise.resolve();
   const boxesAgain = (): Promise<void> => {
-    const turn = boxesTurn.then(async () => {
+    boxesTurn = boxesTurn.then(async () => {
       found = await offersRead(found);
       boxOffers = boxesOf();
       if (caps) recompose();
-    });
-    boxesTurn = turn.catch(() => undefined);
-    return turn;
+    }).catch(() => void log?.(logLine("boxes_read_again_failed", { line: "the boxes were not read again after a key or Archil settings change; they stay as they were until the next change or a restart", level: "warn" })));
+    return boxesTurn;
   };
   const hostRetried: Promise<void> =
     hostAddresses === undefined || hostAddresses.why === undefined
