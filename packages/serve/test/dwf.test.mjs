@@ -272,10 +272,10 @@ test("a pause that lands while a map's other decisions are in flight keeps their
   }
   assert.equal(graph.run.status, "paused");
   assert.equal(await asked(), 4, "the four decisions in flight were asked, and item 4's was not");
-  // Paused: item 4, never asked, reads pending; the four whose decisions were answered never read pending.
+  // Paused: item 4, never asked, reads pending; the four whose decisions were answered read done, never working: nothing
+  // of them is in flight, and the resume asks none of them again.
   const paused = graph.nodes["/root/steps/0"].items.map((item) => item.status);
-  assert.equal(paused[4], "pending", JSON.stringify(paused));
-  assert.ok(paused.slice(0, 4).every((status) => status !== "pending"), JSON.stringify(paused));
+  assert.deepEqual(paused, ["done", "done", "done", "done", "pending"], JSON.stringify({ paused, decisions: graph.decisions.map((d) => [d.item, d.status]) }));
   assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
   await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
   const run = (await api("GET", `/runs/${id}`)).body;
