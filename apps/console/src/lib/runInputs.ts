@@ -74,3 +74,14 @@ export function withPaths(text: string, field: string, before: readonly string[]
   if (Array.isArray(was) && was.length === next.length && was.every((x, i) => x === next[i])) return text;
   return JSON.stringify({ ...obj, [field]: next }, null, 2);
 }
+
+/** The paths in `field` of a workflow's example input (`example`, as JSON) that stand for files a run would attach
+ *  (`inputs/...`): placeholders for the person's own files, so attached files go in their place. Other entries (a URL,
+ *  anything not a string) are the person's to keep. Empty when the example is not a JSON object or `field` holds no list. */
+export function placeholderPaths(example: string | undefined, field: string): string[] {
+  if (!example || !field) return [];
+  let input: unknown;
+  try { input = JSON.parse(example); } catch { return []; }
+  const list = input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>)[field] : undefined;
+  return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string" && x.startsWith("inputs/")) : [];
+}
