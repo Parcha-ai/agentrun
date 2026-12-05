@@ -35,7 +35,8 @@ you add or restyle anything a person sees there.
    primitive comes with a story in `Primitives.stories.tsx`, a test of what it promises a keyboard and a screen
    reader, and a row in this guide.
 4. Use token classes only. If a value you need has no token, the answer is nearly always an existing step. A new
-   token is a change to this guide, to `tokens.css`, to `tailwind.config.ts` and to `src/design/tokens.ts` together.
+   token is a change to this guide, to `tokens.css`, to the Tailwind theme and to `src/design/tokens.ts` together. The
+   theme is `packages/workflow-ui/src/styles/tailwind-preset.mjs`, which `tailwind.config.ts` takes whole.
 
 ## Tokens
 
