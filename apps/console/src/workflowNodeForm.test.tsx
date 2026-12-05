@@ -76,6 +76,12 @@ async function type(control: HTMLInputElement | HTMLTextAreaElement, value: stri
 }
 const leave = async (control: Element) => { await act(async () => { control.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); }); };
 const enter = async (control: Element) => { await act(async () => { control.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); }); };
+/** A keydown as a browser sends one (cancelable), and the event, so a test reads whether the form kept its default. */
+const keyDown = async (control: Element, init: KeyboardEventInit) => {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  await act(async () => { control.dispatchEvent(event); });
+  return event;
+};
 const textControl = (host: Element, name: string) => fieldOf(host, name).querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea")!;
 const errorOf = (host: Element, name: string) => fieldOf(host, name).querySelector('[role="alert"]')?.textContent ?? null;
 
@@ -644,7 +650,23 @@ describe("NodeForm, choices from the server", () => {
     drop(odd);
     expect(fieldOf(mount(allKinds, CALL, { options: { capabilities: served } }), "args").querySelector("textarea")).toBeTruthy();
   });
-  it("keeps a typed text argument's line breaks: an llm prompt is a box of several lines, Enter breaking the line", async () => {
+  it("saves a typed path argument on Enter, a stray trailing line break dropped: never `inputs/x.pdf\\n`", async () => {
+    const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: PAGES_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    await pick(picker(fieldOf(host, "args"), "path argument")!, "*");
+    const path = labelled(host, "path argument, typed") as HTMLTextAreaElement;
+    // A line break that got in (a paste, a Shift+Enter) before Enter.
+    await type(path, "inputs/x.pdf\n");
+    const pressed = await keyDown(path, { key: "Enter" });
+    expect(pressed.defaultPrevented, "Enter writes no line break").toBe(true);
+    const next = setField(doc, CALL, "args", { path: "inputs/x.pdf" });
+    expect(onDoc.mock.calls).toEqual([[next.doc, next]]);
+  });
+  it("keeps a typed text argument's line breaks: Shift+Enter breaks the line in an llm prompt, and Enter saves it whole", async () => {
     const LLM_IN = { type: "object", required: ["prompt"], properties: { prompt: { type: "string", pattern: "\\S" }, maxTokens: { type: "integer", minimum: 1 } } };
     const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "llm" ? { ...tool, input_schema: LLM_IN } : tool) };
     const CALL = "/root/steps/9/branches/0";
@@ -653,10 +675,12 @@ describe("NodeForm, choices from the server", () => {
     const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
     const prompt = labelled(host, "prompt argument, typed") as HTMLTextAreaElement;
     expect([prompt.tagName, prompt.value]).toEqual(["TEXTAREA", "First line.\nSecond line."]);
+    await type(prompt, "First line.\nSecond line.\n");
+    const shifted = await keyDown(prompt, { key: "Enter", shiftKey: true });
+    expect(shifted.defaultPrevented, "Shift+Enter breaks the line").toBe(false);
+    expect(onDoc).not.toHaveBeenCalled();
     await type(prompt, "First line.\nSecond line.\nThird line.");
     await enter(prompt);
-    expect(onDoc).not.toHaveBeenCalled();
-    await leave(prompt);
     const next = setField(doc, CALL, "args", { prompt: "First line.\nSecond line.\nThird line." });
     expect(onDoc.mock.calls).toEqual([[next.doc, next]]);
     // A number stays one line, written on Enter.
@@ -1271,6 +1295,16 @@ describe("NodeForm, the schema a node owns", () => {
     await type(control(host, "grade level 1"), "Good enough.");
     await leave(control(host, "grade level 1"));
     expectSchema(onDoc, 3, doc, { ...schemaOf(doc, "Check"), properties: { ...(schemaOf(doc, "Check").properties as object), grade: { type: "integer", description: "How good is it?", criteria: ["Poor.", "Good enough."] } } });
+  });
+  it("keeps Enter a line break in a question's instructions, a box of several lines that only the args form saves on Enter", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(owned, JUDGE, { onDoc });
+    const instructions = control(host, "real instructions");
+    expect(instructions.tagName).toBe("TEXTAREA");
+    await type(instructions, "Does it name\na real thing?");
+    const pressed = await keyDown(instructions, { key: "Enter" });
+    expect(pressed.defaultPrevented, "Enter breaks the line").toBe(false);
+    expect(onDoc).not.toHaveBeenCalled();
   });
   it("renames, adds and removes a question, its place among the required ones following", async () => {
     const onDoc = vi.fn<Edit>();
