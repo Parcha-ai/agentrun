@@ -114,7 +114,7 @@ export interface LocalMachineOptions {
    *  starts on them instead of making and migrating its own. Read only when the folder and its files are `owner`'s,
    *  written by no one else, and stamped for `version` and `sha256` (the binary the session runs, as checked); else
    *  Codex makes its own, as without one, and `log` says why. */
-  stateSeed?: { root: string; version: string; sha256: string; owner: number; log?: (message: string, fields?: Record<string, unknown>) => void };
+  stateSeed?: { root: string; version: string; sha256: string; owner: number; log?: (message: string, fields?: Record<string, unknown>) => void } | { files: readonly CacheFile[] };
 }
 
 /** A command and its arguments, as the machine starts it. */
@@ -417,8 +417,10 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const settled = () => (reading ?? Promise.resolve()).then(() => {}, () => {});
     let catalog: Uint8Array | undefined;
     // The state databases, read once for the session; never through a link, and only if they are the host's alone.
-    const state = options.stateSeed ? readStateSeed(options.stateSeed.root, options.stateSeed) : undefined;
-    if (state && "why" in state) options.stateSeed?.log?.(`codex: no state seed (${state.why}); Codex makes its own databases`, { root: options.stateSeed.root, version: options.stateSeed.version });
+    // Or the host's own bytes (the adapter checked what binary they are for), as they are: no folder is read.
+    const onDisk = options.stateSeed && "root" in options.stateSeed ? options.stateSeed : undefined;
+    const state = onDisk ? readStateSeed(onDisk.root, onDisk) : options.stateSeed && "files" in options.stateSeed ? { files: options.stateSeed.files } : undefined;
+    if (onDisk && state && "why" in state) onDisk.log?.(`codex: no state seed (${state.why}); Codex makes its own databases`, { root: onDisk.root, version: onDisk.version });
     const stateFiles = state && "files" in state ? state.files : [];
     const seed = () => {
       if (options.seed) upload(options.seed.dir, seeded);

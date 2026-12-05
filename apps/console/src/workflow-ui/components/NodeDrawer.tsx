@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
 import { Dialog } from "../ui/dialog";
-import { type Answer, type Decision, type Effect, type Evidence, isHeld, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, usd, verdictOf } from "../lib/runGraph";
+import { type Answer, type Decision, type Effect, type Evidence, isHeld, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, stoppedBy, usd, verdictOf } from "../lib/runGraph";
 import { cn } from "../lib/cn";
 import { kindWithModel } from "../lib/nodeModel";
 import { nodesWord } from "../lib/wfGraph";
@@ -83,7 +83,7 @@ export function NodeDrawer({ data, selected, onSelect, onClose, readFile, shared
           : <>
               {node.kind === "parallel" && <Jury data={data} path={node.path} onSelect={onSelect} />}
               {decisionsHere.map((d, k) => <VerdictCard key={d.id ?? k} d={d} readFile={readFile} zoom={setZoom} shared={shared} />)}
-              {effectsHere.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={setZoom} shared={shared} />)}
+              {effectsHere.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={setZoom} shared={shared} sibling={stoppedBy(data, e)} />)}
               {!decisionsHere.length && !effectsHere.length && node.kind !== "parallel" && <NoRecord kind={node.kind} status={shownState(run?.status, held)} meta={meta} />}
             </>}
         <Definition workflow={data.workflow} path={node.path} kind={node.kind} />
@@ -220,7 +220,7 @@ function ItemDetail({ data, mapPath, index, status, readFile, zoom, shared = fal
       {records.map(({ n, ds, es }) => (ds.length || es.length) ? (
         <div key={n.path} className="space-y-3">
           <p className="caps text-label text-muted-foreground">{n.label}</p>
-          {es.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={zoom} compact shared={shared} />)}
+          {es.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={zoom} compact shared={shared} sibling={stoppedBy(data, e)} />)}
           {ds.map((d, k) => <VerdictCard key={d.id ?? k} d={d} readFile={readFile} zoom={zoom} shared={shared} />)}
         </div>
       ) : null)}
@@ -396,17 +396,19 @@ const toolName = (tool: string) => { const m = mcpCallTool(tool); return m ? `${
 const McpMark = () => <Chip tone="muted" title="An MCP server's tool"><span data-mcp>MCP</span></Chip>;
 
 /** A tool call: its input, and its output (a rendered page shows as its image). */
-export function ToolCard({ e, readFile, zoom, compact = false, shared = false }: { e: Effect; readFile: ReadRunFile; zoom: (shown: Zoomed) => void; compact?: boolean; shared?: boolean }) {
+/** `sibling`: what failed beside a cut call, as the graph knows it (stoppedBy), said as why it stopped. */
+export function ToolCard({ e, readFile, zoom, compact = false, shared = false, sibling }: { e: Effect; readFile: ReadRunFile; zoom: (shown: Zoomed) => void; compact?: boolean; shared?: boolean; sibling?: string }) {
   const raw = e.output;
   // An answer of false, 0 or "" is an answer: only an absent one is not.
   const answered = raw !== null && raw !== undefined;
   const out = (raw && typeof raw === "object" ? raw : null) as { pages?: { page: number; image: string }[]; text?: string; error?: { code?: string; message?: string } } | null;
   const going = !e.endedAt && !["done", "ok", "failed", "stopped"].includes(e.status);
   const failure = e.error ?? (out?.error ? `${out.error.code ? `${out.error.code}: ` : ""}${out.error.message ?? ""}` : null);
-  // A cut call (stopped) carries what cut it, usually a sibling's failure: show those words as why it stopped, muted.
-  // A cut code node records only the bare word "stopped" (runner/code-wasm.ts), which says nothing past the status.
+  // A cut call (stopped) says why it stopped, muted: the sibling the graph shows failed, else the words the cut left
+  // (often the sibling's failure; a tool's own abort says only that it was aborted). A cut code node records only the
+  // bare word "stopped" (runner/code-wasm.ts), which says nothing past the status.
   const stopped = e.status === "stopped";
-  const cutBy = stopped && failure && failure !== "stopped" ? failure : null;
+  const cutBy = !stopped ? null : sibling ? `Stopped when ${sibling} failed.` : failure && failure !== "stopped" ? `Stopped: ${failure}` : null;
   const failed = stopped ? null : failure;
   const tone = e.status === "done" || e.status === "ok" ? "success" : e.status === "failed" ? "error" : e.status === "stopped" ? "muted" : "active";
   return (
@@ -422,7 +424,7 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false }:
         {compact ? <p className="break-all font-mono text-label"><span className="caps mr-2 text-micro text-muted-foreground">Input</span>{JSON.stringify(e.input)}</p>
           : <div><p className="caps mb-1 text-micro text-muted-foreground">Input</p><Pre value={e.input} small /></div>}
         {failed && <p className="font-mono text-small text-destructive-text">{failed}</p>}
-        {cutBy && <p className="font-mono text-small text-muted-foreground">Stopped: {cutBy}</p>}
+        {cutBy && <p className="font-mono text-small text-muted-foreground">{cutBy}</p>}
         {!!out?.pages?.length && (
           <div className="flex flex-wrap gap-3">
             {out.pages.map((p) => shared ? (

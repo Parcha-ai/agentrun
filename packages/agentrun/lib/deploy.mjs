@@ -1,5 +1,5 @@
 // `agentrun deploy [AGENT|DIR] --to URL`: an agent's package sent to another AgentRun and made into its agent there. The
-// package is a folder (DIR, default the current one: its agent.md, skills/, rules/ and evals/ and the answer's schema,
+// package is a folder (DIR, default the current one: its agent.md, skills/, rules/, evals/ and samples/ and the answer's schema,
 // nothing else of it) or an agent of this install (AGENT, read from its export, GET /agents/{id}/package). It is
 // uploaded (POST /templates/import {files}; a plan the target refuses deletes the upload this deploy made, so nothing of
 // it is left there), its plan read (apply with dry_run) and printed, applied once confirmed (on
@@ -24,9 +24,9 @@ import { toUrl } from "./target.mjs";
 /** What of a folder its package is, as the target reads it (its readPackage reads nothing else): agent.md, these trees,
  *  and the answer's schema file the manifest names at the folder's root. */
 const MANIFEST = "agent.md";
-const TREES = ["skills", "rules", "evals"];
+const TREES = ["skills", "rules", "evals", "samples"];
 const LOCK_DIR = ".agentrun";
-/** What an upload's body takes, all its files together, evals/ among them (the server's import limit, its
+/** What an upload's body takes, all its files together, evals/ and samples/ among them (the server's import limit, its
  *  IMPORT_LIMITS.packageBytes): refused here before anything is read past it. The limits every target's check holds a
  *  package to (each file and the files together outside evals/, and how many files) are the server's own numbers,
  *  read from its manifest module (serverReader). */
@@ -72,7 +72,7 @@ function rootSchemaOf(manifest, manifestOf) {
   return typeof schema === "string" && /^[^/\\]+$/.test(schema) && !schema.startsWith(".") && schema !== MANIFEST ? schema : undefined;
 }
 
-/** A folder's package by path, each file its bytes: agent.md, the skills/, rules/ and evals/ trees, and the answer's
+/** A folder's package by path, each file its bytes: agent.md, the skills/, rules/, evals/ and samples/ trees, and the answer's
  *  schema file the manifest names at the root. Nothing else of the folder is sent (a .env, a key, a README, another
  *  folder), nor a hidden file or folder inside the trees: `hidden` names each one left out, at the top or in a tree (a
  *  hidden folder once, never what it holds; this CLI's own .agentrun/ is not named). No agent.md, a symbolic link,
@@ -85,12 +85,13 @@ async function readFolder(dir, fail) {
   const hidden = [];
   const leftOut = (rel, entry) => hidden.push(`${rel}${entry.isDirectory() ? "/" : ""}`);
   let bytes = 0;
-  // The files an agent is given, as the target's check counts them: every file but evals/'s, and the answer's schema
-  // the manifest names wherever it is. Each is held to MAX_FILE_BYTES and all of them to MAX_PACKAGE_BYTES together; a
-  // file under evals/ is held to the import's MAX_BYTES alone (the target gives each its own, larger bound).
+  // The files an agent is given, as the target's check counts them: every file but evals/'s and samples/'s, and the
+  // answer's schema the manifest names wherever it is. Each is held to MAX_FILE_BYTES and all of them to
+  // MAX_PACKAGE_BYTES together; a file under evals/ or samples/ is held to the import's MAX_BYTES alone (the target gives
+  // each its own, larger bound).
   let agentBytes = 0;
   let answerSchema;
-  const agents = (rel) => !rel.startsWith("evals/") || rel === answerSchema;
+  const agents = (rel) => !(rel.startsWith("evals/") || rel.startsWith("samples/")) || rel === answerSchema;
   /** Why `rel`, of `size` bytes, takes the package past a bound (the check's own words; the import's for its body). */
   const over = (rel, size) => {
     const check = agents(rel) && size > MAX_FILE_BYTES ? `${rel}: is over ${MAX_FILE_BYTES} bytes, a package file's limit` : agents(rel) && agentBytes + size > MAX_PACKAGE_BYTES ? `the package's files are over ${MAX_PACKAGE_BYTES} bytes together, POST /v2/agents' own limit` : undefined;

@@ -42,17 +42,26 @@ export function movesTo(doc: WorkflowDocument, path: string, point: InsertPoint)
   return !(at && at.parentPath === point.parentPath && at.slot === point.slot && (point.index === at.index || point.index === at.index + 1));
 }
 
-/** Each issue on the deepest node whose path is the issue's or holds it, by whole segments. An issue about the
+/** The workflow a node belongs to, by its path: "" for the document's own, else the child workflow's (`<invocation>/workflow`). */
+const ownerOf = (path: string) => { const at = path.lastIndexOf("/workflow/root"); return at < 0 ? "" : path.slice(0, at + "/workflow".length); };
+
+/** Each issue on the deepest node whose path is the issue's or holds it, by whole segments. An issue in a schema
+ *  (`/schemas/<id>`, as the DSL puts a question schema's issue, or a child workflow's `<invocation>/workflow/schemas/<id>`)
+ *  is on each node of that workflow in `doc` whose `out` or `verify.out` is that schema, when one is. An issue about the
  *  document itself, or about no node, is on none. */
-export function issueMarks(issues: { path: string; message: string; severity: "error" | "warning" }[], paths: string[]) {
+export function issueMarks(issues: { path: string; message: string; severity: "error" | "warning" }[], paths: string[], doc?: unknown) {
   const marks: Record<string, { severity: "error" | "warning"; messages: string[] }> = {};
+  const usesSchema = (owner: string, id: string) => paths.filter((p) => { const n = ownerOf(p) === owner ? nodeAt(doc, p) : undefined; return n?.out === id || n?.verify?.out === id; });
   for (const issue of issues) {
     let best = "";
     for (const p of paths) if ((issue.path === p || issue.path.startsWith(`${p}/`)) && p.length > best.length) best = p;
-    if (!best) continue;
-    const mark = (marks[best] ??= { severity: issue.severity, messages: [] });
-    mark.messages.push(issue.message);
-    if (issue.severity === "error") mark.severity = "error";
+    const schema = doc === undefined ? null : /^(|.*\/workflow)\/schemas\/([^/]+)/.exec(issue.path);
+    const users = schema ? usesSchema(schema[1], schema[2].replace(/~1/g, "/").replace(/~0/g, "~")) : [];
+    for (const path of users.length ? users : best ? [best] : []) {
+      const mark = (marks[path] ??= { severity: issue.severity, messages: [] });
+      mark.messages.push(issue.message);
+      if (issue.severity === "error") mark.severity = "error";
+    }
   }
   return marks;
 }

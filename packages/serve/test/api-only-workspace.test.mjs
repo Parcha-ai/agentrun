@@ -90,13 +90,14 @@ const shape = (answer, id) => `${answer.status} ${answer.text.replaceAll(/req_[0
 /** An id of the same form as `id` that no row has. */
 const missingLike = (id) => `${id.slice(0, -6)}ffffff`;
 
-/** W1's agent (made by the scoped createAgent), its run, and W1's imported package. */
+/** W1's agent (made by the scoped createAgent), its run, and W1's imported package, with a sample of one file (samples/a.txt). */
 async function seedW1(server) {
   const agent = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 agent", instructions: "Answer.", skills: [], tools: [] } } });
   assert.equal(agent.status, 201, agent.text);
   const run = await inW1(server, "POST", `/v2/agents/${agent.body.agent_id}/runs`, { body: { input: { content: "Hello." } } });
   assert.equal(run.status, 202, run.text);
-  const imported = await inW1(server, "POST", "/v2/templates/import", { body: { files: [{ path: "agent.md", encoding: "utf8", content: UPLOADED }] } });
+  const sampled = UPLOADED.replace("tools: []", 'tools: []\nsamples: [{ name: one-note, title: One note, files: [samples/a.txt], input: { content: "Read it." } }]');
+  const imported = await inW1(server, "POST", "/v2/templates/import", { body: { files: [{ path: "agent.md", encoding: "utf8", content: sampled }, { path: "samples/a.txt", encoding: "utf8", content: "Buy milk.\n" }] } });
   assert.equal(imported.status, 201, imported.text);
   return { agent: agent.body.agent_id, run: run.body.run_id, template: imported.body.template.id };
 }
@@ -119,7 +120,7 @@ async function bytes(server, workspace, { path, id, body = "hello" }) {
 
 /** Every operation of WORKSPACE_ROUTES: how a scoped request reaches it, and what a row of another workspace reads as.
  *  `row`: the operation names W1's row by id (agent, run or template), and W2 gets the 404 a missing id gets. `list`: W2's
- *  list holds none of W1's rows. `made`: a write W2 makes lands in W2 alone. `served`: answered to any workspace. `mcp`:
+ *  list holds none of W1's rows. `own`: W1 reads the operation's own path (not just its row) as 200, so W2's 404 is the scope's. `made`: a write W2 makes lands in W2 alone. `served`: answered to any workspace. `mcp`:
  *  a workspace's MCP server, named by its name, each kept apart in api-only-mcp-workspace.test.mjs. `catalog`: Composio's
  *  catalog, tested on its own. `apart`: the file that tests its tenancy, which needs a scan's run
  *  (suggestions-workspace.test.mjs). */
@@ -166,7 +167,7 @@ const TABLE = {
   readLearningFile: { method: "GET", path: "/v2/agents/{agent}/learning/files/workflows%2Fanswer%2FREADME.md", row: "agent" },
   getRunLearning: { method: "GET", path: "/v2/runs/{run}/learning", row: "run" },
   getTemplate: { method: "GET", path: "/v2/templates/{template}", row: "template" },
-  getTemplateSample: { method: "GET", path: "/v2/templates/{template}/samples/a.txt", row: "template" },
+  getTemplateSample: { method: "GET", path: "/v2/templates/{template}/samples/a.txt", row: "template", own: true },
   applyTemplate: { method: "POST", path: "/v2/templates/{template}/apply", row: "template", body: { parameters: {} } },
   deleteTemplate: { method: "DELETE", path: "/v2/templates/{template}", row: "template" },
   getFile: { method: "GET", path: "/v2/files/{file}", row: "file" },
@@ -248,7 +249,7 @@ test("a scoped request reads another workspace's row as a missing one, the same 
       assert.equal(theirs.status, 404, `${name}: ${theirs.text}`);
       assert.equal(shape(theirs, id), shape(missing, missingLike(id)), `${name}: W1's ${op.row} reads as a missing one`);
       const own = { run: `/v2/runs/${id}`, agent: `/v2/agents/${id}`, template: `/v2/templates/${encodeURIComponent(id)}`, file: `/v2/files/${id}` }[op.row];
-      assert.equal((await inW1(server, "GET", own)).status, 200, `${name}: W1 reads its own ${op.row}`);
+      assert.equal((await inW1(server, op.own ? op.method : "GET", op.own ? path : own)).status, 200, `${name}: W1 reads its own ${op.row}`);
     } else if (op.list) {
       const mine = await inW1(server, op.method, op.path);
       const theirs = await inW2(server, op.method, op.path);

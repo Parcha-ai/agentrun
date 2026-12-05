@@ -103,10 +103,11 @@ async function agentOn(api, id) {
  *  after this holds them, so it applies the template (an apply refuses one whose key it lacks). Never sent anywhere. */
 const holdSecrets = (t) => withEnv(t, Object.fromEntries(readPackages().flatMap((p) => p.secrets).map((name) => [name, randomBytes(24).toString("base64url")])));
 
-/** Each bundled template applied on `api` with its parameters and every tool granted: its agent's id, by template. */
-async function applyEvery(api) {
+/** Each bundled template applied on `api` with its parameters and every tool granted (`workflows: false`, its agentic
+ *  ones alone): its agent's id, by template. */
+async function applyEvery(api, { workflows = true } = {}) {
   const made = {};
-  for (const pkg of readPackages()) {
+  for (const pkg of readPackages().filter((p) => workflows || !p.workflow)) {
     const applied = await api("POST", `/templates/${pkg.id}/apply`, { parameters: PARAMETERS[pkg.name], grants: everyTool(pkg) });
     assert.equal(applied.status, 201, `${pkg.name}: ${JSON.stringify(applied.body)}`);
     made[pkg.name] = applied.body.agent_id;
@@ -190,13 +191,12 @@ test("every bundled template, applied and exported, is the template's own packag
 
 test("round trip: each export applied on another server and exported there is the same package, the same sha256, and the same agent", { timeout: 300_000 }, async (t) => {
   const fakes = await standIns(t);
-  holdSecrets(t);
   const a = await serve(t, { mcpStandIns: true });
   await saveStandIns(a.api, fakes);
-  const made = await applyEvery(a.api);
   // An export writes an agentic package only (a workflow template's agent is refused, 409: the test above), so the round
-  // trip is each agentic template's.
-  for (const pkg of readPackages()) if (pkg.workflow) delete made[pkg.name];
+  // trip is each agentic template's, on a server that holds none of the keys a workflow template names (a model key
+  // among them would change the model an applied package gets).
+  const made = await applyEvery(a.api, { workflows: false });
   // An agent no template made: its skill, typed input, budget and a schedule.
   const skill = "---\nname: digest\ndescription: How the weekly digest is written.\n---\nOne line per change, newest first.\n";
   const own = await a.api("POST", "/agents", {

@@ -29,11 +29,13 @@ const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
-const { viewOverStore } = await import("../dist/store-view.js");
+const { paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { paidRequest } = await import("../dist/paid-calls.js");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
@@ -44,6 +46,7 @@ const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_AGY_ASKS = fileURLToPath(new URL("./fixtures/fake-agy-asks.mjs", import.meta.url));
 const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
@@ -739,6 +742,35 @@ test("a Claude Code pane on the same loop: its CLI started by a person's termina
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+for (const [given, bound, why] of [
+  [undefined, "32000", "none set: the pane's own bound"],
+  ["8000", "8000", "a lower one set wins"],
+  ["64000", "32000", "a higher one set is held to the pane's"],
+  ["many", "32000", "one that is no number is not read"],
+]) {
+  test(`a Claude Code pane's CLI asks for at most 32000 output tokens a request (CLAUDE_CODE_MAX_OUTPUT_TOKENS), so each request's hold on the run's cap is at most that much output: ${why}`, { timeout: 120_000 }, async (t) => {
+    const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+    const { WebSocket } = await import("ws");
+    const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
+    const { server, logged } = await paneRun(t, {
+      launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+      hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
+      ...(given === undefined ? {} : { hostEnv: { CLAUDE_CODE_MAX_OUTPUT_TOKENS: given } }),
+    });
+    const said = () => logged.join("\n");
+    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+    const [, told] = await until(() => /NEW conv-\d+ OUTPUT (\S+)/.exec(screen.written), `the CLI's start on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    await done;
+    assert.equal(told, bound, `the CLI's CLAUDE_CODE_MAX_OUTPUT_TOKENS, ${given ?? "none"} set`);
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
+
 test("an agy pane on the same loop: its conversation's state (its files under agy's home, not its -shm) kept in the run's journal; parked, an attach wakes it on a home rebuilt from the journal and the next terminal goes on with that conversation", { timeout: 120_000 }, async (t) => {
   const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
   const { WebSocket } = await import("ws");
@@ -792,6 +824,53 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+test("an agy pane on OpenRouter (no model gateway), its model named as the start names it: each answer is booked at its price, so the run's $2 cap keeps letting it ask", { timeout: 120_000 }, async (t) => {
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  // OpenRouter, in this process: the route's translation (gemini-chat-fetch.ts) asks its chat completions here.
+  const asked = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    asked.push(JSON.parse(String(init.body)).model);
+    const chunks = [
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100 } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  // agy starts when a terminal attaches: its screen says what each turn was answered.
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  let ended;
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 }).then((r) => (ended = r));
+  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written) || ended, "both turns asked").catch((error) => assert.fail(`${error.message}: ${JSON.stringify(screen.written)} ${said()}`));
+  assert.equal(ended, undefined, `the terminal ended: ${JSON.stringify(ended)} ${JSON.stringify(screen.written)} ${said()}`);
+  input(Buffer.from([0x1d]));
+  await done;
+  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+  assert.match(screen.written, /ASKED 200 one\r/, "the first turn answered");
+  assert.match(screen.written, /ASKED AGAIN 200 one\r/, `the second turn answered, not refused for the cap: ${JSON.stringify(screen.written)}`);
+  await until(async () => (await turns()).length >= 2, `two answers booked: ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request refused for the cap");
+  const booked = await turns();
+  assert.equal(booked.length, 2, JSON.stringify(booked));
+  // Gemini 4 Neon at Google's list price, which OpenRouter bills: $3 in, $15 out per million tokens.
+  for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
+  assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
+});
+
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
   const envs = [];
@@ -839,6 +918,143 @@ test("a pane's web call runs when the run's settings allow it, journaled done", 
   assert.deepEqual(ran, ["web_search"]);
   assert.match(answer, /found/);
   assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "done"]);
+});
+
+/** A capped pane whose stand-in calls web_search once, the search sending one paid request per fee of `fees` (each
+ *  through paidRequest, as the web tools' providers do): each request's outcome (its charge, or the refusal's words), what
+ *  each send was told, the call's id, and the run's entries and view once the pane has stopped. */
+async function paidSearch(t, { capUsd, fees }) {
+  const outcomes = [];
+  const sent = [];
+  const stub = {
+    web_search: async () => {
+      for (const fee of fees) {
+        try {
+          outcomes.push(await paidRequest(fee, async (heldUsd) => (sent.push(heldUsd), { billed: true })));
+        } catch (error) {
+          outcomes.push({ refused: error.message });
+        }
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: capUsd }, hosted: { paneWeb: () => stub } });
+  const said = () => logged.join("\n");
+  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
+  const callId = (await entries()).find((e) => e.kind === KINDS.callStart)?.data.callId;
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  // The run read's cost.tools_usd (server.ts, through runCostOverStore): null while the run is at work, its paid tool
+  // spend once it has ended.
+  const parts = await paidPartsOverStore(server, RUN);
+  return { outcomes, sent, callId, entries: await entries(), parts, row: await server.runs.get(RUN) };
+}
+
+test("a pane's paid web request is admitted on the run's cap, booked on the run's ledger under its call, and shows in tools_usd once the run has ended", { timeout: 120_000 }, async (t) => {
+  const fee = parallelSearchFee(10);
+  const { outcomes, sent, callId, entries, parts, row } = await paidSearch(t, { capUsd: 5, fees: [fee] });
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].refused, undefined, `admitted, not refused: ${JSON.stringify(outcomes[0])}`);
+  assert.deepEqual(sent, [fee.usd], "sent once, at its price");
+  // Its request on the run's paid-tools ledger, under the pane's call that made it.
+  const asked = entries.filter((e) => e.kind === "runner.request" && e.data?.paid === true);
+  assert.equal(asked.length, 1, `one paid request booked: ${JSON.stringify(asked.map((e) => e.data))}`);
+  assert.equal(asked[0].data.call, callId, "booked under the call that sent it");
+  assert.equal(asked[0].data.model, `paid:${fee.name}`);
+  const key = entries.find((e) => e.kind === KINDS.sessionKey && e.data?.key === "paid-tools");
+  assert.ok(key && String(asked[0].conversationId) === String(key.data.conversation), "in the run's paid-tools session, the one tools_usd reads");
+  const tools = parts.tools_usd;
+  assert.ok(typeof tools === "number" && Math.abs(tools - fee.usd) < 1e-9, `tools_usd is the search's price once the run has ended: ${JSON.stringify(parts)}`);
+  assert.ok(typeof row.costUsd === "number" && row.costUsd >= tools - 1e-9, `the run's cost holds its tool spend: ${row.costUsd} >= ${tools}`);
+});
+
+test("a pane's paid web requests count against the run's cap: one past what the cap has left is refused in the cap's words and never sent", { timeout: 120_000 }, async (t) => {
+  const fee = { name: "Test search", by: "parallel", usd: 3, basis: "a test's price" };
+  const { outcomes, sent } = await paidSearch(t, { capUsd: 5, fees: [fee, fee] });
+  assert.equal(outcomes[0].refused, undefined, `the first fits under $5: ${JSON.stringify(outcomes[0])}`);
+  assert.equal(typeof outcomes[1].refused, "string", `the second, past what the first left, is refused: ${JSON.stringify(outcomes[1])}`);
+  assert.doesNotMatch(outcomes[1].refused, /no run to book/, "by the run's cap, not for want of a ledger");
+  assert.deepEqual(sent, [3], "the refused one was never sent");
+});
+
+/** A pane stopped while its paid search is still at its provider: the provider waits for its request's signal
+ *  (`abortable`), or never answers at all. The entries once the stop has ended the run, the run read's tool spend, the
+ *  run's row. */
+async function stoppedMidSearch(t, { abortable, capped = true }) {
+  const fee = { name: "Test search", by: "parallel", usd: 0.25, basis: "a test's price" };
+  const stub = {
+    web_search: async (_args, signal) => {
+      await paidRequest(fee, () => new Promise((_resolve, reject) => {
+        if (abortable) signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      })).catch(() => undefined);
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: capped ? { max_cost_usd: 5 } : {}, hosted: { paneWeb: () => stub } });
+  const said = () => logged.join("\n");
+  await until(async () => (await entries()).some((e) => e.kind === "runner.request" && e.data?.paid === true), `the paid search sent: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`, 60_000);
+  return { fee, all: await entries(), parts: await paidPartsOverStore(server, RUN), row: await server.runs.get(RUN) };
+}
+
+for (const [abortable, capped] of [[true, true], [false, true], [false, false]]) {
+  test(`a${capped ? "" : "n uncapped"} pane stopped while its paid search is at a provider that ${abortable ? "stops when told" : "never answers"}: the search is settled at ${capped ? "its hold" : "the price it was sent at (no cap holds anything)"} before the run's end, which books it in its cost`, { timeout: 120_000 }, async (t) => {
+    const { fee, all, parts, row } = await stoppedMidSearch(t, { abortable, capped });
+    const asked = all.filter((e) => e.kind === "runner.request" && e.data?.paid === true);
+    assert.equal(asked.length, 1);
+    const settled = all.find((e) => e.kind === "runner.turn" && String(e.conversationId) === String(asked[0].conversationId) && e.data?.turn === asked[0].data.turn);
+    assert.ok(settled, `the search is settled on the run's ledger: ${JSON.stringify(all.filter((e) => String(e.conversationId) === String(asked[0].conversationId)).map((e) => [e.kind, e.data]))}`);
+    const end = all.findIndex((e) => e.kind === KINDS.end);
+    assert.ok(end > all.indexOf(settled), "settled before the run's end is written");
+    assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - fee.usd) < 1e-9, `at its hold, the most it may have charged: ${JSON.stringify(parts)}`);
+    assert.ok(typeof row.costUsd === "number" && row.costUsd >= fee.usd - 1e-9, `the run's stored cost is known and holds it: ${row.costUsd}`);
+  });
+}
+
+test("a pane's paid web request sent while its own model request is still out is judged beside that request and never waits on it: the request may need the search's answer to end", { timeout: 120_000 }, async (t) => {
+  // The model request's answer is held open until the test lets it go, and the stand-in calls web_search meanwhile.
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    void released.then(() => {
+      const events = [
+        { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+        { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+      ];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  };
+  const fee = { name: "Test search", by: "parallel", usd: 0.01, basis: "a test's price" };
+  const outcomes = [];
+  const stub = {
+    web_search: async () => {
+      try {
+        outcomes.push(await paidRequest(fee, async () => ({ billed: true })));
+      } catch (error) {
+        outcomes.push({ refused: error.message });
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  // A cap the model request's hold takes nearly all of: the search does not fit beside it.
+  const { server, requests, logged } = await paneRun(t, { answer, instructions: "Code. Then call web_search. [fake: web call while the request is out]", launched: { max_cost_usd: 0.02 }, hosted: { paneWeb: () => stub } });
+  t.after(() => release());
+  const said = () => logged.join("\n");
+  await until(() => requests.length === 1, `the model request is out: ${said()}`);
+  // Answered by the cap while the request is still out, never left waiting for it.
+  await until(() => outcomes.length === 1, `the search is answered while its model request is out: ${said()}`, 5_000);
+  assert.equal(requests.length, 1, "the model request is still out");
+  assert.equal(typeof outcomes[0].refused, "string", `refused, as it does not fit beside the request: ${JSON.stringify(outcomes[0])}`);
+  assert.doesNotMatch(outcomes[0].refused, /no run to book/, "by the run's cap");
+  release();
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
 test("a pane's web call the server's settings deny is refused in the gate's words and never sent", { timeout: 120_000 }, async (t) => {
@@ -1232,6 +1448,84 @@ test("a pane's model request its client stopped part way (the CLI gone mid-answe
   const row = await server.runs.get(RUN);
   assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
 });
+
+test("a capped pane's request that finds the cap's room held by one in flight waits for it and is sent once it settles, never refused at once: a CLI's side request beside its answer", { timeout: 120_000 }, async (t) => {
+  // The first request's answer is held open until the test lets it go; the second is sent 50 ms after it, while the
+  // first holds the room.
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    void released.then(() => {
+      const events = [
+        { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+        { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+      ];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  };
+  // A cap the first request's hold takes all of (its output cut to fit), its answer costing a small part of it.
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions: "Code. [fake: 2 requests together]", launched: { max_cost_usd: 0.02 } });
+  t.after(() => release());
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length === 1, `the first request reached the model: ${said()}`);
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+  // The second waits while the first is out: not sent, not refused.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+  release();
+  await until(() => requests.length === 2, `the second request reached the model once the first settled: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request was refused for room");
+  await until(async () => (await entries()).filter((e) => e.kind === "runner.turn").length === 2, `both requests booked: ${said()}`);
+  const asked = (await entries()).filter((e) => e.kind === "runner.request");
+  assert.equal(asked.length, 2, "two requests admitted");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+for (const [how, instructions, ends, rule] of [
+  ["its CLI drops part way (an Esc, a side request it no longer needs)", "Code. [fake: 2 requests together] [fake: the first request dropped after 1000 ms]", false, "stopped"],
+  ["whose stream ends with no usage", "Code. [fake: 2 requests together]", true, "answered"],
+]) {
+  test(`a capped pane's request in flight ${how} lets its hold go at once: booked at most its hold, and the request that waited for its room is judged on what the run spent, never held for it`, { timeout: 120_000 }, async (t) => {
+    // The first request's answer starts and never completes: the gateway holds it open until the CLI drops it, or ends
+    // the stream a second in with no usage. The second, sent 50 ms after it, waits for the room the first holds.
+    const answer = (res, n) => {
+      if (n !== 1) return false;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+      if (ends) setTimeout(() => res.end(), 1_000);
+    };
+    const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 0.02 } });
+    const said = () => logged.join("\n");
+    const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+    await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+    await until(() => requests.length === 1, "the first request reached the model");
+    const first = (await entries()).find((e) => e.kind === "runner.request");
+    assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${await state()}`);
+    assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+    // The first ends a second in. Its hold is let go at once: it is booked, at a figure at most its hold, and the waiting
+    // request is judged again on what the run has spent, here refused for the cap it took (an answer cut part way may
+    // cost all it held), in words of spend, never of holds for steps still running, and long before a wait's stall bound.
+    const booked = await until(async () => (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn), "the first request booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    assert.equal(booked.data.rule, rule, `booked by the rule of a request that ${how}: ${JSON.stringify(booked.data)}`);
+    assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= first.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
+    await until(() => /spend_cap_reached/.test(said()), "the waiting request judged again once the first was booked", 10_000).catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    assert.match(said(), /this run has spent \$[0-9.]+ of its \$0\.02 cap/, "refused in words of what the run spent");
+    assert.doesNotMatch(said(), /for steps still running/, "never for a hold still counted");
+    const asked = (await entries()).filter((e) => e.kind === "runner.request");
+    const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+    assert.deepEqual(asked.map((e) => e.data.turn), turns.map((e) => e.data.turn), `every request admitted is booked, none left holding: ${await state()}`);
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
 
 test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {
   // The first request's gateway times out; every later one is answered whole.

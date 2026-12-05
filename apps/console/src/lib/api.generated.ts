@@ -239,6 +239,7 @@ export interface components {
       nodes: boolean;
       calls: boolean;
       output_schema?: Record<string, unknown>;
+      input_schema?: Record<string, unknown>;
       call_only?: boolean;
       meta?: boolean;
       sandbox_only?: boolean;
@@ -718,6 +719,10 @@ export interface components {
       required_for_tokens: boolean;
       echoed: boolean;
       routes: string[];
+    };
+    fetch_budget?: {
+      header: "AgentRun-Fetch-Group";
+      groups: true;
     };
     api_keys?: {
       routes: boolean;
@@ -1211,7 +1216,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   RunCreate: {
     input: Record<string, unknown>;
@@ -1587,7 +1592,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   SecretMeta: {
     name: string;
@@ -3841,6 +3846,10 @@ export interface operations {
       seed_failed: "unreadable" | "not_copied" | "other_disk" | null;
       seed_waited: "ended" | "timed_out" | null;
       learned_chars: number;
+      withheld: {
+        item: string;
+        why: "refused" | "unjudged";
+      }[];
       merged: string | null;
       workflows: {
         file: string;

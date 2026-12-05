@@ -184,6 +184,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary: cli,
     path: process.env.PATH,
+    // An output bound below Claude Code's own and the pane's: every request the CLI sends asks for no more.
+    outputTokens: 8_000,
     // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
     // the image's, missing here: none.
     ...(JAIL ? { jail: JAIL } : {}),
@@ -253,6 +255,10 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // refusal there never reaches the fake model above, so it is read from the session's log.
   assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
+  // CLAUDE_CODE_MAX_OUTPUT_TOKENS held: the CLI asked for at most the pane's bound in every request, answer and side
+  // request alike, so the run's cap holds at most that much output for each.
+  const asked = model.messages().map((r) => r.body.max_tokens);
+  assert.ok(asked.length >= 3 && asked.every((n) => Number.isInteger(n) && n <= 8_000), `every request's max_tokens within the bound: ${JSON.stringify(asked)}`);
   const last = answers.at(-1);
   const results = toolResults(last.messages);
   // The stand-in sandbox runs /workspace as the folder bound there: its pwd is that folder, the runner's never.
