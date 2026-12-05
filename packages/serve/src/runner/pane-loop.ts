@@ -89,10 +89,28 @@ const serverWeb = (env: NodeJS.ProcessEnv): NonNullable<PaneMcpOptions["web"]> =
 /** `web` with each call's paid requests booked on the run's one ledger under that call (paid-calls.ts bookedIn), as the
  *  adapter loop books a headless run's host tool calls: `ledgerOf(callId)` is the call's ledger, undefined before the
  *  pane's cap is set, where a paid request is refused unsent. */
-export const bookedWeb = (web: NonNullable<PaneMcpOptions["web"]>, ledgerOf: (callId: string) => Ledger | undefined): NonNullable<PaneMcpOptions["web"]> => ({
-  web_search: (args, signal, callId) => bookedIn(ledgerOf(callId), () => web.web_search(args, signal, callId)),
-  web_fetch: (args, signal, callId) => bookedIn(ledgerOf(callId), () => web.web_fetch(args, signal, callId)),
-});
+export const bookedWeb = (web: NonNullable<PaneMcpOptions["web"]>, ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): NonNullable<PaneMcpOptions["web"]> => {
+  const run = <T>(tool: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, callId: string): Promise<T> => {
+    if (!under) return bookedIn(ledgerOf(callId), () => tool(signal));
+    if (under.ending.aborted) return Promise.reject(new Error("The run is ending: no web request is sent."));
+    const call = bookedIn(ledgerOf(callId), () => tool(AbortSignal.any([signal, under.ending])));
+    under.calls.add(call);
+    void call.finally(() => under.calls.delete(call)).catch(() => undefined);
+    return call;
+  };
+  return {
+    web_search: (args, signal, callId) => run((each) => web.web_search(args, each, callId), signal, callId),
+    web_fetch: (args, signal, callId) => run((each) => web.web_fetch(args, each, callId), signal, callId),
+  };
+};
+
+/** The run's hold on the pane's web calls (bookedWeb): `ending` stops each under way (its provider's request aborted, so
+ *  a paid one is settled at its hold) and sends no more; `calls`, those under way. */
+export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promise<unknown>> };
+
+/** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
+ *  open at its hold itself. */
+const PAID_SETTLE_MS = 10_000;
 
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
@@ -221,6 +239,29 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // paid-tools session is written through, once a paid request opened it.
           let panePaid: PaidBooking | undefined;
           let paidHarness: Harness | undefined;
+          // The pane's web calls under way, and the paid requests admitted on the ledger and not yet settled (by id, at their
+          // hold). The
+          // run's end stops the calls and waits for them to settle, then settles any request still open at its hold (the
+          // most it may have cost), before it books the run's cost: a stop never leaves a paid request out of that cost,
+          // nor one whose provider answers after the end, when the paid-tools session is closed and nothing is booked.
+          const webEnding = new AbortController();
+          const webCalls = new Set<Promise<unknown>>();
+          const openPaid = new Map<string, number>();
+          const settlePaid = async () => {
+            webEnding.abort();
+            if (webCalls.size > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([Promise.allSettled([...webCalls]), new Promise((resolve) => (timer = setTimeout(resolve, PAID_SETTLE_MS)))]);
+              clearTimeout(timer);
+            }
+            // At its hold, as a request that threw after it was sent is settled (paidRequest).
+            for (const [id, heldUsd] of [...openPaid]) {
+              await panePaid?.settle(id, heldUsd).then(
+                () => openPaid.delete(id),
+                (error: unknown) => host.log?.(`pane ${claim.runId}: its paid web request ${id} could not be settled at its hold: ${(error as Error)?.message ?? error}`),
+              );
+            }
+          };
           try {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             await rm(home, { recursive: true, force: true });
@@ -437,7 +478,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, live.check), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined)),
+              web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
               gate: paneGated,
               ...(servers.length ? { servers } : {}),
               journal: (kind, data) => append(kind, data),
@@ -514,8 +555,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               throw error;
             }));
             panePaid = {
-              admit: async (request) => (await openTools()).admit(request),
-              settle: async (id, usd, options) => (await openTools()).settle(id, usd, options),
+              admit: async (request) => {
+                const admitted = await (await openTools()).admit(request);
+                // A ref already booked opens no step (`booked`): nothing to settle.
+                if (!admitted.booked) openPaid.set(request.id, admitted.heldUsd);
+                return admitted;
+              },
+              settle: async (id, usd, options) => {
+                const settled = await (await openTools()).settle(id, usd, options);
+                openPaid.delete(id);
+                return settled;
+              },
             };
             if (paidConversation !== undefined) {
               await openTools().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened: ${(error as Error)?.message ?? error}`));
@@ -657,6 +707,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
             await mirror(true);
+            await settlePaid();
             const patch = { costUsd: spend() };
             if (stopped?.kind === "command") {
               const end = paneEnd(stopped.cancel);
@@ -677,6 +728,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
+            await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stopped?.kind === "command") {
               const end = paneEnd(stopped.cancel);
@@ -691,6 +743,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
             deps.signal.removeEventListener("abort", cut);
+            // A claim lost or a runner's stop: the web calls under way stop too. What they leave open, the next claim books
+            // cut at its hold as it opens the paid-tools session.
+            webEnding.abort();
             await paneMcp?.close().catch(() => undefined);
             await paidHarness?.close(ctx).catch(() => undefined);
             // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App

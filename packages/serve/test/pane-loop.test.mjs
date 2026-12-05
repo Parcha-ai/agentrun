@@ -901,6 +901,42 @@ test("a pane's paid web requests count against the run's cap: one past what the 
   assert.deepEqual(sent, [3], "the refused one was never sent");
 });
 
+/** A pane stopped while its paid search is still at its provider: the provider waits for its request's signal
+ *  (`abortable`), or never answers at all. The entries once the stop has ended the run, the run read's tool spend, the
+ *  run's row. */
+async function stoppedMidSearch(t, { abortable }) {
+  const fee = { name: "Test search", by: "parallel", usd: 0.25, basis: "a test's price" };
+  const stub = {
+    web_search: async (_args, signal) => {
+      await paidRequest(fee, () => new Promise((_resolve, reject) => {
+        if (abortable) signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      })).catch(() => undefined);
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: 5 }, hosted: { paneWeb: () => stub } });
+  const said = () => logged.join("\n");
+  await until(async () => (await entries()).some((e) => e.kind === "runner.request" && e.data?.paid === true), `the paid search sent: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`, 60_000);
+  return { fee, all: await entries(), parts: await paidPartsOverStore(server, RUN), row: await server.runs.get(RUN) };
+}
+
+for (const abortable of [true, false]) {
+  test(`a pane stopped while its paid search is at a provider that ${abortable ? "stops when told" : "never answers"}: the search is settled at its hold before the run's end, which books it in its cost`, { timeout: 120_000 }, async (t) => {
+    const { fee, all, parts, row } = await stoppedMidSearch(t, { abortable });
+    const asked = all.filter((e) => e.kind === "runner.request" && e.data?.paid === true);
+    assert.equal(asked.length, 1);
+    const settled = all.find((e) => e.kind === "runner.turn" && String(e.conversationId) === String(asked[0].conversationId) && e.data?.turn === asked[0].data.turn);
+    assert.ok(settled, `the search is settled on the run's ledger: ${JSON.stringify(all.filter((e) => String(e.conversationId) === String(asked[0].conversationId)).map((e) => [e.kind, e.data]))}`);
+    const end = all.findIndex((e) => e.kind === KINDS.end);
+    assert.ok(end > all.indexOf(settled), "settled before the run's end is written");
+    assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - fee.usd) < 1e-9, `at its hold, the most it may have charged: ${JSON.stringify(parts)}`);
+    assert.ok(typeof row.costUsd === "number" && row.costUsd >= fee.usd - 1e-9, `the run's stored cost is known and holds it: ${row.costUsd}`);
+  });
+}
+
 test("a pane's web call the server's settings deny is refused in the gate's words and never sent", { timeout: 120_000 }, async (t) => {
   const { answer, ran, records } = await gatedCall(t, "web_fetch", { settings: { web_fetch: { permission: "deny" } } });
   assert.deepEqual(ran, [], "the page was never read");
