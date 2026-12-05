@@ -207,7 +207,9 @@ class CallIds {
 /** The session's mirrored OpenCode events, as `/sync/replay` takes them back, each folder an earlier drive ran OpenCode in
  *  (the session's and its messages' directories) named as this drive's own, `dir`: OpenCode runs a session's requests in
  *  the directory its records hold (opencode/src/server/routes/instance/httpapi/middleware/workspace-routing.ts:182), and
- *  an earlier drive's folder is gone, so from there its walks would reach every folder above (./project-root.ts). */
+ *  an earlier drive's folder is gone, so from there its walks would reach every folder above (./project-root.ts).
+ *  Only those fields (`info.directory`, `info.path.cwd`, `info.path.root`) change: a message's text, a tool's arguments
+ *  and its result keep every path they name, since the files they name have not moved. */
 function replayEvents(events: readonly SyncEvent[], dir: string): { id: string; aggregateID: string; seq: number; type: string; data: Record<string, unknown> }[] {
   const earlier = new Set<string>();
   for (const e of events) {
@@ -216,16 +218,19 @@ function replayEvents(events: readonly SyncEvent[], dir: string): { id: string; 
     const path = isPlain(info.path) ? info.path : {};
     for (const at of [info.directory, path.cwd, path.root]) if (typeof at === "string" && at !== "/" && at !== dir) earlier.add(at);
   }
-  const moved = (value: unknown): unknown => {
-    if (typeof value === "string") {
-      for (const from of earlier) if (value === from || value.startsWith(`${from}/`)) return dir + value.slice(from.length);
-      return value;
-    }
-    if (Array.isArray(value)) return value.map(moved);
-    if (isPlain(value)) return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, moved(inner)]));
-    return value;
+  const moved = (at: unknown): unknown => {
+    if (typeof at !== "string") return at;
+    for (const from of earlier) if (at === from || at.startsWith(`${from}/`)) return dir + at.slice(from.length);
+    return at;
   };
-  return events.map((e) => ({ id: e.id, aggregateID: e.aggregate_id, seq: e.seq, type: e.type, data: moved(e.data) as Record<string, unknown> }));
+  return events.map((e) => {
+    const info = e.data.info;
+    if (!isPlain(info)) return { id: e.id, aggregateID: e.aggregate_id, seq: e.seq, type: e.type, data: e.data };
+    const next: Record<string, unknown> = { ...info };
+    if ("directory" in info) next.directory = moved(info.directory);
+    if (isPlain(info.path)) next.path = { ...info.path, ...("cwd" in info.path ? { cwd: moved(info.path.cwd) } : {}), ...("root" in info.path ? { root: moved(info.path.root) } : {}) };
+    return { id: e.id, aggregateID: e.aggregate_id, seq: e.seq, type: e.type, data: { ...e.data, info: next } };
+  });
 }
 
 const isSyncEvent = (value: unknown): value is SyncEvent =>

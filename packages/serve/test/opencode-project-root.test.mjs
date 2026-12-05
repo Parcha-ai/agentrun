@@ -13,6 +13,8 @@
 // RT-C3 (with its stall) and RT-R. A stop while git's check stalls ends the drive at once.
 //
 // Without the pinned binary the tests that run OpenCode skip; with AGENTRUN_OPENCODE_REQUIRE_BINARY=1 (CI) they fail.
+// The plants at "/" are made only by `npm run test:opencode-root` (AGENTRUN_OPENCODE_PLANT_ROOT=1, this file alone):
+// "/" is shared with every test file the package runs beside this one.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -179,8 +181,12 @@ function plantGit(folder) {
   writeFileSync(join(folder, ".git", "HEAD"), "ref: refs/heads/main\n");
 }
 
-/** "/" may take a plant only where it is writable and holds none of the names already (a container's root, say). */
+/** "/" is shared by every test file running beside this one, and a plant there refuses their drives too. So it takes a
+ *  plant only when asked (ROOT_PLANT_ENV, set by `npm run test:opencode-root`, which runs this file alone), where it is
+ *  writable and holds none of the names already (a container's root, say). */
+const ROOT_PLANT_ENV = "AGENTRUN_OPENCODE_PLANT_ROOT";
 const rootPlantable = (() => {
+  if (process.env[ROOT_PLANT_ENV] !== "1") return false;
   try {
     accessSync("/", constants.W_OK);
   } catch {
@@ -188,7 +194,11 @@ const rootPlantable = (() => {
   }
   return PLANTED_NAMES.every((name) => !existsSync(join("/", name)));
 })();
-const ROOT_SKIP = rootPlantable ? false : "\"/\" is not writable here (or already holds one of the names)";
+const ROOT_SKIP = rootPlantable
+  ? false
+  : process.env[ROOT_PLANT_ENV] === "1"
+    ? "\"/\" is not writable here (or already holds one of the names)"
+    : `"/" is planted only with ${ROOT_PLANT_ENV}=1, this file run alone (npm run test:opencode-root)`;
 /** A plant at "/": opencode.json + plug.js + .opencode/plugin/x.js only, taken away after the test. */
 function plantRoot(t, marks, tag) {
   t.after(() => unplant("/"));
@@ -424,6 +434,41 @@ test("a follow-up drive (a new OpenCode process, the session given back from its
       plantedInRequests: [],
       left: [],
     },
+  );
+});
+
+test("a follow-up drive gives the session back with only OpenCode's directory fields moved to its own folder: a tool result naming a path in the earlier drive's folder reaches the model as it was", { timeout: 120_000 }, async (t) => {
+  // The stand-in, so this runs without the pinned binary.
+  const was = process.env.AGENTRUN_OPENCODE_STANDIN;
+  process.env.AGENTRUN_OPENCODE_STANDIN = "1";
+  t.after(() => (was === undefined ? delete process.env.AGENTRUN_OPENCODE_STANDIN : (process.env.AGENTRUN_OPENCODE_STANDIN = was)));
+  const l = layout("replay-fields");
+  let earlier;
+  const lookup = { name: "lookup", description: "Look a thing up.", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] }, replay: "safe", call: async () => {
+    [earlier] = cwdsIn(l.dir(1)).map((name) => join(l.dir(1), name));
+    return { text: `${earlier}/report.csv` };
+  } };
+  const script = [{ call: "hands_lookup", args: { q: "x" } }, { text: "Done." }, { text: "Again." }];
+  const d = await start(t, { cwd: l.scratch, dir: l.dir(1), key: "replay-fields", standIn: true, tools: [lookup], script });
+  const first = await d.session.turnEnd();
+  let later;
+  const watch = setInterval(() => { later ??= cwdsIn(l.dir(1)).map((name) => join(l.dir(1), name)).find((dir) => dir !== earlier); }, 10);
+  t.after(() => clearInterval(watch));
+  await d.session.send("And now?");
+  const second = await d.session.turnEnd();
+  clearInterval(watch);
+  await d.session.close();
+  const last = JSON.stringify(d.seen.at(-1).input);
+  assert.deepEqual(
+    {
+      first: first.status,
+      second: second.status,
+      requests: d.seen.length,
+      twoFolders: Boolean(earlier && later && earlier !== later),
+      resultAsItWas: last.includes(`${earlier}/report.csv`),
+      resultMoved: later ? last.includes(`${later}/report.csv`) : false,
+    },
+    { first: "completed", second: "completed", requests: 3, twoFolders: true, resultAsItWas: true, resultMoved: false },
   );
 });
 
