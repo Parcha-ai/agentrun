@@ -22,10 +22,11 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord } from "@parcha/agentrun-kernel";
-import { checkRaise, planCapModel, runCap } from "@parcha/agentrun-kernel/kernel/cap";
+import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
@@ -46,8 +47,11 @@ import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, toolCalls } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
-import { bookedSpend } from "./metrics.js";
+import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { bookedIn, type Ledger, type PaidBooking } from "../paid-calls.js";
+import { unclosed } from "./book-cut.js";
+import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
@@ -81,6 +85,32 @@ const serverWeb = (env: NodeJS.ProcessEnv): NonNullable<PaneMcpOptions["web"]> =
   web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal),
   web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal),
 });
+
+/** `web` with each call's paid requests booked on the run's one ledger under that call (paid-calls.ts bookedIn), as the
+ *  adapter loop books a headless run's host tool calls: `ledgerOf(callId)` is the call's ledger, undefined before the
+ *  pane's cap is set, where a paid request is refused unsent. */
+export const bookedWeb = (web: NonNullable<PaneMcpOptions["web"]>, ledgerOf: (callId: string) => Ledger | undefined, under?: WebUnder): NonNullable<PaneMcpOptions["web"]> => {
+  const run = <T>(tool: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, callId: string): Promise<T> => {
+    if (!under) return bookedIn(ledgerOf(callId), () => tool(signal));
+    if (under.ending.aborted) return Promise.reject(new Error("The run is ending: no web request is sent."));
+    const call = bookedIn(ledgerOf(callId), () => tool(AbortSignal.any([signal, under.ending])));
+    under.calls.add(call);
+    void call.finally(() => under.calls.delete(call)).catch(() => undefined);
+    return call;
+  };
+  return {
+    web_search: (args, signal, callId) => run((each) => web.web_search(args, each, callId), signal, callId),
+    web_fetch: (args, signal, callId) => run((each) => web.web_fetch(args, each, callId), signal, callId),
+  };
+};
+
+/** The run's hold on the pane's web calls (bookedWeb): `ending` stops each under way (its provider's request aborted, so
+ *  a paid one is settled at its hold) and sends no more; `calls`, those under way. */
+export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promise<unknown>> };
+
+/** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
+ *  open at its hold itself. */
+const PAID_SETTLE_MS = 10_000;
 
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
@@ -139,7 +169,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const asked = (await host.store.commands(claim.runId, 0)).find((one) => (one.kind === "stop" || one.kind === "cancel") && one.takenAt === null && one.refused === null);
           if (asked) {
             const end = paneEnd(asked.kind === "cancel");
-            await append(KINDS.end, end, { ...end, costUsd: bookedSpend(previous as never, "model").usd }, asked.id);
+            await append(KINDS.end, end, { ...end, costUsd: runCostOf(previous as never).usd }, asked.id);
             return { state: "stopped" as const };
           }
           const run = await host.store.runs.get(claim.runId);
@@ -151,12 +181,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // conversation and turn: one without it never answers an earlier claim's request, leaving the spend unknown.
           const booked: { kind: string; conversationId?: unknown; data?: unknown }[] = [...previous];
           const bookedOne = (kind: string, data: unknown) => booked.push({ kind, conversationId: ROOT, data });
-          const spend = () => bookedSpend(booked as never, "model").usd;
+          // The run's whole cost: its model requests and its paid web requests (the paid-tools session's, booked below).
+          const spend = () => runCostOf(booked as never).usd;
+          // The pane's own model requests are on the root; its paid web requests in a session of their own, numbered apart.
+          const atRoot = (e: { conversationId?: unknown }) => String(e.conversationId) === String(ROOT);
           const turnOf = (data: unknown) => (data as { turn?: unknown } | undefined)?.turn;
           // A request an earlier claim sent and never booked (its claim lost while it streamed) is booked cut now, at the
           // most it may have cost (its hold), or at an unknown price with none: never read as free.
-          const answered = new Set(previous.filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => turnOf(e.data)));
-          for (const cutOne of previous.filter((e) => e.kind === RUNNER_RECORDS.request && !answered.has(turnOf(e.data)))) {
+          const answered = new Set(previous.filter((e) => e.kind === RUNNER_RECORDS.turn && atRoot(e)).map((e) => turnOf(e.data)));
+          for (const cutOne of previous.filter((e) => e.kind === RUNNER_RECORDS.request && atRoot(e) && !answered.has(turnOf(e.data)))) {
             const { turn: cutTurn, heldUsd } = cutOne.data as { turn?: unknown; heldUsd?: unknown };
             const data = { turn: cutTurn, usd: null, cut: true, aggregate: true, ...(typeof heldUsd === "number" ? { bookedUsd: heldUsd, rule: CUT_AT_HOLD, atMost: true } : {}) };
             await append(RUNNER_RECORDS.turn, data);
@@ -202,6 +235,33 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await mirror(drained).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
           };
           let paneMcp: PaneMcp | undefined;
+          // The run's one ledger for the pane's paid web requests (set once the cap's rule is, below), and the Harness its
+          // paid-tools session is written through, once a paid request opened it.
+          let panePaid: PaidBooking | undefined;
+          let paidHarness: Harness | undefined;
+          // The pane's web calls under way, and the paid requests admitted on the ledger and not yet settled (by id, at what
+          // each was sent for). The
+          // run's end stops the calls and waits for them to settle, then settles any request still open at its hold (the
+          // most it may have cost), before it books the run's cost: a stop never leaves a paid request out of that cost,
+          // nor one whose provider answers after the end, when the paid-tools session is closed and nothing is booked.
+          const webEnding = new AbortController();
+          const webCalls = new Set<Promise<unknown>>();
+          const openPaid = new Map<string, number>();
+          const settlePaid = async () => {
+            webEnding.abort();
+            if (webCalls.size > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([Promise.allSettled([...webCalls]), new Promise((resolve) => (timer = setTimeout(resolve, PAID_SETTLE_MS)))]);
+              clearTimeout(timer);
+            }
+            // At its hold, as a request that threw after it was sent is settled (paidRequest).
+            for (const [id, heldUsd] of [...openPaid]) {
+              await panePaid?.settle(id, heldUsd).then(
+                () => openPaid.delete(id),
+                (error: unknown) => host.log?.(`pane ${claim.runId}: its paid web request ${id} could not be settled at its hold: ${(error as Error)?.message ?? error}`),
+              );
+            }
+          };
           try {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             await rm(home, { recursive: true, force: true });
@@ -418,7 +478,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, live.check), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              web: (host.paneWeb ?? serverWeb)(webEnv),
+              web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
               gate: paneGated,
               ...(servers.length ? { servers } : {}),
               journal: (kind, data) => append(kind, data),
@@ -437,7 +497,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // hold, its output limited to what the cap has left. Admitted one at a time, so two requests at once never both
             // take room only one fits; one that fits once those in flight settle waits for them; a refusal is the request's,
             // in the rule's words, and a raise sends the next.
-            let turn = previous.filter((e) => e.kind === RUNNER_RECORDS.request).length;
+            let turn = previous.filter((e) => e.kind === RUNNER_RECORDS.request && atRoot(e)).length;
             const book = async (kind: string, data: Record<string, unknown>) => {
               bookedOne(kind, data);
               await append(kind, data);
@@ -448,15 +508,74 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // never refused at once: Claude Code's terminal UI sends a side request beside each answer, and the one admitted
             // first may hold all the room the cap has left. The pane's model session's records are the claim's booked ones in
             // the run's conversation. `cap` is the claim's, for any other session it books (its tools(), decisions()).
+            // The run's paid-tools session (its paid web requests, booked below), by the conversation its key names: an earlier
+            // claim's, else this claim's once it opens it.
+            const keyOf = (e: { kind: string; data?: unknown }) => (e.kind === KINDS.sessionKey ? (e.data as { key?: unknown; conversation?: unknown } | undefined) : undefined);
+            const earlierPaid = booked.find((e) => keyOf(e)?.key === TOOL_SESSION);
+            let paidConversation: string | undefined = earlierPaid ? String(keyOf(earlierPaid)?.conversation) : undefined;
+            const recordsIn = (conversation: string) => booked.filter((e) => String(e.conversationId) === conversation && (e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn)).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
             const paneSessions: RunSessions = {
-              keys: () => [PANE_SESSION],
-              read: async () => booked.filter((e) => String(e.conversationId) === String(ROOT) && (e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn)).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] })),
+              keys: () => (paidConversation === undefined ? [PANE_SESSION] : [PANE_SESSION, TOOL_SESSION]),
+              read: async (key) => (key === TOOL_SESSION ? (paidConversation === undefined ? [] : recordsIn(paidConversation)) : recordsIn(String(ROOT))),
             };
             const cap = runCap({ sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal });
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
             let admitting: Promise<unknown> = Promise.resolve();
+            // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
+            // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
+            // paid-tools session (TOOL_SESSION, the one tools_usd reads), so each is judged by the cap's one rule beside the
+            // pane's model requests, waits in the same line for room those in flight hold, and is refused, unsent, in the
+            // rule's words when it can never fit. Its records join `booked`, where paneSessions reads them for the cap and the
+            // run's cost (spend) counts them. Opened at the first paid request, or at once when an earlier claim's are on the
+            // journal: its open books a paid request that claim left open, at its hold.
+            let toolsOpen: Promise<RunTools> | undefined;
+            const openTools = () => (toolsOpen ??= (async () => {
+              const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+              paidHarness = harness;
+              const sessions = journalSessions(harness, ctx, { flush: () => deps.flush(), claim });
+              const writer = await sessions.open(TOOL_SESSION);
+              // Its key, on the root, names its conversation: what paneSessions and runCostOf read its records by.
+              const named = (await journalEntries(journal, ctx)).find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION);
+              if (!named) throw new Error("The pane's paid-tools session has no key on the run's journal.");
+              if (paidConversation === undefined) booked.push({ kind: named.kind, conversationId: named.conversationId, data: named.data });
+              paidConversation = String((named.data as { conversation?: unknown }).conversation);
+              const conversationId = (named.data as { conversation?: unknown }).conversation;
+              const teed = {
+                ...writer,
+                async append(records: Parameters<typeof writer.append>[0]) {
+                  await writer.append(records);
+                  for (const record of records) booked.push({ kind: record.kind, conversationId, data: record.data });
+                },
+              };
+              return cap.tools(teed, { flush: () => deps.flush() });
+            })().catch((error: unknown) => {
+              toolsOpen = undefined;
+              throw error;
+            }));
+            panePaid = {
+              admit: async (request) => {
+                // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
+                // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
+                // may need its answer to end.
+                const admitted = await (await openTools()).admit({ ...request, under: PANE_SESSION });
+                // A ref already booked opens no step (`booked`): nothing to settle. Else what it is sent for, as paidStep sends
+                // it: the admission's fit when the cap gives one (at most the price), else its price (a run with no cap holds
+                // $0 and sends it at its price all the same).
+                const fit = admitted.fitUsd;
+                if (!admitted.booked) openPaid.set(request.id, typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, request.holdUsd) : request.holdUsd);
+                return admitted;
+              },
+              settle: async (id, usd, options) => {
+                const settled = await (await openTools()).settle(id, usd, options);
+                openPaid.delete(id);
+                return settled;
+              },
+            };
+            if (paidConversation !== undefined) {
+              await openTools().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened: ${(error as Error)?.message ?? error}`));
+            }
             const hooks: ModelProxyHooks = {
               beforeRequest: async (request) => {
                 const admit = admitting.then(async () => {
@@ -594,6 +713,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
             await mirror(true);
+            await settlePaid();
             const patch = { costUsd: spend() };
             if (stopped?.kind === "command") {
               const end = paneEnd(stopped.cancel);
@@ -614,6 +734,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
+            await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stopped?.kind === "command") {
               const end = paneEnd(stopped.cancel);
@@ -628,7 +749,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
             deps.signal.removeEventListener("abort", cut);
+            // A claim lost or a runner's stop: the web calls under way stop too. What they leave open, the next claim books
+            // cut at its hold as it opens the paid-tools session.
+            webEnding.abort();
             await paneMcp?.close().catch(() => undefined);
+            await paidHarness?.close(ctx).catch(() => undefined);
             // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App
             // token revoked and its refresh stopped, on a park, a stop, a failure and a start that threw alike.
             holds.releasePassed();
