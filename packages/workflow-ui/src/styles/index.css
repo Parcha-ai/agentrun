@@ -1,0 +1,24 @@
+/* @parcha/agentrun-workflow-ui/styles.css, as scripts/build.mjs builds it: the classes the views use, from the
+   console's Tailwind theme (tailwind-preset.mjs) with no reset of the host's own elements (no preflight), the graph's
+   rules (graph.css), and .caps. Every rule is scoped under .agentrun-wf, which the host puts on an element around the
+   views; the colours, sizes and fonts are the design system's tokens (--card, --foreground, --radius-action, ...),
+   which the host defines, as the AgentRun consoles do. */
+/* With no preflight, the base layer is only the variables Tailwind's own utilities compose (--tw-translate-x, the ring's
+   and the shadow's, ...). */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* What the views take from the console's base layer: Tailwind's border defaults (a `border` class draws a solid line in
+   the border colour, and an element draws none of its own) and the design system's square corners. */
+*, ::before, ::after { border-width: 0; border-style: solid; border-color: hsl(var(--border)); border-radius: var(--radius) !important; }
+
+/* Mono caps: buttons, tabs, chips and small labels. */
+.caps { @apply font-mono uppercase tracking-[0.06em]; }
+/* JetBrains Mono's ligatures draw "==" as one long bar: code and the graph read character by character. */
+.font-mono, .caps, svg.wf { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+
+/* The graph's own colours (who works a node: Jev, Parallel, OpenRouter, a tool, an exit), at the console's values, in
+   the light theme and under .dark. Unscoped and of no specificity (:where), so a host that sets them anywhere wins. */
+:where(:root) { --wf-jev: 322 58% 51%; --wf-parallel: 174 72% 33%; --wf-openrouter: 239 70% 60%; --wf-tool: 207 70% 41%; --wf-exit: 251 55% 53%; }
+:where(.dark) { --wf-jev: 318 73% 61%; --wf-parallel: 172 66% 50%; --wf-openrouter: 234 89% 74%; --wf-tool: 206 83% 65%; --wf-exit: 253 100% 81%; }
