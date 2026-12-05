@@ -53,10 +53,46 @@ export const STATE_SEED_TRIGGERS: Readonly<Record<(typeof STATE_SEED_FILES)[numb
 /** Why the databases in `dir` are not a seed's (a row of a table STATE_SEED_ROWS keeps empty, another count where it
  *  names one, a sequence that says a row was ever inserted), or undefined. Each opened read-only. */
 export function seedRowsWhy(dir: string): string | undefined {
+  return rowsWhy((name) => {
+    const path = join(dir, name);
+    return new DatabaseSync(path, { readOnly: true });
+  });
+}
+
+/** seedRowsWhy of a seed's files as bytes (HeldStateSeed's), each checked in a database of its own in memory: what is
+ *  checked is what is handed on, with no file between them that another process of the same user could write. The bytes
+ *  given are copied, never changed. */
+export function seedBytesWhy(files: readonly CacheFile[]): string | undefined {
+  const names = files.map((f) => f.path).sort();
+  if (names.join() !== [...STATE_SEED_FILES].sort().join()) return `the seed's files are ${names.join(', ') || 'none'}, not ${STATE_SEED_FILES.join(', ')}`;
+  let at = '';
+  try {
+    return rowsWhy((name) => {
+      at = name;
+      // Opened read-only, though deserialize gives the connection a database of its own that SQLite does not hold
+      // read-only: what keeps it unwritten is that rowsWhy runs only the reads a copier may run (store-sql-guard's
+      // COPY_SQL), and it is a copy, so the bytes handed on are never the ones it opens.
+      const db = new DatabaseSync(':memory:', { readOnly: true });
+      try {
+        // node:sqlite's deserialize (in every Node this package runs on, >= 24.22.3; not yet in its types).
+        (db as DatabaseSync & { deserialize(bytes: Uint8Array): void }).deserialize(Uint8Array.from(files.find((f) => f.path === name)!.bytes));
+      } catch (error) {
+        db.close();
+        throw error;
+      }
+      return db;
+    });
+  } catch (error) {
+    // Bytes that are no database (or not one SQLite can read) are no seed.
+    return `${at}: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
+  }
+}
+
+/** The check of seedRowsWhy and seedBytesWhy, each of the five databases opened by `open`. */
+function rowsWhy(open: (name: (typeof STATE_SEED_FILES)[number]) => DatabaseSync): string | undefined {
   for (const name of STATE_SEED_FILES) {
     const allowed: Readonly<Record<string, number | undefined>> = STATE_SEED_ROWS[name];
-    const file = join(dir, name);
-    const db = new DatabaseSync(file, { readOnly: true });
+    const db = open(name);
     try {
       const objects = db.prepare('SELECT type, name FROM sqlite_schema ORDER BY name').all() as { type: string; name: string }[];
       // Tables, their indexes, and the binary's own triggers (STATE_SEED_TRIGGERS) alone.
@@ -370,3 +406,47 @@ export function readStateSeed(root: string, expect: { version: string; sha256: s
   }
 }
 
+
+/** A seed held in memory by the host that made it (holdStateSeed): the five files' bytes, and the binary they are for.
+ *  What a session of the host's own uid is given in place of a folder it could write (the adapter's `stateSeed: { files }`). */
+export interface HeldStateSeed {
+  /** The binary's version and sha256, as the make checked them. */
+  codex: string;
+  sha256: string;
+  files: CacheFile[];
+}
+
+/**
+ * The seed for `binary`, made as makeStateSeed makes one but in a folder of this make's own (a new mkdtemp under `tmp`,
+ * 0700), read from it once (readStateSeed: no link, one name, the host's, as its stamp says), checked again in memory
+ * (seedBytesWhy, on the very bytes it returns), and the folder removed: nothing of it stays on disk. For a host whose
+ * sessions run as its own uid, which could write any seed on disk for the sessions after them; each session is handed a
+ * copy of these bytes instead. Resolves with the seed and how long the make took, or why there is none. Throws nothing.
+ * `signal` stops it, as it stops makeStateSeed.
+ */
+export async function holdStateSeed(options: StateSeedBinary & { tmp: string; signal?: AbortSignal }): Promise<{ seed: HeldStateSeed; ms: number } | { why: string }> {
+  const started = performance.now();
+  const { tmp, signal, ...binary } = options;
+  let own: string | undefined;
+  // One stopped before it starts makes no folder at all.
+  if (signal?.aborted) return { why: 'stopped before it started' };
+  try {
+    own = await mkdtemp(join(tmp, 'agentrun-codex-seed-'));
+    const root = join(own, 'seed');
+    const made = await makeStateSeed({ ...binary, root, ...(signal ? { signal } : {}) });
+    if ('why' in made) return made;
+    if (signal?.aborted) return { why: 'stopped' };
+    const read = readStateSeed(root, { version: binary.version, sha256: binary.sha256, owner: process.getuid?.() ?? -1 });
+    if ('why' in read) return read;
+    const why = seedBytesWhy(read.files);
+    if (why) return { why };
+    return { seed: { codex: binary.version, sha256: binary.sha256, files: read.files }, ms: Math.round(performance.now() - started) };
+  } catch (error) {
+    return { why: String((error as Error)?.message ?? error).slice(0, 300) };
+  } finally {
+    if (own) {
+      await writableTree(own).catch(() => undefined);
+      await rm(own, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
