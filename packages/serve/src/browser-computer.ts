@@ -23,6 +23,7 @@
 // custody ends a create it refused at once.
 import type { AttachTarget, BrowserProvider, LeaseRef, ProviderCaps, RemoteFile, ResourceStatus, SessionSpec } from "@parcha/pi-browser";
 import { BrowserFailureError, browserFailure, cdpCall, type CdpSession } from "@parcha/pi-browser";
+import { BROWSER_CAPACITY_CODE, BROWSER_CAPACITY_WORDS } from "./capacity-slots.js";
 import { BROWSER_IMAGE, type BrowserSpec, type ComputerProvider, isBrowserProvider, releaseOlder, runLabels } from "@parcha/agentrun-computer";
 import { providerFromEnv } from "./computer-keys.js";
 import { claimBrowser } from "./workspace/computer-for-claim.js";
@@ -163,7 +164,14 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
         // A refusal made nothing, so no session saves. Any other failure may have left its computer running (the provider
         // looks it up by its create label and releases it, and may fail at that too): the claim stays, held by whether the
         // tag still finds a computer, so the next saver replaces it only once none is left.
-        if ((error as { code?: unknown } | null)?.code === "denied") freeSaver(spec.tag);
+        // A capacity refusal (the run's account's sessions all open, or the vendor's 429 twice: capacity-slots.ts) made
+        // nothing too, and is answered in its own words, retryable, as a rate limit is.
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === BROWSER_CAPACITY_CODE) {
+          freeSaver(spec.tag);
+          throw new BrowserFailureError(browserFailure("rate_limited", error instanceof Error ? error.message : BROWSER_CAPACITY_WORDS, { retryable: true }));
+        }
+        if (code === "denied") freeSaver(spec.tag);
         else if (isSaver(spec.tag)) {
           for (const one of savers.values()) {
             if (one.tag === spec.tag) Object.assign(one, { running: async () => (await computer.find(spec.tag, AbortSignal.timeout(2_000))).length > 0, ...(settle ? { settle } : {}) });

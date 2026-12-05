@@ -13,6 +13,7 @@
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
+import { browserSlotsOf } from "../workspace/computer-for-claim.js";
 import { constants } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
@@ -1066,7 +1067,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       const liveAt = await claimLiveAt(deps, claim.runId);
       // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
   // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
-  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
+  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held, slots: (runId) => browserSlotsOf(deps.store, runId) }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
   const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
       gate.askedOn(host);
       webTools = await webHostTools(host, webGranted, ctx);

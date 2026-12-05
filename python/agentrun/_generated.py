@@ -1110,8 +1110,10 @@ __all__ = [
     "RunComputerHeld",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateCapacity",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineCapacity",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
@@ -1198,6 +1200,7 @@ __all__ = [
     "RunSummaryWorkflowCallsItem",
     "RunToolQuotasItem",
     "RunTrigger",
+    "RunWaitingFor",
     "RunWorkflow",
     "RunWorkflowCallsItem",
     "RunsResource",
@@ -6194,6 +6197,7 @@ class Run(_RunRequired, total=False):
     file_ids: list[str]
     warnings: list[InputIssue]
     claim: RunClaim | None
+    waiting_for: RunWaitingFor
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
@@ -6382,6 +6386,12 @@ class RunClaim(TypedDict):
     runner: str
     epoch: int
     until: str
+
+
+class RunWaitingFor(TypedDict):
+    reason: Literal["capacity"]
+    since: str
+    retry_at: str
 
 
 class RunPlace1(TypedDict):
@@ -8210,6 +8220,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    capacity: RunCreateInlineCapacity
     tool_quotas: list[RunCreateInlineToolQuotasItem]
     pane: Literal["codex", "pi", "claude", "agy"]
 
@@ -8250,6 +8261,12 @@ class ComposioRunBinding(_ComposioRunBindingRequired, total=False):
 
 class RunCreateInlineArchilDisk(TypedDict):
     disk_id: str
+
+
+class RunCreateInlineCapacity(TypedDict, total=False):
+    computers: int
+    browsers: int
+    browsers_per_run: int
 
 
 class _RunCreateInlineToolQuotasItemRequired(TypedDict):
@@ -8791,6 +8808,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    capacity: RunCreateCapacity
     tool_quotas: list[RunCreateToolQuotasItem]
     pane: Literal["codex", "pi", "claude", "agy"]
     trigger_firing: RunCreateTriggerFiring
@@ -8836,6 +8854,12 @@ class RunCreateLearningSettings(TypedDict, total=False):
 
 class RunCreateArchilDisk(TypedDict):
     disk_id: str
+
+
+class RunCreateCapacity(TypedDict, total=False):
+    computers: int
+    browsers: int
+    browsers_per_run: int
 
 
 class _RunCreateToolQuotasItemRequired(TypedDict):
@@ -9439,6 +9463,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     replay_only: bool
+    per_run_capacity: bool
     tool_quotas: bool
     caller_run_id: bool
     run_learning: bool

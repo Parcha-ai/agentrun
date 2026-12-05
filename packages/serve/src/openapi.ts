@@ -1,4 +1,5 @@
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
+import { CAPACITY_MAX } from "./capacity-slots.js";
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_TOOL } from "./fal-gateway-models.js";
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
@@ -4575,6 +4576,16 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: `The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most ${RUN_ID_AHEAD_MS / 60_000} minutes after this server's clock; anything else is 422 \`input_invalid\` at \`run_id\`, nothing made. An id a run already has is 409 \`run_exists\`, nothing made, unless the same \`Idempotency-Key\` and body ask again, which replays the first create; the same key with another \`run_id\` is 409 \`idempotency_mismatch\`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 \`idempotency_in_progress\` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: \`run_exists\` tells a tenant that some workspace has the id. Never on a run for a trigger firing (\`trigger_firing\`). Absent: the server mints one. \`capabilities.features.caller_run_id\` says a server takes it.`,
       "x-agentrun-serve": "runid/1",
     },
+    capacity: {
+      type: "object", additionalProperties: false, minProperties: 1,
+      properties: {
+        computers: { type: "integer", minimum: 1, maximum: CAPACITY_MAX, description: "The computers (sandboxes, desktops and phones, never a person's paired one) the run's account's runs may hold at once: each claimed run's, and each one a park keeps. Over it, the run's claim waits queued and starts once one is free, its read saying so (`waiting_for`)." },
+        browsers: { type: "integer", minimum: 1, maximum: CAPACITY_MAX, description: "The browser sessions the run's account's runs may have open at once. Over it, the browser tool answers `rate_limited`, retryable, and opens no session." },
+        browsers_per_run: { type: "integer", minimum: 1, maximum: CAPACITY_MAX, description: "The browser sessions this run alone may have open at once, as `browsers` is answered." },
+      },
+      description: "How much the run's account may hold at once, the operator's alone: a request a server token (AGENTRUN_TOKENS) opens outside any workspace names it; any other caller naming it is 403 `forbidden` (details.reason `operator_only`). The account is the run's workspace, else the fetch group its start named (AgentRun-Fetch-Group); a run in neither is held to `browsers_per_run` alone. Absent: no limit.",
+      "x-agentrun-serve": "runcapacity/1",
+    },
     tool_quotas: {
       type: "array", maxItems: MAX_TOOL_QUOTAS,
       items: { type: "object", additionalProperties: false, required: ["tools"], properties: TOOL_QUOTA_FIELDS },
@@ -4666,6 +4677,18 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       description: "The runner holding the run now, when one does (a running run): its id, the claim's count, and when the claim runs out. Null when no runner holds the run.",
       "x-agentrun-serve": "claim/1",
+    },
+    waiting_for: {
+      type: "object",
+      additionalProperties: false,
+      required: ["reason", "since", "retry_at"],
+      properties: {
+        reason: { const: "capacity", description: "`capacity`: its account holds as many computers as its launch's `capacity.computers` allows, so its claim was given back before anything was made." },
+        since: { type: "string", format: "date-time", description: "When the wait began: the first give-back of its claims in a row, kept by the ones after it." },
+        retry_at: { type: "string", format: "date-time", description: "When its claim is tried again: a runner claims it once this has passed, and it starts if a computer of its account is free by then, else it waits again." },
+      },
+      description: "On the run read (GET /v2/runs/{run_id}), never a list's: why no runner holds the run now, while that is a wait its launch set. Present only while no runner holds it, it is not final, and its latest claim was given back for its account's computers (RunCreate `capacity`); absent otherwise, as on a server before it. A run that waits so is not lost: a runner claims it again at `retry_at`. It ends only as any run does (a cancel ends it at once), never for the wait alone.",
+      "x-agentrun-serve": "runcapacity/1",
     },
     place: RUN_PLACE,
     computer: RUN_COMPUTER,
@@ -5182,6 +5205,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     learning: { enum: [...LEARNING_MODES], description: "This server's learning switch (`--learning`): `on`, a run of an agent whose definition says `learning: true` starts from what its agent learned and adds to it; `off`, no run this server starts does, whatever its agent says, and its `learning` is null.", "x-agentrun-serve": "learning/1" },
     caller: { type: "boolean", description: "Whether GET /caller answers who opened a request (caller/1). Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
     replay_only: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.", "x-agentrun-serve": "replayonly/1" },
+    per_run_capacity: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `capacity` (RunCreate) from the operator: the computers and browser sessions the run's account may hold at once, and the run's own browser sessions. Over the computers a claim waits queued, and the run's read says so (`waiting_for`); over the browsers a session is refused retryable (runcapacity/1). Absent on an earlier server, which takes no such field.", "x-agentrun-serve": "runcapacity/1" },
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key` inside its own `max_cost_usd` (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },

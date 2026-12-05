@@ -672,6 +672,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     replay_only?: boolean;
+    per_run_capacity?: boolean;
     tool_quotas?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
@@ -1093,6 +1094,11 @@ export interface components {
       epoch: number;
       until: string;
     } | null;
+    waiting_for?: {
+      reason: "capacity";
+      since: string;
+      retry_at: string;
+    };
     place: {
       mode: "runner";
     } | {
@@ -1261,6 +1267,11 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    capacity?: {
+      computers?: number;
+      browsers?: number;
+      browsers_per_run?: number;
+    };
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
@@ -1311,6 +1322,11 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    capacity?: {
+      computers?: number;
+      browsers?: number;
+      browsers_per_run?: number;
+    };
     tool_quotas?: {
       tools: string[];
       writes?: boolean;

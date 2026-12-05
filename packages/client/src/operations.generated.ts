@@ -858,6 +858,11 @@ export type Run = {
     epoch: number;
     until: string;
   } | null;
+  waiting_for?: {
+    reason: "capacity";
+    since: string;
+    retry_at: string;
+  };
   place: {
     mode: "runner";
   } | {
@@ -1033,6 +1038,11 @@ export type RunCreateInline = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  capacity?: {
+    computers?: number;
+    browsers?: number;
+    browsers_per_run?: number;
+  };
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -1144,6 +1154,11 @@ export type RunCreate = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  capacity?: {
+    computers?: number;
+    browsers?: number;
+    browsers_per_run?: number;
+  };
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -1515,6 +1530,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   replay_only?: boolean;
+  per_run_capacity?: boolean;
   tool_quotas?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;

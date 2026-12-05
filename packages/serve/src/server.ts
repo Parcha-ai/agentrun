@@ -42,6 +42,7 @@ import proxyaddr from "proxy-addr";
 import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTriggerSkipped, apiOnlyTurnsOn, servedApiOnly, servedScoped } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
+import { capacityIssues } from "./capacity-slots.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
@@ -1327,6 +1328,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      /** POST /agents/{agent_id}/runs and POST /runs take `capacity` ({computers?, browsers?, browsers_per_run?}) from the
+       *  operator alone (a server token, outside any workspace): the computers and browser sessions the run's account (its
+       *  workspace, else its fetch group) may hold at once, and the run's own browser sessions. Over the computers a claim
+       *  waits queued; over the browsers a session is refused retryable, in words (capacity-slots.ts). */
+      per_run_capacity: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
@@ -5236,9 +5242,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return keyAtWork(req, `/agents/${agentId}/runs`, () => startCreatedRun(req, agentId));
   }
 
+  /** A run create's `capacity` is the operator's (capacity-slots.ts): taken from a request a server token (AGENTRUN_TOKENS)
+   *  opens outside any workspace alone. Any other caller naming it (a workspace's request, a console key's, the owner's
+   *  session) is refused in words before anything is read or started, so no one the operator fronts sets their own. */
+  function refuseCapacity(req: IncomingMessage, body: unknown): void {
+    if (!isObject(body) || body.capacity === undefined) return;
+    // The console's session rides on the server token (page.ts answerPage), so it is told apart: the owner's console,
+    // like a console API key and a workspace's request, is no operator's launch.
+    if (bearerOf(req.headers.authorization) !== undefined && !byOwnerSession(req) && !byConsoleSession(req) && workspaceNow() === undefined) return;
+    throw new ApiError("forbidden", "capacity is this server's operator's to set: only a request a server token (AGENTRUN_TOKENS) opens, outside any workspace, names it. Send the run without capacity.", { details: { reason: "operator_only", fields: ["capacity"] } });
+  }
+
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
     const raw = await bodyOf(req);
+    refuseCapacity(req, raw);
     // A run that asks to learn with its own settings spends its own key inside its own cap, all its learning work with it:
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
@@ -5312,7 +5330,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+    const raw = await bodyOf(req);
+    refuseCapacity(req, raw);
+    const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();
@@ -5465,6 +5485,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
     const issues = unknownFields(body, RUN_FIELDS);
+    issues.push(...capacityIssues(body.capacity));
     issues.push(...holdIssues(body), ...paneIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
