@@ -28,8 +28,8 @@ import { harnessIds, onAdapter } from "./harness-table.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { localFolderOf } from "./workspace/local.js";
 import type { DownloadsWorkspace } from "@parcha/pi-browser";
-import { type Complete, LLM_TOOL } from "./llm.js";
-import { DOCUMENTS_ENV, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
+import { type Complete, LLM_OUTPUT_SCHEMA, LLM_TOOL } from "./llm.js";
+import { DOCUMENTS_ENV, PDF_PAGES_OUTPUT_SCHEMA, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
 import { FAUX_ENV, workflowNodes } from "./model.js";
 import { bookedIn, booking, type Ledger, type PaidBooking } from "./paid-calls.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
@@ -242,6 +242,9 @@ export type ToolEntry = {
   /** What a workflow's `call` node `via: "tool"` naming it runs: its interpolated `args` in, the value its `out` schema
    *  checks out. Absent, no call node may name it. */
   effect?(args: Record<string, unknown>, run: EffectRun): Promise<unknown>;
+  /** The JSON Schema of what `effect` returns, where the tool declares one: served as `output_schema` in
+   *  capabilities.tools, so an editor can make a call node's `out` from it. */
+  outputSchema?: Readonly<Record<string, unknown>>;
   /** Only a workflow's call node runs it: no agent and no model node may name it. */
   callOnly?: true;
   /** Only an agent whose place is a sandbox may name it: it runs in the box (runnable.ts). */
@@ -257,8 +260,8 @@ export type ToolEntry = {
   approvalSummary?(args: unknown): string | undefined;
 };
 
-const callOnly = (summary: string, effect: NonNullable<ToolEntry["effect"]>): ToolEntry => ({
-  summary, needs: [], nodes: false, callOnly: true, effect,
+const callOnly = (summary: string, effect: NonNullable<ToolEntry["effect"]>, outputSchema?: ToolEntry["outputSchema"]): ToolEntry => ({
+  summary, needs: [], nodes: false, callOnly: true, effect, ...(outputSchema ? { outputSchema } : {}),
   bind: async () => { throw new Error("a call-only tool binds no agent tool"); },
 });
 
@@ -959,6 +962,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   [PDF_PAGES_TOOL]: callOnly(
     "A workflow call: { path, maxPages?, dpi? } -> { name, pageCount, dpi, pages: [{ page, image }], text }; the document's first pages drawn as PNGs under work/pages/<stem>/<dpi>/ (the dpi lowered so a page's long side is at most 1568 px), from the server's documents (--documents) or the run's work directory.",
     (args, run) => pdfPages(args, { work: run.workspace ?? localWorkspace(run.work), documents: run.env[DOCUMENTS_ENV], signal: run.signal }),
+    PDF_PAGES_OUTPUT_SCHEMA,
   ),
   [LLM_TOOL]: callOnly(
     "A workflow call: { prompt, system?, maxTokens?, tier? } -> { text, model, usage, cost_usd }; one completion on the model of the tier (default), no tools and no loop.",
@@ -966,6 +970,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
       if (!run.complete) throw new Error("llm: this run has no model to complete on");
       return run.complete(args, run.signal);
     },
+    LLM_OUTPUT_SCHEMA,
   ),
 });
 
@@ -1063,7 +1068,7 @@ export const needsWords = (entry: ToolEntry | undefined, missing: readonly strin
   entry?.needsOneOf && entry.needsOneOf.length > 1 && entry.needsOneOf.every((name) => missing.includes(name)) && missing.length === entry.needsOneOf.length ? entry.needsOneOf.map((name) => keyNeeded([name])).join("; or ") : keyNeeded(missing);
 
 /** Every tool as capabilities show it, the server's one tool catalog: available here, or the variables it is missing
- *  (names only), and the harnesses that run it (one on an adapter runs only the host tools, host-tools.ts). A tool
+ *  (names only), the JSON Schema of a call's result where the tool declares one (`output_schema`), and the harnesses that run it (one on an adapter runs only the host tools, host-tools.ts). A tool
  *  a user picks a provider for (tool-plane.ts) gives the providers offered, the server's (`provider`, the default where it
  *  sets none), the default, and what it resolves to on each harness under the server's `settings`: available where any
  *  is not unavailable, and missing PARALLEL_API_KEY where Parallel is picked without it. An unavailable tool says why
@@ -1097,7 +1102,7 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
     const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
-    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
+    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed
   // so the owner sees them and their setting (allow or deny; a deny is not offered at all).

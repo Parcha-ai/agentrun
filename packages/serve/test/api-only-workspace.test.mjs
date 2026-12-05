@@ -1195,7 +1195,7 @@ test("a scoped file list pages over its workspace's files alone when another wor
   assert.deepEqual(w2.flat(), [...theirs].reverse(), "W2's 70, newest first, each once");
 });
 
-test("a scoped run names no Archil disk that is another workspace's agent's own: it reads as a disk Archil does not have; its own agent's, or a disk no agent owns, it names", { timeout: 120_000 }, async (t) => {
+test("a scoped run names no Archil disk that is another workspace's agent's own, nor one another workspace's run named first: each reads as a disk Archil does not have; its own agent's, or a disk no workspace has named, it names", { timeout: 120_000 }, async (t) => {
   const API = "fake-archil-account-key-0001";
   const REGION = "aws-us-east-1";
   const CUSTOMER = "dsk-c0570000000000c1";
@@ -1221,9 +1221,162 @@ test("a scoped run names no Archil disk that is another workspace's agent's own:
     assert.equal(theirs.status, 422, theirs.text);
     assert.equal(shape(theirs, disk), shape(missing, MISSING), `${disk}: another's agent disk reads as a missing one`);
   }
-  for (const [request, agent, disk, why] of [[inW1, a1, W1_DISK, "W1 names its own agent's disk"], [inW2, a2, CUSTOMER, "a disk no agent owns is the backend's to give"], [unscoped, a1, FREE_DISK, "the operator names any"]]) {
+  for (const [request, agent, disk, why] of [[inW1, a1, W1_DISK, "W1 names its own agent's disk"], [inW1, a1, CUSTOMER, "a disk no workspace has named is the first one's to name"], [unscoped, a1, FREE_DISK, "the operator names any"]]) {
     const answer = await start(request, agent, disk);
     assert.equal(answer.status, 202, `${why}: ${answer.text}`);
+  }
+  const named = await start(inW2, a2, CUSTOMER);
+  assert.equal(named.status, 422, named.text);
+  assert.equal(shape(named, CUSTOMER), shape(missing, MISSING), "a launch disk W1 named first reads to W2 as a missing one");
+  const operator = await start(unscoped, a2, CUSTOMER);
+  assert.equal(operator.status, 422, operator.text);
+  assert.equal(shape(operator, CUSTOMER), shape(missing, MISSING), "a launch disk W1 named first reads to a request with no workspace as a missing one too");
+});
+
+test("a launch disk is the first workspace's that names it: another workspace's run, or a request with no workspace, naming it is refused before any run is made or mount credential minted, in words naming neither; the first names it again; of two first names racing, exactly one binds", { timeout: 120_000 }, async (t) => {
+  const REGION = "aws-us-east-1";
+  const DISK = "dsk-0000000000000d01";
+  const RACED = "dsk-0000000000000d02";
+  const MISSING = "dsk-0000000000000bad";
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key" });
+  const control = archilControlFetch({ region: REGION, strict: true, disks: [{ id: DISK, name: "customer-d" }, { id: RACED, name: "customer-r" }] });
+  const server = await scopedServer(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
+  await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  const definition = (name) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [] } });
+  const a1 = (await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") })).body.agent_id;
+  const a2 = (await inW2(server, "POST", "/v2/agents", { body: definition("W2 agent") })).body.agent_id;
+  const start = (request, agent, disk) => request(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." }, archil_disk: { disk_id: disk } } });
+  const runsIn = async (request) => TABLE.listAllRuns.list((await request(server, "GET", "/v2/runs")).body);
+  const minted = () => control.requests.filter((request) => request.method === "POST" && /\/users$/.test(request.path));
+
+  const first = await start(inW1, a1, DISK);
+  assert.equal(first.status, 202, `W1 names D first: ${first.text}`);
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${DISK}`), { workspace: W1 }, "D is W1's");
+  const missing = await start(inW2, a2, MISSING);
+  assert.equal(missing.status, 422, missing.text);
+  const refused = await start(inW2, a2, DISK);
+  assert.equal(refused.status, 422, refused.text);
+  assert.equal(shape(refused, DISK), shape(missing, MISSING), "W1's disk reads to W2 as a missing one");
+  for (const word of [W1, a1, "workspace"]) assert.ok(!refused.text.includes(word), `the refusal names no ${word}: ${refused.text}`);
+  assert.deepEqual(await runsIn(inW2), [], "W2's refused start made no run");
+  assert.deepEqual(minted(), [], "no mount credential is minted on any disk");
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${DISK}`), { workspace: W1 }, "D is still W1's");
+  const again = await start(inW1, a1, DISK);
+  assert.equal(again.status, 202, `W1 names D again: ${again.text}`);
+  assert.equal((await runsIn(inW1)).length, 2, "W1's two runs on D");
+  // A request with no workspace is refused a bound disk too, even on the agent of the workspace that has it.
+  const runsBefore = (await runsIn(unscoped)).length;
+  for (const agent of [a1, a2]) {
+    const operator = await start(unscoped, agent, DISK);
+    assert.equal(operator.status, 422, operator.text);
+    assert.equal(shape(operator, DISK), shape(missing, MISSING), "W1's disk reads to a request with no workspace as a missing one");
+    for (const word of [W1, a1, "workspace"]) assert.ok(!operator.text.includes(word), `the refusal names no ${word}: ${operator.text}`);
+  }
+  assert.equal((await runsIn(unscoped)).length, runsBefore, "the refused starts made no run");
+  assert.deepEqual(minted(), [], "no mount credential is minted on any disk");
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${DISK}`), { workspace: W1 }, "D is still W1's");
+
+  const raced = await Promise.all([start(inW1, a1, RACED), start(inW2, a2, RACED)]);
+  assert.deepEqual(raced.map((answer) => answer.status).sort(), [202, 422], raced.map((answer) => answer.text).join("\n"));
+  const winner = raced[0].status === 202 ? W1 : W2;
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${RACED}`), { workspace: winner }, "the disk is the winner's alone");
+  const loser = raced.find((answer) => answer.status === 422);
+  assert.equal(shape(loser, RACED), shape(missing, MISSING), "the loser hears a missing disk");
+  assert.deepEqual(minted(), [], "still no mount credential minted");
+});
+
+/** A server in Archil mode over a fake control plane holding `disks`, with an agent in W1 and one in W2. */
+async function launchDiskServer(t, disks) {
+  const REGION = "aws-us-east-1";
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key" });
+  const control = archilControlFetch({ region: REGION, strict: true, disks: disks.map((id, index) => ({ id, name: `customer-${index}` })) });
+  const server = await scopedServer(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
+  await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  const definition = (name) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [] } });
+  const a1 = (await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") })).body.agent_id;
+  const a2 = (await inW2(server, "POST", "/v2/agents", { body: definition("W2 agent") })).body.agent_id;
+  const start = (request, agent, disk) => request(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." }, archil_disk: { disk_id: disk } } });
+  return { server, control, a1, a2, start };
+}
+
+/** Run `id` of `agent` on launch disk `disk`, written to the store as a server that kept no launch disk's workspace wrote
+ *  it: the run row (its `disk`) and its launch, and no binding row. */
+async function ranBefore(server, agent, disk, id) {
+  const { launchBody } = await import("../dist/run-launch.js");
+  const body = launchBody({ input: { content: "Hello." }, title: "Hello.", place: { mode: "runner" }, archilDisk: { diskId: disk, kind: "launch" } });
+  await server.store.runs.create({ id, agentId: agent, revisionId: (await server.store.agents.get(agent)).currentRevision }, { body });
+}
+
+/** An agent in no workspace, made in the store (an API-only server serves no unscoped agent create). */
+async function agentInNone(server, id = "agent-in-none") {
+  await server.store.agents.create({ id, name: "Operator agent" }, makeRevision({ version: 1, name: "Operator agent", instructions: "Answer.", skills: [], tools: [] }, {}, undefined));
+  return id;
+}
+
+test("a request with no workspace names a launch disk no workspace has named, and binds none; a disk a run of a workspace's agent used is that workspace's, and one a run in no workspace used is no workspace's", { timeout: 120_000 }, async (t) => {
+  const OPEN = "dsk-0000000000000e01";
+  const LONE = "dsk-0000000000000e02";
+  const { server, a1, a2, start } = await launchDiskServer(t, [OPEN, LONE]);
+  const operator = await start(unscoped, a1, OPEN);
+  assert.equal(operator.status, 202, `no workspace has named it: ${operator.text}`);
+  assert.equal(await server.store.settings.get(`archil.launch.${OPEN}`), undefined, "a request with no workspace binds nothing");
+  // That run is W1's (its agent's workspace): the disk holds W1's folder, so W2 never binds it.
+  const w2 = await start(inW2, a2, OPEN);
+  assert.equal(w2.status, 422, `W1's run used it first: ${w2.text}`);
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${OPEN}`), { workspace: W1 }, "bound to the workspace of the run that used it");
+  assert.equal((await start(inW1, a1, OPEN)).status, 202, "W1 names it");
+  // An agent in no workspace: its run is in none, and no workspace's run names its disk after.
+  const none = await agentInNone(server);
+  const lone = await start(unscoped, none, LONE);
+  assert.equal(lone.status, 202, lone.text);
+  for (const [request, agent] of [[inW1, a1], [inW2, a2]]) assert.equal((await start(request, agent, LONE)).status, 422, "a run in no workspace used it");
+  assert.equal(await server.store.settings.get(`archil.launch.${LONE}`), undefined, "still no workspace's");
+  assert.equal((await start(unscoped, none, LONE)).status, 202, "a request with no workspace names it again");
+});
+
+test("a launch disk W1's run used before the server kept launch disks' workspaces is W1's: W2 naming it is refused, and W1 still starts", { timeout: 120_000 }, async (t) => {
+  const DISK = "dsk-0000000000000f01";
+  const MISSING = "dsk-0000000000000bad";
+  const { server, control, a1, a2, start } = await launchDiskServer(t, [DISK]);
+  await ranBefore(server, a1, DISK, "run-w1-before");
+  assert.equal(await server.store.settings.get(`archil.launch.${DISK}`), undefined, "no binding row yet");
+  const missing = await start(inW2, a2, MISSING);
+  const refused = await start(inW2, a2, DISK);
+  assert.equal(refused.status, 422, refused.text);
+  assert.equal(shape(refused, DISK), shape(missing, MISSING), "W1's disk reads to W2 as a missing one");
+  for (const word of [W1, a1]) assert.ok(!refused.text.includes(word), `the refusal names no ${word}: ${refused.text}`);
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${DISK}`), { workspace: W1 }, "bound to W1, whose run used it");
+  const operator = await start(unscoped, a2, DISK);
+  assert.equal(operator.status, 422, "a request with no workspace is refused it too");
+  const again = await start(inW1, a1, DISK);
+  assert.equal(again.status, 202, `W1 still starts on it: ${again.text}`);
+  assert.deepEqual(control.requests.filter((request) => request.method === "POST" && /\/users$/.test(request.path)), [], "no mount credential is minted");
+});
+
+test("a launch disk runs of W1 and W2 both used before the server kept launch disks' workspaces is refused to both, and to a request with no workspace, as shared", { timeout: 120_000 }, async (t) => {
+  const SHARED = "dsk-0000000000000f02";
+  const MIXED = "dsk-0000000000000f03";
+  const { server, a1, a2, start } = await launchDiskServer(t, [SHARED, MIXED]);
+  await ranBefore(server, a1, SHARED, "run-w1-shared");
+  await ranBefore(server, a2, SHARED, "run-w2-shared");
+  const runs = async (request) => TABLE.listAllRuns.list((await request(server, "GET", "/v2/runs")).body).length;
+  const before = await Promise.all([inW1, inW2].map(runs));
+  for (const [request, agent, who] of [[inW1, a1, "W1"], [inW2, a2, "W2"], [unscoped, a1, "no workspace"]]) {
+    const refused = await start(request, agent, SHARED);
+    assert.equal(refused.status, 422, `${who}: ${refused.text}`);
+    assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "archil_disk.disk_id", reason: "disk_shared" }], `${who}: ${refused.text}`);
+    for (const word of [W1, W2, a1, a2]) assert.ok(!refused.text.includes(word), `the refusal names no ${word}: ${refused.text}`);
+  }
+  assert.deepEqual(await Promise.all([inW1, inW2].map(runs)), before, "no run made");
+  assert.deepEqual(await server.store.settings.get(`archil.launch.${SHARED}`), { shared: true }, "kept as shared: no later start binds it");
+  // A run of a workspace's agent and one of an agent in no workspace: shared the same way.
+  const none = await agentInNone(server);
+  await ranBefore(server, a1, MIXED, "run-w1-mixed");
+  await ranBefore(server, none, MIXED, "run-none-mixed");
+  for (const [request, agent] of [[inW1, a1], [unscoped, none]]) {
+    const refused = await start(request, agent, MIXED);
+    assert.equal(refused.status, 422, refused.text);
+    assert.equal(refused.body.error.fields[0].reason, "disk_shared", refused.text);
   }
 });
 

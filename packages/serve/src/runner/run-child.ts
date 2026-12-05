@@ -13,13 +13,14 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
 import { runProcessRedactor } from "./redact.js";
-import { Channel } from "./run-channel.js";
+import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
+import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
-import type { JournalReads, Store } from "../store/store.js";
+import type { Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
 import { startSecretlint } from "../secret-cut.js";
 
@@ -56,36 +57,20 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
 
-/** A journal's reads for run `runId`, each `call(read, args)` to the runner with the arguments the caller gave but its
- *  context (the runner reads with its own: run-child-host.ts readOf). */
-function readerOf(runId: string, call: (read: string, args: unknown[]) => Promise<unknown>): JournalReads {
-  const read = (method: string, ...args: unknown[]) => call(method, args) as Promise<never>;
-  return {
-    runId,
-    conversation: (id) => read("conversation", id),
-    scanConversations: (query, limit, cursor) => read("scanConversations", query, limit, cursor),
-    entry: ((...args: unknown[]) => (args.length >= 3 ? read("entry", args[0], args[1]) : read("entry", args[0]))) as JournalReads["entry"],
-    findLatestHeadMarker: (conversation, at) => read("findLatestHeadMarker", conversation, at),
-    scanEntries: (query, limit, cursor) => read("scanEntries", query, limit, cursor),
-    task: (id) => read("task", id),
-    scanTasks: (query, limit, cursor) => read("scanTasks", query, limit, cursor),
-    submission: (id) => read("submission", id),
-    scanSubmissions: (query, limit, cursor) => read("scanSubmissions", query, limit, cursor),
-    submissionByRequest: (conversation, request) => read("submissionByRequest", conversation, request),
-    findDocument: (address, at) => read("findDocument", address, at),
-    document: ((address: unknown, at: unknown) => read("document", address, at)) as JournalReads["document"],
-    scanDocuments: ((query: unknown, limit: unknown, cursor: unknown) => read("scanDocuments", query, limit, cursor)) as JournalReads["scanDocuments"],
-    commitsAfter: (after, limit) => read("commitsAfter", after, limit),
-    close: async () => {},
-  };
-}
+/** The first of the claim's journal calls refused, a commit past the channel's frame (commitWithin) or a read with no
+ *  room for its answer (heldReads): the claim's start answers for it (startAnswer). */
+let refusal: TurnTooLarge | ReadsBusy | undefined;
+const refused = (error: unknown): never => {
+  if (error instanceof TurnTooLarge || error instanceof ReadsBusy) refusal ??= error;
+  throw error;
+};
 
 /** The run's journal, the runner's of the claim: every write and read made there, under its fence. */
 function remoteJournal(claim: Claim): Journal {
   return {
-    ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args)),
+    ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args).catch(refused)),
     async commit(batches, receive) {
-      const { result, seqs } = (await channel.call("journal", "commit", [batches])) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
+      const { result, seqs } = (await commitWithin(() => channel.call("journal", "commit", [batches])).catch(refused)) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
       for (const [index, seq] of seqs) receive(index, seq);
       return result;
     },
@@ -170,7 +155,7 @@ channel.expose("loop", async (method, args) => {
         channel.post("runner", "live", [state, keeps]);
       }, LIVE_POLL_MS);
       try {
-        return await loop.start(init.claim);
+        return await startAnswer(loop.start(init.claim), () => refusal);
       } finally {
         clearInterval(poll);
       }

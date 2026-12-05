@@ -109,8 +109,9 @@ test("a Python script whose call is stopped while it starts runs no step of the 
   }
   assert.deepEqual(calls, [], "no tool call: the script never ran");
   assert.equal(killed.length, 1, "its worker was killed");
-  // A SIGKILL lands a moment after it is sent: the worker is gone (or dead, waiting to be reaped) soon after.
-  await until(async () => !running(killed[0]), "the worker is gone", 5_000);
+  // A SIGKILL lands a moment after it is sent: the worker is gone (or dead, waiting to be reaped) soon after. Jailed
+  // (AGENTRUN_SCRIPT_JAIL=required), the kill is of the child's process group, the negative of its leader's pid.
+  await until(async () => !running(Math.abs(killed[0])), "the worker is gone", 5_000);
 });
 
 test("a Python script's worker process holds none of the server's environment", { skip: process.platform !== "linux" && "reads /proc" }, async () => {
@@ -118,11 +119,13 @@ test("a Python script's worker process holds none of the server's environment", 
   process.env[sentinel] = "not-a-secret";
   const seen = [];
   try {
-    // While the script waits on its call, its worker is this process's `monty` child: what it was started with.
+    // While the script waits on its call, its worker is this process's `monty` child, or, jailed, its script host (and
+    // the idle one kept for the next script): what each was started with.
     const nested = {
       call: async () => {
         for (const pid of childrenOf(process.pid)) {
-          if (readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0].split("/").pop() !== "monty") continue;
+          const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+          if (argv[0].split("/").pop() !== "monty" && !argv.some((arg) => arg.endsWith("/script-host.js"))) continue;
           seen.push(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("="))));
         }
         return { text: "ran", fresh: true };

@@ -596,6 +596,26 @@ test("a run whose process writes a frame its channel never sends fails, in words
   for (const name of files) assert.equal((statSync(join(data, name)).mode & 0o777).toString(8), "600", `${name} is ${(statSync(join(data, name)).mode & 0o777).toString(8)}: ${said().slice(-400)}`);
 });
 
+test("a run whose turn's commit is past the channel's frame fails in words naming its bytes and the frame, and the runner goes on", { timeout: 180_000 }, async (t) => {
+  const { api, said } = await launched(t);
+  assert.equal((await api("POST", "/agents", { definition: { id: "huge", version: 1, name: "huge", instructions: "Answer.", skills: [], tools: [], model: "openai/gpt-6.1-sol" } })).status, 201);
+  const ended = async (content) => {
+    const { status, body: run } = await api("POST", "/agents/huge/runs", { input: { content } });
+    assert.equal(status, 202, JSON.stringify(run));
+    let view;
+    for (const end = Date.now() + 120_000; !["completed", "failed", "cancelled"].includes((view = (await api("GET", `/runs/${run.run_id}`)).body).status); await sleep(200)) {
+      assert.ok(Date.now() < end, `${content} never ended: ${JSON.stringify(view)}\nthe server said: ${said().split("\n").filter((line) => !line.includes("event=request")).join("\n").slice(-3000)}`);
+    }
+    return view;
+  };
+  const huge = await ended("Huge.");
+  assert.equal(huge.status, "failed", JSON.stringify(huge).slice(0, 2000));
+  assert.match(huge.error?.message ?? "", /^turn result too large \(\d+ bytes, frame 33554432\)$/, JSON.stringify(huge).slice(0, 2000));
+  t.diagnostic(`the run's error: ${JSON.stringify(huge.error)}`);
+  const fine = await ended("Answer.");
+  assert.equal(fine.status, "completed", JSON.stringify(fine).slice(0, 2000));
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // A run's own model key (model_key), from a run's own process: the runner opens it from the claim's launch (Held
 // runModelKey), at the claim and again for a message's key mid-turn (ClaimModelKey.fresh), and the process sends it.

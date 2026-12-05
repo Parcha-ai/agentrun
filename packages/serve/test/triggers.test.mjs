@@ -197,7 +197,7 @@ test("a trigger that would fire on a source this server has no kind for is refus
   }
   const kept = (await api("GET", "/triggers")).body.triggers.map((trigger) => JSON.stringify([trigger.target.agent_id, trigger.target.max_cost_usd ?? null]));
   assert.deepEqual(kept.sort(), [["capped", null], ["flow", 0.5], ["flow", null]].map((row) => JSON.stringify(row)).sort());
-  assert.deepEqual((await api("GET", "/capabilities")).body.features.triggers, { routes: true, sources: ["schedule", "webhook", "github", "composio", "email", "feed"], targets: ["start_run", "message_run"], min_every_s: 60, history_kept: 200, catchup_window_s: 3600, failures_to_pause: 5, public_url: false, webhook: { signing: "standard-webhooks/v1", signatures: ["standard", "github"], tolerance_s: 300, max_body_bytes: 262144, payload_kept_bytes: 16384, at_rest: "sealed" } });
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.triggers, { routes: true, sources: ["schedule", "webhook", "github", "composio", "email", "feed"], targets: ["start_run", "message_run"], min_every_s: 60, history_kept: 200, catchup_window_s: 3600, failures_to_pause: 5, public_url: false, webhook: { signing: "standard-webhooks/v1", signatures: ["standard", "github", "stream"], tolerance_s: 300, max_body_bytes: 262144, payload_kept_bytes: 16384, at_rest: "sealed" } });
   // A server started with no seal key handed over has one all the same (bootSealKey, in its data directory): what it keeps is always sealed.
   assert.equal((await api("GET", "/capabilities")).body.features.webhooks.at_rest, "sealed");
 });

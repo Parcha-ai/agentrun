@@ -39,9 +39,19 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
     const kept = await purgeKept(store, runId);
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
   }
+  spendsRead.seen?.(runId);
   const model = bookedSpend(entries, "model");
   return { usd: await spentOf(entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
+
+/** The reads spendOverStore makes of run `runId`, made and nothing summed (its journal, and a purged run's tombstone when
+ *  that reads empty): a read-ahead's (read-ahead.ts outsideSnapshot), so the spend is summed after its snapshot commits. */
+export async function spendReads(store: Store, runId: string, context: Context): Promise<void> {
+  if (!(await runEntries(store, runId, context)).length) await purgeKept(store, runId);
+}
+
+/** For tests: told each time spendOverStore sums a run's spend over its journal, with the run's id. */
+export const spendsRead: { seen?: (runId: string) => void } = {};
 
 /** spentOverStore over a run's journal `entries`. */
 async function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): Promise<number | null> {

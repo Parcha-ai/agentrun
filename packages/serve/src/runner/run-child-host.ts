@@ -94,13 +94,15 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import { toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
-import { Channel, ChannelClosed, FrameTooLarge } from "./run-channel.js";
+import { Channel, ChannelClosed } from "./run-channel.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
 import { type RunBigWrites, runBigWrites } from "./big-writes.js";
+import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
 import { runnerAdmit } from "../fetch-budget.js";
@@ -417,27 +419,69 @@ async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId
 // What crosses: data alone.
 
 /** `value` as data: every function, symbol and class's method left out, so nothing the runner holds is handed by
- *  reference to the run's process unless a target hands it on purpose. */
-export function dataOnly(value: unknown, seen = new Set<object>()): unknown {
-  if (value === null || typeof value !== "object") return typeof value === "function" || typeof value === "symbol" ? undefined : value;
-  if (ArrayBuffer.isView(value) || value instanceof Date || value instanceof RegExp || value instanceof ArrayBuffer) return value;
+ *  reference to the run's process unless a target hands it on purpose. `size`, when given, is added the most bytes the
+ *  data can serialize to (sizedData). */
+export function dataOnly(value: unknown, seen = new Set<object>(), size?: { bytes: number }): unknown {
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "function" || typeof value === "symbol") return undefined;
+    if (size) size.bytes += scalarBound(value);
+    return value;
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    // A view serializes as its own bytes (node:v8 writes it as a host object), not its buffer.
+    if (size) size.bytes += value.byteLength + 32;
+    return value;
+  }
+  if (value instanceof Date || value instanceof RegExp) {
+    if (size) size.bytes += value instanceof RegExp ? 2 * value.source.length + 32 : 16;
+    return value;
+  }
   if (seen.has(value)) return undefined;
   seen.add(value);
   try {
-    if (Array.isArray(value)) return value.map((item) => dataOnly(item, seen));
-    if (value instanceof Map) return new Map([...value].map(([k, v]) => [dataOnly(k, seen), dataOnly(v, seen)]));
-    if (value instanceof Set) return new Set([...value].map((v) => dataOnly(v, seen)));
-    if (value instanceof Error) return Object.assign(new Error(value.message), { name: value.name });
+    if (size) size.bytes += 16;
+    if (Array.isArray(value)) return value.map((item) => dataOnly(item, seen, size));
+    if (value instanceof Map) return new Map([...value].map(([k, v]) => [dataOnly(k, seen, size), dataOnly(v, seen, size)]));
+    if (value instanceof Set) return new Set([...value].map((v) => dataOnly(v, seen, size)));
+    if (value instanceof Error) {
+      const error = Object.assign(new Error(value.message), { name: value.name });
+      if (size) size.bytes += 2 * (error.message.length + error.name.length + (error.stack?.length ?? 0)) + 64;
+      return error;
+    }
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value)) {
       const member = (value as Record<string, unknown>)[key];
       if (typeof member === "function" || typeof member === "symbol") continue;
-      Object.defineProperty(out, key, { value: dataOnly(member, seen), enumerable: true, writable: true, configurable: true });
+      if (size) size.bytes += 2 * key.length + 16;
+      Object.defineProperty(out, key, { value: dataOnly(member, seen, size), enumerable: true, writable: true, configurable: true });
     }
     return out;
   } finally {
     seen.delete(value);
   }
+}
+
+/** The most bytes a scalar serializes to (node:v8): a string two a character (a two-byte string's) and its tag, length
+ *  and padding; a number a tag and a double; a bigint its digits. */
+function scalarBound(value: unknown): number {
+  switch (typeof value) {
+    case "string":
+      return 2 * value.length + 16;
+    case "bigint":
+      return value.toString(16).length + 32;
+    case "number":
+      return 16;
+    default:
+      return 2;
+  }
+}
+
+/** `value` as data (dataOnly), and the most bytes it can serialize to: an answer whose bound is within a page's bytes
+ *  crosses as itself without being serialized to be measured (crossing). */
+export function sizedData(value: unknown): { readonly data: unknown; readonly bound: number } {
+  const size = { bytes: 16 };
+  const data = dataOnly(value, new Set(), size);
+  return { data, bound: size.bytes };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -460,6 +504,15 @@ const ownClaim: Check = (args, bound) => {
   return claim?.runId === bound.claim.runId && claim.epoch === bound.claim.epoch;
 };
 const always: Check = () => true;
+
+/** A run's process's ask of the launch hook's host about one call a tool quota checks (learning-judge.ts toolCheckOf),
+ *  as its runner puts it: the call's tool and arguments as the process sends them, and the run's agent, id and labels as
+ *  the runner's row of it says, never the process's word for them. */
+export function checkedCallOf(asked: unknown, run: { readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, runId: string): ToolCheckQuestion {
+  const call = asked as { tool?: unknown; arguments?: unknown } | null;
+  if (!call || typeof call !== "object" || typeof call.tool !== "string") throw new ClaimRefused("a run's tool check names its tool");
+  return { kind: "tool_check", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, tool: call.tool, arguments: call.arguments };
+}
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
  *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
@@ -654,15 +707,24 @@ export interface PageCap {
   /** Told when a page was read with fewer records than asked to fit: its read, the records asked, those given, and the
    *  bytes the page asked for held. */
   readonly shrunk: (read: string, asked: number, given: number, bytes: number) => void;
+  /** An answer past `bytes` (one record larger than a page may hold, or an unpaged read of one), held for the run's
+   *  process to pull in pieces (big-reads.ts). */
+  readonly held: HeldReads;
+  /** The run's channel ended: every answer held for it is let go. */
+  close(): void;
 }
 
-/** The page cap of a claim's reads over a channel whose frame is `frame` bytes: a page cut to fit is logged once a run. */
-export function pageCapOf(frame: number, runId: string, log: (line: string) => void): PageCap {
+/** The page cap of a claim's reads over a channel whose frame is `frame` bytes: a page cut to fit is logged once a run.
+ *  `held`: the bounds of its answers pulled in pieces (big-reads.ts heldReads; a test's). */
+export function pageCapOf(frame: number, runId: string, log: (line: string) => void, held: Parameters<typeof heldReads>[1] = {}): PageCap {
   let told = false;
+  const answers = heldReads(frame, held);
   return {
     bytes: Math.floor(frame / 2),
     frame,
     fitted: new Map(),
+    held: answers,
+    close: () => answers.close(),
     shrunk(read, asked, given, bytes) {
       if (told) return;
       told = true;
@@ -677,26 +739,42 @@ export function pageCapOf(frame: number, runId: string, log: (line: string) => v
  *  What a page holds grows with its records' sizes, never with how many the journal holds. A read whose last page was
  *  cut starts its next at what that one held (cap.fitted), or at twice that when it held under half a page's bytes, so
  *  it grows back to the caller's limit as its records shrink.
- *  One record larger than the channel's frame cannot cross at all: that fails in words naming its size. A read with no
- *  cap, or a limit that is not a count, is answered as it is. */
+ *  A page of one record still past `cap.bytes` crosses in pieces (crossing). A read with no cap, or a limit that is not
+ *  a count, is answered as it is. */
 async function pagedWithin(cap: PageCap | undefined, method: string, limit: unknown, read: (limit: unknown) => Promise<unknown>): Promise<unknown> {
   if (!cap || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return dataOnly(await read(limit));
   const fitted = cap.fitted.get(method);
   let given = fitted === undefined ? limit : Math.min(limit, fitted.bytes * 2 <= cap.bytes ? fitted.given * 2 : fitted.given);
-  let answer = dataOnly(await read(given));
-  let bytes = serialize(answer).length;
+  // A page is serialized to be measured only when its bound (sizedData) is past what a page may hold.
+  const measured = async (count: number) => {
+    const { data, bound } = sizedData(await read(count));
+    const body = bound > cap.bytes ? serialize(data) : undefined;
+    return { answer: data, body, bytes: body?.length ?? bound };
+  };
+  let { answer, body, bytes } = await measured(given);
   const whole = given === limit ? bytes : undefined;
   while (bytes > cap.bytes && given > 1) {
     given = Math.max(1, Math.floor(given / 2));
-    answer = dataOnly(await read(given));
-    bytes = serialize(answer).length;
+    ({ answer, body, bytes } = await measured(given));
   }
-  if (bytes > cap.frame) throw new FrameTooLarge(`one record of ${bytes} bytes is larger than the channel's ${cap.frame}`);
   // Where the next page of this read starts from: a page of fewer records than asked, or one that held more than the
   // last such page. Once that is twice any limit asked, a page starts at its caller's limit again.
   if (given < limit || (fitted !== undefined && given > fitted.given)) cap.fitted.set(method, { given, bytes });
   if (given < limit && whole !== undefined) cap.shrunk(method, limit, given, whole);
-  return answer;
+  return body ? crossing(cap, answer, body) : answer;
+}
+
+/** How `answer` (data alone) crosses to the run's process: as itself, or, past what one page may hold (`cap.bytes`, half
+ *  the frame), as a stand-in its process pulls in pieces (big-reads.ts), once there is room to hold it (a promise of
+ *  it). One past what a read may carry fails in words naming its size. `body`: its serialized bytes, when already made. Without them it is serialized only when its bound
+ *  is past a page (sizedData), so a read the size of a record is not serialized twice. */
+function crossing(cap: PageCap | undefined, answer: unknown, body?: Uint8Array): unknown {
+  if (!cap) return dataOnly(answer);
+  if (body) return body.length <= cap.bytes ? answer : cap.held.hold(body);
+  const { data, bound } = sizedData(answer);
+  if (bound <= cap.bytes) return data;
+  const bytes = serialize(data);
+  return bytes.length <= cap.bytes ? data : cap.held.hold(bytes);
 }
 
 /** One of a journal's reads, `method` with the arguments the run's process passed (it passes no context: the read is made
@@ -707,11 +785,11 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
     case "conversation":
     case "task":
     case "submission":
-      return dataOnly(await (reads[method] as (id: unknown, context: unknown) => Promise<unknown>)(args[0], BACKGROUND_CONTEXT));
+      return crossing(cap, (await (reads[method] as (id: unknown, context: unknown) => Promise<unknown>)(args[0], BACKGROUND_CONTEXT)));
     case "entry":
-      return dataOnly(args.length >= 2 ? await reads.entry(args[0] as never, args[1] as never, BACKGROUND_CONTEXT) : await reads.entry(args[0] as never, BACKGROUND_CONTEXT));
+      return crossing(cap, (args.length >= 2 ? await reads.entry(args[0] as never, args[1] as never, BACKGROUND_CONTEXT) : await reads.entry(args[0] as never, BACKGROUND_CONTEXT)));
     case "findLatestHeadMarker":
-      return dataOnly(await reads.findLatestHeadMarker(args[0] as never, args[1] as never, BACKGROUND_CONTEXT));
+      return crossing(cap, (await reads.findLatestHeadMarker(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
     case "scanConversations":
     case "scanEntries":
     case "scanTasks":
@@ -719,10 +797,10 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
     case "scanDocuments":
       return pagedWithin(cap, method, args[1], (limit) => (reads[method] as (q: unknown, l: unknown, c: unknown, x: unknown) => Promise<unknown>)(args[0], limit, args[2], BACKGROUND_CONTEXT));
     case "submissionByRequest":
-      return dataOnly(await reads.submissionByRequest(args[0] as never, args[1] as never, BACKGROUND_CONTEXT));
+      return crossing(cap, (await reads.submissionByRequest(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
     case "findDocument":
     case "document":
-      return dataOnly(await (reads[method] as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(args[0], args[1], BACKGROUND_CONTEXT));
+      return crossing(cap, (await (reads[method] as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(args[0], args[1], BACKGROUND_CONTEXT)));
     case "commitsAfter":
       return pagedWithin(cap, method, args[1], (limit) => reads.commitsAfter(args[0] as never, limit as never, BACKGROUND_CONTEXT));
     default:
@@ -1381,8 +1459,11 @@ export const childArgv = (): string[] => [process.execPath, "--import", serveFil
  *  run (launch.sdk): its agent runs in the caller's application, and its loop here reads the evidence it posts and closes
  *  its inbox. A CLI capture (launch.cli_learning) likewise only receives source evidence and serves owner corrections.
  *  A native run (launch.native): its agent is the source machine's own sign-in, reached through the server's
- *  connectors, whose rows are the server's. */
-export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native" | "cli_learning">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native) || Boolean(launch.cli_learning);
+ *  connectors, whose rows are the server's. A pane (launch.pane, pane-loop.ts): its code runs in its sandbox, and its CLI
+ *  on the runner as a child of the runner's own (in the pane's jail where the host gives one); the loop opens the agent's
+ *  workspace (on Archil, its runner's alone) and seals the session's handover with the runner's seal key, neither of
+ *  which a run's own process holds. */
+export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native" | "cli_learning" | "pane">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native) || Boolean(launch.cli_learning) || launch.pane !== undefined;
 
 /** The words a run on this machine's own Claude Code login (the `machine` place: claude-login.ts machineFolder, ~/.claude
  *  or the server's CLAUDE_CONFIG_DIR) is refused in where each run is a user of its own: only AgentRun's own login folder
@@ -1855,10 +1936,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           keyPipe.end(keys);
           const socket = child.stdio[4] as Socket;
           let broke: Error | undefined;
-          channel = runChannel(socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
+          let pages: PageCap | undefined;
+          channel = runChannel(socket, (why) => { broke ??= why; pages?.close(); }, SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
           const bound: Bound = { claim, agentId: runRow.agentId, revisionId: runRow.revisionId };
-          // Each page the run's process reads of its journal fits the channel, however long the run: a resume reads all of it.
-          const pages = pageCapOf(channel.maxFrame, claim.runId, log);
+          // Each page the run's process reads of its journal fits the channel, however long the run: a resume reads all of
+          // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
+          pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
           channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, pages));
           const posts = traced;
@@ -1903,6 +1986,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // secrets, so it cannot cut them itself.
                 return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
+              case "toolCheck":
+                return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }

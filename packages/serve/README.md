@@ -1777,7 +1777,8 @@ owner's.
   launch keeps the disk it used, and whether it was the launch's or the agent's, so every claim, revoke and reclaim of
   that run acts on that one disk, after a restart too. Any disk in the key's region may be named, by design: this
   server has one owner, and a backend that launches runs for its customers is a trusted caller. Isolation comes from a
-  disk per boundary.
+  disk per boundary. On an API-only server a launch disk belongs to the first workspace whose run names it (see
+  [Workspaces](#workspaces)).
 - **The plan's disk limit.** Archil's free plan allows 5 disks per region. When Archil refuses to make an agent's disk
   for its plan's limit, the run fails in words ("your Archil plan allows 5 disks; upgrade or delete an agent"); no run
   falls back to a shared disk.
@@ -2715,6 +2716,14 @@ them. None of them goes around the run's tool settings:
   `npm i @pydantic/monty@1.6.0` beside the server adds it; with npx, `npx -p @parcha/agentrun -p
   @pydantic/monty@1.6.0 agentrun`. It has builds for glibc Linux and macOS, x64 or arm64, and Windows x64, none for
   musl. An install without it runs JavaScript scripts, and a Python one answers that line, with nothing run.
+- `AGENTRUN_SCRIPT_JAIL=required` (Linux) runs every script, in either language, in a jailed child the runner spawns,
+  confined by `agentrun-jail` (the image's `/usr/local/bin/agentrun-jail`; `AGENTRUN_SCRIPT_JAIL_PATH` names another).
+  The child has no environment, no network and no reach into another process. It reads only Node, the script host and
+  its engine, and it runs under no_new_privs and a seccomp filter. The loop, the model calls, the gate, the journal, the
+  deadline and the kill stay in the run's process, and only the model-written script runs in the jailed child; the run's
+  process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
+  runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
+  none. Unset or `off` (the default) runs scripts in the run's process, as before.
 
 A paid call made through `tools_call` or a script is held at its price before it is sent and settled once, as a direct
 call is, so the cap holds it. A run with a desktop or a phone has this same `codemode`, its computer's tools among
@@ -3937,9 +3946,10 @@ comment event has neither, so no `head_sha` or `base_sha` at all), read from the
 agent's instructions can read what it was given; a sender's words there are cut to 200 characters, their quotes and brackets escaped, and a closing tag in
 the body, in any case, is defused.
 
-A webhook trigger's `signature` names its scheme, one of a table of them: `standard` (the default, above) or `github`,
-for a GitHub repository or organization webhook. A request is checked by the one scheme whose signature header it
-carries (`webhook-signature`, `X-Hub-Signature-256`), and the scheme gives its firing key, from what its signature
+A webhook trigger's `signature` names its scheme, one of a table of them: `standard` (the default, above), `github`,
+for a GitHub repository or organization webhook, or `stream`, for a Sandbar Stream ring (below). A request is checked by
+the one scheme whose signature header it carries (`webhook-signature`, `X-Hub-Signature-256`, `X-Stream-Signature`),
+and the scheme gives its firing key, from what its signature
 covers, and its event. With `github`, paste the trigger's whole `whsec_...` secret, as it is, into the GitHub webhook's
 Secret (content type `application/json`): each delivery is checked by `X-Hub-Signature-256: sha256=<hex HMAC-SHA256 of
 the raw body>`, keyed by the UTF-8 bytes of that string. GitHub signs the body alone, not `X-GitHub-Delivery` nor a
@@ -3953,6 +3963,32 @@ checked before the body is read.
 
 A webhook trigger takes no `composio` signature (`422`, pointing to the console's Triggers → New app trigger): Composio's
 events start runs through a [Composio trigger](#composio-triggers), whose server makes and keeps the subscription.
+
+`stream` takes a [Sandbar Stream](https://www.sandbar.com/technology/stream-mcp) ring's webhook: Stream's iPhone app
+posts each saved interaction as `{"text": "what was said", "interaction_id": "..."}` and, with Sign requests on, signs
+it `X-Stream-Signature: t=<Unix seconds>,v1=<hex HMAC-SHA256 of "{t}.{body}">` under the UTF-8 bytes of the whole
+secret Stream shows, `swh_` prefix included, with `t` held to the same 300 s window. Stream makes that secret, so a
+stream trigger is the one webhook trigger whose secret is given, not made here: its create answers no `signing_secret`
+(its `secret.set` is false, and a `note` says how to give it), every request is the one `401` until it is given, and the
+owner gives it with `PUT /v2/triggers/{id}/secret` and the body `{"secret": "swh_..."}` (the console's Set secret on the
+trigger's page). It is sealed as a minted secret is, cut from what a run shows and an import keeps, and never answered:
+the answer is its metadata alone. `POST /v2/triggers/{id}/secret` still takes no body and mints, so for a stream trigger
+it is `422` naming PUT, and PUT is `422` for a trigger whose secret is made here. A PATCH may not move a trigger
+between a secret made here and Stream's (`422` under `source.signature`): make a new trigger for the other. The firing's
+key is the signed body's `interaction_id`, so a note Stream posts again is the same firing; its event is `interaction`,
+and `where` reads `/text`. A trigger that wakes only on notes that start with a name:
+
+```json
+{ "kind": "webhook", "signature": "stream",
+  "accept": [ { "event": "interaction", "where": [ { "pointer": "/text", "prefix": "Arun" } ] } ] }
+```
+
+Stream's phone sends each interaction once, waits 5 s, follows no redirect and does not retry, so the server answers
+before any run starts; a note no rule takes is `200 {"ok": "ignored"}` and stays in Stream.
+
+The bundled `stream-router` template sets this up whole: one Jev route on each note picks your assistant (by the name a
+note starts with), a researcher, a coder or no agent at all, and its apply's warning says to give the trigger Stream's
+secret ([templates](templates/README.md#workflow-packages)).
 
 `accept` makes a trigger take only the events it names, from the delivery alone:
 
@@ -4400,7 +4436,9 @@ on the saved Composio server that need maps to, its `config` filled from the par
 warning, as a github trigger is with GitHub not connected. The first package is `code-review`, a code review agent for one GitHub repository;
 `agent-scout` finds where a repository's app needs an agent ([Suggested agents](#suggested-agents)). The format and the
 rules of an apply are in [templates/README.md](https://github.com/Parcha-ai/agentrun/blob/main/packages/serve/templates/README.md);
-`agentrun template validate DIR` checks a folder as the server does.
+`agentrun template validate DIR` checks a folder as the server does. A package's agent is agentic or, when its manifest
+names a workflow file, a workflow revision of that workflow, its parameters filled in its text: `stream-router` is one,
+a Sandbar Stream ring's router ([workflow packages](templates/README.md#workflow-packages)).
 
 `GET /v2/marketplace/templates` lists the templates on [marketplace.agentrun.ai](https://marketplace.agentrun.ai), the
 list the marketplace publishes (`/search.json`), each with `here`, the id of the package on this server that it is
@@ -4471,7 +4509,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /runs/{id}/computer` | This server's own (`computer/1`): the run's live computer view for the owner, one family for every kind, `{state: "off", hold, why?}`, `{state: "none", kind, hold}` or `{state: "live", kind, viewer, hold}`, its viewer under `/runs/{id}/computer/live/`; the browser is kind `browser` here, beside its own route ([the live view](#the-browsers-live-view)). |
 | `GET` and `POST /settings/api-keys`, `DELETE /settings/api-keys/{api_key_id}` | [API keys for your apps](#api-keys-for-your-apps), this server's own routes (`x-agentrun-serve: "apikeys/1"`): the keys the owner makes in the console, each shown once and kept as a keyed hash. Making and revoking take the owner's signed-in session. |
 | `GET`, `PUT` and `DELETE /settings/webhook`, `POST /settings/webhook/test`, `GET /settings/webhook/deliveries` and `POST .../deliveries/{webhook_id}/redeliver` | [Webhooks](#webhooks), this server's own routes (`x-agentrun-serve: "webhook/1"`): the URL run notices are POSTed to, signed by the Standard Webhooks spec; never its secret but once. |
-| `GET` and `POST /triggers`, `GET`, `PATCH` and `DELETE /triggers/{id}`, `POST /triggers/{id}/fire`, `GET /triggers/{id}/firings`, `POST /triggers/{id}/secret`, `POST /hooks/{id}` (no token: [signed](#webhook-triggers)) | [Schedules](#schedules), this server's own routes (`x-agentrun-serve: "trigger/1"`): schedules that start an agent's capped runs, each firing once, and their history. |
+| `GET` and `POST /triggers`, `GET`, `PATCH` and `DELETE /triggers/{id}`, `POST /triggers/{id}/fire`, `GET /triggers/{id}/firings`, `POST` and `PUT /triggers/{id}/secret`, `POST /hooks/{id}` (no token: [signed](#webhook-triggers)) | [Schedules](#schedules), this server's own routes (`x-agentrun-serve: "trigger/1"`): schedules that start an agent's capped runs, each firing once, and their history. |
 | `GET /templates`, `POST /templates/{name}/apply` | [Templates](#templates), this server's own routes (`x-agentrun-serve: "templates/1"`): the template packages it ships, and an apply that makes one's agent and triggers, all or nothing. |
 | `GET /marketplace/templates` | [Templates](#templates), this server's own route (`x-agentrun-serve: "marketplace/1"`): marketplace.agentrun.ai's templates as this server read them, each with the package here that it is. |
 | `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`initialize`, `ping`, `tools/list`, `tools/call`), answered as JSON, stateless. Its ten tools call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
@@ -4832,10 +4870,22 @@ so a credential copied to another workspace's row does not open. A preview is of
 operator's MCP origins (`AGENTRUN_API_ONLY_MCP_ORIGINS`), any other `404` before anything is sent. A sign-in
 (`/oauth/start`) and the Composio triggers' routes stay unscoped.
 
-Launch disks (`archil_disk` on a run's start) are the backend's to map to its tenants: the server keeps no record of which
-tenant a disk it did not make is for, and a run in a workspace may name any of them. It names no agent's own disk
-(`GET /agents/{id}/archil`) outside its workspace: that reads as a disk Archil does not have (`422` at
-`archil_disk.disk_id`, in the same words).
+A launch disk (`archil_disk` on a run's start) belongs to the first workspace whose run names it: the server keeps that
+binding, once a disk Archil has passes its check and before the run is made, and every other caller that names it, a
+run of another workspace or a request with no header, reads it as a disk Archil does not have (`422` at
+`archil_disk.disk_id`, in those words, never naming the workspace that has it), before any run is made or mount
+credential minted. A run's mount credential is minted on the whole disk, so two callers on one disk would reach each
+other's folders, and one's delete of the disk would take the other's. Of two workspaces naming a disk at once, one binds
+it. A request with no header has no workspace to bind: it names a disk no workspace has bound, as before, and binds
+none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
+same words; an agent's own disk binds nothing.
+
+"First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
+in its own workspace, else its agent's: a disk only one workspace's runs named is bound to that workspace at the next
+start or claim that names it, and one only runs in no workspace named is no workspace's to bind. A disk runs of two
+workspaces named, or of a workspace and of none, is refused to every caller: `422` at `archil_disk.disk_id`, reason
+`disk_shared`, naming no workspace. Each claim of a run on a launch disk checks the binding again, so a run queued or
+reopened on a disk another workspace holds fails at its claim, before any mount credential is minted.
 
 A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
 in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or
@@ -5125,6 +5175,46 @@ undecided, and `GET /v2/capabilities`' `learning` answers `kept: false`, `judged
 the hook set it answers `kept: true, judged_by: "host"`; a server that is not API-only answers
 `kept: true, judged_by: null`. An older server sends none of the three.
 
+#### A run's tool calls a quota checks
+
+A run's tool quota (RunCreate `tool_quotas[i]`) with `check: true` puts each call it covers to the same host, over the
+same hook, on any server with one (`capabilities.features.tool_quota_check`; a server with no hook refuses `check` with
+422):
+
+```json
+{ "kind": "tool_check", "event_id": "chk_...", "agent_id": "outreach", "run_id": "run_...",
+  "labels": { "job": "job_123" }, "tool": "email_send",
+  "arguments": { "to": ["ana@example.com"], "subject": "Our call", "text": "..." } }
+```
+
+`tool` is the settings key the call is asked as (`email_send`, `mcp:<server>/<tool>`), and `labels` the run's as its
+start gave them: the host's own names for whose run it is. `arguments` are the call's as the model made it, except that
+a string the tool's own input schema marks as encoded bytes (a `contentEncoding`, or a `format` of `byte`, `binary`,
+`base64` or `data-url`) is decoded and sent as the text it holds. A whole email (a mail API's `raw` MIME message) is sent
+as its headers, their encoded words decoded, and each part's text, decoded from its transfer encoding and charset; text
+(UTF-8, or UTF-16 with its byte order mark) is sent as text. Only binary, such as an attached PDF or an image, is sent as
+`[N bytes of encoded content, left out of the check]`, with what stands beside it (the file's name and type, or a MIME
+part's headers) as it is. The decision is the bytes', not a declared type's, and no field's name is read. A string that
+is not clean base64 and does not decode to text is sent as it is.
+
+The call's own text counts in full against the 256 KiB a check takes: every unmarked field, a message's headers and its
+inline parts, and the notes. Its text attachments share only the room that leaves. A text attachment is a MIME part
+attached as a file (it gives a filename, or says `Content-Disposition: attachment`) whose body is text, such as a CSV, or
+a marked field whose text is no message. Each is sent whole when there is room. Otherwise the room is shared out
+fairly, smallest first, so a small file beside a large one is read whole. One that does not fit is sent from its start
+and ends in `[N more bytes of the text attachment <name>, not checked]`, where `<name>` is the part's filename or the
+field's JSON Pointer. So a mail with a 300 KB report attached is checked on the report's first rows and its own text;
+text past that in the attachment is not.
+
+The call is asked about once it would run, after the quota's `most` and after its `ask` and the person's approval,
+so the host never hears of a call that does not run. A replay-safe call run again after a crash is asked about again
+before it reruns, a rerun a person approves too. The host answers 2xx with `{"verdict": "allow"}`, or
+`{"verdict": "refuse", "message": "..."}`, whose message (on one line, at most 500 characters) is what the model reads
+in the refusal. Any other answer, or none within 10 s, refuses the call as unchecked, in words that say it may be
+retried. A refused call is never sent and frees its slot under `most`. A call whose own text is over 256 KiB as JSON
+is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
+host, so its call of a checked tool is refused, as for any quota.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:
@@ -5154,6 +5244,14 @@ Either way the bytes are streamed to disk, never held whole, so `max_body_bytes`
 `GET /v2/files` lists the server's uploads, pending and ready, newest first (`limit`, `cursor`), `GET /v2/files/{id}` reads
 one's record, and `DELETE /v2/files/{id}` removes it and its bytes (`204`): these three are this server's own
 (`x-agentrun-serve: "files/1"`).
+
+A backend in front of the server reads a ready file's bytes at `GET /v2/files/{id}/content` with a server token
+(`AGENTRUN_TOKENS`), to check the files a run names before it admits the run (`capabilities.features.files.content`).
+The answer is `application/octet-stream`, streamed and never past the file's `size_bytes` (its Content-Length); the file
+is read as `GET /v2/files/{id}` reads it, a request's workspace's own alone, and a pending, unknown or other workspace's
+file is `404`. A key made in the console, the console's session and a server token sent for a person (`AgentRun-Caller`)
+are `403` there: the host's own token alone reads the bytes. It is not an operation of the served document: no client
+calls it, and a proxy serving the document's operations never hands it on.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

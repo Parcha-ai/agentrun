@@ -1387,6 +1387,15 @@ describe("NodeForm, a schema for an out that names none", () => {
     expect(onDoc.mock.calls[0]![0]).toEqual(setField(setSchema(doc, "Agent", SCHEMA).doc, NEW, "out", "Agent").doc);
     expect(JSON.parse(host.querySelector<HTMLTextAreaElement>('[data-schema="Agent"] [aria-label="Schema Agent"]')!.value)).toEqual(SCHEMA);
   });
+  it("gives a call an open schema, so later steps still read the fields its tool returns (call.text, call.pages)", async () => {
+    const doc = setField(setField(placed("call"), NEW, "via", "tool").doc, NEW, "tool", "pdf_pages").doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, NEW, { onDoc });
+    await click(buttonOf(host, "Add a schema")!);
+    const OPEN = { type: "object", additionalProperties: true, required: [], properties: {} };
+    expect(onDoc.mock.calls[0]![0]).toEqual(setField(setSchema(doc, "Call", OPEN).doc, NEW, "out", "Call").doc);
+    expect(JSON.parse(host.querySelector<HTMLTextAreaElement>('[data-schema="Call"] [aria-label="Schema Call"]')!.value)).toEqual(OPEN);
+  });
   it("offers no new schema read only, where the out names one, or for a shell call, whose result has a fixed shape", () => {
     const shut = mount(placed("judge"), NEW, { readOnly: true });
     expect(buttonOf(shut, "Add a question")).toBeNull();

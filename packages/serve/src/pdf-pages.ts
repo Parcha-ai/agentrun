@@ -30,6 +30,19 @@ const run = promisify(execFile);
 
 /** `dpi`: the dpi the pages were drawn at (at most the asked one); null for an image that passed through. */
 export type PdfPages = { name: string; pageCount: number; dpi: number | null; pages: { page: number; image: string }[]; text: string };
+/** PdfPages as JSON Schema, served as pdf_pages's `output_schema` in capabilities.tools (tools.ts): open, so a field added
+ *  here later never fails a call node's `out` made from it. */
+export const PDF_PAGES_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
+  type: "object",
+  required: ["name", "pageCount", "dpi", "pages", "text"],
+  properties: {
+    name: { type: "string" },
+    pageCount: { type: "integer" },
+    dpi: { type: ["number", "null"] },
+    pages: { type: "array", items: { type: "object", required: ["page", "image"], properties: { page: { type: "integer" }, image: { type: "string" } } } },
+    text: { type: "string" },
+  },
+});
 
 /** Where pdf_pages reads and draws: the run's Workspace, the server's documents directory when it has one. */
 export type PdfWhere = { work: Workspace; documents?: string | undefined; signal?: AbortSignal };

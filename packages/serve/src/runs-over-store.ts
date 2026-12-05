@@ -53,7 +53,7 @@ import type { RunTrigger } from "./triggers.js";
 import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
 import { clip } from "@parcha/agentrun-web/server";
-import { isObject, type Json } from "./validate.js";
+import { IDEMPOTENCY_TTL_S, isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
 export type RunsStore = Pick<Store, "runs" | "command" | "commands" | "runOfOrigin">;
@@ -166,22 +166,50 @@ async function refuseSdkStop(store: RunsStore, runId: string): Promise<void> {
   if (isObject(launch) && launch.sdk) throw new ApiError("not_continuable", "This agent runs in your backend SDK. Cancel it using the original application's cancellation signal; its wrapper will report that outcome here.");
 }
 
+/** How many times a keyed pause or resume is read and written when another command of its kind keeps landing between its
+ *  read and its write (CommandRaced): each try reads the run's commands again. */
+const PAUSE_TRIES = 3;
+
 /** Pauses a workflow run, or resumes it (pauseRun/resumeRun): a pause or resume command the run's runner reads and applies.
  *  Verbatim from runs.ts pause: an agentic run has no pause here (501, a turn is stopped instead), an ended or cancelling one
  *  takes none (409). Returns the run id and whether it is paused; the route adds the run's status from its view. The runner
- *  acks the command in an agentrun.pause or agentrun.resume entry's commit (runner/commands.ts COMMAND_KINDS). */
-async function pauseOrResume(store: RunsStore, moment: RunMoment, paused: boolean): Promise<{ run_id: string; paused: boolean }> {
+ *  acks the command in an agentrun.pause or agentrun.resume entry's commit (runner/commands.ts COMMAND_KINDS).
+ *  `key`: the request's Idempotency-Key as its origin (server.ts originOf: hashed, never the key itself), kept on the
+ *  command in the same write. A command of its kind under that key already in the store is the request's, written by an
+ *  earlier try whose answer was lost (a restart before its key was kept, or another server on the store): nothing is
+ *  written, and `replayed` says so. Written only while the newest command of its kind is still the one read (CommandRaced),
+ *  so two tries at once write it once. A command older than the key's window (IDEMPOTENCY_TTL_S, at `now`) is no match.
+ *  The key is looked up before the run's state, so a retry after the run ended still replays the command it found.
+ */
+async function pauseOrResume(store: RunsStore, moment: RunMoment, paused: boolean, key?: string, now = Date.now()): Promise<{ run_id: string; paused: boolean; replayed?: true }> {
   if (moment.kind !== "workflow") throw unsupported("runs.pause", "Only a workflow run pauses here: an agentic run's turn is stopped with POST /runs/{id}/stop.");
-  if (moment.terminal || moment.cancelled) throw finished(moment);
-  await sendCommand(store, moment.id, { kind: paused ? "pause" : "resume", body: {} });
-  return { run_id: moment.id, paused };
+  const kind = paused ? "pause" : "resume";
+  if (key === undefined) {
+    if (moment.terminal || moment.cancelled) throw finished(moment);
+    await sendCommand(store, moment.id, { kind, body: {} });
+    return { run_id: moment.id, paused };
+  }
+  for (let tries = 1; ; tries++) {
+    const commands = (await store.commands(moment.id, 0)).filter((command) => command.kind === kind);
+    // Only within the key's window (IDEMPOTENCY_TTL_S), as idempotent() keeps a key's answer: past it, the same key is a
+    // new request, so a long run's reused key writes its command again. Read before the run's state: a retry of a request
+    // that was taken before the run ended is that request, replayed, never refused as a new one.
+    if (commands.some((command) => isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000)) return { run_id: moment.id, paused, replayed: true };
+    if (moment.terminal || moment.cancelled) throw finished(moment);
+    try {
+      await sendCommand(store, moment.id, { kind, body: { key } }, { after: { kind, id: commands.at(-1)?.id ?? 0 } });
+      return { run_id: moment.id, paused };
+    } catch (error) {
+      if (!(error instanceof CommandRaced) || tries >= PAUSE_TRIES) throw error;
+    }
+  }
 }
 
-/** Pauses a workflow run (pauseRun). */
-export const pause = (store: RunsStore, moment: RunMoment): Promise<{ run_id: string; paused: boolean }> => pauseOrResume(store, moment, true);
+/** Pauses a workflow run (pauseRun), under the request's key's origin when it sent one. */
+export const pause = (store: RunsStore, moment: RunMoment, key?: string, now?: number): Promise<{ run_id: string; paused: boolean; replayed?: true }> => pauseOrResume(store, moment, true, key, now);
 
-/** Resumes a paused workflow run (resumeRun). */
-export const resume = (store: RunsStore, moment: RunMoment): Promise<{ run_id: string; paused: boolean }> => pauseOrResume(store, moment, false);
+/** Resumes a paused workflow run (resumeRun), under the request's key's origin when it sent one. */
+export const resume = (store: RunsStore, moment: RunMoment, key?: string, now?: number): Promise<{ run_id: string; paused: boolean; replayed?: true }> => pauseOrResume(store, moment, false, key, now);
 
 /** The mode a message takes, as the old contract's table named it: a steer into the turn in flight, an answer to a question
  *  the run asked, or a follow-up turn of its own. The runner delivers a steer command as the right one from the run's state;

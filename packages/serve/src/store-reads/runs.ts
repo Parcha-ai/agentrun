@@ -7,7 +7,7 @@
 // the rows) by the run's handed sign-ins.
 import type { Context } from "@earendil-works/chord/context";
 import { type ImportedFrom, type RunLabels, type RunRow, type Store, stoppedByPerson } from "../store/store.js";
-import { spendOverStore } from "./cap.js";
+import { spendOverStore, spendReads } from "./cap.js";
 import { type CostBasis, storedBasisOf } from "../runner/metrics.js";
 
 /** A revision's kind, as the row names it. */
@@ -136,6 +136,27 @@ export async function readRun(store: Store, runId: string, context: Context): Pr
   const agent = await store.agents.get(run.agentId);
   const view = await joins(store, context).of(run);
   return { ...view, agentName: agent?.name ?? run.agentId };
+}
+
+/** The reads readRun makes of run `runId`, made and nothing summed: its row, its agent, its revision, and a running run's
+ *  spend's reads (spendReads), for a read-ahead (read-ahead.ts outsideSnapshot) whose build calls readRun, so the build
+ *  finds each kept and a running run's spend is summed after the snapshot commits, never inside it. */
+export async function readRunReads(store: Store, runId: string, context: Context): Promise<{ agent: string; revision: string } | undefined> {
+  const run = await store.runs.get(runId);
+  if (!run) return undefined;
+  await store.agents.get(run.agentId);
+  const kind = ((await store.agents.revision(run.revisionId))?.kind as RevisionKind) ?? "agentic";
+  if (runReadState(run, kind) === "running") await spendReads(store, runId, context);
+  return { agent: run.agentId, revision: run.revisionId };
+}
+
+/** Run `runId`'s revision kind and read state, as readRun reads them, from its row and its revision alone: a reader that
+ *  needs no more of the run reads no spend (a running run's spend is its whole journal's). */
+export async function runKindAndState(store: Store, runId: string): Promise<{ kind: RevisionKind; state: RunReadState } | undefined> {
+  const run = await store.runs.get(runId);
+  if (!run) return undefined;
+  const kind = ((await store.agents.revision(run.revisionId))?.kind as RevisionKind) ?? "agentic";
+  return { kind, state: stateOf(run, kind) };
 }
 
 /** The run started under origin `key`, with the fingerprint recorded then (as the old runOfOrigin answered it); undefined

@@ -132,6 +132,10 @@ export interface ClaimMcp {
    *  a pin in any layer to (tool-gate.ts pinRefusal). Undefined for a listing with no `properties` object, and for any
    *  other tool. */
   argumentsOf(name: string): ReadonlySet<string> | undefined;
+  /** A pinned tool's input schema as the run's pin holds it (and offers it to the model), by its catalog name: what a call a
+   *  tool quota checks has its encoded bytes found by (tool-quotas.ts checkedArguments). Undefined for any other tool; a
+   *  claim with none finds no bytes, and a large call is refused unchecked. */
+  schemaOf?(name: string): unknown;
   /** What an asked call of a pinned tool costs on its card (main's: its price, else "not metered"; a monid endpoint priced
    *  by usage, "priced by usage", never read from monid before the person answers); undefined otherwise. */
   priceOf(name: string): ApprovalPrice | undefined;
@@ -274,6 +278,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   }
   const catalog = new Map<string, string>();
   const declared = new Map<string, ReadonlySet<string>>();
+  const schemas = new Map<string, unknown>();
   const tools: HostTool[] = [];
   // A server the run was handed no credential for: the gateway refuses every call of it unsent, in those words, until a
   // message hands one. Its tools are still listed here; mcpWhereHeld leaves them out where that is safe.
@@ -286,6 +291,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       catalog.set(wire, name);
       const properties = (tool.inputSchema as { properties?: unknown } | undefined)?.properties;
       if (typeof properties === "object" && properties !== null && !Array.isArray(properties)) declared.set(name, new Set(Object.keys(properties)));
+      schemas.set(name, tool.inputSchema);
       tools.push({
         name: wire,
         description: tool.description || tool.title || `${tool.name}, a tool of the MCP server ${server}.`,
@@ -306,6 +312,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     unconnected,
     catalogOf: (tool) => catalog.get(tool),
     argumentsOf: (name) => declared.get(name),
+    schemaOf: (name) => schemas.get(name),
     priceOf(name) {
       const parsed = mcpNameOf(name);
       const pinned = parsed && Object.hasOwn(pin, parsed.server) ? pin[parsed.server] : undefined;
@@ -384,6 +391,7 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
       const declared = byCatalog.get(name)?.arguments;
       return declared ? new Set(declared) : undefined;
     },
+    schemaOf: (name) => byCatalog.get(name)?.inputSchema,
     priceOf: (name) => byCatalog.get(name)?.price,
     effectOf: (name) => byCatalog.get(name)?.effect,
     fresh: () => held.fresh(),

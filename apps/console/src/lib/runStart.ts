@@ -51,7 +51,7 @@ export type Schema = { $ref?: string; type?: string | string[]; properties?: Rec
 /** A schema with its local `$ref` followed as the DSL resolves one: `#/definitions/<name>` (or `#/$defs/<name>`) names
  *  the input schema's own definition, else the workflow's schema of that name. A ref it cannot follow (or a cycle) is
  *  left as it is. */
-function derefIn(root: Schema, schemas: Record<string, Schema>) {
+export function derefIn(root: Schema, schemas: Record<string, Schema>) {
   return (s: Schema | undefined): Schema | undefined => {
     const seen = new Set<string>();
     while (s?.$ref && !seen.has(s.$ref)) {
