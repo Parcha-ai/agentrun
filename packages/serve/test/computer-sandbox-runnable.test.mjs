@@ -129,6 +129,43 @@ test("an agent whose computer is an e2b sandbox with no key saved is refused in 
   assert.doesNotMatch(said.started[2], PLACE_WORDS);
 });
 
+test("a vendor's box follows its keys saved or removed in Settings → Computers, and Archil's settings, with no restart: capabilities' boxes and a new agent's place check read it again", async (t) => {
+  // No Docker box listed, so a new agent with bash and no place is refused (Mode 1), told which boxes it may name.
+  const api = await server(t, { env: { AGENTRUN_BOXES: "e2b,archil" } });
+  const boxes = async () => Object.fromEntries((await api("GET", "/capabilities")).body.places.boxes.filter((box) => box.id === "e2b" || box.id === "archil").map((box) => [box.id, [box.available, box.reason]]));
+  /** The boxes a new agent that needs a shell and names no place is told it may name (place.ts placeToName). */
+  const named = async () => {
+    const made = await api("POST", "/agents", { definition: { id: "shell", version: 1, name: "shell", instructions: "Answer.", skills: [], tools: ["bash"] } });
+    assert.equal(made.status, 422, JSON.stringify(made.body));
+    const place = made.body.error.fields.find((one) => one.field === "definition.place");
+    return /box: <([^>]*)>/.exec(place?.fix ?? "")?.[1];
+  };
+  assert.deepEqual(await boxes(), { e2b: [false, "needs E2B_API_KEY"], archil: [false, "needs ARCHIL_API_KEY"] }, "neither box's keys are set at the start");
+  assert.equal(await named(), "none is set up");
+  // E2B's key saved: its box is offered, and a new agent is told to name it, with no restart.
+  assert.equal((await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: "fake-test-key" })).status, 200);
+  assert.deepEqual(await boxes(), { e2b: [true, "configured; not probed at start"], archil: [false, "needs ARCHIL_API_KEY"] }, "E2B's key saved: its box is offered");
+  assert.equal(await named(), "one of: e2b");
+  // Its key removed (null): the box is not offered again.
+  assert.equal((await api("PUT", "/computers/e2b/keys", { E2B_API_KEY: null })).status, 200);
+  assert.deepEqual(await boxes(), { e2b: [false, "needs E2B_API_KEY"], archil: [false, "needs ARCHIL_API_KEY"] }, "E2B's key removed: its box is not offered");
+  assert.equal(await named(), "none is set up");
+  // Archil on, its account key saved with its settings: its box is offered (its key and its region); off, it has no
+  // region again.
+  assert.equal((await api("PUT", "/workspace/archil", ARCHIL)).status, 200);
+  assert.deepEqual(await boxes(), { e2b: [false, "needs E2B_API_KEY"], archil: [true, "configured; not probed at start"] }, "Archil's settings saved: its box is offered");
+  assert.equal((await api("DELETE", "/workspace/archil")).status, 200);
+  const off = (await boxes()).archil;
+  assert.equal(off[0], false, "Archil off: its box is not offered");
+  assert.match(off[1], /archilRegion/, "naming its region");
+  // Saves sent at once: the box ends as the key ends, never at an earlier read's answer.
+  for (const order of [["fake-test-key", null], [null, "fake-test-key"], ["fake-test-key", null, "fake-test-key"]]) {
+    await Promise.all(order.map((value) => api("PUT", "/computers/e2b/keys", { E2B_API_KEY: value })));
+    const e2b = (await api("GET", "/computers")).body.kinds.find((one) => one.kind === "sandbox").providers.find((one) => one.id === "e2b");
+    assert.equal((await boxes()).e2b[0], e2b.secrets[0].set, `the box agrees with the saved key after ${JSON.stringify(order)}`);
+  }
+});
+
 /** A Daytona sandbox ready in Mode 2: warned of nothing at its save, never refused for its computer at its run's start. */
 const ready = (said) => {
   assert.deepEqual([said.saved, said.refused], [[], []], JSON.stringify(said));
