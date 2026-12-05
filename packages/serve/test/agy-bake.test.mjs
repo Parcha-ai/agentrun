@@ -281,7 +281,7 @@ test("as root, the real agy 1.5.14 bakes from its pinned archive and runs exec-o
   const home = mkdtempSync("/tmp/agyhome-");
   chownSync(home, RUNNER, RUNNER);
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const version = spawnSync(binary, ["--version"], { uid: RUNNER, gid: RUNNER, cwd: home, env: { PATH: "/usr/bin:/bin", HOME: home, AGY_CLI_DISABLE_AUTO_UPDATE: "1" }, encoding: "utf8", timeout: 60_000 });
+  const version = spawnSync(binary, ["--version"], { uid: RUNNER, gid: RUNNER, cwd: home, env: { PATH: "/usr/bin:/bin", HOME: home, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, encoding: "utf8", timeout: 60_000 });
   assert.equal(version.status, 0, version.stderr);
   assert.equal(version.stdout.trim(), "1.5.14");
 });

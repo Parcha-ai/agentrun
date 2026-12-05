@@ -126,6 +126,24 @@ test("a line as a record: its fields (logLine) as attributes under agentrun., it
   assert.equal(logRecordOf(logLine("run_started", { run: "run_own" }), "info", 1_000, "run_other").run, "run_own");
 });
 
+test("a line's own level field (logLine's level: warn or error) raises its record's severity and never lowers it; a level in a quoted value, one that is no level, or one in a line in words leaves the caller's", () => {
+  const severity = (line, level) => {
+    const { severityNumber, severityText } = logRecordOf(line, level);
+    return [severityNumber, severityText];
+  };
+  const failed = logLine("uploads_sweep_failed", { error: "disk full", level: "error" });
+  assert.deepEqual(severity(failed, "info"), [17, "ERROR"], "a line that says error is an error, though its caller said info");
+  assert.equal(logRecordOf(failed, "info").attributes["agentrun.level"], "error", "and keeps its field");
+  assert.deepEqual(severity(logLine("delivery_failed", { attempts: 3, level: "warn" }), "info"), [13, "WARN"]);
+  assert.deepEqual(severity(`agentrun-serve runner: ${logLine("store_scrub_not_done", { level: "warn" })}`, "info"), [13, "WARN"], "after a prefix too");
+  assert.deepEqual(severity(logLine("trigger_poll_unrecorded", { level: "warn" }), "error"), [17, "ERROR"], "the caller's error over a line's warn");
+  assert.deepEqual(severity(logLine("request", { status: 200, level: "info" }), "warn"), [13, "WARN"], "a line's info lowers nothing");
+  assert.deepEqual(severity(logLine("request", { status: 200 }), "info"), [9, "INFO"], "a line with no level is at its caller's");
+  assert.deepEqual(severity(logLine("request", { level: "fatal" }), "info"), [9, "INFO"], "a word that is no level of these is no level");
+  assert.deepEqual(severity(logLine("audit", { said: "the grade level=error was kept" }), "info"), [9, "INFO"], "a level inside a quoted value is the value's");
+  assert.deepEqual(severity("Runner r1: renew run_9: level=error", "info"), [9, "INFO"], "a line in words has no fields");
+});
+
 test("on: each log line the process writes is a record at the logs endpoint, with the headers, the resource, its level and a run's trace id; a line that is no record (the gauge) and every header value stay off it", async (t) => {
   const { requests, port } = await collector(t);
   const started = logLine("run_started", { run: "run_logs_1", agent: "agt_1", kind: "agent" });
@@ -301,6 +319,24 @@ test("a second endpoint alone sends every record there with no header; an endpoi
   assert.deepEqual(off.err.filter((said) => said.startsWith("[otel]")), [`[otel] logs are off: AGENTRUN_OTLP_LOGS_ENDPOINT takes no user or password, since the key goes to it: http://127.0.0.1:${second.port}`]);
   assert.deepEqual(off.report.loaded, [], "no OpenTelemetry module");
   assert.ok(!off.err.join("\n").includes("dummy-otlp-pass-2222"));
+});
+
+test("on: a server's line written at no level its caller says (outLine's info) reaches the collector at the level the line says, and one that says none at info", async (t) => {
+  const { requests, port } = await collector(t);
+  const failed = logLine("uploads_sweep_failed", { error: "disk full", level: "error" });
+  const degraded = logLine("webhook", { condition: "delivery_failed", attempts: 3, level: "warn" });
+  const ordinary = logLine("request", { method: "GET", path: "/v2/runs", status: 200 });
+  const result = await child({ [SECOND]: `http://127.0.0.1:${port}` }, [{ to: "out", line: failed }, { to: "out", line: degraded }, { to: "out", line: ordinary }]);
+  assert.equal(result.code, 0, result.err.join("\n"));
+  assert.deepEqual(result.out, [failed, degraded, ordinary], "every line on stdout as written");
+  const sent = records(posts(requests));
+  const at = (line) => {
+    const record = sent.find((each) => each.body.stringValue === line);
+    return [record?.severityNumber, record?.severityText];
+  };
+  assert.deepEqual(at(failed), [17, "ERROR"]);
+  assert.deepEqual(at(degraded), [13, "WARN"]);
+  assert.deepEqual(at(ordinary), [9, "INFO"]);
 });
 
 test("a second endpoint is off while the environment names an OTLP header (the exporter sends those to every endpoint), and the first endpoint is untouched; a refused second leaves the first on", async (t) => {

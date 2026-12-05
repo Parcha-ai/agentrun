@@ -257,10 +257,73 @@ export async function messageFieldsKnown(runners: Pick<Runners, "live">, build: 
  *  included, until the release that carries the floor. The refusal is 503 `unavailable`, retryable: nothing is written,
  *  and once every runner knows the mark the same message is taken. */
 export async function refuseLearnWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
-  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knowsLearn(row.version, build));
+  await refuseWhileEarlierRunner(runners, build, knowsLearn, "learn: false", LEARN_FLOOR);
+}
+
+/** Refuses a message sent with `said` (runs-over-store.ts message, messagesaid/1) while a runner that does not know the
+ *  field (knowsSaid, a release of SAID_FLOOR or later or a canary of this server's own build) is there, by
+ *  refuseLearnWhileEarlierRunner's rule: such a runner reads the message without `said` and keeps its whole `content`,
+ *  the host's text around the person's words, as the owner's correction. Every live row counts, refusing or not; with
+ *  no runner there nothing is refused. 503 `unavailable`, retryable: nothing is written, and once every runner knows
+ *  `said` the same message is taken. */
+export async function refuseSaidWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsSaid, "said", SAID_FLOOR);
+}
+
+/** The first release whose runners run each harness added since runners said their build (runners.version), by the id
+ *  its entry registers: agy from 0.1.0-beta.105, the first image it is baked into (#4604). A runner of an earlier build
+ *  refuses its claim of one, and the run fails for good (harness_not_allowed): in a deploy that rolls the server before
+ *  its runners, the server offers the harness while they cannot run it. A harness added later is named here, by the
+ *  release that carries it, before that release is tagged. A harness not named here runs on every runner. */
+export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([["agy", "0.1.0-beta.105"]]);
+
+/** Whether a runner whose row says `version` runs `harness` on a server of build `server` (RUNNER_VERSION): one with no
+ *  floor (HARNESS_FLOORS), on any runner; else on a runner of the server's own build, or one that knows the floor by
+ *  knowsLearn's rule (a release of the floor or later, or a canary of the server's own build). The server's own build
+ *  counts as such: a dev build's runner beside it says the same version (main's package.json, the last release's), and
+ *  runs every harness its server offers. */
+export function runsHarness(version: string | null, harness: string, server: string = RUNNER_VERSION): boolean {
+  const floor = HARNESS_FLOORS.get(harness.trim().toLowerCase());
+  return floor === undefined || version === server || knowsSince(floor, version, server);
+}
+
+/** Why a run of `harness` would fail on a runner here now, or undefined: the words name each live runner (Runners.live,
+ *  within RUNNER_STALE_MS, refusing or not) that does not run it (runsHarness, against `build`, this server's
+ *  RUNNER_VERSION). Every live row counts: any of them may claim the run, and each of its later turns. With no runner
+ *  there, nothing: the run queues for the runners a roll starts. A harness with no floor reads no row. */
+export async function harnessBehind(runners: Pick<Runners, "live">, harness: string, build: string = RUNNER_VERSION): Promise<string | undefined> {
+  const floor = HARNESS_FLOORS.get(harness.trim().toLowerCase());
+  if (floor === undefined) return undefined;
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !runsHarness(row.version, harness, build));
+  if (earlier.length === 0) return undefined;
+  const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
+  return `A runner of an earlier build is there (${which}): it does not run the harness ${harness}, so a run of it would fail (a release ${floor} or later runs it, as does a runner of this server's own build; this server is ${build}). Try again once every runner runs such a build.`;
+}
+
+/** Refuses a start of, or a message to, a run of `harness` while a runner that does not run it is there (harnessBehind):
+ *  such a runner would claim it and fail it for good. 503 `unavailable`, retryable: nothing is written, and once every
+ *  runner runs it the same request is taken. */
+export async function refuseHarnessWhileEarlierRunner(runners: Pick<Runners, "live">, harness: string, build: string = RUNNER_VERSION): Promise<void> {
+  const why = await harnessBehind(runners, harness, build);
+  if (why !== undefined) throw new ApiError("unavailable", why, { retry_after_ms: PRESENCE_RENEW_MS });
+}
+
+/** Capabilities' `harnesses` with each one a live runner of an earlier build does not run (harnessBehind) served
+ *  `available: false`, its `reason` those words, as a start of it is refused then. One already unavailable keeps its
+ *  own reason (what its owner does about it); a read that fails leaves the offer as it was. */
+export async function offersRunnersRun<T extends { readonly id: string; readonly available: boolean; readonly reason?: string }>(runners: Pick<Runners, "live">, offers: readonly T[], build: string = RUNNER_VERSION): Promise<T[]> {
+  return Promise.all(offers.map(async (offer) => {
+    const behind = offer.available ? await harnessBehind(runners, offer.id, build).catch(() => undefined) : undefined;
+    return behind === undefined ? offer : { ...offer, available: false, reason: behind };
+  }));
+}
+
+/** The refusal both fields share: 503 `unavailable` naming each live runner whose build does not know `field`. */
+async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string): Promise<void> {
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build));
   if (earlier.length === 0) return;
   const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
-  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false (a release ${LEARN_FLOOR} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */

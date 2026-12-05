@@ -535,7 +535,7 @@ test("outsideSnapshot builds over the kept reads after the snapshot; a miss, eve
   assert.deepEqual(why, [], "a build's own error is its own, not a miss");
 });
 
-test("a read-ahead that failed is tried once more in a new snapshot and then thrown, never built inside one; its line says the error's kind, never its message", async () => {
+test("a read-ahead that failed is tried once more in a new snapshot and then thrown, never built inside one; the request is told once, its line saying each error's kind, never its message", async () => {
   const { store } = fakeStore();
   let open = 0;
   let snapshots = 0;
@@ -567,7 +567,7 @@ test("a read-ahead that failed is tried once more in a new snapshot and then thr
   await assert.rejects(outsideSnapshot(counting, failingTimes(2), build, said), StoreDeadline);
   assert.deepEqual(openAt, [], "never built: not inside a snapshot, not over a failed read-ahead");
   assert.equal(snapshots, 2, "tried twice, no more");
-  assert.deepEqual(why, ["failed StoreDeadline", "failed StoreDeadline"]);
+  assert.deepEqual(why, ["failed StoreDeadline"], "one request, told once: the gauge counts requests, not attempts");
   assert.ok(why.every((line) => !line.includes("secret")), "the error's message is never said");
 
   why.length = 0;
@@ -575,6 +575,12 @@ test("a read-ahead that failed is tried once more in a new snapshot and then thr
   let left = 1;
   await outsideSnapshot(counting, async (s) => { await s.runs.get("a"); if (left-- > 0) throw coded; }, build, said);
   assert.deepEqual(why, ["failed 57P01"], "a driver's code is the kind");
+
+  // Two kinds in one request: both said, on its one line.
+  why.length = 0;
+  let tries = 0;
+  await assert.rejects(outsideSnapshot(counting, async (s) => { await s.runs.get("a"); throw tries++ === 0 ? new StoreDeadline("x") : coded; }, build, said), (error) => error === coded);
+  assert.deepEqual(why, ["failed StoreDeadline+57P01"]);
 });
 
 test("a read-ahead's lines say a method path or an error's kind, never a value read or written", () => {

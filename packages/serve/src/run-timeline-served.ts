@@ -50,7 +50,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
   // The snapshot makes the reads alone (timelineReadsAhead) and commits; the rows render after it, over the reads it kept
   // (read-ahead.ts outsideSnapshot), so no transaction is open while a long run's rows render. A read it did not make
-  // builds them again inside one snapshot, as before, said on a timeline_read_ahead_miss line.
+  // builds them again inside one snapshot, said on a read_ahead_missed line (reader=timeline).
   // They are rendered under the run's cut, which is read before the snapshot and again after it (underCut): the cut only
   // grows, so a cut that is the same after holds every value saved before the rows were read. Its whole answers are kept
   // only while no run's text was forgotten since it began (servedSince: a purge it overtook).

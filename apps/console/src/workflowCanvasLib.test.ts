@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { FIELD_PLACEHOLDERS, freshName, insert, placeholderNode, requiredFields } from "@dsl/edit";
 import { workflowGraph } from "@dsl/graph";
+import { parsePointerWarning } from "@dsl/pointer-warning";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
 import { insertPoints, issueMarks } from "@/workflow-ui/lib/canvas";
 import { commit, observe, redo, startHistory, undo } from "@/workflow-ui/lib/history";
 import { PALETTE } from "@/workflow-ui/lib/palette";
+import { lineCol, parseWithSpans, spanOf } from "@/workflow-ui/lib/workflowDoc";
 
 // The canvas's pure parts: the history of the document's text, the palette's kinds and the nodes it inserts, the insert
 // points of a document, and the node each issue of the server's is drawn on.
@@ -132,5 +134,19 @@ describe("the issues drawn on nodes", () => {
       "/root/steps/10": { severity: "error", messages: ["ten"] },
       "/root/steps/1": { severity: "error", messages: ["one", "one again"] },
     });
+  });
+  it("take the server's TOOL_NOT_LISTED warning to its call node, and its line to the node's `tool`", () => {
+    const call = { node: "call", label: "summary", via: "tool", tool: "llm", args: { prompt: "hi" }, as: "summary", deadline_s: 60 };
+    const doc = flow({ node: "chain", steps: [code("a"), call] });
+    const text = JSON.stringify(doc, null, 2);
+    // As POST /workflows/validate writes it for a call node whose tool the revision's tools leave out.
+    const at = parsePointerWarning('TOOL_NOT_LISTED at /root/steps/1/tool: call node "summary" uses the tool llm, which the revision\'s tools do not list; its run binds it anyway');
+    expect(at).toMatchObject({ code: "TOOL_NOT_LISTED", pointer: "/root/steps/1/tool" });
+    const marks = issueMarks([{ path: at!.pointer, message: at!.message, severity: "warning" }], workflowGraph(doc).nodes.map((n) => n.path));
+    expect(Object.keys(marks)).toEqual(["/root/steps/1"]);
+    const parsed = parseWithSpans(text);
+    if (!parsed.ok) throw new Error("no parse");
+    const { line } = lineCol(text, spanOf(parsed.spans, at!.pointer)!.start);
+    expect(text.split("\n")[line - 1].trim()).toBe('"tool": "llm",');
   });
 });

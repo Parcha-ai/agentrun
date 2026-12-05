@@ -2340,6 +2340,52 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-trigger-conversation"
+    ],
+    "operationId": "getTriggerConversation",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/conversations/{key}",
+    "pathParams": [
+      "trigger_id",
+      "key"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One conversation of a webhook trigger with `conversation`, by its key: its state and its run"
+  },
+  {
+    "command": [
+      "local",
+      "get-trigger-firing"
+    ],
+    "operationId": "getTriggerFiring",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/firings/{firing_id}",
+    "pathParams": [
+      "trigger_id",
+      "firing_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One firing of the trigger, by its key: its run once started"
+  },
+  {
+    "command": [
+      "local",
       "get-workspace-archil"
     ],
     "operationId": "getWorkspaceArchil",
@@ -3223,6 +3269,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "pane",
+        "type": "string",
+        "enum": [
+          "codex",
+          "pi",
+          "claude",
+          "agy"
+        ],
+        "required": false,
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
       }
     ],
     "hasBody": true,
@@ -3668,7 +3726,7 @@ export const COMMANDS = [
         "name": "said",
         "type": "string",
         "required": false,
-        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where `features.messages.said` is true."
+        "description": "The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. 503 `unavailable`, retryable, with `retry_after_ms`, nothing written, while a runner that does not know `said` is there (a deploy that rolls the server before its runners): any runner but a release of 0.1.0-beta.64 or later or a canary of this server's own build. That runner could apply the message and end its run, and would keep the whole `content` in the run's learning. Send it again once every runner runs such a build. Offered where `features.messages.said` is true."
       },
       {
         "name": "learn",
@@ -3876,6 +3934,12 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "revision",
+        "type": "string",
+        "required": false,
+        "description": "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started."
+      },
+      {
         "name": "cap_pricing",
         "type": "string",
         "enum": [
@@ -3943,6 +4007,18 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "pane",
+        "type": "string",
+        "enum": [
+          "codex",
+          "pi",
+          "claude",
+          "agy"
+        ],
+        "required": false,
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
       }
     ],
     "hasBody": true,

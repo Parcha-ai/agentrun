@@ -62,10 +62,11 @@ async function moduleLaunch(env, tag) {
   return messagesLaunches().at(-1);
 }
 
-test("the rule is data: the route translates an Ollama model onto Anthropic's Messages and OpenAI's Responses and onto no other wire (a plan's); no other provider, nor a name off the object's prototype", () => {
+test("the rule is data: the route translates an Ollama model onto Anthropic's Messages and OpenAI's Responses and onto no other wire (a plan's), and an OpenRouter model onto Gemini's API alone; no other provider, nor a name off the object's prototype", () => {
   assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "ollama" })), [MESSAGES, "openai-responses"]);
   assert.equal(routed("plan", { provider: "ollama" }), false, "a harness on its own plan");
-  for (const provider of ["anthropic", "openai", "openrouter", "particle", "constructor", "toString", "__proto__", ""]) {
+  assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "openrouter" })), ["gemini-generate"], "an OpenRouter model, translated for agy alone (gemini-chat-fetch.ts)");
+  for (const provider of ["anthropic", "openai", "particle", "constructor", "toString", "__proto__", ""]) {
     assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider })), [], provider);
   }
 });

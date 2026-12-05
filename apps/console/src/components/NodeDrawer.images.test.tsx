@@ -1,4 +1,4 @@
-import { act, createElement } from "react";
+import { act, createElement, Profiler } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { workflowGraph } from "@dsl/graph";
@@ -130,6 +130,46 @@ describe("a run file's image in the node drawer", () => {
     await settle();
     expect(readFile).toHaveBeenCalledTimes(1);
     expect(shownSrcs(host)).toEqual(["blob:1"]);
+  });
+  it("never draws a URL it revoked, nor another file's, when its file changes and comes back", async () => {
+    // A map's drawer on item 1, then item 2, then item 1 again: the same image place shows A, then B, then A. B's read is
+    // still going when A comes back, and A's second read takes its time.
+    const A = "pages/item-1/1.png";
+    const B = "pages/item-2/1.png";
+    const fileOf = new WeakMap<Blob, string>();
+    const madeFor = new Map<string, string>();
+    vi.mocked(URL.createObjectURL).mockImplementation((blob) => {
+      made.push(`blob:${made.length + 1}`);
+      madeFor.set(made.at(-1)!, fileOf.get(blob as Blob)!);
+      return made.at(-1)!;
+    });
+    const reads: { ref: string; give: () => void }[] = [];
+    const readFile: ReadRunFile = (ref) => new Promise((resolve) => {
+      reads.push({ ref, give: () => { const blob = png(); fileOf.set(blob, ref); resolve(blob); } });
+    });
+    // Every commit's images, taken before that commit's effects run: what the page shows between two effects counts too.
+    let showing = A;
+    let host: Element | undefined;
+    const drawn: { file: string; src: string | null; revoked: boolean }[] = [];
+    const seen = () => { for (const src of host ? shownSrcs(host) : []) drawn.push({ file: showing, src, revoked: revoked.includes(src ?? "") }); };
+    const card = (ref: string) => createElement(Profiler, { id: "card", onRender: seen }, createElement(VerdictCard, { d: decision({ images: [{ token: "<page1>", ref, url: null }] } as Partial<Decision>), readFile, zoom: () => {} }));
+    const show = async (ref: string) => { showing = ref; await act(async () => root!.render(card(ref))); await settle(); seen(); };
+
+    host = await mount(card(A));
+    await act(async () => reads[0]!.give());
+    await settle();
+    expect(shownSrcs(host)).toEqual(["blob:1"]);
+    await show(B);
+    expect(revoked).toEqual(["blob:1"]);
+    await show(A);
+    expect(host.querySelector("img")).toBeNull();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain(`Reading ${A}`);
+    await act(async () => reads.at(-1)!.give());
+    await settle();
+    expect(reads.map((r) => r.ref)).toEqual([A, B, A]);
+    expect(shownSrcs(host)).toEqual(["blob:2"]);
+    expect(drawn.filter((d) => d.revoked)).toEqual([]);
+    expect(drawn.filter((d) => madeFor.get(d.src ?? "") !== d.file)).toEqual([]);
   });
   it("draws a provider's http(s) image as it is: it is not the server's", async () => {
     const readFile = vi.fn<ReadRunFile>(async () => png());

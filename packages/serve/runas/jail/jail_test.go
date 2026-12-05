@@ -33,6 +33,10 @@ func TestHelper(t *testing.T) {
 		t.Skip("only as a child")
 	}
 	switch args[0] {
+	case "panelayers":
+		os.Exit(paneLayersHelper(args[1:]))
+	case "panetty":
+		os.Exit(paneTtyHelper(args[1:]))
 	case "rows":
 		// Never as root or with a capability: unjailed, a row that holds nothing back acts with that reach.
 		if caps, err := effectiveCaps(); os.Geteuid() == 0 || os.Getuid() == 0 || err != nil || caps != 0 {
@@ -53,6 +57,61 @@ func TestHelper(t *testing.T) {
 				f.Close()
 			}
 		}
+	case "lease":
+		// `-- lease DIR FILE`: takes a read lease on FILE (its uid's, in the read set) and watches DIR for changes
+		// (dnotify), each let go at once: "ok", or the kernel's answer, as JSON.
+		answer := func(e syscall.Errno) string {
+			if e != 0 {
+				return e.Error()
+			}
+			return "ok"
+		}
+		out := map[string]string{}
+		fd, err := syscall.Open(args[2], syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			out["lease"] = "open: " + err.Error()
+		} else {
+			_, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), fSetlease, syscall.F_RDLCK)
+			if e == 0 {
+				syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), fSetlease, syscall.F_UNLCK)
+			}
+			out["lease"] = answer(e)
+			syscall.Close(fd)
+		}
+		dir, err := syscall.Open(args[1], syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			out["notify"] = "open: " + err.Error()
+		} else {
+			_, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(dir), fNotify, dnModify)
+			if e == 0 {
+				syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(dir), fNotify, 0)
+			}
+			out["notify"] = answer(e)
+			syscall.Close(dir)
+		}
+		said, _ := json.Marshal(out)
+		fmt.Printf("%s\n", said)
+	case "limits":
+		// Its locked memory, real-time priority, nice ceiling and POSIX message queue limits, soft and hard, as JSON.
+		out := map[string][2]uint64{}
+		for name, resource := range map[string]int{"MEMLOCK": rlimitMemlock, "MSGQUEUE": rlimitMsgqueue, "NICE": rlimitNice, "RTPRIO": rlimitRtprio} {
+			var lim syscall.Rlimit
+			if err := syscall.Getrlimit(resource, &lim); err != nil {
+				fmt.Fprintf(os.Stderr, "limits: RLIMIT_%s: %v\n", name, err)
+				os.Exit(3)
+			}
+			out[name] = [2]uint64{lim.Cur, lim.Max}
+		}
+		said, _ := json.Marshal(out)
+		fmt.Printf("%s\n", said)
+	case "mlock":
+		// Locks 1 MiB of its memory in RAM: "locked", or the kernel's answer.
+		buf := make([]byte, 1<<20)
+		if err := syscall.Mlock(buf); err != nil {
+			fmt.Println(err)
+			break
+		}
+		fmt.Println("locked")
 	case "fds":
 		// Each descriptor above 2 it holds, as a JSON array.
 		fds := []int{}
@@ -657,6 +716,13 @@ func TestProbeReportsEveryLayerAndEveryRowBlocked(t *testing.T) {
 		if l.Layer == "limits" && !strings.Contains(l.Detail, "CPU 900") {
 			t.Errorf("limits with no --cpu: %s, want CPU 900", l.Detail)
 		}
+		// The limits the jail pins whatever its caller had, as it says it set them: where a caller's limit is 0
+		// already, the program's own reading (TestTheProgramInheritsNoLockedMemoryOrPriority) can't tell a pin from it.
+		for _, pinned := range []string{"MEMLOCK 0", "RTPRIO 0", "NICE 0", "MSGQUEUE 0"} {
+			if l.Layer == "limits" && !strings.Contains(l.Detail, pinned) {
+				t.Errorf("limits: %s, want %s", l.Detail, pinned)
+			}
+		}
 	}
 	if got := strings.Join(names, " "); got != "user parent capabilities threads session descriptors limits no_new_privs landlock seccomp" {
 		t.Errorf("layers: %s", got)
@@ -861,6 +927,58 @@ func TestAnEscapedLoopEndsAtItsCPULimit(t *testing.T) {
 	var cpu float64
 	if _, serr := fmt.Sscanf(got, "signal 9 after %f s of CPU", &cpu); err != nil || serr != nil || cpu < 0.9 {
 		t.Errorf("a looping program that exec'd from a thread, its caller gone: %q (%v), want killed at its CPU limit (signal 9 after 1 s of CPU)", got, err)
+	}
+}
+
+// The program inherits none of its caller's room to lock memory, run at real-time priority, raise its priority or
+// queue POSIX messages: each limit is 0, soft and hard alike. A caller's RLIMIT_MEMLOCK is often far above the
+// program's RLIMIT_AS (64 GiB on a large host), and the filter lets mlock through, so an inherited one would let a
+// script pin its whole address space in RAM; an inherited RLIMIT_RTPRIO would let it take SCHED_FIFO on itself. Where
+// the caller's limit is 0 already, this reading can't tell a pin from it: the probe's limits layer, which says each
+// limit the jail set, covers that (TestProbeReportsEveryLayerAndEveryRowBlocked).
+func TestTheProgramInheritsNoLockedMemoryOrPriority(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "limits").Output()
+	var got map[string][2]uint64
+	if jerr := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil || jerr != nil {
+		t.Fatalf("limits in the jail: %v %v %q", err, jerr, out)
+	}
+	for _, name := range []string{"MEMLOCK", "MSGQUEUE", "NICE", "RTPRIO"} {
+		if l, ok := got[name]; !ok || l != [2]uint64{0, 0} {
+			t.Errorf("RLIMIT_%s in the jail: %v (soft, hard), want 0 0", name, got[name])
+		}
+	}
+	out, err = exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "mlock").Output()
+	if said := strings.TrimSpace(string(out)); err != nil || said != syscall.EPERM.Error() {
+		t.Errorf("mlock of 1 MiB in the jail: %q (%v), want %q", said, err, syscall.EPERM.Error())
+	}
+}
+
+// Inside its read set the program can open files and folders its uid owns, but takes no lease on a file (a read lease
+// holds back another process that opens the file to write it, for up to the kernel's lease-break time) and watches no
+// folder through dnotify (fcntl F_NOTIFY), as it watches none through inotify.
+func TestTheProgramTakesNoLeaseAndWatchesNoFolder(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "engine.js")
+	if err := os.WriteFile(file, []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", dir, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "lease", dir, file).Output()
+	var got map[string]string
+	if jerr := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil || jerr != nil {
+		t.Fatalf("lease in the jail: %v %v %q", err, jerr, out)
+	}
+	for _, what := range []string{"lease", "notify"} {
+		if got[what] != syscall.EPERM.Error() {
+			t.Errorf("%s in the jail, on its read set: %q, want %q", what, got[what], syscall.EPERM.Error())
+		}
 	}
 }
 

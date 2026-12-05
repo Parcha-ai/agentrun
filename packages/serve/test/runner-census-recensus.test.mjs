@@ -145,7 +145,7 @@ test("an end whose census fails writes a recoverable marker, and the runner's on
   const failed = events.find((event) => event.type === "census-failed");
   assert.equal(failed.cause, "UNAVAILABLE", "a backend that fails is UNAVAILABLE, never its message");
   const line = fields(metricLine("runner-a", failed));
-  assert.deepEqual(Object.keys(line), ["event", "runner", "run", "cause", "ms", "files", "bytes"], "the failure line keeps its name and fields, ms, files and bytes after them");
+  assert.deepEqual(Object.keys(line), ["event", "runner", "run", "cause", "ms", "files", "bytes", "level"], "the failure line keeps its name and fields, ms, files and bytes after them, and its level last");
   assert.equal(line.event, "runner_census_failed");
   assert.match(line.ms, /^\d+$/);
   const retried = events.find((event) => event.type === "census" && event.retry);
@@ -177,6 +177,18 @@ test("an end whose census runs out of time leaves it going: the retry takes its 
   assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
 });
 
+test("the retry has its own bound, longer than the end's wait: a count still going past twice censusMs is written", { timeout: 30_000 }, async (t) => {
+  const run = await mode2Run(t);
+  // The listing alone takes four times the end's wait: the end gives up at 300 ms, and the retry is still within its own.
+  run.gate.delayMs = 1_200;
+  const events = await endRun(t, run, { censusMs: 300, done: (events) => events.some((event) => (event.type === "census" && event.retry) || event.type === "census-retry-failed") });
+  assert.equal(events.find((event) => event.type === "census-failed").cause, "timeout");
+  assert.equal(events.find((event) => event.type === "census-retry-failed"), undefined, "the retry did not run out of time");
+  const retried = events.find((event) => event.type === "census" && event.retry);
+  assert.ok(retried, JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
+  assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
+});
+
 test("a census made at the end says ms, files, bytes and capped=0 on its line, and no retry", { timeout: 30_000 }, async (t) => {
   const run = await mode2Run(t);
   const events = await endRun(t, run, { censusMs: 5_000, done: (events) => events.some((event) => event.type === "ended" || event.type === "census") });
@@ -189,8 +201,8 @@ test("a census made at the end says ms, files, bytes and capped=0 on its line, a
 
 test("a census whose walk a cap cut short says capped=1; one that fails says how far it got", () => {
   assert.equal(fields(metricLine("r", { type: "census", runId: "run-1", ms: 12, files: 2000, bytes: 9, capped: true })).capped, "1");
-  assert.deepEqual(fields(metricLine("r", { type: "census-failed", runId: "run-1", cause: "timeout", ms: 60000, files: 812, bytes: 40960 })), { event: "runner_census_failed", runner: "r", run: "run-1", cause: "timeout", ms: "60000", files: "812", bytes: "40960" });
-  assert.deepEqual(fields(metricLine("r", { type: "census-retry-failed", runId: "run-1", cause: "moved", ms: 5, files: 1, bytes: 2 })), { event: "runner_census_retry_failed", runner: "r", run: "run-1", cause: "moved", ms: "5", files: "1", bytes: "2" });
+  assert.deepEqual(fields(metricLine("r", { type: "census-failed", runId: "run-1", cause: "timeout", ms: 60000, files: 812, bytes: 40960 })), { event: "runner_census_failed", runner: "r", run: "run-1", cause: "timeout", ms: "60000", files: "812", bytes: "40960", level: "warn" });
+  assert.deepEqual(fields(metricLine("r", { type: "census-retry-failed", runId: "run-1", cause: "moved", ms: 5, files: 1, bytes: 2 })), { event: "runner_census_retry_failed", runner: "r", run: "run-1", cause: "moved", ms: "5", files: "1", bytes: "2", level: "warn" });
 });
 
 /** Run-1 completed with the marker and no census: its end's count and its one retry both failed (Archil down for both). */

@@ -84,8 +84,24 @@ test("a metered provider whose computers say no size is unpriced for every compu
 test("every metered computer provider says whether its create answers the size it runs at: the ones that do are priced, the rest unpriced (a new provider is decided here)", async () => {
   const { PROVIDERS } = await import("@parcha/agentrun-computer");
   const computers = PROVIDERS.filter((entry) => entry.metered && entry.kinds.some((kind) => kind === "sandbox" || kind === "desktop"));
-  assert.deepEqual(computers.filter((entry) => entry.sized === true).map((entry) => entry.id).sort(), ["agent37", "daytona", "e2b", "fly", "freestyle", "groundbox", "instabox", "maritime", "modal", "northflank", "orgo", "render"]);
+  assert.deepEqual(computers.filter((entry) => entry.sized === true).map((entry) => entry.id).sort(), ["agent37", "archil", "daytona", "e2b", "fly", "freestyle", "groundbox", "instabox", "maritime", "modal", "northflank", "orgo", "render"]);
   assert.deepEqual(computers.filter((entry) => entry.sized !== true).map((entry) => entry.id).sort(), ["boxd", "cloudflare", "morph", "smolcloud", "sprites", "vercel"]);
+});
+
+test("Archil's compute has list prices, $0.055 a vCPU-hour and $0.020 a GiB-hour, read per second; a setting wins; its disk is unpriced", async (t) => {
+  const { decimalOf } = await import("../dist/prices.js");
+  const listed = await pricesOf(t, {});
+  assert.deepEqual(compute(listed, "archil", "vcpu"), { provider: "archil", resource: "vcpu", gpu_type: null, unit: "vcpu_second", usd: decimalOf(0.055 / 3600), source: "list" });
+  assert.deepEqual(compute(listed, "archil", "memory"), { provider: "archil", resource: "memory", gpu_type: null, unit: "gib_second", usd: decimalOf(0.02 / 3600), source: "list" });
+  assert.deepEqual(compute(listed, "archil", "disk"), { provider: "archil", resource: "disk", gpu_type: null, unit: "gb_month", usd: null, source: "unpriced" });
+  const { computeRate } = await import("../dist/compute-cost.js");
+  assert.equal(computeRate("archil", "vcpu", null, {}), 0.055 / 3600, "the meter reads the list price");
+  assert.equal(computeRate("archil", "memory", null, {}), 0.02 / 3600);
+  assert.equal(computeRate("archil", "disk", null, {}), null);
+  assert.equal(computeRate("archil", "vcpu", null, { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_ARCHIL: "0.00002" }), 0.00002, "a setting wins over the list");
+  assert.equal(computeRate("archil", "vcpu", null, { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_ARCHIL: "cheap" }), null, "an unreadable setting is unpriced, never the list");
+  // No other provider has a compute list price: the rest stay as their settings say.
+  for (const row of listed.compute) if (row.source === "list" && row.provider !== "archil") assert.equal(row.usd, "0", `${row.provider} ${row.resource}`);
 });
 
 test("browser prices: the setting wins over the list, the list where none is set, an unreadable setting unpriced, a provider only a setting names", async (t) => {

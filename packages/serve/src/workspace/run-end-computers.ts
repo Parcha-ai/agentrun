@@ -55,6 +55,7 @@
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
 import { type ComputerProvider, epochOf, ok, releaseOlder } from "@parcha/agentrun-computer";
+import { providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
@@ -200,7 +201,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) return undefined;
     const keys = await providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined))(entry.id);
-    const options = providerOptions(entry.id, keys, computers.settings ?? {}, computers.keyTable ?? KEY_TABLE);
+    const options = providerOptions(entry.id, keys, await providerSettingsNow(computers.settings, store, deps.env), computers.keyTable ?? KEY_TABLE);
     if (!options.ok) throw new NoProviderHere(options.error.message);
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
     return endingDeletes(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, writes);

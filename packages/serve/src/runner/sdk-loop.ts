@@ -9,6 +9,7 @@ import { freeRequestLimitOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { secretsShown } from "../learning.js";
 import { said, STOPPED } from "../learning-words.js";
 import type { RunLaunch } from "../run-launch.js";
+import { rateOfLimits } from "../run-limits.js";
 import { cliPolicyOf, closeSdkInbox, type SdkInbox, sdkInbox } from "../sdk/runs.js";
 import { settleSdkCheck } from "../sdk/check.js";
 import type { RunPatch, Store } from "../store/store.js";
@@ -413,6 +414,8 @@ export function createSdkLoop(
                           capUsd: capNowOf(launch.maxCostUsd, recorded),
                           beside: async () => capSpendOf(host.store, claim.runId, (await journalEntries(journal, ctx)).filter((entry) => Number(entry.conversationId) === Number(ROOT)).map(({ kind, conversationId, data }) => ({ kind, conversationId, data }))),
                           freeRequests: freeRequestLimitOf(host.env ?? process.env, ((await host.store.agents.revision(source.revisionId))?.body as { maxRequests?: unknown } | undefined)?.maxRequests),
+                          // Its launch's rates, which a raise never changes: each charge at its provider's rate.
+                          ...(rateOfLimits(launch.limits) ? { rateOf: rateOfLimits(launch.limits)! } : {}),
                         };
                         const answer = await bookedAsk(await route(claim), cap)(
                           {

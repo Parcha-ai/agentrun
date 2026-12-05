@@ -52,6 +52,8 @@ import { type CorrectionApplies, said, seedStopped } from "../learning-words.js"
 import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
 import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
+import type { RateOf } from "@parcha/agentrun-kernel";
+import { rateOfLimits } from "../run-limits.js";
 import { shadowRunId } from "../learn/audit.js";
 import { keyedBesideOf, noteLearningDeadline } from "../learning-work.js";
 import { getMcpServer } from "../mcp-store.js";
@@ -144,7 +146,8 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       const costUsd = booked.atMost > 0 ? null : booked.usd;
       if (launch.maxCostUsd === undefined) return { learns: true, costUsd };
       const capUsd = capNowOf(launch.maxCostUsd, entries)!;
-      const spentUsd = await capSpendOf(deps.store, runId, entries);
+      // On a run with rates, the cap and its spend are both the host's dollars.
+      const spentUsd = await capSpendOf(deps.store, runId, entries, rateOfLimits(launch.limits));
       return { learns: true, costUsd, capUsd, spentUsd, capReached: spentUsd !== null && spentUsd >= capUsd };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
@@ -256,17 +259,22 @@ export async function shadowBesideOf(store: Pick<Store, "runs">, runId: string):
 
 /** What run `runId`'s cap leaves its audit's shadow run at its end (runner/audit.ts startAudit): the cap it is held to now
  *  (capNowOf: its newest raise's, else `launchCapUsd`), less what it spent under it (capSpendOf over `entries`, its
- *  journal: its job, its follow-ups, its compile turns). Null when that spend is unknown. */
-export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[]): Promise<number | null> {
+ *  journal: its job, its follow-ups, its compile turns). Null when that spend is unknown. On a run with rates
+ *  (`rateOf`), the cap and its spend are the host's dollars, and what is left is given as the child's own cap, which
+ *  carries no rates: its providers' dollars at the highest rate, as the run's cap counts what its learning work spends
+ *  beside it (capSpendOf), so the child never spends past what the run's cap left. */
+export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number | null> {
   const capUsd = capNowOf(launchCapUsd, entries)!;
-  const spent = await capSpendOf(store, runId, entries);
-  return spent === null ? null : capUsd - spent;
+  const spent = await capSpendOf(store, runId, entries, rateOf);
+  if (spent === null) return null;
+  return rateOf ? (capUsd - spent) / rateOf(undefined) : capUsd - spent;
 }
 
 /** What run `runId`'s cap leaves at its end (auditRoomOf over its journal read now): what a check on its own key shares
- *  among its replay runs (runner/promotion.ts keyedCapOf). Null when its spend is unknown. */
-export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number): Promise<number | null> {
-  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT));
+ *  among its replay runs (runner/promotion.ts keyedCapOf), in their dollars on a run with rates. Null when its spend is
+ *  unknown. */
+export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf): Promise<number | null> {
+  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel
@@ -280,11 +288,13 @@ export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: num
  *  unknown (a held figure is the cap's, never a charge). Only a request held at no figure (none is, under a cap) leaves
  *  the spend itself unknown: then nothing more is sent under the cap, and the words say the spend is unknown, as the
  *  kernel's unknownSpend refusal does, never "no room". */
-export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[]): Promise<number | null> {
-  const spent = bookedCapSpend(entries);
+export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number | null> {
+  // On a run with rates, the host's dollars: its sessions at their providers' rates, and its learning work, whose cost
+  // names no provider, at the highest (the kernel's ratedSessions reads what was spent beside a run the same way).
+  const spent = bookedCapSpend(entries, rateOf);
   if (spent === null) return null;
   const beside = await childrenBesideOf(store, runId);
-  return beside === null ? null : spent + beside;
+  return beside === null ? null : spent + (rateOf ? beside * rateOf(undefined) : beside);
 }
 
 /**

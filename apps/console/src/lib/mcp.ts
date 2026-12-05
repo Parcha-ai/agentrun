@@ -116,6 +116,9 @@ export type ComposioAccountState = "connected" | "pending" | "expired" | "none" 
 export type ComposioAccount = { state: ComposioAccountState; labels?: string[]; checked_at: string };
 /** A toolkit Composio offers (POST /settings/mcp-servers/composio/toolkits): its slug, as a save takes it, and its name. */
 export type ComposioToolkit = { slug: string; name: string };
+/** An account the key's Composio project has connected already (the toolkits listing's `connected`, the owner's session
+ *  alone): a save naming its toolkit, user_id and auth_config_id calls as it, with nothing to connect. */
+export type ComposioConnection = { toolkit: string; user_id: string; auth_config_id: string; account_id: string; label?: string };
 /** A Composio toolkit's actions (POST /settings/mcp-servers/composio/tools), `no_auth` when it needs no account. */
 export type ComposioTools = { toolkit: string; no_auth: boolean; tools: { slug: string; name: string; description: string }[] };
 

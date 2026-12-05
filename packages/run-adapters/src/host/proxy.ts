@@ -22,8 +22,10 @@ import { type Ended, isConnectCode, isGatewayTimeout, rejectionCode } from "../b
 import { SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
+import { providerRefusalOf } from "./responses-end.js";
 import { peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
+import { capCutOf } from "../process/cap-cuts.js";
 
 /** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
  *  error (CapRefused, its `code`), or the runner's stop for the cap's verdict (HarnessRunError, its `refusal`: the
@@ -841,6 +843,12 @@ export interface ModelProxyOptions {
    *  (MODEL_STALLED), as its client is answered those words: the harness ends the turn in them. Given, the turn's next
    *  answer request after a stall is refused until the harness opens its next turn. */
   onFinal?: (message: string, code: string) => void;
+  /** Told when the policy refuses a request of the session's own before it is sent (`ProviderPolicy.apply` threw), with
+   *  the status and words its client is answered, and the body as its client sent it (parsed; undefined when it was no
+   *  JSON): a host whose harness writes such a refusal up as its answer ends the turn on it. Only once the request is the
+   *  session's: its key, from a process the peer check admits. A side key's request, or one the check refuses (another
+   *  process that read the key), tells nothing. A throw is logged, never the request's. */
+  onRefused?: (refusal: { status: number; message: string; body: unknown }) => void;
   /** How long a forwarded request may go with nothing from the provider, before its answer begins or between two pieces
    *  of it, before this proxy stops it (MODEL_STALLED). Default MODEL_STALL_MS. */
   stallMs?: number;
@@ -1261,9 +1269,11 @@ export function wordsErrorOf(text: string): string | undefined {
 /** Whether a stream shows the model began its output, read from each event's data by its fields, never its words: a
  *  Messages block it opened (`content_block_start`), a Responses output item (`response.output_item.added`) or a
  *  Responses delta with something in it, a Chat Completions chunk whose delta holds content, reasoning, a refusal or a
- *  tool call. Its content need not have streamed: a model's hidden reasoning (a Responses reasoning item) shows none, and
- *  neither does a block a translation held until its end. An empty delta (a first chunk's `content: ""`, the one a
- *  mid-stream error comes in) is no output. */
+ *  tool call, a Gemini candidate's part with text, a function call or a thought signature, or a thought (hidden
+ *  reasoning, its text empty: what a translation sends for reasoning its client did not ask to see). Its content need not
+ *  have streamed: a model's hidden reasoning (a Responses reasoning item) shows none, and neither does a block a
+ *  translation held until its end. An empty delta (a first chunk's `content: ""`, the one a mid-stream error comes in)
+ *  is no output, and nor is a Gemini part of empty text alone. */
 export function outputBeganIn(text: string): boolean {
   const filled = (value: unknown) => (typeof value === "string" && value.length > 0) || (Array.isArray(value) && value.length > 0);
   for (const raw of text.replace(/\r\n|\r/g, "\n").split("\n\n")) {
@@ -1280,6 +1290,9 @@ export function outputBeganIn(text: string): boolean {
     if (typeof type === "string" && type.startsWith("response.") && type.endsWith(".delta") && filled(event.delta)) return true;
     const choices = Array.isArray(event.choices) ? (event.choices as { delta?: Record<string, unknown> }[]) : [];
     if (choices.some((choice) => ["content", "reasoning", "reasoning_content", "reasoning_text", "refusal", "tool_calls"].some((field) => filled(choice?.delta?.[field])))) return true;
+    const candidates = Array.isArray(event.candidates) ? (event.candidates as { content?: { parts?: unknown } }[]) : [];
+    const parts = candidates.flatMap((candidate) => (Array.isArray(candidate?.content?.parts) ? (candidate.content.parts as Record<string, unknown>[]) : []));
+    if (parts.some((part) => typeof part === "object" && part !== null && (part.thought === true || filled(part.text) || filled(part.thoughtSignature) || (typeof part.functionCall === "object" && part.functionCall !== null)))) return true;
   }
   return false;
 }
@@ -1447,14 +1460,6 @@ export async function localInputOf(policy: ProviderPolicy, body: Record<string, 
     say(`model proxy (${policy.id}): the local token count failed; the request keeps its byte bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     return undefined;
   }
-}
-
-/** A ticket's `capCut` (ModelTicket.capCut) when it is one: two money figures of 0 or more. */
-function capCutOf(value: unknown): CapCut | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
-  const money = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
-  return money(capUsd) && money(raiseToUsd) ? { capUsd, raiseToUsd } : undefined;
 }
 
 /** Start a session's model proxy on the loopback interface, admitting `key`. */
@@ -1676,9 +1681,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       chunks.push(chunk as Buffer);
     }
     let body: Record<string, unknown>;
+    /** The body as its client sent it, parsed: what a refusal of the policy's is told with (onRefused). */
+    let sentBody: unknown;
     const headers: Record<string, string> = { "content-type": "application/json" };
     try {
-      body = await policy.apply(parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))), route, host === undefined ? {} : { host });
+      sentBody = parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+      body = await policy.apply(sentBody, route, host === undefined ? {} : { host });
       // The listed headers, as the policy keeps them (or refuses them), before the runner is asked.
       for (const name of route.headers ?? []) {
         const value = req.headers[name.toLowerCase()];
@@ -1687,7 +1695,17 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
     } catch (error) {
       const e = error as ProxyRefusal;
-      return refuseChecked(e instanceof ProxyRefusal ? e.status : 400, e instanceof ProxyRefusal ? e.message : "the body was refused");
+      const status = e instanceof ProxyRefusal ? e.status : 400;
+      const message = e instanceof ProxyRefusal ? e.message : "the body was refused";
+      // The session's own request alone, once the peer check admitted it: another process that read the key ends nothing.
+      if (options.onRefused && admitted !== undefined && (await admitted)) {
+        try {
+          options.onRefused({ status, message, body: sentBody });
+        } catch (thrown) {
+          say(`model proxy (${policy.id}): onRefused threw`, { error: String((thrown as Error)?.message ?? thrown).slice(0, 200) });
+        }
+      }
+      return refuseChecked(status, message);
     }
     // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
     // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
@@ -2201,7 +2219,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // words at refusedStatus, a status it never asks again on, in place of the provider's. It was not paid: booked as
       // the provider's error answer is, at nothing.
       // A refusal of the request's model is one too, whatever the policy (modelRefusalOf): its client is answered this
-      // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run.
+      // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run. So is
+      // the provider's refusal of the request on its safety policies (providerRefusalOf), in CONTENT_FILTERED.
       if (!upstream.ok && (policy.finalError || upstream.status === 400 || upstream.status === 404)) {
         const text = await upstream.text();
         let final: { message: string; code: string } | undefined;
@@ -2211,6 +2230,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
         if (!final && modelRefusalOf(upstream.status, text, [asked, forwardedModelOf(sent)])) final = { message: modelRefusedWords(asked, upstream.status), code: MODEL_REFUSED };
+        // The provider's refusal of the turn's own request on its safety policies (PROVIDER_REFUSAL_CODES), whatever the
+        // policy: the turn ends as a content-filter stop does, never in the provider's words. A side call's is its client's.
+        if (!final && answering && providerRefusalOf(upstream.status, text)) final = { message: CONTENT_FILTERED, code: "content_filter" };
         if (final) say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: upstream.status, code: final.code });
         // The body read is decoded: passed on, it carries no encoding or length of the provider's.
         const headers = new Headers(upstream.headers);

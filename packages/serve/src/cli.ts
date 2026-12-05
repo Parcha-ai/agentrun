@@ -38,10 +38,11 @@ surviveClosedPipes();
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
 
-const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
+const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve validate-template DIR
-       agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
+       agentrun-serve install-harness HARNESS [--data DIR]
+       agentrun-serve install-harness --list
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
        agentrun-serve sentry-check [--data DIR] [--message TEXT]
@@ -70,6 +71,9 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
   --faux-browser MODULE
                     with --faux only: the browser tool's provider and driver from MODULE's default export (a fake
                     browser, no vendor, no key), for the console's real-browser tests
+  --faux-jev MODULE with --faux only: the fetch Jev sends through, from MODULE's default export (a fake TypeSafe API),
+                    for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none
+                    reaches the network. The nodes still need TYPESAFE_API_KEY set; it goes to the fake alone
   --faux-github     with --faux only: a fake GitHub App, connected at the start and answered in this process, so
                     GitHub triggers run with nothing sent to GitHub; its webhook secret is in DIR/faux-github.json.
                     On a scratch data directory: refused where another GitHub App is connected
@@ -278,15 +282,25 @@ if (process.argv[2] === "install-harness") {
   const usage = (message: string): never => (console.error(`agentrun-serve install-harness: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" } }, allowPositionals: true });
+      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" }, list: { type: "boolean" } }, allowPositionals: true });
     } catch (error) {
       return usage((error as Error).message);
     }
   };
   const { values, positionals } = read();
   if (values.recipe !== undefined && positionals.length) usage("it takes a harness's name or --recipe FILE, not both.");
-  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const { acpPackage: shipping } = await import("./acp-package.js");
+  // The harnesses it installs by name, and the one list of them: the owner-installed harnesses (harness-owned.ts), each
+  // one's id, label, install and what its install checks, then the recipes the ACP package ships. `--list` prints their
+  // names, one a line, so the agentrun command names what its own server installs and keeps no list of its own.
+  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
+  const installable = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])];
+  if (values.list) {
+    if (values.recipe !== undefined || positionals.length) usage("--list takes nothing else.");
+    console.log(installable.join("\n"));
+    process.exit(0);
+  }
+  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const shipped = positionals.length === 1 ? shipping()?.bundledRecipePath?.(positionals[0]!) : undefined;
   // A recipe's harness (harness-recipe.ts): the recipe loaded under its five rules first, so a refused one downloads
   // nothing; then its release for this platform, as the Goose install does it. Which recipe resolved is said first.
@@ -310,9 +324,7 @@ if (process.argv[2] === "install-harness") {
       process.exit(1);
     }
   }
-  // The owner-installed harnesses (harness-owned.ts), each one's id, label, install and what its install checks.
-  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
-  const names = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])].join(" or ");
+  const names = installable.join(" or ");
   if (positionals.length !== 1) usage(`it takes one harness: ${names}.`);
   const chosen = installers.find((each) => each.id === positionals[0]);
   if (!chosen) usage(`it installs ${names}, not ${positionals[0]}: claude-agent and codex install on first use, and pi and opencode come with AgentRun.`);
@@ -566,6 +578,7 @@ if (process.argv[2] === "eval-template") {
         open: { type: "boolean", default: false },
         faux: { type: "string" },
         "faux-browser": { type: "string" },
+        "faux-jev": { type: "string" },
         "faux-github": { type: "boolean", default: false },
         "allow-host": { type: "string", multiple: true, default: [] },
         "max-runs": { type: "string" },
@@ -610,6 +623,10 @@ if (process.argv[2] === "eval-template") {
   }
   if (values["faux-browser"] && !values.faux) {
     console.error(`--faux-browser goes with --faux\n\n${USAGE}`);
+    process.exit(2);
+  }
+  if (values["faux-jev"] && !values.faux) {
+    console.error(`--faux-jev goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
   if (values["faux-github"] && !values.faux) {
@@ -741,7 +758,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),

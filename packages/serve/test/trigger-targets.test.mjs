@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openSqliteStore, ConversationMoved } = await import("../dist/store/index.js");
 const { triggerTargets, previousCarriedWords, previousResultTooLarge, RECIPE_MESSAGE_PERSON_ONLY } = await import("../dist/trigger-targets.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { ApiError } = await import("../dist/errors.js");
@@ -291,6 +291,28 @@ test("message to a working run writes a steer that answers no person, its firing
   assert.deepEqual(await t.message(target, { content: "from the schedule" }, "f2", from, BOUND), { skipped: BOUND.reason });
   assert.equal((await store.commands("run-1", 0)).length, 1, "the second waits for nothing: skipped");
   assert.equal((await store.triggers.firing("t1", "f2")).status, "skipped");
+});
+
+test("a conversation's follow-up read while its run was completed, the run opened again since: the steer goes through the trigger's door, its firing sent in that write; once the trigger moved to another agent it is refused (ConversationMoved), nothing written", async () => {
+  const store = await freshStore();
+  await store.agents.create({ id: "a2", name: "Agent two" }, { id: "r2", kind: "agentic", body: { instructions: "Answer." } });
+  await store.triggers.create({ id: "t1", agentId: "a1", name: "thread", enabled: true, source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "a1", input: { content: "Answer." } }, nextAt: null, catchupWindowS: 3600 });
+  const due = (key) => ({ key, by: "webhook", nominalAt: 0, status: "due", attrs: { conversation: "C1" } });
+  await store.triggers.record("t1", [due("k-open"), due("k-mid"), due("k-next")]);
+  await store.triggers.fire({ triggerId: "t1", key: "k-open" }, { id: "run-1", agentId: "a1", revisionId: "r1" });
+  assert.equal((await store.triggers.conversation("t1", "C1")).runId, "run-1");
+  // Read as completed; the store holds it running (another message opened it again meanwhile).
+  const t = triggerTargets(store, deps({ momentOf: async () => moment({ terminal: true, terminalKind: "completed", working: false }) }));
+  const target = { kind: "message_run", run_id: "run-1", input: {} };
+  const hook = { ...from, source: "webhook", owner: false };
+  const bound = { max: 20, reason: "full" };
+  assert.equal(await t.message(target, { content: "Also this." }, "k-mid", hook, bound, { conversation: "C1" }), undefined);
+  assert.deepEqual((await store.commands("run-1", 0)).map((row) => row.body.text), ["Also this."]);
+  assert.deepEqual([(await store.triggers.firing("t1", "k-mid")).status, (await store.triggers.firing("t1", "k-mid")).runId], ["sent", "run-1"], "sent in the steer's own write");
+  await store.triggers.update("t1", { agentId: "a2", target: { kind: "start_run", agent_id: "a2", input: { content: "Answer." } } });
+  await assert.rejects(t.message(target, { content: "And this." }, "k-next", hook, bound, { conversation: "C1" }), (error) => error instanceof ConversationMoved && error.key === "C1");
+  assert.equal((await store.commands("run-1", 0)).length, 1, "nothing written to the run of the agent it left");
+  assert.equal((await store.triggers.firing("t1", "k-next")).status, "due");
 });
 
 test("a firing's message to a run on a plan-billed harness recipe is skipped in words at each firing, nothing written and its firing not sent: a server started with the recipe since the trigger was made never runs its turn on the sign-in", async () => {

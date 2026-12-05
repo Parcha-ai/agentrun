@@ -25,6 +25,7 @@ import { pythonProblems, pythonText } from './clients/python.mjs';
 import { clientProblems, clientText } from './clients/typescript.mjs';
 import { typesOf, typesText } from './clients/types.mjs';
 import { isMain } from './is-main.mjs';
+import { offered } from './clients/offered.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const OUTPUT = 'packages/agentrun/lib/commands.generated.mjs';
@@ -38,6 +39,8 @@ const TYPES = 'apps/console/src/lib/api.generated.ts';
 const RESERVED = ['api', 'help', 'import', 'reset-password', ...LOCAL.filter(({ command }) => command.length === 1).map(({ command }) => command[0])];
 // The CLI's hand-written commands: none may be a generated one too.
 const HAND = { flags: FLAGS, all: ALL, wait: WAIT, local: LOCAL };
+// The audiences an operation may be for (packages/serve/src/audience.ts AUDIENCES).
+const AUDIENCES = ['customer', 'owner', 'machine', 'operator'];
 const SCALAR = ['string', 'number', 'integer', 'boolean'];
 const GLOBAL_FLAGS = ['base-url', 'data', 'body', 'body-type', 'help'];
 // Headers the CLI sets itself.
@@ -203,6 +206,9 @@ export function operationsOf(doc) {
         // It shipped taking (path parameters, options) before it had any query or header parameter (the document marks it
         // x-agentrun-options-second, with why): the TypeScript client keeps that call, options second, beside the new one.
         optionsSecond: typeof op['x-agentrun-options-second'] === 'string',
+        // Who it is for (x-agentrun-audience: customer, owner, machine or operator): the map's `emit` says which the clients
+        // and the CLI are made for (clients/offered.mjs).
+        audience: op['x-agentrun-audience'],
         body: body === undefined ? null : {
           required: body.required === true, types: Object.keys(body.content ?? {}),
           properties: bodyProperties(doc, schema),
@@ -278,8 +284,16 @@ export const commandOf = (op, map) => map.commands[op.operationId] ?? [op.tags[0
 export function problemsOf(ops, map) {
   const ids = new Set(ops.map((op) => op.operationId));
   const problems = [];
-  for (const id of [...Object.keys(map.commands), ...map.secretBody, ...Object.keys(map.omit), ...Object.keys(map.multiSegment)]) {
+  for (const id of [...Object.keys(map.commands), ...map.secretBody, ...Object.keys(map.omit), ...Object.keys(map.multiSegment), ...(map.machineKept ?? [])]) {
     if (!ids.has(id)) problems.push(`${RESOURCES} names ${id}, which the document has no operation for`);
+  }
+  // Each operation says who it is for, so `emit` decides what the clients and the CLI are made for: none is left
+  // unplaced, and machineKept holds machine operations alone, the ones the clients had before a breaking release drops them.
+  if (map.emit !== undefined) {
+    for (const op of ops.filter((o) => !AUDIENCES.includes(o.audience))) problems.push(`${op.operationId} says no audience the generator knows (x-agentrun-audience: ${AUDIENCES.join(', ')}): ${op.audience ?? 'none'}`);
+    for (const audience of map.emit) if (!AUDIENCES.includes(audience)) problems.push(`${RESOURCES} emits ${audience}, which is no audience`);
+    for (const op of ops.filter((o) => (map.machineKept ?? []).includes(o.operationId) && o.audience !== 'machine')) problems.push(`${RESOURCES} keeps ${op.operationId} as a machine operation, which the document says is ${op.audience}'s`);
+    for (const op of ops.filter((o) => map.omit[o.operationId] !== undefined && !map.emit.includes(o.audience))) problems.push(`${RESOURCES} omits ${op.operationId}, which its audience (${op.audience}) leaves out already`);
   }
   // An operation that writes a secret is left out of the CLI by its mark, never by hand: omitting it would drop its client
   // method too. Its name in the map stays, as the client's method's.
@@ -319,7 +333,7 @@ export function commandsOf(ops, map) {
   const entries = [];
   for (const op of ops) {
     // An operation that writes a secret has no command: the CLI holds only the token, which the server refuses on it.
-    if (op.unsupported || op.browserOnly || op.writesSecret || map.omit[op.operationId] !== undefined) continue;
+    if (!offered(op, map) || op.browserOnly || op.writesSecret) continue;
     const flag = (p) => ({ name: p.name, ...(flagType(p) ?? { type: 'string' }), required: p.required, description: p.description });
     const query = op.parameters.filter((p) => p.in === 'query').map(flag);
     const taken = new Set([...GLOBAL_FLAGS, ...query.map((q) => flagOf(q.name))]);

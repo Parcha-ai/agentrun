@@ -1,5 +1,5 @@
 import { ArrowLeft, Play, Save, Settings, Workflow } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { agentHash } from "@/components/AgentPage";
 import type { UploadLimits } from "@/components/FilePicker";
 import { WorkflowRunDialog } from "@/components/WorkflowRunDialog";
@@ -11,24 +11,19 @@ import type { Upload } from "@/lib/uploads";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
 import { isWorkflow, workflowsHash } from "@/lib/workflowSection";
+import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
-
-/** What the node panel beside the editor is given: the workflow's text as it stands (unsaved edits too), a way to write
- *  it back, and the workflow it parses to (undefined while the text is not JSON).
- *  NodeForm mounts here. Canvas selection plugs in here too: once WorkflowEditor reports the node selected on its
- *  canvas, this page keeps that path and adds it to this context (`selected`), so the panel shows that node's form. */
-export type NodePanelContext = { text: string; onText: (text: string) => void; workflow: unknown };
 
 const pretty = (workflow: unknown) => JSON.stringify(workflow ?? {}, null, 2);
 const parsed = (text: string): unknown => { try { return JSON.parse(text); } catch { return undefined; } };
 const problemOf = (e: unknown): SaveProblem => (e instanceof ClientError ? saveError(e) : { kind: "other", message: e instanceof Error ? e.message : String(e) });
 
-/** One workflow agent's editor: its workflow's JSON and graph side by side (WorkflowEditor, as it is), checked by the
+/** One workflow agent's editor: its workflow's JSON, graph and the selected node's form (WorkflowEditor), checked by the
  *  server as it is typed, saved as the agent's next revision with a note, on the revision the page loaded (its ETag, so a
  *  save another tab made first is refused, not overwritten). Run starts the saved revision; with unsaved edits it waits
- *  for Save. What this page does not edit (name, description, tools) is the agent's own settings, linked. `nodePanel`:
- *  the side slot where the node property form mounts. */
-export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }: { v2: Client; agentId: string; go: (hash: string) => void; upload?: Upload; limits?: UploadLimits; nodePanel?: (ctx: NodePanelContext) => ReactNode }) {
+ *  for Save. What this page does not edit (name, description, tools) is the agent's own settings, linked.
+ *  `capabilities`: the server's GET /v2/capabilities answer, which the node form offers its choices from. */
+export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities }: { v2: Client; agentId: string; go: (hash: string) => void; upload?: Upload; limits?: UploadLimits; capabilities?: NodeFormOptions["capabilities"] }) {
   const [agent, setAgent] = useState<Agent | null>(null);
   const [etag, setEtag] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -39,6 +34,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
   const [saved, setSaved] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [tries, setTries] = useState(0);
+  const nodeFormOptions = useMemo<NodeFormOptions | undefined>(() => (capabilities ? { capabilities } : undefined), [capabilities]);
   const shown = useRef(true);
   useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
   useEffect(() => {
@@ -118,13 +114,9 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
           : problem && !issues && (problem.kind === "conflict"
           ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Reload</Button>}>Not saved: {problem.message} Another save landed first. Reload to edit the current revision; your edits here are dropped.</Banner>
           : <Banner tone="error" role="alert">Not saved: {problem.message}</Banner>)}
-        <div className="flex min-h-0 flex-col gap-4 2xl:flex-row">
-          <div className="min-w-0 flex-1">
-            <WorkflowEditor text={text} onText={onText} base={agent.definition.workflow} baseLabel={`revision ${agent.revisions}, the saved one`}
-              serverIssues={issues} validate={v2.validateWorkflow} tools={agent.definition.tools} />
-          </div>
-          {/* The node property form's slot: NodeForm mounts here, beside the canvas and the JSON. */}
-          {nodePanel && <aside data-slot="node-form" aria-label="Node properties" className="min-w-0 border bg-card p-4 2xl:w-96 2xl:shrink-0">{nodePanel({ text, onText, workflow })}</aside>}
+        <div className="min-w-0">
+          <WorkflowEditor text={text} onText={onText} base={agent.definition.workflow} baseLabel={`revision ${agent.revisions}, the saved one`}
+            serverIssues={issues} validate={v2.validateWorkflow} tools={agent.definition.tools} nodeFormOptions={nodeFormOptions} />
         </div>
       </div>
       {running && <WorkflowRunDialog agent={agent} v2={v2} go={go} onClose={() => setRunning(false)} upload={upload} limits={limits} />}

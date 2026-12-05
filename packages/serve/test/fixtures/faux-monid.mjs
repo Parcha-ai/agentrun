@@ -57,6 +57,9 @@ export const LISTING = [
   { provider: "exa", endpoint: "/answer", price: PRICE },
   // Its body's outputSchema names which keys it may have (EXA_SEARCH_INPUT): a propertyNames rule that says something.
   { provider: "exa", endpoint: "/search", price: PRICE },
+  // exa's other two at the pointers prod refused on codex (12-03): /contents' summary schema and /agent/runs' outputSchema.
+  { provider: "exa", endpoint: "/contents", price: PRICE },
+  { provider: "exa", endpoint: "/agent/runs", price: PRICE },
 ];
 /** tagger /tag's input: a body of tags by any name, as patternProperties (a shape Codex refuses, schema.ts). */
 const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } };
@@ -68,6 +71,16 @@ const EXA_INPUT = { body: { type: "object", required: ["query"], properties: { q
 /** exa /search's input here: monid's real one is not read from this box, so this is the same pointer with a rule that
  *  binds the keys (`propertyNames` a pattern), the one the adapter has to put into words. */
 const EXA_SEARCH_INPUT = { body: { type: "object", required: ["query"], properties: { query: { type: "string", minLength: 1 }, outputSchema: { type: "object", propertyNames: { pattern: "^[a-z_]+$" }, additionalProperties: {} } } } };
+/** A record of any keys, as a JSON Schema generator writes one: the shape at each exa pointer prod refused on codex. */
+const RECORD = { type: "object", propertyNames: { type: "string" }, additionalProperties: {} };
+/** exa /contents' input here: urls, and a summary whose `schema` is a record (prod's pointer
+ *  /properties/body/properties/summary/properties/schema/propertyNames). Only that pointer is prod's; the rest is a stand-in. */
+const EXA_CONTENTS_INPUT = { body: { type: "object", required: ["urls"], properties: { urls: { type: "array", items: { type: "string" } }, summary: { type: "object", properties: { query: { type: "string" }, schema: RECORD } } } } };
+/** exa /agent/runs' input here: instructions, and an outputSchema that is a record (prod's pointer
+ *  /properties/body/properties/outputSchema/propertyNames). Only that pointer is prod's; the rest is a stand-in. */
+const EXA_AGENT_RUNS_INPUT = { body: { type: "object", required: ["instructions"], properties: { instructions: { type: "string", minLength: 1 }, outputSchema: RECORD } } };
+/** Each exa endpoint's input, by endpoint. */
+const EXA_INPUTS = { "/answer": EXA_INPUT, "/search": EXA_SEARCH_INPUT, "/contents": EXA_CONTENTS_INPUT, "/agent/runs": EXA_AGENT_RUNS_INPUT };
 const PAGE = 2;
 /** The second of the clock AGENTRUN_TEST_FAUX_MONID_RATE counts calls in, and how many it has answered. */
 const rate = { second: -1, answered: 0 };
@@ -108,7 +121,7 @@ export default async function fakeMonid(url, init = {}) {
   if (path === "/v1/inspect") {
     const listed = LISTING.find((one) => one.provider === body.provider && one.endpoint === body.endpoint);
     if (!listed) return json(404, { code: 404, message: `Endpoint '${body.endpoint}' not found for provider '${body.provider}'` });
-    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : body.provider === "tupler" ? TUPLE_INPUT : body.provider === "exa" ? (body.endpoint === "/search" ? EXA_SEARCH_INPUT : EXA_INPUT) : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
+    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : body.provider === "tupler" ? TUPLE_INPUT : body.provider === "exa" ? EXA_INPUTS[body.endpoint] : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
   }
   const run = /^\/v1\/runs\/([^/]+)(\/stop)?$/.exec(path);
   if (run) {

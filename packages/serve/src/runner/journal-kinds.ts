@@ -477,9 +477,10 @@ export interface EndData {
   readonly state: "ended" | "stopped" | "failed";
   readonly summary?: string;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
-   *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). Absent on every
-   *  other end. */
-  readonly stop?: "output_limit";
+   *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
+   *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in
+   *  the cap's words. Absent on every other end. */
+  readonly stop?: "output_limit" | "cap_cut";
   /** With `stop`: the output the cut answer used, when its harness said. */
   readonly outputTokens?: number;
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'

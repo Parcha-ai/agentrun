@@ -4,6 +4,7 @@
 // server that starts from it and runs an agent to the end.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,6 +78,21 @@ test("serveFile in the bundle names the bundle's own root, whichever file of dis
   const { HARNESS_INSTALLS, bakedDirOf } = await import(pathToFileURL(join(out, "dist", "harness-install.js")).href);
   assert.equal(typeof bakedDirOf, "function");
   assert.ok(Object.keys(HARNESS_INSTALLS).length > 0);
+});
+
+test("a Claude pane's shell prefix in the bundle imports nothing of it and runs as a program", async () => {
+  // The pane's jail reads the prefix's folder alone (runner/claude-attach.ts claudeJailed): a shared chunk it imported
+  // would be out of its reach, and a main guard in a chunk would never run.
+  const { out } = await bundled();
+  const prefix = join(out, "dist", "runner", "pane-sh.js");
+  const text = readFileSync(prefix, "utf8");
+  assert.deepEqual([...text.matchAll(/(?:from|import)\s*\(?\s*["'](\.[^"']*)["']/g)].map((m) => m[1]), [], "no import of the bundle's own files");
+  const child = spawn(process.execPath, [prefix, "true"], { env: { PATH: process.env.PATH ?? "" }, stdio: ["ignore", "pipe", "pipe"] });
+  let err = "";
+  child.stderr.on("data", (data) => (err += data));
+  const [code] = await once(child, "exit");
+  assert.equal(code, 126, "run outside a pane, it says so and exits 126");
+  assert.match(err, /runs in no pane/);
 });
 
 test("two packs of the same build, each staged in a folder of its own, are the same bytes", { timeout: 300_000 }, async (t) => {

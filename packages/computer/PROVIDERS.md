@@ -63,7 +63,7 @@ it by them alone:
 | A WebSocket per process whose binary frames carry stdin, stdout, stderr and the exit, with its kill a call apart | the socket's frames as `framedExec`'s pieces, the kill by the session id the socket names | Fly Sprites, [`src/sprites.ts`](src/sprites.ts): its exec socket, its session's kill call, and its `max_run_after_disconnect` set short, since a process whose socket is gone has no reader left |
 | A WebSocket per process whose JSON text messages carry stdin, stdout, stderr and the exit, with no kill | the messages as `framedExec`'s pieces, bytes as latin1 strings, and the shared pid wrapper for `kill` | Northflank, [`src/northflank.ts`](src/northflank.ts): its command-exec socket, the token in the first message, never the URL. Output may trail the exit message (unverified until the live run), so the exit is read once the socket closes, or 30 s after the last output |
 | SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key (the caller's, else one the provider makes, keeps in the store its descriptor's `secrets` names, and registers on the workspace before its first machine; a login refused while the vendor is still handing the key out is tried again, `deniedUntil`), over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it. InstaBox, [`src/instabox.ts`](src/instabox.ts): the same over plain TCP to the vendor's gateway, as a per-machine token its REST API mints (the username, no key), with the gateway's host key pinned by the sha256 the token's answer names (`SshLogin.hostKey`), and the pin required (`SshExecOptions.pinned`: a login with none opens no connection): a login that carries a credential pins the host it goes to |
-| An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports |
+| An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports. Archil's `sandbox.run(command, { env, collectOutput: false })`, [`src/archil.ts`](src/archil.ts): a shell command, so the argv goes in as environment variables and the command execs them; stdout and stderr come apart, with stdin, its end and a kill of the SDK's own |
 | Any binary two-way stream into the machine (a WebSocket, an open port) | runs a relay of yours in the image that starts the process and carries its three streams and its kill | none yet |
 | No exec, only screen and input calls | none: this isn't a `MachineHost`. Write a `ComputerProvider` with daemon `none` that answers the methods itself | Orgo's Windows and macOS desktops, [`src/orgo-desktop.ts`](src/orgo-desktop.ts); the phone harness, [`src/phone-harness.ts`](src/phone-harness.ts) |
 
@@ -408,6 +408,13 @@ extended: leave it out when what it moves (your timer, or with `"janitor"` your 
 checked yet. Leave out what you don't need. Settings' test of your keys is one `list` by AgentRun's label, so a
 `list` must never create anything.
 
+**Parking: `pause` and `resume`.** Where your vendor parks a machine with its memory and brings it back with its
+processes as they were, declare `parks: "pause"` in `facts` and give both. `pause(id, ctx)` parks a running machine:
+your vendor's attached connections close, the stdio bridge with them, and `get` reads it `stopped` with `parked` until
+`resume(id, ctx)` runs it again. The adapter then takes release `stop` (a run's park) as a pause and resumes a parked
+machine at attach; one stopped otherwise is gone to attach, so a run's claim replaces it. Archil's conformance module
+checks the pair live (`archil.pause-resume`, `src/conformance/archil-sandbox.ts`).
+
 **A vendor limit: boxd's reads.** On boxd, reads (`files.read`, and a process's output through `exec`) run near
 0.3 MB/s at boxd's exec round trip of about 95 ms, while uploads run near 3 MB/s (sandbox bench probes, 2026-11-24 and
 2026-11-28). A `download` hook wouldn't help: every boxd call goes through the grpc-js client of `@boxd-sh/sdk` 0.3.1,
@@ -751,8 +758,11 @@ The tests that cover every provider read the descriptors, so your descriptor is 
 A credential of several parts is several `keys`. A value that isn't secret but has a default that works for everyone
 (an app name) is a `setting`: the server passes its `default`, and Settings has no field for it. A value with no such
 default (a server URL, a team, project or workspace id) is a key with `required: true`, so Settings asks for it and
-names it while it's missing, as it names a missing secret. Modal's descriptor (`src/descriptors/modal.ts`) is the
-worked example:
+names it while it's missing, as it names a missing secret. A setting with no default that the provider can't be made
+without, and that the server gives from its own configuration rather than a field a person fills, says
+`required: true` (Archil's `archilRegion`, the region of its sandboxes and of the server's disks): a server that names
+none has the provider not set up, and refuses an agent's computer on it in words that name the setting. Modal's
+descriptor (`src/descriptors/modal.ts`) is the worked example:
 
 ```ts
 	keys: [
@@ -958,8 +968,8 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   proxy before it leaves the machine's network, and the probe also checks that init's relay answers and that the
   proxy serves the spec's form. If any step fails after the machine exists, it
   deletes the machine and waits until `get` answers none, twice running.
-- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot(id, name, ctx), find?(name, ctx),
-  forget(image, ctx), images?(prefix, ctx) }`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
+- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot?(id, name, ctx), build?(req, ctx),
+  find?(name, ctx), forget(image, ctx), images?(prefix, ctx) }`, with `snapshot` or `build`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
   that `create` takes as `MachineRequest.image`, and answers a `BakedImage`: its ref and, where your API drops it, when.
   `forget` deletes the image. The name is
   `<prefix>-<the scope, host and image, 8 hex>-<the daemon's sha256, 12>`, the same in every process, so where your
@@ -981,6 +991,24 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   each bake AgentRun lists the bake's own prefix (the name less the daemon's 12 hex) and deletes with `forget`, by that
   id, every image of another daemon build last used more than `bake.sweepAfterMs` ago (`HostedOptions`, 7 days by
   default); never the current build's, never one with no last use, never another name.
+  Where your vendor builds an image itself from a Dockerfile, give `build(req, ctx)` in `snapshot`'s place
+  (`BakeBuild`, Daytona's way): `FROM` the spec's image pinned to its digest, the daemon's bytes and an entrypoint
+  script copied in, each held to its sha256 as the build copies it, root's and mode 755. There is no seed machine. The
+  build's name holds the entrypoint's sha256 with the daemon's, so a changed script is a new image. The entrypoint
+  (`bakedStart`, `src/hosted/scripts.ts`) only idles, and a create of the image starts as one of a snapshot does: one
+  `ready` command holds the daemon to the create's sha256, passed as its argument, then starts init. So a create
+  sends nothing of its own to the machine, and a vendor's pool of machines booted ahead of it can serve it. Where
+  each command costs your host a round trip of its own, set `HostFacts.readyInBridge` (Daytona's session commands):
+  `ready` then runs in the bridge's own command, `ready && stdio`, its words on stderr and none on stdout, and a
+  refusal comes back in them when the bridge ends before `hello`. Your
+  host may keep such a pool on a bake's image in `build` and `find`, and delete it in `forget` before the image
+  (Daytona's warm pool, `src/daytona-bake.ts`): only ever on the image of the name it was given, never another.
+  A pool of n covers n creates back to back; later creates start cold until the pool refills.
+  Where your vendor runs a whole command in one call, give `run(id, argv, ctx)` beside `exec`: the adapter runs every
+  command with no input through it, as root, and your host never retries it, since a command may start init. A
+  vendor that gives one output gives it as `stdout`. A host whose names are unique (`HostFacts.uniqueNames`: a create of a name it holds is refused `exists`)
+  lists nothing before its create, and its convergence reads run beside the start; a `create` that answers its
+  `Machine` saves the read of it.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.
