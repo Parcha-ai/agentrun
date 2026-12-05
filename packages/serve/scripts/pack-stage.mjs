@@ -27,6 +27,7 @@ export const ENTRIES = {
   cli: "launcher/agentrun-serve runs it",
   // What the server starts by path (serveFile in src/), each a worker or a process of its own.
   "cut-worker": "serveFile",
+  "export-worker": "serveFile",
   "feed/parse-worker": "serveFile",
   "import-worker": "serveFile",
   "learn/dry-run-worker": "serveFile",
