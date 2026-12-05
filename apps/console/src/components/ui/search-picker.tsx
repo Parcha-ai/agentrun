@@ -4,7 +4,7 @@ import { type CSSProperties, forwardRef, type InputHTMLAttributes, useLayoutEffe
 import { Chip } from "@/components/ui/chip";
 import { useFieldWiring } from "@/components/ui/field";
 import type { PickerOption } from "@/components/ui/picker";
-import { matchesFilter } from "@/lib/filter";
+import { filterRank, matchesFilter } from "@/lib/filter";
 import { cn } from "@/lib/utils";
 
 /** The search box. Headless UI's ComboboxInput writes its own aria-describedby over one given to it, as its
@@ -42,7 +42,8 @@ export type SearchPickerOption = PickerOption & { keywords?: (string | null | un
 
 /** The picker for a long list (a toolkit's events, its actions): a Picker whose field is a search box. Typing filters
  *  the open list to the options whose words, or `keywords`, have every word typed (matchesFilter: "issue comment"
- *  keeps GITHUB_CREATE_AN_ISSUE_COMMENT); the chevron or a focus opens the whole list. Picking puts the option's words
+ *  keeps GITHUB_CREATE_AN_ISSUE_COMMENT), those that start with it first (filterRank: "gma" lists Gmail before Figma);
+ *  the chevron or a focus opens the whole list. Picking puts the option's words
  *  in the field, and a search left without a pick goes back to them. Keyboard as a combobox has it (type, arrows,
  *  Enter picks, Esc closes); Enter never submits the form it is in. Headless UI's Combobox, styled and placed as a
  *  Picker is (square, the field's border, its list right under it), and wired to a Field's label, hint and error as a
@@ -55,7 +56,12 @@ export function SearchPicker({ value, onChange, options, label, id, className, d
   const [query, setQuery] = useState("");
   const wiring = useFieldWiring();
   const [field, fieldWidth] = useFieldWidth();
-  const shown = options.filter((o) => matchesFilter(query, o.label, ...(o.keywords ?? [])));
+  // The options that start with what is typed first, then those with a word that does, each in the list's order.
+  const shown = options
+    .filter((o) => matchesFilter(query, o.label, ...(o.keywords ?? [])))
+    .map((o) => ({ o, rank: filterRank(query, o.label, ...(o.keywords ?? [])) }))
+    .sort((a, b) => a.rank - b.rank)
+    .map(({ o }) => o);
   const labelOf = (v: string | null) => options.find((o) => o.value === v)?.label ?? "";
   return (
     // Enter in a search picks the option under the keyboard, or nothing: it never sends the form the search is in.

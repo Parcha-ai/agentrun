@@ -471,6 +471,14 @@ describe("SearchPicker", () => {
     expect(sent).not.toHaveBeenCalled();
   });
 
+  it("lists the options that start with what is typed first, then those with a word that does, each in the list's order", async () => {
+    const kits: SearchPickerOption[] = ["Bigmailer", "Datagma", "Enigma", "Figma", "Gmail", "Google Maps"].map((name) => ({ value: name.toLowerCase().replace(" ", "_"), label: `${name} · ${name.toLowerCase().replace(" ", "_")}` }));
+    const host = mount(<SearchPicker label="Toolkit" value="" onChange={() => {}} options={kits} />);
+    const field = searchPicker(host, "Toolkit")!;
+    expect((await shownIn(field, "gma")).options.map((o) => o.value)).toEqual(["gmail", "bigmailer", "datagma", "enigma", "figma"]);
+    expect((await shownIn(field, "maps")).options.map((o) => o.value), "a word that starts with it").toEqual(["google_maps"]);
+  });
+
   it("is off whole when disabled", () => {
     const host = mount(<SearchPicker label="Event" value="" onChange={() => {}} options={events} disabled placeholder="Composio offers no event for this toolkit" />);
     expect(searchPicker(host, "Event")!.disabled).toBe(true);

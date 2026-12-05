@@ -504,6 +504,8 @@ test("the wait for a pane's session that finds the run ended hands the end over 
   const server = createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "cancelled" }));
+    // A run that failed: its read carries why.
+    if (req.method === "GET" && req.url === "/v2/runs/run-8") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-8", status: "failed", error: { code: "run_failed", message: "the sandbox could not be made", retryable: false } }));
     res.writeHead(404).end();
   });
   server.on("upgrade", (_req, socket) => socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
@@ -513,11 +515,11 @@ test("the wait for a pane's session that finds the run ended hands the end over 
   const base = `http://127.0.0.1:${server.address().port}/v2`;
   const said = [];
   const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
-  const wait = (ended) => ({
+  const wait = (ended, runId = "run-7") => ({
     command: ["wait"], pathParams: [], help: [], options: {}, summary: "", route: "",
     run: async ({ values, env: given, io: out, cli: c }) => {
       const target = c.targetOf(values, given);
-      await paneUp({ cli: c, target, io: out, runId: "run-7", path: "/v2/runs/run-7/attach/pi", name: "pi", label: "pi session", patient: true, ...(ended ? { ended } : {}) });
+      await paneUp({ cli: c, target, io: out, runId, path: `/v2/runs/${runId}/attach/pi`, name: "pi", label: "pi session", patient: true, ...(ended ? { ended } : {}) });
       return 0;
     },
   });
@@ -526,6 +528,9 @@ test("the wait for a pane's session that finds the run ended hands the end over 
   assert.equal(end, "cancelled", "the end handed over");
   assert.equal(await runLocal(wait(), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 1);
   assert.match(said.join(""), /Run run-7 ended \(cancelled\) before its pi session came up\./);
+  // A failed run's words come with it: why it failed, not only that it did.
+  assert.equal(await runLocal(wait(undefined, "run-8"), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 1);
+  assert.match(said.join(""), /Run run-8 ended \(failed\) before its pi session came up: the sandbox could not be made/);
 });
 
 test("agentrun pi refuses before any request: both --agent and --run, a bad id, an argument but resume, no terminal", { timeout: 60_000 }, async () => {

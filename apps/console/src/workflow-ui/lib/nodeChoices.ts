@@ -68,6 +68,9 @@ const schemasAround = (doc: WorkflowDocument, path: string): string[] => Object.
 
 /** A schema with nothing in it yet, as the workflows write theirs: closed, each property listed as required. */
 export const EMPTY_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: "object", additionalProperties: false, required: [], properties: {} });
+/** A schema with nothing in it yet for a call: open, as a tool's result has fields of its own (pdf_pages's `pages` and
+ *  `text`) that a closed one would keep later steps from reading. */
+export const OPEN_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: "object", additionalProperties: true, required: [], properties: {} });
 
 /** `schema` made the schema of the node at `path`, whose out names none its workflow has: under the id the out names
  *  where nothing else names it, or else under a new id from the node's key (its `as`, else its label), with the out then

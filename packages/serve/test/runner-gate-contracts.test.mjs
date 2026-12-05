@@ -17,6 +17,7 @@ const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { deniedText, NOT_RUN, RAN_UNKNOWN, refusedText } = await import("../dist/refusal-words.js");
+const { checkRefusedText } = await import("../dist/tool-quotas.js");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 /** The bound on a wait for the run's own event: it caps the wait, it never orders anything. */
@@ -131,6 +132,49 @@ test("a replay-safe call its runner lost mid-call, its tool set to ask before th
   await settled(server, "ended");
   assert.deepEqual(work, ["started"], "the denied rerun never ran");
   assert.equal(lastResult(requests), refusedText("web_fetch", undefined, "unknown"), "the owner's deny, saying the earlier attempt may have taken effect");
+});
+
+// Review on #4591 (PRRT_kwDOUmdVMs6-wk5K): a rerun a person approves is a call that runs now, so a tool quota's check puts
+// it to the host before it runs (adapter-loop.ts, the rerun's gate asked with approvedOf), as it does a first attempt.
+test("a replay-safe call its runner lost mid-call, asked anew and approved, is put to its tool quota's check before it runs again: refused there, it never runs again, refused in the host's words saying it may have taken effect", { timeout: 120_000 }, async (t) => {
+  const { server, runners: [one, two], clock } = await stores({ runners: 2 });
+  await saveToolSettings(server, { web_fetch: { permission: "allow" } });
+  await queue(server, "run-1");
+  const work = [];
+  const requests = [];
+  let release = () => {};
+  const held = new Promise((resolve) => (release = resolve));
+  // Only the lost runner's attempt waits; a rerun that runs returns at once.
+  const tools = { web_fetch: { name: "web_fetch", replaySafe: true, ask: false, run: async () => (work.push("started"), work.length === 1 && (await held), "the page") } };
+  const script = [{ call: "web_fetch", args: { url: "https://example.com/a" } }, { sayLastResult: true }];
+  const base = piAdapterSpec({ script, tools, hooks: quiet }, { fetch: scriptedOrigin(script, requests) });
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-gate-contracts-"));
+  // The host allows the first attempt; by the rerun it refuses the page.
+  const quota = { tools: ["web_fetch"], check: true };
+  const checked = [];
+  let verdict = { keep: true };
+  const check = async (tool, args) => (checked.push([tool, args]), verdict);
+  const loopOn = (store) => createAdapterLoop(async (claim, spec) => ({ ...(await base(claim, spec)), gate: await adapterRunGate(store, claim, { kind: "agentic", body: { approvals: "ask" } }, root, undefined, { facts: undefined, quotas: [quota], check }) }));
+  const runners = [startRunner({ store: one, createLoop: loopOn(one), name: "runner-a", ...TIMING })];
+  t.after(async () => {
+    release();
+    await Promise.all(runners.map((runner) => runner.close()));
+  });
+  await until(() => work.length > 0, "the call runs", EVENT_WAIT_MS);
+  assert.equal(checked.length, 1, "the first attempt was put to the host before it ran");
+  runners[0].kill();
+  verdict = { refused: true, message: "This page is off limits now" };
+  await saveToolSettings(server, { web_fetch: { permission: "ask" } });
+  clock.skewMs = TIMING.leaseMs * 2;
+  runners.push(startRunner({ store: two, createLoop: loopOn(two), name: "runner-b", ...TIMING }));
+  await settled(server, "parked");
+  assert.equal(checked.length, 1, "the rerun waiting for a person is not put to the host");
+  const callId = (await entriesOf(server)).find((entry) => entry.kind === "agentrun.ask").data.callId;
+  await server.command("run-1", { kind: "approve", body: { approval: callId } });
+  await settled(server, "ended");
+  assert.deepEqual(work, ["started"], "the approved rerun the host refused never ran: once, the lost runner's attempt");
+  assert.deepEqual(checked, [["web_fetch", { url: "https://example.com/a" }], ["web_fetch", { url: "https://example.com/a" }]], "approved, the rerun was put to the host once");
+  assert.equal(lastResult(requests), checkRefusedText("web_fetch", quota, "This page is off limits now", "unknown"), "the host's refusal, saying the earlier attempt may have taken effect");
 });
 
 test("a rerun asked anew, approved, with a stop landing once the approval is read: the stop wins over the permission that came after it, and the rerun never starts", { timeout: 120_000 }, async (t) => {

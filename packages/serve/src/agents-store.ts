@@ -364,7 +364,12 @@ export function editOn(entry: AgentEntry, definition: Json, skills: Record<strin
   const currentBody = (current?.body ?? {}) as Partial<AgenticBody & WorkflowBody>;
   let files = skills;
   if (files === undefined) files = (isObject(current?.skills) ? (current!.skills as Record<string, string>) : {});
-  const carried = current
+  // A template's update that changes the agent's kind (a package that became a workflow package, or an agentic one again)
+  // carries nothing the other kind's revision held: an agentic revision's box, harness and references are no workflow's,
+  // which runs on the runner (runnable.ts refuses it anywhere else), and a workflow revision's are no agentic one's. The
+  // update gets what a fresh apply of the package would.
+  const kindChanged = fromPackage && !!current && (current.kind === "workflow") !== isObject(definition.workflow);
+  const carried = current && !kindChanged
     ? {
         ...((currentBody as AgenticBody).cli_learning && definition.cli_learning === undefined ? { cli_learning: (currentBody as AgenticBody).cli_learning } : {}),
         ...((currentBody as AgenticBody).sdk && definition.sdk === undefined ? { sdk: (currentBody as AgenticBody).sdk } : {}),
@@ -379,7 +384,8 @@ export function editOn(entry: AgentEntry, definition: Json, skills: Record<strin
     : {};
   // A template's update (fromPackage) replaces what the package owns: the learning switch, the default cap, the input and
   // answer schemas and the checkout it leaves out are gone, never carried from the revision the package wrote before.
-  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does.
+  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does,
+  // unless the update changes the agent's kind (kindChanged).
   const owned = current && !fromPackage
     ? {
         ...(definition.learning === undefined && current.kind === "agentic" && !isObject(definition.workflow) && learningSettingForBody(currentBody) !== undefined ? { learning: learningSettingForBody(currentBody) } : {}),
