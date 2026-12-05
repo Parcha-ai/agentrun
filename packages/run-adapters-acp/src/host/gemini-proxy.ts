@@ -105,6 +105,8 @@ export interface GeminiPolicyOptions {
   servers?: Readonly<Record<string, readonly string[]>>;
   /** The models agy's side calls name, each sent on the session's model. Default its title model alone (AGY_SIDE_MODEL). */
   sideModels?: readonly string[];
+  /** The replies agy cut off, put back into its turns' requests (interruptedReplies): its fetch must be the proxy's too. */
+  replies?: InterruptedReplies;
 }
 
 /** A host tool's name as agy offers it to its model: `mcp_`, our MCP server's name at this start, `_`, the tool's. */
@@ -599,6 +601,88 @@ export function gatewayFinal(status: number, text: string, request: { answering:
  *  left, function calling turned off). A side call (its command rating) offers none and sets no toolConfig. */
 const answersTurn = (body: Record<string, unknown>): boolean => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined;
 
+/** The replies agy cut off, for one agy process: what `restore` puts back and `fetch` keeps. */
+export interface InterruptedReplies {
+  /** A turn's request with each reply kept put back: the policy's `apply`, so the request is held and priced with it. */
+  restore(body: Record<string, unknown>): Record<string, unknown>;
+  /** The proxy's fetch over `base`: keeps the text a turn's answer streamed when agy cut it off. */
+  fetch(base?: typeof fetch): typeof fetch;
+}
+
+/** agy drops a reply the person interrupted (Esc) from its conversation. Its next request has the person's next words right
+ *  after the words before, as if the model never answered, so a model asked to go on has nothing to go on from: it asks
+ *  the person to paste what was on their screen. The proxy keeps what a turn's answer streamed when agy cut it off (its
+ *  request aborted before the stream ended), and puts it back as the model's turn in each later request whose contents
+ *  start with that request's and go on with a turn that is not the model's: the next request and every later one of that
+ *  conversation, which leave it out too. Text alone: a call agy never ran has no response, which Gemini refuses, and a
+ *  thought is the model's own. Matched by the contents as agy sent them (a compaction, which rewrites them, matches no
+ *  more), the last `most` kept. */
+export function interruptedReplies(most = 16): InterruptedReplies {
+  const kept: { contents: readonly string[]; text: string }[] = [];
+  // The contents agy sent, by the contents its request left with (restore's), for the fetch to key what it keeps by.
+  const asked = new Map<string, readonly string[]>();
+  const wire = (contents: readonly unknown[]): string[] => contents.map((content) => JSON.stringify(content));
+  return {
+    restore(body) {
+      const contents = Array.isArray(body.contents) ? (body.contents as unknown[]) : [];
+      const sent = wire(contents);
+      let out = [...contents];
+      // The longest first, so each goes in at its own place in what agy sent.
+      for (const reply of [...kept].sort((a, b) => b.contents.length - a.contents.length)) {
+        const at = reply.contents.length;
+        const next = contents[at];
+        if (sent.length <= at || (isPlain(next) && next.role === "model") || reply.contents.some((content, i) => content !== sent[i])) continue;
+        out = [...out.slice(0, at), { role: "model", parts: [{ text: reply.text }] }, ...out.slice(at)];
+      }
+      asked.set(JSON.stringify(out), sent);
+      while (asked.size > 4) asked.delete(asked.keys().next().value as string);
+      return out.length === contents.length ? body : { ...body, contents: out };
+    },
+    fetch: (base = fetch) => async (input, init) => {
+      let contents: readonly string[] | undefined;
+      try {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+        if (isPlain(body) && answersTurn(body)) contents = asked.get(JSON.stringify(body.contents));
+      } catch {
+        contents = undefined;
+      }
+      const response = await base(input, init);
+      if (!contents || !response.ok || !response.body) return response;
+      const decoder = new TextDecoder();
+      let line = "";
+      let text = "";
+      let ended = false;
+      const read = (chunk: string) => {
+        const lines = (line + chunk).split("\n");
+        line = lines.pop() ?? "";
+        for (const one of lines) {
+          if (!one.startsWith("data:")) continue;
+          try {
+            const event = JSON.parse(one.slice(5)) as { candidates?: { content?: { parts?: { text?: unknown; thought?: unknown }[] } }[] };
+            for (const part of event.candidates?.[0]?.content?.parts ?? []) if (typeof part.text === "string" && part.thought !== true) text += part.text;
+          } catch {}
+        }
+      };
+      const signal = init?.signal;
+      signal?.addEventListener("abort", () => {
+        if (ended || !text.trim()) return;
+        kept.push({ contents: contents!, text });
+        if (kept.length > most) kept.shift();
+      }, { once: true });
+      const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          controller.enqueue(chunk);
+          read(decoder.decode(chunk, { stream: true }));
+        },
+        flush() {
+          ended = true;
+        },
+      }));
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    },
+  };
+}
+
 /** agy's provider policy for one session. */
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
@@ -606,7 +690,10 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     routes: geminiRoutes(options.model, options.sideModels),
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
-    apply: (body) => applyGemini(body, options),
+    apply: (body) => {
+      const out = applyGemini(body, options);
+      return options.replies && answersTurn(out) ? options.replies.restore(out) : out;
+    },
     answers: answersTurn,
     // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
     // (Gemini documents none of its own).
@@ -653,7 +740,8 @@ export interface GeminiProxyOptions {
  *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
-    const policy = geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
+    const replies = interruptedReplies();
+    const policy = geminiPolicy({ model: options.model, tools: session.tools, replies, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
     const proxy = await startModelProxy({
       policy,
       hooks: session.models,
@@ -665,7 +753,8 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
-      ...(options.provider.auth === "x-goog-api-key" ? (options.fetch ? { fetch: options.fetch } : {}) : { fetch: watchTurnFailures((reason) => session.halt(reason), options.fetch) }),
+      // The replies agy cuts off kept for its next requests (interruptedReplies).
+      fetch: replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
