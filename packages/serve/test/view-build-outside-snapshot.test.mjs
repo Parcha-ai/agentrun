@@ -535,7 +535,7 @@ test("outsideSnapshot builds over the kept reads after the snapshot; a miss, eve
   assert.deepEqual(why, [], "a build's own error is its own, not a miss");
 });
 
-test("a read-ahead that failed is tried once more in a new snapshot and then thrown, never built inside one; its line says the error's kind, never its message", async () => {
+test("a read-ahead that failed is tried once more in a new snapshot and then thrown, never built inside one; the request is told once, its line saying each error's kind, never its message", async () => {
   const { store } = fakeStore();
   let open = 0;
   let snapshots = 0;
@@ -567,7 +567,7 @@ test("a read-ahead that failed is tried once more in a new snapshot and then thr
   await assert.rejects(outsideSnapshot(counting, failingTimes(2), build, said), StoreDeadline);
   assert.deepEqual(openAt, [], "never built: not inside a snapshot, not over a failed read-ahead");
   assert.equal(snapshots, 2, "tried twice, no more");
-  assert.deepEqual(why, ["failed StoreDeadline", "failed StoreDeadline"]);
+  assert.deepEqual(why, ["failed StoreDeadline"], "one request, told once: the gauge counts requests, not attempts");
   assert.ok(why.every((line) => !line.includes("secret")), "the error's message is never said");
 
   why.length = 0;
@@ -575,6 +575,12 @@ test("a read-ahead that failed is tried once more in a new snapshot and then thr
   let left = 1;
   await outsideSnapshot(counting, async (s) => { await s.runs.get("a"); if (left-- > 0) throw coded; }, build, said);
   assert.deepEqual(why, ["failed 57P01"], "a driver's code is the kind");
+
+  // Two kinds in one request: both said, on its one line.
+  why.length = 0;
+  let tries = 0;
+  await assert.rejects(outsideSnapshot(counting, async (s) => { await s.runs.get("a"); throw tries++ === 0 ? new StoreDeadline("x") : coded; }, build, said), (error) => error === coded);
+  assert.deepEqual(why, ["failed StoreDeadline+57P01"]);
 });
 
 test("a read-ahead's lines say a method path or an error's kind, never a value read or written", () => {
@@ -708,4 +714,23 @@ test("each view reads ahead in its own snapshot: a view after a write sees the w
   assert.notEqual(first.status, second.status, `the second view reads the run ended: ${first.status} then ${second.status}`);
   assert.ok(JSON.stringify(second).includes("Done now.") && !JSON.stringify(first).includes("Done now."));
   assert.equal(JSON.stringify(second), JSON.stringify(old), "the view after the write is the old path's then");
+});
+
+// An unchanged run read again takes the rows its last read rendered (store-reads/journal.ts rendersKept): the same bytes.
+test("a run read again unchanged: its view and its Timeline's rows are byte-equal, and the rows render nothing again", async (t) => {
+  for (const name of Object.keys(CORPUS)) {
+    const held = name === "long-held" ? [KEY] : [];
+    const store = await corpusRun(t, name);
+    const view = await viewOverStore(store, "run-1", depsOf(held));
+    const rows = await servedTimelineRows(timelineDeps(held), store, "run-1", context);
+    const again = await rendersOf({ open: 0 }, async () => {
+      assert.equal(JSON.stringify(await viewOverStore(store, "run-1", depsOf(held))), JSON.stringify(view), `${name}: the view`);
+    });
+    // A structured answer's Whole (unredacted, never kept) is rendered for each read; the run's rows are not.
+    assert.equal(again.length, name.startsWith("structured") ? 1 : 0, `${name}: the view's renders read again: ${again.length}`);
+    const rowsAgain = await rendersOf({ open: 0 }, async () => {
+      assert.equal(JSON.stringify(await servedTimelineRows(timelineDeps(held), store, "run-1", context)), JSON.stringify(rows), `${name}: the rows`);
+    });
+    assert.deepEqual(rowsAgain, [], `${name}: the rows read again render nothing`);
+  }
 });

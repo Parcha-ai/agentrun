@@ -33,6 +33,10 @@ func TestHelper(t *testing.T) {
 		t.Skip("only as a child")
 	}
 	switch args[0] {
+	case "panelayers":
+		os.Exit(paneLayersHelper(args[1:]))
+	case "panetty":
+		os.Exit(paneTtyHelper(args[1:]))
 	case "rows":
 		// Never as root or with a capability: unjailed, a row that holds nothing back acts with that reach.
 		if caps, err := effectiveCaps(); os.Geteuid() == 0 || os.Getuid() == 0 || err != nil || caps != 0 {
@@ -53,6 +57,61 @@ func TestHelper(t *testing.T) {
 				f.Close()
 			}
 		}
+	case "lease":
+		// `-- lease DIR FILE`: takes a read lease on FILE (its uid's, in the read set) and watches DIR for changes
+		// (dnotify), each let go at once: "ok", or the kernel's answer, as JSON.
+		answer := func(e syscall.Errno) string {
+			if e != 0 {
+				return e.Error()
+			}
+			return "ok"
+		}
+		out := map[string]string{}
+		fd, err := syscall.Open(args[2], syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			out["lease"] = "open: " + err.Error()
+		} else {
+			_, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), fSetlease, syscall.F_RDLCK)
+			if e == 0 {
+				syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), fSetlease, syscall.F_UNLCK)
+			}
+			out["lease"] = answer(e)
+			syscall.Close(fd)
+		}
+		dir, err := syscall.Open(args[1], syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			out["notify"] = "open: " + err.Error()
+		} else {
+			_, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(dir), fNotify, dnModify)
+			if e == 0 {
+				syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(dir), fNotify, 0)
+			}
+			out["notify"] = answer(e)
+			syscall.Close(dir)
+		}
+		said, _ := json.Marshal(out)
+		fmt.Printf("%s\n", said)
+	case "limits":
+		// Its locked memory, real-time priority, nice ceiling and POSIX message queue limits, soft and hard, as JSON.
+		out := map[string][2]uint64{}
+		for name, resource := range map[string]int{"MEMLOCK": rlimitMemlock, "MSGQUEUE": rlimitMsgqueue, "NICE": rlimitNice, "RTPRIO": rlimitRtprio} {
+			var lim syscall.Rlimit
+			if err := syscall.Getrlimit(resource, &lim); err != nil {
+				fmt.Fprintf(os.Stderr, "limits: RLIMIT_%s: %v\n", name, err)
+				os.Exit(3)
+			}
+			out[name] = [2]uint64{lim.Cur, lim.Max}
+		}
+		said, _ := json.Marshal(out)
+		fmt.Printf("%s\n", said)
+	case "mlock":
+		// Locks 1 MiB of its memory in RAM: "locked", or the kernel's answer.
+		buf := make([]byte, 1<<20)
+		if err := syscall.Mlock(buf); err != nil {
+			fmt.Println(err)
+			break
+		}
+		fmt.Println("locked")
 	case "fds":
 		// Each descriptor above 2 it holds, as a JSON array.
 		fds := []int{}
@@ -231,6 +290,30 @@ func TestHelper(t *testing.T) {
 		}
 		said, _ := json.Marshal(map[string]string{"end": end, "stdout": stdout(), "stderr": stderr()})
 		fmt.Printf("%s\n", said)
+	case "watched":
+		// `-- watched JAIL SELF`: a caller whose kernel hands every getppid on this thread, and in what it starts, to the
+		// test (a seccomp listener, sent over the socket at descriptor 3). Starts the jail on `fds`, the program's stdout
+		// the pipe at descriptor 4, and waits for the test to kill it.
+		runtime.LockOSThread()
+		err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
+		listener := -1
+		if err == nil {
+			listener, err = installListener([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(syscall.SYS_GETPPID)}, {Code: bpfRet, K: retUserNotif}, {Code: bpfRet, K: retAllow}})
+		}
+		if err == nil {
+			err = syscall.Sendmsg(3, []byte{0}, syscall.UnixRights(listener), nil, 0)
+		}
+		if err == nil {
+			// Started from this locked thread, the jail has the filter too.
+			cmd := exec.Command(args[1], "exec", "--parent", strconv.Itoa(os.Getpid()), "--read", args[2], "--", args[2], "-test.run=^TestHelper$", "--", "fds")
+			cmd.Stdout, cmd.Stderr = os.NewFile(4, "stdout"), os.Stderr
+			err = cmd.Start()
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "watched: %v\n", err)
+			os.Exit(3)
+		}
+		time.Sleep(time.Minute)
 	case "caller":
 		// `-- caller JAIL SELF`: starts `delay`, its stdout and stderr the pipes given as descriptors 3 and 4, says its
 		// pid, and exits.
@@ -633,6 +716,13 @@ func TestProbeReportsEveryLayerAndEveryRowBlocked(t *testing.T) {
 		if l.Layer == "limits" && !strings.Contains(l.Detail, "CPU 900") {
 			t.Errorf("limits with no --cpu: %s, want CPU 900", l.Detail)
 		}
+		// The limits the jail pins whatever its caller had, as it says it set them: where a caller's limit is 0
+		// already, the program's own reading (TestTheProgramInheritsNoLockedMemoryOrPriority) can't tell a pin from it.
+		for _, pinned := range []string{"MEMLOCK 0", "RTPRIO 0", "NICE 0", "MSGQUEUE 0"} {
+			if l.Layer == "limits" && !strings.Contains(l.Detail, pinned) {
+				t.Errorf("limits: %s, want %s", l.Detail, pinned)
+			}
+		}
 	}
 	if got := strings.Join(names, " "); got != "user parent capabilities threads session descriptors limits no_new_privs landlock seccomp" {
 		t.Errorf("layers: %s", got)
@@ -840,6 +930,58 @@ func TestAnEscapedLoopEndsAtItsCPULimit(t *testing.T) {
 	}
 }
 
+// The program inherits none of its caller's room to lock memory, run at real-time priority, raise its priority or
+// queue POSIX messages: each limit is 0, soft and hard alike. A caller's RLIMIT_MEMLOCK is often far above the
+// program's RLIMIT_AS (64 GiB on a large host), and the filter lets mlock through, so an inherited one would let a
+// script pin its whole address space in RAM; an inherited RLIMIT_RTPRIO would let it take SCHED_FIFO on itself. Where
+// the caller's limit is 0 already, this reading can't tell a pin from it: the probe's limits layer, which says each
+// limit the jail set, covers that (TestProbeReportsEveryLayerAndEveryRowBlocked).
+func TestTheProgramInheritsNoLockedMemoryOrPriority(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "limits").Output()
+	var got map[string][2]uint64
+	if jerr := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil || jerr != nil {
+		t.Fatalf("limits in the jail: %v %v %q", err, jerr, out)
+	}
+	for _, name := range []string{"MEMLOCK", "MSGQUEUE", "NICE", "RTPRIO"} {
+		if l, ok := got[name]; !ok || l != [2]uint64{0, 0} {
+			t.Errorf("RLIMIT_%s in the jail: %v (soft, hard), want 0 0", name, got[name])
+		}
+	}
+	out, err = exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "mlock").Output()
+	if said := strings.TrimSpace(string(out)); err != nil || said != syscall.EPERM.Error() {
+		t.Errorf("mlock of 1 MiB in the jail: %q (%v), want %q", said, err, syscall.EPERM.Error())
+	}
+}
+
+// Inside its read set the program can open files and folders its uid owns, but takes no lease on a file (a read lease
+// holds back another process that opens the file to write it, for up to the kernel's lease-break time) and watches no
+// folder through dnotify (fcntl F_NOTIFY), as it watches none through inotify.
+func TestTheProgramTakesNoLeaseAndWatchesNoFolder(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "engine.js")
+	if err := os.WriteFile(file, []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", dir, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "lease", dir, file).Output()
+	var got map[string]string
+	if jerr := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil || jerr != nil {
+		t.Fatalf("lease in the jail: %v %v %q", err, jerr, out)
+	}
+	for _, what := range []string{"lease", "notify"} {
+		if got[what] != syscall.EPERM.Error() {
+			t.Errorf("%s in the jail, on its read set: %q, want %q", what, got[what], syscall.EPERM.Error())
+		}
+	}
+}
+
 // The program can't clear the parent-death signal the jail set.
 func TestTheProgramCannotClearItsDeathSignal(t *testing.T) {
 	self, err := os.Executable()
@@ -867,6 +1009,149 @@ func TestACallerGoneBeforeTheJailStartsGetsNothingRun(t *testing.T) {
 	if got.End != fmt.Sprintf("exit %d", exitRefused) || got.Stdout != "" || !strings.Contains(got.Stderr, "parent: its caller, pid ") || !strings.Contains(got.Stderr, "nothing ran") {
 		t.Errorf("a jail whose caller exited before it started: %s, stdout %q, stderr %q; want exit %d, nothing run", got.End, got.Stdout, got.Stderr, exitRefused)
 	}
+}
+
+// The jail sets the parent-death signal before it checks its parent, so a caller that dies between the two still
+// takes the program with it. The test holds the jail at its check (a seccomp listener on getppid), kills the caller,
+// reaps it, then answers the check with the caller's pid, as a check made just before the death would have read: set
+// first, the signal kills the jail and nothing runs; checked first, the program runs with no signal to end it.
+func TestTheDeathSignalIsSetBeforeTheParentCheck(t *testing.T) {
+	if os.Geteuid() == 0 || os.Getuid() == 0 {
+		t.Skip("the jail refuses uid 0, so as root nothing would run either way")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs := os.NewFile(uintptr(pair[0]), "listener"), os.NewFile(uintptr(pair[1]), "listener")
+	defer ours.Close()
+	stdout, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Descriptors, not buffers: Wait then waits for the caller alone, not for the jail, which holds them too.
+	cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "watched", jailBinary(t), self)
+	cmd.ExtraFiles = []*os.File{theirs, stdoutW}
+	cmd.Stderr = stderrW
+	err = cmd.Start()
+	theirs.Close()
+	stdoutW.Close()
+	stderrW.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reaped := false
+	defer func() {
+		if !reaped {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	said, out := drain(stderr), drain(stdout)
+
+	listener, err := receiveListener(int(ours.Fd()))
+	if err != nil {
+		t.Fatalf("the caller's listener: %v\n%s", err, said())
+	}
+	defer syscall.Close(listener)
+	held := make(chan error, 1)
+	var notif seccompNotif
+	go func() { held <- ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&notif)) }()
+	select {
+	case err := <-held:
+		if err != nil {
+			t.Fatalf("the jail's getppid, held: %v\n%s", err, said())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the jail never asked for its parent\n%s", said())
+	}
+	if notif.data.nr != int32(syscall.SYS_GETPPID) || int(notif.pid) == cmd.Process.Pid {
+		t.Fatalf("held call %d from pid %d, want the jail's getppid (%d), not the caller's (pid %d)", notif.data.nr, notif.pid, syscall.SYS_GETPPID, cmd.Process.Pid)
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	reaped = true
+	// The jail is dead by now where the signal was set (ENOENT); else it reads the caller's pid and goes on.
+	resp := seccompNotifResp{id: notif.id, val: int64(cmd.Process.Pid)}
+	if err := ioctlPtr(listener, seccompIoctlNotifSend, unsafe.Pointer(&resp)); err != nil && err != syscall.ENOENT {
+		t.Fatalf("answering the jail's getppid: %v", err)
+	}
+	if got := out(); got != "" {
+		t.Errorf("the caller died at the jail's parent check, and the program ran anyway: stdout %q, stderr %q; want nothing run (the parent-death signal set before the check)", got, said())
+	}
+}
+
+// What the kernel hands a seccomp listener, and the answer it takes (linux/seccomp.h: seccomp_notif, seccomp_data,
+// seccomp_notif_resp), with their ioctls and the flag that makes a filter's listener.
+type seccompData struct {
+	nr   int32
+	arch uint32
+	ip   uint64
+	args [6]uint64
+}
+
+type seccompNotif struct {
+	id    uint64
+	pid   uint32
+	flags uint32
+	data  seccompData
+}
+
+type seccompNotifResp struct {
+	id    uint64
+	val   int64
+	errno int32
+	flags uint32
+}
+
+const (
+	retUserNotif                 = 0x7fc00000 // SECCOMP_RET_USER_NOTIF
+	seccompFilterFlagNewListener = 1 << 3     // SECCOMP_FILTER_FLAG_NEW_LISTENER
+	seccompIoctlNotifRecv        = 0xc0502100 // SECCOMP_IOWR(0, struct seccomp_notif)
+	seccompIoctlNotifSend        = 0xc0182101 // SECCOMP_IOWR(1, struct seccomp_notif_resp)
+)
+
+// installListener loads `ins` on this thread, as installFilter does, and gives the listener the kernel hands back.
+func installListener(ins []insn) (int, error) {
+	prog := sockFprog{len: uint16(len(ins)), filter: &ins[0]}
+	fd, _, e := syscall.RawSyscall(sysno("seccomp"), 1, seccompFilterFlagNewListener, uintptr(unsafe.Pointer(&prog)))
+	if e != 0 {
+		return -1, e
+	}
+	return int(fd), nil
+}
+
+// receiveListener reads the one descriptor a message on `sock` carries.
+func receiveListener(sock int) (int, error) {
+	buf, oob := make([]byte, 1), make([]byte, syscall.CmsgSpace(4))
+	_, oobn, _, _, err := syscall.Recvmsg(sock, buf, oob, 0)
+	if err != nil {
+		return -1, err
+	}
+	msgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
+	if err != nil || len(msgs) != 1 {
+		return -1, fmt.Errorf("control messages %d: %v", len(msgs), err)
+	}
+	fds, err := syscall.ParseUnixRights(&msgs[0])
+	if err != nil || len(fds) != 1 {
+		return -1, fmt.Errorf("descriptors %v: %v", fds, err)
+	}
+	return fds[0], nil
+}
+
+func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
+		return e
+	}
+	return nil
 }
 
 // The jail runs only as one plain uid and gid that is not root's: no saved or real id the program could switch to (an

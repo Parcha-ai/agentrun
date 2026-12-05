@@ -20,10 +20,11 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { CAP_CUT, cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
+import { forgetGraphReceipts } from "./graph-view.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
   momentOf,
@@ -64,7 +65,7 @@ import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/a
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
-import { journalRecords, recordOf } from "./runner/journal-reader.js";
+import { journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -163,15 +164,17 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   served.set(slot, { input, key, out });
   return out;
 }
-/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's)
- *  and its whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no
- *  memory of this process (agent-delete.ts). What it dropped, by slot and key. */
+/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
+ *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts) and its whole answer rows
+ *  (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of this process
+ *  (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
-  return [...dropped, ...person, ...forgetServedAnswers(store, runId)];
+  const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
+  return [...dropped, ...person, ...receipts, ...forgetServedAnswers(store, runId)];
 }
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
@@ -233,8 +236,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   const codeEnd = codeNodeEndOf(summary);
   if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
-  // An answer cut at the model's output limit, as the run's end kept it (EndData.stop): `details.reason` output_limit.
-  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT ? { details: { reason: OUTPUT_LIMIT } } : {}) };
+  // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
+  // `details.reason` output_limit or cap_cut.
+  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
@@ -352,6 +356,20 @@ export function liveOf(runRow: RunRow, now: number): boolean {
   return !FINAL_STATES.includes(runRow.state) && runRow.runner !== null && runRow.claimedUntil !== null && runRow.claimedUntil >= now;
 }
 
+/** The instant each read of a run's row was taken at (the promise store.runs.get handed back), on the view's clock. */
+const rowReadAt = new WeakMap<Promise<RunRow | undefined>, number>();
+
+/** Run `runId`'s row, and the instant it was read at: the clock (`now`) when storedAt first sees that read. A view's
+ *  read-ahead hands its build the very promise it read (outsideSnapshot), so the build judges the lease (liveOf) at the
+ *  read, never at the end of a build that can take longer than the lease has left; a read made in the build (the old
+ *  path, inside one snapshot) is judged at its own read. */
+async function storedAt(store: Store, runId: string, now: () => number): Promise<{ readonly stored: RunRow | undefined; readonly at: number }> {
+  const read = store.runs.get(runId);
+  let at = rowReadAt.get(read);
+  if (at === undefined) rowReadAt.set(read, (at = now()));
+  return { stored: await read, at };
+}
+
 /** Whether the run's turn stands on a person: a tool call asked for their approval with no answer in its journal (the
  *  view's `approvals`, asksOf), or a browser or desktop hand-over neither answered in its journal nor by a hand-back row.
  *  By the journal alone, never by the clock: a hand-over past its expiry still holds the turn until its expiry is written
@@ -431,6 +449,9 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
  *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
  *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
 async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
+  // The row first, kept with the instant it was read: the build judges its lease at that instant (storedAt), however
+  // long the reads after it take (a running run's whole journal among them).
+  const { at } = await storedAt(store, runId, deps.now ?? Date.now);
   const context = BACKGROUND_CONTEXT;
   // readRun's reads alone: a running run's spend is summed by the build, after the snapshot commits.
   const read = await readRunReads(store, runId, context);
@@ -452,16 +473,17 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Prom
   await store.agents.revision(stored.revisionId);
   if (!deps.factory) return;
   await store.runs.changesHead();
-  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, deps.now?.() ?? Date.now()), liveRow?.updatedAt, deps.now ?? Date.now);
+  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, at), liveRow?.updatedAt, deps.now ?? Date.now);
   if (stored.state === "running") await factoryChildren(store, runId, records, (text) => text);
 }
 
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
 async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
+  // The row first, with the instant it was read (storedAt): the read-ahead's own, or, built inside one snapshot, this one.
+  const { stored, at: readAt } = await storedAt(store, runId, deps.now ?? Date.now);
   const read = await readRun(store, runId, context);
   if (!read) return undefined;
-  const stored = await store.runs.get(runId);
   if (!stored) return undefined;
   // The run's root records (the turns it took, its asks, its ends), and its command rows, read once for what needs them:
   // the end it keeps while it looks back, a stop or a cancel asked for, a hand-over's answers, the person's messages not
@@ -508,8 +530,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Whether a runner holds the run now, and the time of its latest change: the live tick while it runs (store.live, the
   // runner's own tick), its end once ended, its start before either.
   const [liveRow] = await store.live.read([runId]);
-  // A run looking back is held by the runner that looks back: its claim is served as such.
-  const live = liveOf(stored, deps.now?.() ?? Date.now());
+  // A run looking back is held by the runner that looks back: its claim is served as such. Judged at the instant its row
+  // was read (storedAt): the build above can take longer than the lease the row carries has left.
+  const live = liveOf(stored, readAt);
   const updatedAtMs = liveRow?.updatedAt ?? runRow.endedAt ?? runRow.startedAt;
 
   // The turns the run took, rebuilt from the journal the same way the file path's noteTurns fed Turns: the root's records
@@ -555,6 +578,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   };
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], skip, liveRow?.updatedAt ?? deps.now?.() ?? Date.now());
+  // A CLI turn's model requests are its progress too, though its record says nothing while one long call runs.
+  turns.noteRequests(sessionEntriesOf(records.entries), skip);
   // Working: a runner holds it and a turn is open. A workflow run takes no turns (its nodes are its work), so a runner
   // holding it is its work going: it reads working, never queued, until it pauses or ends (statusOf reads those first).
   const working = !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
@@ -652,6 +677,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(budget?.kind === "budget" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
     ...(budget?.kind === "budget" && pause !== undefined ? { pause } : {}),
+    ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     meta,
   };
   // A completed workflow run's output, from its end (the workflow loop keeps it there, as main kept it on the run).
@@ -671,7 +697,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // its state: its so-far figures beside a stored unknown (costOfView reads the figure itself from the stored column). A
   // workflow's end stores it by the same rule (workflow-spec.ts); a native run's end reads its own, so it keeps the
   // reading below.
-  const bookedCost = bookedCostOf(row, native !== undefined, records.entries);
+  // A pane's too while it goes on: its turns are its session's, so it has no usage row to read its cost from.
+  const bookedCost = bookedCostOf(row, native !== undefined, records.entries, launch?.pane !== undefined);
   const endCost = bookedCost?.requests ? bookedCost : undefined;
   const endSaid = (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.costUsd;
   // A run looking back has no end of its own stored yet (its job's is kept apart): its cost is its booking so far, by the
@@ -893,9 +920,9 @@ function tokensOfView(run: StoreRun): Record<string, number> | undefined {
 }
 
 /** An ended run's booking by the one rule its end stored its cost by (metrics.ts runCostOf). Undefined for a run still
- *  going, a native run (its end reads its own), or an imported one. */
-function bookedCostOf(row: { readonly state: string; readonly kind: string; readonly importedFrom?: unknown }, native: boolean, entries: readonly unknown[]): RunCost | undefined {
-  if (row.state === "running" || !(row.kind === "workflow" || (row.kind === "agentic" && !native)) || row.importedFrom) return undefined;
+ *  going (a pane's, `pane`, read all along), a native run (its end reads its own), or an imported one. */
+function bookedCostOf(row: { readonly state: string; readonly kind: string; readonly importedFrom?: unknown }, native: boolean, entries: readonly unknown[], pane = false): RunCost | undefined {
+  if ((row.state === "running" && !pane) || !(row.kind === "workflow" || (row.kind === "agentic" && !native)) || row.importedFrom) return undefined;
   return runCostOf(entries as never, { unbooked: isCliRecord(entries as never) && cliModelWorked(entries as never) });
 }
 

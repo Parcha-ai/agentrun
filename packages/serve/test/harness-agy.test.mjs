@@ -1,7 +1,8 @@
 // agy (Antigravity's CLI) in serve's harness table (harness-table.ts, harness-agy.ts): one built-in entry on the ACP
 // adapter (agyAdapter), its binary the one `agentrun harness install agy` puts in `<data>/harnesses/agy/antigravity`,
-// its model a Gemini model of serve's model gateway alone (AGENT_MODEL_BASE_URL), on Gemini's API (wire
-// gemini-generate), one of those its package lists, Gemini 4 Neon by default.
+// its model a Gemini model of serve's model gateway (AGENT_MODEL_BASE_URL), on Gemini's API (wire gemini-generate), one of
+// those its package lists, Gemini 4 Neon by default. (With no gateway, the same models through OpenRouter: the route's
+// own test, gemini-openrouter-route.test.mjs.)
 //   - Listed only while its pinned binary is installed and verified; off on a server that serves others (harness-allow).
 //   - Not installed, its run is refused naming the code and the install command; nothing on a run's path downloads.
 // The test that lists an installed agy reads the real 1.5.14 binary from AGENTRUN_TEST_AGY and skips without it. No

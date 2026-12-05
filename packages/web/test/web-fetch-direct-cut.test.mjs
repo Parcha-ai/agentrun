@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PUBLIC_MAX_BYTES, READ_MAX_CHARS, readPage } from "@parcha/pi-browser";
-import { HTML_READ_CHARS, PAGE_MAX_BYTES, Pages, webFetchText } from "../dist/index.js";
+import { HTML_READ_CHARS, PAGE_MAX_BYTES, Pages } from "../dist/server.js";
+import { webFetchText } from "../dist/index.js";
 import { guard, webFetch } from "./support.mjs";
 
 const URL_ = "http://public.example/big";

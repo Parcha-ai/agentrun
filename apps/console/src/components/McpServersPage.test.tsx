@@ -1,7 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { freeName, McpServersPage } from "./McpServersPage";
+import { freeName, McpServersPage, serverNameOf } from "./McpServersPage";
 import { route } from "@/App";
 import { createClient } from "@/lib/client";
 import { type McpServer, PREVIEW_SCOPE_NOTE } from "@/lib/mcp";
@@ -836,28 +836,32 @@ describe("Settings → MCP servers, the Composio preset", () => {
     if (c.method === "PUT" && c.path === "/v2/settings/mcp-servers/gh/composio") return json(200, { server: saved({ name: "gh", auth: { type: "headers", headers: ["x-api-key"] } }), connect_url: "https://connect.composio.test/link/ac_1", not_served: ["GITHUB_STAR_REPO"] });
     return undefined;
   };
-  /** The toolkit chosen as a person does: Load toolkits with the key typed, then the one picked in the Toolkit picker. */
+  /** The toolkit chosen as a person does: Continue with the key typed, then the one picked in the Toolkit picker, which
+   *  loads its actions. */
   const chooseToolkit = async (p: Awaited<ReturnType<typeof open>>, slug: string) => {
-    if (!p.host.querySelector('[data-toolkits-loaded]')) await p.click(/^Load toolkits$/);
+    if (!p.host.querySelector('[data-toolkits-loaded]')) await p.click(/^Continue$/);
     await searchPick(searchPicker(p.host, "Toolkit")!, slug);
   };
 
-  it("lists Composio's toolkits for the key in a picker, by name and slug, and loads the actions of the one picked: no free-text toolkit field", async () => {
+  it("lists Composio's toolkits for the key in a picker, by name and slug, and picking one loads its actions: no free-text toolkit field", async () => {
     const s = server([[]], answer);
     const p = await open(s.v2);
     await p.click(/^Add from Composio$/);
     expect(p.host.querySelector('input[name="composio-toolkit"]:not([type="hidden"])'), "no text field to type a slug in").toBeNull();
-    expect(p.button(/^Load toolkits$/)?.disabled, "the list waits for a key").toBe(true);
+    expect(searchPicker(p.host, "Toolkit"), "nothing to pick before the key").toBeNull();
+    expect(p.button(/^Continue$/)?.disabled, "the list waits for a key").toBe(true);
     await p.type("composio-key", KEY);
-    await p.click(/^Load toolkits$/);
+    await p.click(/^Continue$/);
     expect(s.writes()[0]).toEqual({ method: "POST", path: TOOLKITS_PATH, body: { api_key: KEY } });
     const field = searchPicker(p.host, "Toolkit")!;
     expect(field, "the toolkit is a picker").not.toBeNull();
     expect((await shownIn(field)).options.map((o) => [o.value, o.text])).toEqual([["github", "GitHub · github"], ["gmail", "Gmail · gmail"], ["slack", "Slack · slack"]]);
+    expect(p.text()).toContain("This Composio project has no app connected yet");
     await searchPick(field, "gmail");
     expect(field.getAttribute("data-value")).toBe("gmail");
-    await p.click(/^Load actions$/);
-    expect(s.writes()[1]).toEqual({ method: "POST", path: TOOLS_PATH, body: { api_key: KEY, toolkit: "gmail" } });
+    expect(s.writes()[1], "picking it loads its actions").toEqual({ method: "POST", path: TOOLS_PATH, body: { api_key: KEY, toolkit: "gmail" } });
+    expect(p.input("composio-name").value, "the name is the toolkit's").toBe("gmail");
+    expect(p.host.querySelector("[data-composio-runs-as]")?.textContent).toContain("account is connected for it yet");
     expect(document.body.innerHTML).not.toContain(KEY);
   });
 
@@ -867,7 +871,7 @@ describe("Settings → MCP servers, the Composio preset", () => {
     const p = await open(s.v2);
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
-    await p.click(/^Load toolkits$/);
+    await p.click(/^Continue$/);
     const field = searchPicker(p.host, "Toolkit");
     expect(field, "the toolkit is a search box to type in").not.toBeNull();
     expect((await shownIn(field!, "gma")).options.map((o) => o.value), "typing gma leaves Gmail alone").toEqual(["gmail"]);
@@ -877,7 +881,6 @@ describe("Settings → MCP servers, the Composio preset", () => {
     expect((await shownIn(field!, "no-such-kit")).options).toEqual([]);
     await searchPick(field!, "gmail", "gma");
     expect(field!.getAttribute("data-value"), "picking it sets the toolkit").toBe("gmail");
-    await p.click(/^Load actions$/);
     expect(s.writes().at(-1)).toEqual({ method: "POST", path: TOOLS_PATH, body: { api_key: KEY, toolkit: "gmail" } });
   });
 
@@ -886,7 +889,7 @@ describe("Settings → MCP servers, the Composio preset", () => {
     const p = await open(s.v2);
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
-    await p.click(/^Load toolkits$/);
+    await p.click(/^Continue$/);
     expect(p.host.querySelector('[role="alert"]')?.textContent).toContain("Composio did not answer while listing the toolkits");
     expect(p.input("composio-toolkit"), "a field to type the toolkit's slug in").not.toBeNull();
     await p.type("composio-toolkit", "github");
@@ -900,7 +903,7 @@ describe("Settings → MCP servers, the Composio preset", () => {
     const p = await open(s.v2);
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
-    await p.click(/^Load toolkits$/);
+    await p.click(/^Continue$/);
     expect((await shownIn(searchPicker(p.host, "Toolkit")!)).options.map((o) => o.value)).not.toContain("linear");
     expect(p.button(/^Not listed\? Type its slug$/), "a way to type a toolkit the list leaves out").toBeDefined();
     await p.click(/^Not listed\? Type its slug$/);
@@ -914,8 +917,8 @@ describe("Settings → MCP servers, the Composio preset", () => {
     const p = await open(s.v2);
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
-    await p.click(/^Load toolkits$/);
-    expect(p.button(/^Load toolkits$/)?.disabled, "the load is under way").toBe(true);
+    await p.click(/^Continue$/);
+    expect(p.button(/^Continue$/)?.disabled, "the load is under way").toBe(true);
     expect(p.button(/^Cancel$/)?.disabled).toBe(false);
     await p.click(/^Cancel$/);
     expect(s.signals[s.calls.findIndex((c) => c.path === TOOLKITS_PATH)]?.aborted, "the list's request is aborted").toBe(true);
@@ -933,21 +936,22 @@ describe("Settings → MCP servers, the Composio preset", () => {
     const p = await open(s.v2);
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
-    await p.click(/^Load toolkits$/);
+    await p.click(/^Continue$/);
     await p.type("composio-key", NEW_KEY);
     await p.settle();
     expect(s.signals[s.calls.findIndex((c) => c.path === TOOLKITS_PATH)]?.aborted, "the key's edit aborts the list asked with the key before").toBe(true);
-    expect(p.button(/^Load toolkits$/)?.disabled, "and the form is free at once").toBe(false);
+    expect(p.button(/^Continue$/)?.disabled, "and the form is free at once").toBe(false);
     await act(async () => { late(await json(200, { toolkits: TOOLKITS })); });
     await p.settle();
     expect(p.host.querySelector("[data-toolkits-loaded]"), "the list asked with the earlier key never shows").toBeNull();
-    await p.click(/^Load toolkits$/);
+    await p.click(/^Continue$/);
     expect(s.writes()[1]).toEqual({ method: "POST", path: TOOLKITS_PATH, body: { api_key: NEW_KEY } });
     expect((await shownIn(searchPicker(p.host, "Toolkit")!)).options.map((o) => o.value), "the new key's list").toEqual(["linear"]);
     await searchPick(searchPicker(p.host, "Toolkit")!, "linear");
     await p.type("composio-key", KEY);
     expect(p.host.querySelector("[data-toolkits-loaded]"), "a key edit clears the list loaded with the key before").toBeNull();
-    expect(searchPicker(p.host, "Toolkit")!.getAttribute("data-value"), "and the toolkit picked from it").toBe("");
+    expect(searchPicker(p.host, "Toolkit"), "and the toolkit picked from it: nothing to pick until Continue again").toBeNull();
+    expect(p.host.querySelector('input[type="checkbox"]'), "nor the actions it loaded").toBeNull();
   });
 
   it("loads a toolkit's actions, saves the ones picked, and shows the link to connect the account; the key is gone from the page", async () => {
@@ -956,7 +960,6 @@ describe("Settings → MCP servers, the Composio preset", () => {
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
     await chooseToolkit(p, "github");
-    await p.click(/^Load actions$/);
     expect(s.writes()[1]).toEqual({ method: "POST", path: TOOLS_PATH, body: { api_key: KEY, toolkit: "github" } });
     const box = (slug: string) => p.host.querySelector(`input[type="checkbox"][value="${slug}"]`) as HTMLInputElement;
     expect(p.text()).toContain("Star a repo");
@@ -977,7 +980,6 @@ describe("Settings → MCP servers, the Composio preset", () => {
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
     await chooseToolkit(p, "github");
-    await p.click(/^Load actions$/);
     await act(async () => { (p.host.querySelector('input[type="checkbox"][value="GITHUB_LIST_ISSUES"]') as HTMLInputElement).click(); });
     await p.type("composio-name", "gh");
     await p.click(/^Save$/);
@@ -993,7 +995,6 @@ describe("Settings → MCP servers, the Composio preset", () => {
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
     await chooseToolkit(p, "github");
-    await p.click(/^Load actions$/);
     await act(async () => { (p.host.querySelector('input[type="checkbox"][value="GITHUB_LIST_ISSUES"]') as HTMLInputElement).click(); });
     await p.type("composio-name", "gh");
     await p.click(/^Save$/);
@@ -1014,11 +1015,9 @@ describe("Settings → MCP servers, the Composio preset", () => {
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
     await chooseToolkit(p, "github");
-    await p.click(/^Load actions$/);
     await chooseToolkit(p, "slack");
-    await act(async () => { late(await json(200, { toolkit: "github", no_auth: false, tools: ACTIONS })); });
-    expect(p.host.querySelector('input[type="checkbox"]')).toBeNull();
-    await p.click(/^Load actions$/);
+    await act(async () => { late(await json(200, { toolkit: "github", no_auth: false, tools: [{ slug: "GITHUB_ONLY", name: "GitHub only", description: "" }] })); });
+    expect(p.host.querySelector('input[type="checkbox"][value="GITHUB_ONLY"]'), "the earlier toolkit's answer never shows").toBeNull();
     await act(async () => { (p.host.querySelector('input[type="checkbox"][value="GITHUB_LIST_ISSUES"]') as HTMLInputElement).click(); });
     await p.type("composio-name", "gh");
     await p.click(/^Save$/);
@@ -1033,7 +1032,7 @@ describe("Settings → MCP servers, the Composio preset", () => {
     const p = await open(s.v2, { add: { name: "slack", preset: "composio", toolkit: "slack", tools: ["SLACK_SEND_MESSAGE"] } });
     expect(searchPicker(p.host, "Toolkit")?.getAttribute("data-value"), "the link's toolkit is picked").toBe("slack");
     await p.type("composio-key", KEY);
-    await p.click(/^Load actions$/);
+    await p.click(/^Continue$/);
     expect(p.input("composio-name").value).toBe("slack-3");
     act(() => root?.unmount()); document.body.innerHTML = "";
     const u = await open(server([older]).v2, { add: { name: "hubspot" } });
@@ -1044,13 +1043,14 @@ describe("Settings → MCP servers, the Composio preset", () => {
   it("a refused Composio save's link to replace a saved server keeps its name: the save replaces slack, never a slack-2 beside it", async () => {
     const SLACK = [{ slug: "SLACK_SEND_MESSAGE", name: "Send a message", description: "Send a message." }];
     const s = server([[saved({ name: "slack", source: "composio", toolkit: "slack" })]], (c) => {
+      if (c.path === TOOLKITS_PATH) return json(200, { toolkits: TOOLKITS, connected: [] });
       if (c.path === TOOLS_PATH) return json(200, { toolkit: "slack", no_auth: false, tools: SLACK });
       if (c.method === "PUT" && c.path === "/v2/settings/mcp-servers/slack/composio") return json(200, { server: saved({ name: "slack", source: "composio", toolkit: "slack" }) });
       return undefined;
     });
     const p = await open(s.v2, { add: route("#/settings/mcp?change=slack&preset=composio&toolkit=slack&tools=SLACK_SEND_MESSAGE").add });
     await p.type("composio-key", KEY);
-    await p.click(/^Load actions$/);
+    await p.click(/^Continue$/);
     expect(p.input("composio-name").value).toBe("slack");
     await p.click(/^Save$/);
     expect(s.writes().at(-1)).toEqual({ method: "PUT", path: "/v2/settings/mcp-servers/slack/composio", body: { api_key: KEY, toolkit: "slack", tools: ["SLACK_SEND_MESSAGE"] } });
@@ -1075,7 +1075,7 @@ describe("Settings → MCP servers, the Composio preset", () => {
     expect(searchPicker(p.host, "Toolkit")?.getAttribute("data-value"), "the template's toolkit is picked before any list is loaded").toBe("github");
     expect(p.text()).toContain("A template uses GITHUB_LIST_ISSUES");
     await p.type("composio-key", KEY);
-    await p.click(/^Load actions$/);
+    await p.click(/^Continue$/);
     const box = (slug: string) => p.host.querySelector(`input[type="checkbox"][value="${slug}"]`) as HTMLInputElement;
     expect(box("GITHUB_LIST_ISSUES").checked).toBe(true);
     expect(box("GITHUB_STAR_REPO").checked).toBe(false);
@@ -1089,7 +1089,6 @@ describe("Settings → MCP servers, the Composio preset", () => {
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
     await chooseToolkit(p, "github");
-    await p.click(/^Load actions$/);
     const filter = () => p.host.querySelector('input[aria-label="Filter actions"]') as HTMLInputElement;
     const shown = () => [...p.host.querySelectorAll<HTMLInputElement>('form[aria-label="Add from Composio"] input[type="checkbox"]')].map((b) => b.value);
     const status = () => filter().closest("div")!.querySelector('[role="status"]')!.textContent;
@@ -1119,19 +1118,125 @@ describe("Settings → MCP servers, the Composio preset", () => {
     expect(s.writes()[2]).toEqual({ method: "PUT", path: "/v2/settings/mcp-servers/gh/composio", body: { api_key: KEY, toolkit: "github", tools: ["GITHUB_LIST_ISSUES", "GITHUB_STAR_REPO"] } });
   });
 
-  it("loading the actions again clears the filter", async () => {
+  it("loading another toolkit's actions clears the filter", async () => {
     const s = server([[], [saved({ name: "gh" })]], answer);
     const p = await open(s.v2);
     await p.click(/^Add from Composio$/);
     await p.type("composio-key", KEY);
     await chooseToolkit(p, "github");
-    await p.click(/^Load actions$/);
     const filter = () => p.host.querySelector('input[aria-label="Filter actions"]') as HTMLInputElement;
     await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(filter(), "star"); filter().dispatchEvent(new Event("input", { bubbles: true })); });
     expect(p.host.querySelectorAll('form[aria-label="Add from Composio"] input[type="checkbox"]')).toHaveLength(1);
-    await p.click(/^Load actions$/);
+    await searchPick(searchPicker(p.host, "Toolkit")!, "gmail");
     expect(filter().value).toBe("");
     expect(p.host.querySelectorAll('form[aria-label="Add from Composio"] input[type="checkbox"]')).toHaveLength(2);
+  });
+
+  const CONNECTED = [
+    { toolkit: "gmail", user_id: "person@example.com", auth_config_id: "ac_gmail1", account_id: "ca_gmail0001", label: "Work mail" },
+    { toolkit: "github", user_id: "default", auth_config_id: "ac_gh1", account_id: "ca_gh0000001" },
+  ];
+  const withConnected = (c: Sent) => (c.path === TOOLKITS_PATH ? json(200, { toolkits: TOOLKITS, connected: CONNECTED }) : answer(c));
+
+  it("shows the apps the key's project has connected once the key is in, and picking one loads its actions and saves on that account: nothing to connect", async () => {
+    const s = server([[], [saved({ name: "gh" })]], (c) => (c.method === "PUT" && c.path === "/v2/settings/mcp-servers/github/composio" ? json(200, { server: saved({ name: "github" }) }) : withConnected(c)));
+    const p = await open(s.v2);
+    await p.click(/^Add from Composio$/);
+    expect(p.host.querySelector("[data-composio-connected]"), "nothing is listed before the key").toBeNull();
+    await p.type("composio-key", KEY);
+    await p.click(/^Continue$/);
+    const rows = [...p.host.querySelectorAll<HTMLInputElement>('input[name="composio-account"]')];
+    expect(rows.map((r) => r.closest("label")?.textContent)).toEqual(["GmailWork mailComposio user person@example.com", "GitHubca_gh0000001Composio user default"]);
+    expect(p.text()).toContain("Or another app");
+    await act(async () => { rows[1].click(); });
+    await p.settle();
+    expect(s.writes()[1]).toEqual({ method: "POST", path: TOOLS_PATH, body: { api_key: KEY, toolkit: "github" } });
+    expect(p.host.querySelector("[data-composio-runs-as]")?.textContent).toBe("Runs as ca_gh0000001 (Composio user default).");
+    expect(p.input("composio-name").value).toBe("github");
+    await act(async () => { (p.host.querySelector('input[type="checkbox"][value="GITHUB_LIST_ISSUES"]') as HTMLInputElement).click(); });
+    await p.click(/^Save$/);
+    expect(s.writes()[2]).toEqual({ method: "PUT", path: "/v2/settings/mcp-servers/github/composio", body: { api_key: KEY, toolkit: "github", tools: ["GITHUB_LIST_ISSUES"], user_id: "default", auth_config_id: "ac_gh1" } });
+    expect(p.host.querySelector('form[aria-label="Add from Composio"]'), "saved with nothing to connect: the form closes").toBeNull();
+  });
+
+  it("a toolkit picked from the list over a connected one says so, and saves on no account", async () => {
+    const s = server([[]], withConnected);
+    const p = await open(s.v2);
+    await p.click(/^Add from Composio$/);
+    await p.type("composio-key", KEY);
+    await chooseToolkit(p, "github");
+    expect(p.text()).toContain("GitHub is connected above already: pick that account to use it.");
+    await act(async () => { (p.host.querySelector('input[type="checkbox"][value="GITHUB_LIST_ISSUES"]') as HTMLInputElement).click(); });
+    await p.click(/^Save$/);
+    expect(s.writes().at(-1)).toEqual({ method: "PUT", path: "/v2/settings/mcp-servers/github/composio", body: { api_key: KEY, toolkit: "github", tools: ["GITHUB_LIST_ISSUES"] } });
+  });
+
+  it("a template's toolkit loads its actions at Continue, on its account when the project has one connected", async () => {
+    const s = server([[]], withConnected);
+    const p = await open(s.v2, { add: { name: "gh", preset: "composio", toolkit: "github", tools: ["GITHUB_LIST_ISSUES"] } });
+    await p.type("composio-key", KEY);
+    await p.click(/^Continue$/);
+    expect((p.host.querySelector('input[name="composio-account"][value="ca_gh0000001"]') as HTMLInputElement).checked).toBe(true);
+    await p.click(/^Save$/);
+    expect(s.writes().at(-1)).toEqual({ method: "PUT", path: "/v2/settings/mcp-servers/gh/composio", body: { api_key: KEY, toolkit: "github", tools: ["GITHUB_LIST_ISSUES"], user_id: "default", auth_config_id: "ac_gh1" } });
+  });
+
+  it("two accounts under one Composio user and auth config are shown but not offered, and a template's toolkit skips them", async () => {
+    const twins = [
+      { toolkit: "github", user_id: "default", auth_config_id: "ac_gh1", account_id: "ca_gh0000001", label: "work" },
+      { toolkit: "github", user_id: "default", auth_config_id: "ac_gh1", account_id: "ca_gh0000002", label: "personal" },
+      { toolkit: "gmail", user_id: "person@example.com", auth_config_id: "ac_gmail1", account_id: "ca_gmail0001" },
+    ];
+    const s = server([[]], (c) => (c.path === TOOLKITS_PATH ? json(200, { toolkits: TOOLKITS, connected: twins }) : answer(c)));
+    const p = await open(s.v2, { add: { name: "gh", preset: "composio", toolkit: "github", tools: ["GITHUB_LIST_ISSUES"] } });
+    await p.type("composio-key", KEY);
+    await p.click(/^Continue$/);
+    const row = (id: string) => p.host.querySelector(`input[name="composio-account"][value="${id}"]`) as HTMLInputElement;
+    expect([row("ca_gh0000001").disabled, row("ca_gh0000002").disabled, row("ca_gmail0001").disabled]).toEqual([true, true, false]);
+    expect(p.host.querySelectorAll("[data-composio-shared]")).toHaveLength(2);
+    expect(row("ca_gh0000001").checked || row("ca_gh0000002").checked, "neither twin is picked for the template").toBe(false);
+    await p.click(/^Save$/);
+    expect(s.writes().at(-1)).toEqual({ method: "PUT", path: "/v2/settings/mcp-servers/gh/composio", body: { api_key: KEY, toolkit: "github", tools: ["GITHUB_LIST_ISSUES"] } });
+  });
+
+  it("a template's actions that fail to load still show the apps and the list, and say why", async () => {
+    const s = server([[]], (c) => (c.path === TOOLS_PATH && (c.body as { toolkit?: string }).toolkit === "github" ? refusal(424, "upstream_failed", "Composio did not answer while listing the toolkit's actions.") : c.path === TOOLKITS_PATH ? json(200, { toolkits: TOOLKITS, connected: [] }) : answer(c)));
+    const p = await open(s.v2, { add: { name: "gh", preset: "composio", toolkit: "github", tools: ["GITHUB_LIST_ISSUES"] } });
+    await p.type("composio-key", KEY);
+    await p.click(/^Continue$/);
+    expect(p.host.querySelector('[role="alert"]')?.textContent).toContain("Composio did not answer while listing the toolkit's actions");
+    expect(p.host.querySelector("[data-composio-connected]"), "what Continue read stays").not.toBeNull();
+    const field = searchPicker(p.host, "Toolkit")!;
+    expect(field.querySelector("input")?.disabled ?? false, "another app can still be picked").toBe(false);
+    await searchPick(field, "slack");
+    expect(s.writes().at(-1)).toEqual({ method: "POST", path: TOOLS_PATH, body: { api_key: KEY, toolkit: "slack" } });
+  });
+
+  it("a toolkit's slug fills a name a save takes: no underscore, a letter first, 32 characters at most", async () => {
+    expect(serverNameOf("google_sheets")).toBe("google-sheets");
+    expect(serverNameOf("1password")).toBe("password");
+    expect(serverNameOf("GitHub")).toBe("github");
+    expect(serverNameOf(`a_${"b".repeat(40)}`)).toBe(`a-${"b".repeat(30)}`);
+    expect(serverNameOf("123")).toBe("composio");
+    for (const slug of ["google_sheets", "1password", "x".repeat(64), "a__b--c"]) expect(serverNameOf(slug)).toMatch(/^[a-z][a-z0-9-]{0,31}$/);
+    const s = server([[]], (c) => (c.path === TOOLKITS_PATH ? json(200, { toolkits: [{ slug: "google_sheets", name: "Google Sheets" }], connected: [] }) : answer(c)));
+    const p = await open(s.v2);
+    await p.click(/^Add from Composio$/);
+    await p.type("composio-key", KEY);
+    await chooseToolkit(p, "google_sheets");
+    expect(p.input("composio-name").value).toBe("google-sheets");
+  });
+
+  it("a key Composio refuses is said under the key, and offers no slug to type", async () => {
+    const words = "Composio refused the API key while listing the connected accounts (HTTP 401: Invalid API key). This is a user API key (uak_): use the project's API key, from the project's settings in Composio's dashboard.";
+    const s = server([[]], (c) => (c.path === TOOLKITS_PATH ? refusal(422, "input_invalid", words, { fields: [{ field: "api_key", reason: "refused", message: words }] }) : answer(c)));
+    const p = await open(s.v2);
+    await p.click(/^Add from Composio$/);
+    await p.type("composio-key", KEY);
+    await p.click(/^Continue$/);
+    expect(p.host.querySelector('[role="alert"]')?.textContent).toContain(words);
+    expect(p.input("composio-toolkit"), "a refused key is no reason to type a slug").toBeNull();
+    expect(searchPicker(p.host, "Toolkit")).toBeNull();
   });
 });
 

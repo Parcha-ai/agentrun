@@ -192,7 +192,7 @@ export class ComposioTriggers implements TriggerUpstream {
         const shown = sealing.length ? { config: { ...config, ...Object.fromEntries(sealing.map((name) => [name, SEALED_MASK])) }, [SEALED_FIELD]: sealing } : {};
         return await keep({ ...kept, ...shown, instance_id: instance, hook });
       } catch (error) {
-        for (const step of undo.splice(0).reverse()) await step().catch((undone: unknown) => this.deps.say({ condition: "composio_undo_failed", trigger: id, error: told(undone, values) }));
+        for (const step of undo.splice(0).reverse()) await step().catch((undone: unknown) => this.deps.say({ condition: "composio_undo_failed", trigger: id, error: told(undone, values), level: "error" }));
         throw error;
       }
     });
@@ -255,7 +255,7 @@ export class ComposioTriggers implements TriggerUpstream {
       });
       return undefined;
     } catch (error) {
-      this.deps.say({ condition: "composio_instance_not_turned", trigger: id, instance, on: String(on), error: String((error as Error)?.message ?? error) });
+      this.deps.say({ condition: "composio_instance_not_turned", trigger: id, instance, on: String(on), error: String((error as Error)?.message ?? error), level: "warn" });
       return { composio: { done: false, note: `Composio didn't turn the trigger instance ${instance} ${on ? "on" : "off"}: turn it ${on ? "on" : "off"} there yourself: ${DASHBOARD}` } };
     }
   }
@@ -273,7 +273,7 @@ export class ComposioTriggers implements TriggerUpstream {
   }
 
   async forgotten(source: Source, id: string): Promise<void> {
-    for (const name of sealedOf(source)) await this.deps.sealed.remove(configScope(id, name)).catch((error: unknown) => this.deps.say({ condition: "composio_sealed_config_not_removed", trigger: id, field: name, error: String((error as Error)?.message ?? error) }));
+    for (const name of sealedOf(source)) await this.deps.sealed.remove(configScope(id, name)).catch((error: unknown) => this.deps.say({ condition: "composio_sealed_config_not_removed", trigger: id, field: name, error: String((error as Error)?.message ?? error), level: "error" }));
   }
 
   /** The trigger `id`'s instance on Composio deleted, or turned off while other triggers hold it (none of them on), or
@@ -301,10 +301,10 @@ export class ComposioTriggers implements TriggerUpstream {
     if (failed === undefined) return undefined;
     const said = String((failed.error as Error)?.message ?? failed.error);
     if (left === "off") {
-      this.deps.say({ condition: "composio_instance_not_turned", trigger: id, instance, on: "false", error: said });
+      this.deps.say({ condition: "composio_instance_not_turned", trigger: id, instance, on: "false", error: said, level: "warn" });
       return { composio: { done: false, note: `Composio didn't turn the trigger instance ${instance} off, and no trigger left that holds it is on: turn it off there yourself: ${DASHBOARD}` } };
     }
-    this.deps.say({ condition: "composio_instance_not_removed", trigger: id, instance, error: said });
+    this.deps.say({ condition: "composio_instance_not_removed", trigger: id, instance, error: said, level: "warn" });
     return { composio: { done: false, note: `Composio didn't delete the trigger instance ${instance}: remove it there yourself: ${DASHBOARD}` } };
   }
 
@@ -428,7 +428,7 @@ export class ComposioTriggers implements TriggerUpstream {
         this.deps.say({ condition: "composio_config_sealed", trigger: holder.id, fields: names });
         done++;
       } catch (error) {
-        this.deps.say({ condition: "composio_config_not_sealed", trigger: holder.id, fields: names, error: told(error, clear.map((secret) => String(secret.value))) });
+        this.deps.say({ condition: "composio_config_not_sealed", trigger: holder.id, fields: names, error: told(error, clear.map((secret) => String(secret.value))), level: "error" });
       }
     }
     return done;
@@ -463,7 +463,7 @@ export class ComposioTriggers implements TriggerUpstream {
         failed ??= error;
       }
     }
-    if (unread && !this.deps.signal?.aborted) this.deps.say({ condition: "composio_config_schemas_unread", events: String(unread), error: failed instanceof ApiError ? failed.code : "error" });
+    if (unread && !this.deps.signal?.aborted) this.deps.say({ condition: "composio_config_schemas_unread", events: String(unread), error: failed instanceof ApiError ? failed.code : "error", level: "warn" });
     const due = (holder: Holder) => plain(holder.source).filter((name) => marked.get(eventOf(holder))?.includes(name));
     if (this.deps.signal?.aborted || !holders.some((holder) => due(holder).length)) return;
     await around(async () => {
@@ -486,12 +486,12 @@ export class ComposioTriggers implements TriggerUpstream {
           written = await rewrite(holder.id, { ...holder.source, config: { ...config, ...Object.fromEntries(fields.map((name) => [name, SEALED_MASK])) }, [SEALED_FIELD]: [...new Set([...sealedOf(holder.source), ...fields])] }, holder.updatedAt, holder.source);
         } catch (error) {
           await unseal();
-          this.deps.say({ condition: "composio_config_not_sealed", trigger: holder.id, fields: fields.join(","), error: told(error, values) });
+          this.deps.say({ condition: "composio_config_not_sealed", trigger: holder.id, fields: fields.join(","), error: told(error, values), level: "error" });
           continue;
         }
         if (!written) {
           await unseal();
-          this.deps.say({ condition: "composio_config_not_sealed", trigger: holder.id, fields: fields.join(","), error: "changed_meanwhile" });
+          this.deps.say({ condition: "composio_config_not_sealed", trigger: holder.id, fields: fields.join(","), error: "changed_meanwhile", level: "warn" });
           continue;
         }
         // Written: the row is masked, so its sealed values are now the one copy and nothing after this undoes them.

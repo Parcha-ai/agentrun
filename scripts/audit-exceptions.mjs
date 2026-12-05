@@ -6,9 +6,12 @@
 export const AUDIT_EXCEPTIONS = [
   // cross-spawn before 7.1.0 escapes a batch file's arguments wrongly on Windows (GHSA-ghv9-86vm-4v8m), and from 7.0.4
   // also lets backslashes before a double quote inject an argument there (GHSA-m6qr-m48x-3xhh, published 2026-12-04).
-  // Both are Windows-only and fixed in 7.1.0. pi-coding-agent and pi-mcp pin 7.0.6 exactly (through pi 1.7.0), and npm
-  // hoists that copy to the consumer's top level, so no `under` parent names it. Taken out when pi drops the exact pin.
-  { package: 'cross-spawn', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-mcp': '1.5.2' }, advisories: ['GHSA-ghv9-86vm-4v8m', 'GHSA-m6qr-m48x-3xhh'], expires: '2026-12-15' },
+  // Both are fixed in 7.1.0. Before 7.1.1 it also misses that a command is a batch file when the command is not a plain
+  // program name or path (quoted, or with trailing dots or spaces), so its arguments go unescaped (GHSA-w3gc-668g-rf8f,
+  // published 2026-12-04, fixed in 7.1.1). All three are Windows-only. pi-coding-agent and pi-mcp pin 7.0.6 exactly
+  // (through pi 1.7.0), and npm hoists that copy to the consumer's top level, so no `under` parent names it. Taken out
+  // when pi drops the exact pin.
+  { package: 'cross-spawn', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-mcp': '1.5.2' }, advisories: ['GHSA-ghv9-86vm-4v8m', 'GHSA-m6qr-m48x-3xhh', 'GHSA-w3gc-668g-rf8f'], expires: '2026-12-15' },
   // minimatch 11.0.0 through 11.0.6 compiles a long wildcard pattern in quadratic time, and through 11.0.7 keeps large
   // expansions in its global cache and escapes some literals wrongly. pi-coding-agent pins 11.0.3 exactly (through pi
   // 1.7.0), so a consumer installs that copy whatever this repository resolves elsewhere (its other copy is 11.0.9).

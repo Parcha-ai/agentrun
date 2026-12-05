@@ -135,9 +135,9 @@ export function readAheadOf(snapshot: Store): ReadAhead {
  *  never built inside one). */
 export type ReadAheadFallback = "missed" | "failed";
 
-/** The read-aheads that went wrong since this process started, by what (readAheadSaid counts them): GET /v2/health says
- *  them (`read_ahead`, which the image's exporter reports and an alert reads), the server's gauge says each minute's, and
- *  the test processes fail on any `missed` (test/fixtures/sqlite-guard-register.mjs). */
+/** The requests whose read-ahead went wrong since this process started, by what (readAheadSaid counts them, once a
+ *  request): GET /v2/health says them (`read_ahead`, which the image's exporter reports and an alert reads), the
+ *  server's gauge says each minute's, and the test processes fail on any `missed` (test/fixtures/sqlite-guard-register.mjs). */
 export const readAheadFallbacks: Record<ReadAheadFallback, number> = { missed: 0, failed: 0 };
 
 /** For tests alone: `inside` builds every view the old way, its reads and build in one snapshot (the oracle's old path). */
@@ -174,9 +174,9 @@ export const readAheadSaid = (reader: "view" | "timeline" | "usage" | "cost" | "
  *  a transaction idle that long).
  *  - A read-ahead that failed (a store deadline, a session the database ended) is tried once more in a new snapshot, and
  *    a second failure is thrown: never built inside a snapshot, which would hold one open through the build just when
- *    the database is slow, with its reads made twice.
+ *    the database is slow, with its reads made twice. `missed` is told once for the request, with each error's kind.
  *  - A read `ahead` did not make (ReadAheadMiss, even one the build caught) throws the build away: its list is wrong, so
- *    it is made again as before, reads and build in one snapshot.
+ *    it is made again with its reads and build in one snapshot.
  *  `missed` is told each, by its method path or the error's kind (readPathOf, errorKindOf). */
 export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => Promise<void>, build: (store: Store) => Promise<T>, missed: (why: string, fallback: ReadAheadFallback) => void): Promise<T> {
   if (readAheadTest.inside) return store.snapshot(build);
@@ -194,13 +194,16 @@ export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => 
   try {
     read = await readAhead();
   } catch (error) {
-    missed(errorKindOf(error), "failed");
+    // Told once for the request, whether its second read-ahead holds or fails too: the count is of requests.
+    const first = errorKindOf(error);
     try {
       read = await readAhead();
     } catch (again) {
-      missed(errorKindOf(again), "failed");
+      const second = errorKindOf(again);
+      missed(second === first ? first : `${first}+${second}`, "failed");
       throw again;
     }
+    missed(first, "failed");
   }
   read.freeze();
   let built: T;

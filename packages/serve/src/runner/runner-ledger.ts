@@ -4,7 +4,9 @@
 // (held.ts HeldComputeAsk.compute). What the process hands is its own code's: a booking that admits whatever it is asked
 // and records nothing would let the runner spend past the run's cap on credentials only the runner holds. So the runner
 // admits each of its steps here first, against what it knows itself:
-// - the run's cap, read from the store: its launch's max_cost_usd, raised by the newest raise command the run took;
+// - the run's cap, read from the store: its launch's max_cost_usd, raised by the newest raise command the run took; on a
+//   run with rates (its launch's limits.rates, rateOfLimits), the host's dollars, against which each step counts at its
+//   provider's rate, as the run's own cap counts it;
 // - what its own steps for the run have cost and still hold, kept in a store row of its own (runnerLedgerKey) that the
 //   run's process can neither read nor write (run-child-host.ts settingReadable), written under the claim's fence, so a
 //   later claim of the run counts what an earlier one spent.
@@ -25,15 +27,16 @@ export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId
 
 /** The row: the claim that wrote it, what the run's steps cost (micro-USD), and each step still open with its hold. A
  *  hold-only step (`hold`: a computer's next stretch) is given back on a lost claim; any other open step is counted at its
- *  hold, as the run's own cap counts a step a crash cut. */
-type Row = { readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, { readonly usd: number; readonly hold?: true }>> };
+ *  hold, as the run's own cap counts a step a crash cut. On a run with rates, its figures are the host's dollars (each
+ *  step's at its provider's `rate`, kept on it while it is open), as its cap is. */
+type Row = { readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, { readonly usd: number; readonly hold?: true; readonly rate?: number }>> };
 
 /** A claim's ledger of the runner's paid steps for its run. */
 export interface RunnerLedger {
   /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
    *  first, then on `child`; each settle recorded here, then on `child`. */
   over(child: PaidBooking | undefined): PaidBooking;
-  /** What the runner's steps for the run have cost and still hold, in USD. */
+  /** What the runner's steps for the run have cost and still hold, in USD (on a run with rates, the host's, as its cap). */
   spentUsd(): Promise<number>;
 }
 
@@ -61,7 +64,7 @@ export function capOf(launchCapUsd: number | undefined, commands: readonly Comma
   return cap;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}): RunnerLedger {
+export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: (provider: string | undefined) => number): RunnerLedger {
   const key = runnerLedgerKey(claim.runId);
   /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
   let row: Row | undefined;
@@ -130,24 +133,27 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       row = at;
     }
     let held = askedUsd;
+    // On a run with rates, the host's dollars one of its provider's dollars counts at against the cap.
+    const rate = rateOf?.(request.chargedBy);
+    const counted = (usd: number): number => (rate === undefined ? usd : usd * rate);
     if (!owed) {
       const cap = await capNow();
       if (cap !== undefined) {
         if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
         const spent = spentOf(at);
         const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
-        if (micro(askedUsd) > room) {
+        if (micro(counted(askedUsd)) > room) {
           const least = request.least?.usd;
-          if (typeof least === "number" && Number.isFinite(least) && least >= 0 && micro(least) <= room) held = Math.max(least, room / 1e6);
+          if (typeof least === "number" && Number.isFinite(least) && least >= 0 && micro(counted(least)) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
           else {
-            const { text, figures } = paidRefusal(cap, at.settled / 1e6, (spent - at.settled) / 1e6, request.name, request.holdUsd, request.basis);
+            const { text, figures } = paidRefusal(cap, at.settled / 1e6, (spent - at.settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
             throw new CapRefusal(text, figures);
           }
         }
       }
     }
-    const usd = micro(Number.isFinite(held) && held >= 0 ? held : 0);
-    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(request.hold ? { hold: true as const } : {}) } } };
+    const usd = micro(counted(Number.isFinite(held) && held >= 0 ? held : 0));
+    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(request.hold ? { hold: true as const } : {}), ...(rate === undefined ? {} : { rate }) } } };
     row = next;
     if (owed) {
       // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
@@ -172,7 +178,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
-    const next: Row = { ...at, open: { ...at.open, [id]: { ...step, usd: Math.min(step.usd, micro(usd)) } } };
+    const next: Row = { ...at, open: { ...at.open, [id]: { ...step, usd: Math.min(step.usd, micro(step.rate === undefined ? usd : usd * step.rate)) } } };
     row = next;
     void persist(next).catch((error: unknown) => log(`run ${claim.runId}: the runner's ledger could not write a hold (${String((error as Error)?.message ?? error).slice(0, 200)})`));
   });
@@ -182,7 +188,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const at = row;
     const step = at?.open[id];
     if (!at || !step) return;
-    const charge = options?.givenBack ? 0 : typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? micro(usd) : step.usd;
+    const charge = options?.givenBack ? 0 : typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? micro(step.rate === undefined ? usd : usd * step.rate) : step.usd;
     const { [id]: _closed, ...open } = at.open;
     const next: Row = { ...at, settled: at.settled + charge, open };
     row = next;

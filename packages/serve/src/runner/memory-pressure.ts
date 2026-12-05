@@ -66,7 +66,7 @@ export function cgroupDirs(path: string | undefined): string[] {
 
 /** This process's cgroup paths from `membership` (its /proc/self/cgroup): the unified one (`0::path`) and cgroup v1's
  *  memory controller's. */
-const cgroupPaths = (membership: string): { v2?: string; v1?: string } => {
+export const cgroupPaths = (membership: string): { v2?: string; v1?: string } => {
   const paths: { v2?: string; v1?: string } = {};
   for (const line of membership.split("\n")) {
     const [id, controllers, ...rest] = line.split(":");

@@ -5,6 +5,7 @@
 // own test. It records every request with its headers. Nothing reaches the network, and no key leaves the fake.
 import { createHash } from "node:crypto";
 import { PassThrough, Writable } from "node:stream";
+import { gunzipSync } from "node:zlib";
 import { PROTOCOL_VERSION } from "../dist/protocol.js";
 import { LOOPBACK_ROUTES } from "./fake-host.mjs";
 import { scriptOf } from "./fake-shell.mjs";
@@ -262,7 +263,7 @@ export function fakeOrgoChannel({ install = 0, sha = "ok", x11 = true, box: boxP
 		boxes,
 		boxOf,
 		async upload(computer, path, bytes) {
-			calls.push({ op: "upload", computer, path, size: bytes.length });
+			calls.push({ op: "upload", computer, path, size: bytes.length, bytes: Buffer.from(bytes) });
 			boxOf(computer).files.set(path, Buffer.from(bytes));
 			return { ok: true, value: undefined };
 		},
@@ -272,8 +273,14 @@ export function fakeOrgoChannel({ install = 0, sha = "ok", x11 = true, box: boxP
 			const box = boxOf(computer);
 			const done = (exitCode, output = "") => ({ ok: true, value: { exitCode, output } });
 			if (mark?.kind === "install") {
+				// The staged file is the daemon's gzip, unpacked as the script's gzip -dc does: one that is not fails (exit 5).
 				const [staging, daemon] = mark.args;
-				const bytes = box.files.get(staging);
+				let bytes;
+				try {
+					bytes = box.files.has(staging) ? gunzipSync(box.files.get(staging)) : undefined;
+				} catch {
+					bytes = undefined;
+				}
 				if (install !== 0 || bytes === undefined) return done(install || 5, `installing the daemon at ${daemon} failed`);
 				box.daemon = { path: daemon, bytes };
 				box.files.delete(staging);

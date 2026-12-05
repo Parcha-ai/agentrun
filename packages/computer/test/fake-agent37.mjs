@@ -4,8 +4,10 @@
 // the login shell's -c, as a session leader of its own (detached). The shell is the test machine's own.
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { connect } from "node:net";
 import ssh2 from "ssh2";
+import { PID_KILL, quote } from "../dist/hosted/scripts.js";
 
 export const KEY = "sk_live_fake_agent37_0123456789abcdef";
 export const API_URL = "https://api.agent37.test";
@@ -15,6 +17,56 @@ const { Server, utils } = ssh2;
 
 /** OpenSSH's MaxSessions default: the sessions one connection takes at once (sshd_config(5)). */
 export const MAX_SESSIONS = 10;
+
+/** sig to process group pid; nothing when it is gone. */
+function signalGroup(pid, sig) {
+	try {
+		process.kill(-pid, sig);
+	} catch {
+		// Gone.
+	}
+}
+
+/**
+ * Whether pid reads stopped (state T) within 2 s, read in a tight loop: the kill stops it first, then walks /proc, so a
+ * kill seen at this moment is mid-walk. False for a pid that ended first.
+ */
+function stoppedSoon(pid) {
+	const end = Date.now() + 2_000;
+	while (Date.now() < end) {
+		let stat;
+		try {
+			stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		} catch {
+			return false;
+		}
+		const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+		if (state === "T") return true;
+		if (state === "Z" || state === "X") return false;
+	}
+	return false;
+}
+
+/** Whether a command line is the shared pid kill (pidKill, shell-quoted as the adapter sends it). */
+export const isKill = (command) => command.includes(quote(PID_KILL));
+
+/** How long a test waits for a kill command to exit: its walk over /proc took 2.6-6.1 s at nice 19 on a loaded host. */
+export const KILL_EXIT_MS = 60_000;
+
+/**
+ * Every kill command the sshd ran has exited, or ms passed: true once they all have. A kill test waits for this before
+ * it gives the processes the kill ended its own 5 s, so a slow walk is not read as processes left alive.
+ */
+export async function killsExited(sshd, ms = KILL_EXIT_MS) {
+	const kills = sshd.runs.filter(({ command }) => isKill(command));
+	let timer;
+	const out = new Promise((resolve) => (timer = setTimeout(() => resolve(false), ms)));
+	try {
+		return await Promise.race([Promise.all(kills.map(({ exited }) => exited)).then(() => true), out]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 /**
  * A key pair in OpenSSH form, as `agent37 ssh-keys add` registers one. ssh2's generator writes a private key its own
@@ -155,18 +207,26 @@ export function fakeRest({ key = KEY, settleMs = 0 } = {}) {
  * refuseSessions(n) refuses the next n session channels besides, dropAll() cuts every connection from the server's
  * side, and close() ends them all, then the server. accept(ctx), when given, decides each login in place of the one
  * key as root (Morph's gateway: its own username, any key); run(command, stream, { username }), when given, may answer
- * a command itself (true), in place of bash, told the user the connection logged in as. authorized(id), when given, is
+ * a command itself (true), in place of bash, told the user the connection logged in as. runs lists each command bash
+ * ran, { command, exited }, exited resolving with its { code, signal } once it exits; close() waits for a kill command
+ * still running (isKill), up to KILL_EXIT_MS, before it ends the rest, so a kill is never cut mid-walk by the test's own
+ * teardown (which would leave what it stopped stopped). hangup, when set, ends a session's command as an sshd that
+ * hangs it up when its channel closes: its pipes closed and its process group sent SIGHUP. holdKills (ms), when given,
+ * holds each kill command mid-walk, as a loaded host's scheduler can: once the pid it kills reads stopped, the kill's
+ * group is stopped, then continued right after its hangup when hangup is set, or after ms at the latest; state.held
+ * counts the kills held, state.hungUpHeld the held kills hung up while still stopped. authorized(id), when given, is
  * the public lines instance id's sshd takes as root now (fakeRest's authorizedFor: the workspace's registered keys), the
  * instance named by the client's port in routes, which fakeWebSocket fills; state.denied counts the logins refused.
  * hostKey is the server's host key, its OpenSSH public line, which a client pins by its sha256 (fingerprintOf).
  */
-export async function fakeSshd({ publicKey, accept, run, authorized, routes }) {
+export async function fakeSshd({ publicKey, accept, run, authorized, routes, hangup = false, holdKills }) {
 	const host = keyPair();
 	const allowed = publicKey === undefined ? undefined : utils.parseKey(publicKey);
 	const commands = [];
+	const runs = [];
 	const children = new Set();
 	const clients = new Set();
-	const state = { connections: 0, logins: 0, live: 0, sessions: 0, refusing: 0, denied: 0 };
+	const state = { connections: 0, logins: 0, live: 0, sessions: 0, refusing: 0, denied: 0, held: 0, hungUpHeld: 0 };
 	const server = new Server({ hostKeys: [host.private] }, (client, info) => {
 		state.connections++;
 		clients.add(client);
@@ -200,16 +260,37 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes }) {
 				const session = accept();
 				open++;
 				state.sessions++;
+				let running;
 				session.on("close", () => {
 					open--;
 					state.sessions--;
+					if (!hangup || running === undefined || !children.has(running)) return;
+					running.stdout.destroy();
+					running.stderr.destroy();
+					signalGroup(running.pid, "SIGHUP");
+					if (running.resume === undefined) return;
+					state.hungUpHeld++;
+					running.resume();
 				});
 				session.on("exec", (acceptExec, _reject, { command }) => {
 					commands.push(command);
 					const stream = acceptExec();
 					if (run?.(command, stream, { username })) return;
 					const child = spawn("bash", ["-c", command], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+					running = child;
 					children.add(child);
+					runs.push({ command, exited: new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal }))) });
+					if (holdKills !== undefined && isKill(command) && stoppedSoon(Number(/ (\d+) \d+$/.exec(command)?.[1]))) {
+						signalGroup(child.pid, "SIGSTOP");
+						state.held++;
+						child.resume = () => {
+							if (child.resume === undefined) return;
+							child.resume = undefined;
+							signalGroup(child.pid, "SIGCONT");
+						};
+						// Under hangup the kill is continued once its hangup is sent (above); the timer is only a cap.
+						setTimeout(() => child.resume?.(), holdKills);
+					}
 					child.stdout.pipe(stream, { end: false });
 					child.stderr.pipe(stream.stderr, { end: false });
 					stream.pipe(child.stdin);
@@ -248,10 +329,12 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes }) {
 		port: server.address().port,
 		hostKey: host.public,
 		commands,
+		runs,
 		state,
 		refuseSessions: (count) => (state.refusing = count),
 		dropAll,
 		close: async () => {
+			await killsExited({ runs });
 			for (const child of children) {
 				try {
 					process.kill(-child.pid, "SIGKILL");
@@ -334,11 +417,11 @@ export function fakeWebSocket({ port, key = KEY, routes }) {
 	return { WebSocket: FakeWebSocket, opened, closedBy, failNext: (count) => (state.failing = count), hangNext: (count) => (state.hanging = count) };
 }
 
-/** All three, wired: a REST API, an sshd taking a fresh key, and the WebSocket to it. */
-export async function fakeAgent37() {
+/** All three, wired: a REST API, an sshd taking a fresh key (with sshdOptions: hangup, holdKills), and the WebSocket to it. */
+export async function fakeAgent37(sshdOptions = {}) {
 	const rest = fakeRest();
 	const pair = keyPair();
-	const sshd = await fakeSshd({ publicKey: pair.public });
+	const sshd = await fakeSshd({ ...sshdOptions, publicKey: pair.public });
 	const ws = fakeWebSocket({ port: sshd.port });
 	return { rest, sshd, ws, sshKey: pair.private, options: { apiKey: KEY, sshKey: pair.private, ssh2, fetch: rest.fetch, WebSocket: ws.WebSocket, apiUrl: API_URL, proxyDomain: PROXY } };
 }

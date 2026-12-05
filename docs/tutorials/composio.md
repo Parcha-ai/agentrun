@@ -30,9 +30,12 @@ jq -n --arg p "$PASSWORD" '{password: $p}' | curl -sS -c jar.txt -X POST "$BASE/
 
 ## 1. Add your key and pick a toolkit
 
-In **Settings → MCP servers → Add from Composio**, paste your Composio API key, press **Load toolkits**, pick a
-toolkit (`Hacker News · hackernews`) and press **Load actions**. If the list doesn't load, or leaves your toolkit out,
-press **Not listed? Type its slug** and type it (`hackernews`); the screenshot shows the slug typed.
+In **Settings → MCP servers → Add from Composio**, paste your Composio project's API key (from the project's settings in
+Composio's dashboard; a user key, `uak_...`, is refused) and press **Continue**. **Connected in Composio** lists the
+apps your project has connected already: pick one and its actions load, and the server will call as that account, with
+nothing to connect. Or pick another toolkit under **Or another app** (`Hacker News · hackernews`): its actions load as
+soon as you pick it. If the list doesn't load, or leaves your toolkit out, press **Not listed? Type its slug**, type it
+(`hackernews`) and press **Load actions**; the screenshot shows the slug typed.
 
 <p align="center">
   <img alt="The Add from Composio form: the Composio API key field, masked, and the toolkit typed as hackernews" src="../assets/tutorials/composio-1-key.png" width="100%">
@@ -50,7 +53,9 @@ The answer lists the toolkit's actions (`tools`, each with its `slug`) and `no_a
 needs no account.
 
 `POST $BASE/v2/settings/mcp-servers/composio/toolkits` with `{"api_key": ...}` lists the toolkits the picker offers
-(`toolkits`, each with its `slug` and `name`).
+(`toolkits`, each with its `slug` and `name`) and the accounts your Composio project has connected already
+(`connected`, each with its `toolkit`, `user_id`, `auth_config_id` and `label`). Save with an account's `user_id` and
+`auth_config_id` and the server calls as that account, with nothing to connect.
 
 </details>
 

@@ -14,7 +14,7 @@
 //     routeOf), no key, at the model's catalog price; for every harness on that wire alike.
 //   claude-agent on Claude Code's login on this machine (claude-login.ts), when the owner turned it on: an Anthropic
 //     model goes on the person's plan, from the CLI itself, with no key of ours and no proxy (`login`).
-import type { HarnessWire as Wire, Wire as ModelWire } from "@parcha/agentrun-kernel";
+import type { HarnessWire as Wire, ProxyWire } from "@parcha/agentrun-kernel";
 import { CredentialUnavailable, ROUTE_ORIGIN } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_LOGIN_PROVIDER, onClaudeLogin, claudeLoginOf, loginServes, type RunLogin } from "./claude-login.js";
 import { chooseModel, FAUX_ENV, gatewayClaudeModel, harnessRuns, hostModel, MODEL_PROVIDER, type ModelNeeds, type ModelRef, ollamaWouldRun, START_OLLAMA } from "./model.js";
@@ -174,7 +174,7 @@ export const heldRefusedProvider = (model: ModelRef, words: string): Provider =>
  *  provider, an Ollama model's num_ctx and its tools as text where it takes them so), translated onto `wire` by its entry
  *  in TRANSLATORS, priced by its catalog entry ($0 for an Ollama model, whose requests the cap counts as local). No key. The route is made at the first
  *  request (routeOf is asynchronous) and kept; one that failed is made again at the next. */
-function routedProvider(env: NodeJS.ProcessEnv, wire: ModelWire, model: ModelRef): Provider {
+function routedProvider(env: NodeJS.ProcessEnv, wire: ProxyWire, model: ModelRef, wireId: string = model.modelId): Provider {
   let route: Promise<typeof fetch> | undefined;
   const sent = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     route ??= import("./runner/model-route.js").then(({ TRANSLATORS }) => {
@@ -187,7 +187,7 @@ function routedProvider(env: NodeJS.ProcessEnv, wire: ModelWire, model: ModelRef
     });
     return (await route)(input, init);
   }) as typeof fetch;
-  return { origin: ROUTE_ORIGIN, credential: () => "model-route", auth: "x-api-key", modelId: model.modelId, priceModel: model, fetch: sent };
+  return { origin: ROUTE_ORIGIN, credential: () => "model-route", auth: "x-api-key", modelId: wireId, priceModel: model, fetch: sent };
 }
 
 /** `env`'s gateway headers (gatewayHeadersOf), as a Provider's optional field. */
@@ -206,13 +206,28 @@ function openRouterKey(env: NodeJS.ProcessEnv, who: string, named: string): () =
  *  token, the model id as model.ts chose it, priced as runModels prices it. */
 const gatewayProvider = (env: NodeJS.ProcessEnv, model: ModelRef): Provider => ({ origin: modelGatewayBase(env.AGENT_MODEL_BASE_URL!), credential: () => env.AGENT_MODEL_API_KEY || "none", auth: "bearer", modelId: model.modelId, priceModel: model, ...onGateway(env) });
 
-export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef, who: string): Provider {
+/** A Gemini model OpenRouter serves, as OpenRouter names it: what the route translates onto Gemini's API. */
+const OPENROUTER_GEMINI = /^google\/gemini-[A-Za-z0-9.-]+$/;
+
+/** How a caller's proxy forwards: `forwardsRoute`, with the provider's own `fetch` (a pane's proxy does), so a model the
+ *  route translates onto the wire runs for it whatever its harness's table entry says (harnessRuns). */
+export type ProviderAsk = { readonly forwardsRoute?: boolean };
+
+export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef, who: string, ask: ProviderAsk = {}): Provider {
   const named = `${model.provider}/${model.modelId}`;
   // A harness on its own plan (Cursor's) calls its vendor itself, on its owner's key: no route of ours is its.
   if (!modelWire(wire)) throw new HarnessUnavailable(`${who} runs its model on its own plan, never through a model route of AgentRun's; ${named} is not one to proxy.`);
-  // Gemini's API runs on serve's gateway alone (wires.ts): no Google key of the host's is read, and a model that is not
-  // the gateway's is refused.
+  // Gemini's API runs on serve's gateway (wires.ts): no Google key of the host's is read, and a model that is not the
+  // gateway's is refused. With no gateway, a Gemini model OpenRouter serves runs through the route's translation onto
+  // Gemini's API (TRANSLATED, gemini-chat-fetch.ts) on the server's OpenRouter key, for a caller whose proxy forwards with
+  // the route's fetch; its id on the wire is the bare one (gemini-4-neon), as Gemini's path segment holds no slash.
   if (wire === "gemini-generate") {
+    if (!env.AGENT_MODEL_BASE_URL && routed(wire, model)) {
+      if (!OPENROUTER_GEMINI.test(model.modelId)) throw new HarnessUnavailable(`${who} runs Gemini models; through OpenRouter that is google/gemini-..., and the run's model is ${named}.`);
+      if (!(ask.forwardsRoute === true || harnessRuns(env, named, who))) throw new HarnessUnavailable(`${who} doesn't forward AgentRun's model route, so it can't run ${named}: it runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`);
+      openRouterKey(env, who, named);
+      return routedProvider(env, wire, model, model.modelId.slice(model.modelId.lastIndexOf("/") + 1));
+    }
     if (!env.AGENT_MODEL_BASE_URL) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`);
     if (model.provider !== MODEL_PROVIDER) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway; the run's model is ${named}.`);
     return gatewayProvider(env, model);
