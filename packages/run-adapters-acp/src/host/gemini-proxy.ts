@@ -171,6 +171,49 @@ const outputAsked = (body: Record<string, unknown>): number | undefined => {
   return typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined;
 };
 
+/** The most output tokens a second, thinking included, a Gemini model streams: about six times the fastest published.
+ *  Artificial Analysis measures Gemini 4 Neon at 85 to 97 a second by its thinking level (2026-12), and the highest any
+ *  source reports for it is 151. A stopped request's thinking it was not shown counts at most this many for each second
+ *  it was open (ProviderPolicy.outputTokensPerSecondMost). */
+export const GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
+
+/** The parts of one server-sent event's first candidate (its data, JSON), or none. */
+function eventParts(event: string): Record<string, unknown>[] {
+  const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+  if (!data) return [];
+  let object: unknown;
+  try {
+    object = JSON.parse(data);
+  } catch {
+    return [];
+  }
+  const candidate = isPlain(object) && Array.isArray(object.candidates) ? object.candidates[0] : undefined;
+  const content = isPlain(candidate) ? candidate.content : undefined;
+  return isPlain(content) && Array.isArray(content.parts) ? content.parts.filter(isPlain) : [];
+}
+
+/** The content bytes one event carries (ProviderPolicy.contentBytesOf): its parts' text, thought summaries included, and
+ *  each function call's JSON, UTF-8; never the candidate, usage and model fields Gemini frames every piece in. */
+const geminiContentBytes = (event: string): number =>
+  eventParts(event).reduce((sum, part) => sum + (typeof part.text === "string" ? Buffer.byteLength(part.text) : 0) + (isPlain(part.functionCall) ? Buffer.byteLength(JSON.stringify(part.functionCall)) : 0), 0);
+
+/** The thought bytes one event carries (ProviderPolicy.reasoningBytesOf): its thought parts' text (a summary, asked
+ *  with includeThoughts), UTF-8. */
+const geminiThoughtBytes = (event: string): number =>
+  eventParts(event).reduce((sum, part) => sum + (part.thought === true && typeof part.text === "string" ? Buffer.byteLength(part.text) : 0), 0);
+
+/** The thinking a body leaves unshown at most (ProviderPolicy.reasoningHidden): its thinking budget where it states one
+ *  (0: thinking off), else its output bound, as Gemini thinks by default and at a level states no budget. A summary it
+ *  streams (includeThoughts) is subtracted by the proxy as it comes. */
+const geminiThinkingHidden = (body: Record<string, unknown>): number | undefined => {
+  const asked = outputAsked(body);
+  const config = isPlain(body.generationConfig) ? body.generationConfig : {};
+  const thinking = isPlain(config.thinkingConfig) ? config.thinkingConfig : undefined;
+  const budget = thinking?.thinkingBudget;
+  if (typeof budget === "number" && Number.isFinite(budget) && budget >= 0) return asked === undefined ? budget : Math.min(budget, asked);
+  return asked;
+};
+
 /** `body` with its output limited to `max` tokens; only the number gets smaller. */
 export function limitGeminiOutput(body: Record<string, unknown>, max: number): Record<string, unknown> {
   const asked = outputAsked(body);
@@ -617,6 +660,12 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     limitOutput: limitGeminiOutput,
     addNote,
     usageOf: geminiUsage,
+    // A stop has no usage (Gemini says it once a candidate finished): it counts the content that streamed, never the
+    // framing, and the thinking it was not shown, at most a Gemini model's speed for the time it was open.
+    contentBytesOf: geminiContentBytes,
+    reasoningBytesOf: geminiThoughtBytes,
+    reasoningHidden: geminiThinkingHidden,
+    outputTokensPerSecondMost: () => GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST,
     filtered,
     cut,
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
