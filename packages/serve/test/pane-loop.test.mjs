@@ -937,6 +937,49 @@ for (const [abortable, capped] of [[true, true], [false, true], [false, false]])
   });
 }
 
+test("a pane's paid web request sent while its own model request is still out is judged beside that request and never waits on it: the request may need the search's answer to end", { timeout: 120_000 }, async (t) => {
+  // The model request's answer is held open until the test lets it go, and the stand-in calls web_search meanwhile.
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    void released.then(() => {
+      const events = [
+        { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+        { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+      ];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  };
+  const fee = { name: "Test search", by: "parallel", usd: 0.01, basis: "a test's price" };
+  const outcomes = [];
+  const stub = {
+    web_search: async () => {
+      try {
+        outcomes.push(await paidRequest(fee, async () => ({ billed: true })));
+      } catch (error) {
+        outcomes.push({ refused: error.message });
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  // A cap the model request's hold takes nearly all of: the search does not fit beside it.
+  const { server, requests, logged } = await paneRun(t, { answer, instructions: "Code. Then call web_search. [fake: web call while the request is out]", launched: { max_cost_usd: 0.02 }, hosted: { paneWeb: () => stub } });
+  t.after(() => release());
+  const said = () => logged.join("\n");
+  await until(() => requests.length === 1, `the model request is out: ${said()}`);
+  // Answered by the cap while the request is still out, never left waiting for it.
+  await until(() => outcomes.length === 1, `the search is answered while its model request is out: ${said()}`, 5_000);
+  assert.equal(requests.length, 1, "the model request is still out");
+  assert.equal(typeof outcomes[0].refused, "string", `refused, as it does not fit beside the request: ${JSON.stringify(outcomes[0])}`);
+  assert.doesNotMatch(outcomes[0].refused, /no run to book/, "by the run's cap");
+  release();
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 test("a pane's web call the server's settings deny is refused in the gate's words and never sent", { timeout: 120_000 }, async (t) => {
   const { answer, ran, records } = await gatedCall(t, "web_fetch", { settings: { web_fetch: { permission: "deny" } } });
   assert.deepEqual(ran, [], "the page was never read");

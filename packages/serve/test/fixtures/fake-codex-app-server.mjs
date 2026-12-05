@@ -66,7 +66,10 @@ for (let i = 0; i < together; i++) {
   if (i > 0) await new Promise((resolve) => setTimeout(resolve, 50));
   asked.push(ask(i === 0 && dropAfter !== undefined ? AbortSignal.timeout(Number(dropAfter)) : undefined));
 }
-for (const answer of await Promise.all(asked)) report(`model answered ${answer}`);
+// `[fake: web call while the request is out]`: the web tool is called before the requests are answered, as Codex calls a
+// tool the model asked for while that response is still open.
+const during = /\[fake: web call while the request is out\]/.test(config);
+if (!during) for (const answer of await Promise.all(asked)) report(`model answered ${answer}`);
 // The agentrun MCP server (pane-mcp.ts), when the config names one: listed as Codex lists it (its URL, the bearer token
 // from the variable the config names), and what it offers, with the words every thread is given, kept as a thread line.
 const mcp = /^\[mcp_servers\."agentrun"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/m.exec(config);
@@ -92,6 +95,7 @@ if (mcp) {
     appendFileSync(thread, `${JSON.stringify({ called: asked[1], answer: called.slice(0, 2000) })}\n`);
   }
 }
+if (during) for (const answer of await Promise.all(asked)) report(`model answered ${answer}`);
 // The agent's own MCP servers the pane serves (pane-mcp.ts `servers`), each its own [mcp_servers."<name>"] on the same
 // token: listed, and its add called once with {a: 2, b: 3} where it offers one, kept as a thread line of its own.
 for (const [, name, url, tokenEnv] of config.matchAll(/^\[mcp_servers\."([^"]+)"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/gm)) {

@@ -556,7 +556,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }));
             panePaid = {
               admit: async (request) => {
-                const admitted = await (await openTools()).admit(request);
+                // Under the pane's model session (`under`), as a headless run's paid calls are under theirs (adapter-loop.ts
+                // paidUnder): judged beside its requests in flight and never waiting on them, as the one that asked for it
+                // may need its answer to end.
+                const admitted = await (await openTools()).admit({ ...request, under: PANE_SESSION });
                 // A ref already booked opens no step (`booked`): nothing to settle. Else what it is sent for, as paidStep sends
                 // it: the admission's fit when the cap gives one (at most the price), else its price (a run with no cap holds
                 // $0 and sends it at its price all the same).
