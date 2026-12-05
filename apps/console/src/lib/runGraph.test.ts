@@ -153,6 +153,17 @@ describe("what stopped a cut call", () => {
     const cut = call(a, "stopped");
     expect(stoppedBy(run([cut, call(b, "failed")]), cut)).toBe('"draw"');
     expect(stoppedBy(run([cut, call(b, "done")]), cut)).toBeUndefined();
+    // A failure a map collected stopped nothing: a call cut later (a stop, say) keeps its own words.
+    const collected = { v: 2, root: { node: "chain", steps: [
+      { node: "map", label: "each", itemsPath: "docs", as: "rows", onItemFailure: "collect", body: { node: "call", label: "fetch", via: "tool", tool: "t", args: {}, out: "O", as: "a", deadline_s: 9 } },
+    ] } };
+    const cg = workflowGraph(collected);
+    const body = "/root/steps/0/body";
+    const item = (index: number, status: string): Effect => ({ ...call(body, status), executionPath: `/root/steps/0/items/${index}/body`, item: index });
+    const stopped = item(0, "stopped");
+    const c: RunGraph = { ...run([stopped, item(1, "failed")]), workflow: collected, graph: cg,
+      nodes: { "/root/steps/0": { status: "stopped", items: [{ index: 0, status: "stopped", executionPath: "/root/steps/0/items/0" }, { index: 1, status: "failed", executionPath: "/root/steps/0/items/1" }] } } };
+    expect(stoppedBy(c, stopped)).toBeUndefined();
     const ok = call(a, "done");
     expect(stoppedBy(run([ok, call(b, "failed")]), ok)).toBeUndefined();
   });

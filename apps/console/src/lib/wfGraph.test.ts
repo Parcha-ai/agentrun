@@ -78,6 +78,12 @@ describe("drawWorkflowGraph", () => {
     drawWorkflowGraph(s, run.graph, runMarks(run, null));
     const p = (i: number) => s.querySelector(`.rcell[data-item="${i}"] .cell-p`)?.textContent;
     expect([p(0), p(1)]).toEqual(["no 0.92", "yes 0.97"]);
+    // A choice reads the probability of the option taken, as the drawer does, never its confidence (0.50 for 0.75 of two).
+    run.decisions = [{ ...judged(0, 0), questions: { kind: { type: "choice", instructions: "Which?", criteria: { first: null, second: null } } },
+      answers: { kind: { type: "choice", choice: "first", probabilities: { first: 0.75, second: 0.25 }, confidence: 0.5 } } }];
+    const t = svg();
+    drawWorkflowGraph(t, run.graph, runMarks(run, null));
+    expect(t.querySelector('.rcell[data-item="0"] .cell-p')?.textContent).toBe("first 0.75");
   });
   it("puts data in text nodes only", () => {
     const w = { v: 2, root: { node: "code", label: '<img src=x onerror="alert(1)">', code: "(s) => s" } };

@@ -5,6 +5,9 @@ import type { WorkflowGraph } from "@dsl/graph";
 import type { GraphMarks, ItemMark } from "./wfGraph";
 import { nodeMeta, type NodeMeta } from "./workflowDoc";
 
+/** The value at JSON Pointer `path` in `doc`. */
+const nodeAt = (doc: unknown, path: string): unknown => path.split("/").slice(1).reduce<unknown>((at, part) => (at && typeof at === "object" ? (at as Record<string, unknown>)[part.replace(/~1/g, "/").replace(/~0/g, "~")] : undefined), doc);
+
 export type NodeRunStatus = "pending" | "working" | "done" | "failed" | "stopped" | "escalated" | "not_run" | "needs_review";
 /** `branches`: each route inside the map's body that ran for this item, and the branch it took (by its graph path). */
 export type RunItem = { index: number; status: NodeRunStatus; executionPath: string; label?: string; branches?: Record<string, string> };
@@ -244,7 +247,7 @@ function decidingP(d: Decision): { p: number; note: string; answer: string } | u
   for (const [id, x] of Object.entries(d.answers)) {
     const yes = x.type === "noul" ? (x.noul >= 0.5 ? "yes" : "no") : "";
     const v = x.type === "noul" ? { p: Math.max(x.noul, 1 - x.noul), note: `${id}: ${yes}, P(yes) ${x.noul.toFixed(2)}`, sure: Math.abs(x.noul - 0.5), answer: yes }
-      : x.type === "choice" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5, answer: optionName(d, id, x.choice) }
+      : x.type === "choice" ? { p: x.probabilities[x.choice] ?? x.confidence, note: `${id}: ${optionName(d, id, x.choice)}, P ${(x.probabilities[x.choice] ?? x.confidence).toFixed(2)}`, sure: x.confidence - 0.5, answer: optionName(d, id, x.choice) }
       : x.type === "score" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5, answer: String(x.score) } : undefined;
     if (v && (!worst || v.sure < worst.sure)) worst = v;
   }
@@ -284,14 +287,19 @@ export function itemLabel(g: RunGraph, map: string, index: number): string | und
 
 /** What a cut (stopped) call's run says failed beside it, in words: a failed item of the call's own map (`item 3
  *  (no-such-file.pdf)`), else another node's failed call or decision (`"pages" on item 3`). Undefined when the graph
- *  shows no failure (the run was stopped or cancelled), and for a call that was not cut. */
+ *  shows no failure that could have stopped it (the run was stopped or cancelled; a map collected the failure), and for
+ *  a call that was not cut. */
 export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
   if (e.status !== "stopped") return undefined;
   const item = (map: string, index: number) => { const label = itemLabel(g, map, index); return `item ${index + 1}${label ? ` (${label})` : ""}`; };
-  const map = e.node ? g.graph.nodes.find((n) => n.kind === "map" && e.node!.startsWith(`${n.path}/body`))?.path : undefined;
-  const sibling = map && e.item !== null ? g.nodes[map]?.items?.find((it) => it.status === "failed" && it.index !== e.item) : undefined;
+  const mapOf = (node: string | null) => (node ? g.graph.nodes.find((n) => n.kind === "map" && node.startsWith(`${n.path}/body`))?.path : undefined);
+  // A map that collects its items' failures (`onItemFailure: "collect"`) runs its other items on: none of its failures
+  // stopped anything.
+  const collects = (map: string | undefined) => !!map && (nodeAt(g.workflow, map) as { onItemFailure?: unknown } | undefined)?.onItemFailure === "collect";
+  const map = mapOf(e.node);
+  const sibling = map && !collects(map) && e.item !== null ? g.nodes[map]?.items?.find((it) => it.status === "failed" && it.index !== e.item) : undefined;
   if (map && sibling) return item(map, sibling.index);
-  const failed = [...g.effects.filter((x) => x !== e && x.status === "failed"), ...g.decisions.filter((d) => d.status === "failed")].find((x) => x.node);
+  const failed = [...g.effects.filter((x) => x !== e && x.status === "failed"), ...g.decisions.filter((d) => d.status === "failed")].find((x) => x.node && !collects(mapOf(x.node)));
   if (!failed) return undefined;
   const label = g.graph.nodes.find((n) => n.path === failed.node)?.label ?? failed.node!;
   return `"${label}"${failed.item !== null ? ` on item ${failed.item + 1}` : ""}`;
