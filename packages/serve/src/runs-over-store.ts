@@ -179,20 +179,23 @@ const PAUSE_TRIES = 3;
  *  earlier try whose answer was lost (a restart before its key was kept, or another server on the store): nothing is
  *  written, and `replayed` says so. Written only while the newest command of its kind is still the one read (CommandRaced),
  *  so two tries at once write it once. A command older than the key's window (IDEMPOTENCY_TTL_S, at `now`) is no match.
+ *  The key is looked up before the run's state, so a retry after the run ended still replays the command it found.
  */
 async function pauseOrResume(store: RunsStore, moment: RunMoment, paused: boolean, key?: string, now = Date.now()): Promise<{ run_id: string; paused: boolean; replayed?: true }> {
   if (moment.kind !== "workflow") throw unsupported("runs.pause", "Only a workflow run pauses here: an agentic run's turn is stopped with POST /runs/{id}/stop.");
-  if (moment.terminal || moment.cancelled) throw finished(moment);
   const kind = paused ? "pause" : "resume";
   if (key === undefined) {
+    if (moment.terminal || moment.cancelled) throw finished(moment);
     await sendCommand(store, moment.id, { kind, body: {} });
     return { run_id: moment.id, paused };
   }
   for (let tries = 1; ; tries++) {
     const commands = (await store.commands(moment.id, 0)).filter((command) => command.kind === kind);
     // Only within the key's window (IDEMPOTENCY_TTL_S), as idempotent() keeps a key's answer: past it, the same key is a
-    // new request, so a long run's reused key writes its command again.
+    // new request, so a long run's reused key writes its command again. Read before the run's state: a retry of a request
+    // that was taken before the run ended is that request, replayed, never refused as a new one.
     if (commands.some((command) => isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000)) return { run_id: moment.id, paused, replayed: true };
+    if (moment.terminal || moment.cancelled) throw finished(moment);
     try {
       await sendCommand(store, moment.id, { kind, body: { key } }, { after: { kind, id: commands.at(-1)?.id ?? 0 } });
       return { run_id: moment.id, paused };

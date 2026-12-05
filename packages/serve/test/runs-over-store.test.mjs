@@ -1034,6 +1034,28 @@ test("a keyed pause or resume is found by its key only within the key's window: 
   assert.deepEqual((await commandsOf(store, id)).at(-1).body, {});
 });
 
+test("a keyed pause or resume retried after the run ended replays its earlier command; a new key, or none, is refused as finished", async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-ros-"));
+  dirs.push(dir);
+  let clock = 1_000_000;
+  const store = await openSqliteStore({ file: join(dir, "store.sqlite"), role: "server", now: () => clock });
+  after(() => store.close().catch(() => undefined));
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = await queuedRun(store);
+  assert.deepEqual(await pause(store, moment({ kind: "workflow" }), "idk_p", clock), { run_id: id, paused: true });
+  assert.deepEqual(await resume(store, moment({ kind: "workflow" }), "idk_r", clock), { run_id: id, paused: false });
+  // The run ends; the first requests' answers were lost (another server, a restart), so each is retried with its key.
+  clock += 60_000;
+  for (const ended of [moment({ kind: "workflow", terminal: true, terminalKind: "completed", working: false }), moment({ kind: "workflow", cancelled: true, working: false })]) {
+    assert.deepEqual(await pause(store, ended, "idk_p", clock), { run_id: id, paused: true, replayed: true });
+    assert.deepEqual(await resume(store, ended, "idk_r", clock), { run_id: id, paused: false, replayed: true });
+    for (const fresh of [() => pause(store, ended, "idk_new", clock), () => resume(store, ended), () => resume(store, ended, "idk_p", clock)]) {
+      await assert.rejects(fresh, (e) => e.code === "not_continuable" && e.status === 409);
+    }
+  }
+  assert.deepEqual((await commandsOf(store, id)).map((row) => [row.kind, row.body]), [["pause", { key: "idk_p" }], ["resume", { key: "idk_r" }]], "nothing written after the end");
+});
+
 test("pause of an agentic run is 501 unsupported here, nothing written", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
