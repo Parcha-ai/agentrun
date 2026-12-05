@@ -293,7 +293,7 @@ export const claudeDriver: PaneDriver<ClaudePaneModel, string> = {
   model: async ({ launch, revisionModel, env, host, redact }) => {
     const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", ["anthropic-messages"], undefined, redact);
     const { claudePaneOutputTokens } = await import("./claude-attach.js");
-    return { model: { route, outputTokens: claudePaneOutputTokens(env) }, name: route.model, plan: Boolean(route.provider.plan), route };
+    return { model: { route, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
   },
   start: async ({ common, home, previous, restored, model, prepared, mcp, host, run }) => {
     const { startClaudeAttach } = await import("./claude-attach.js");

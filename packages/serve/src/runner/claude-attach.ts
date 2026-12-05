@@ -67,8 +67,8 @@ export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
  *  spend nearly all a capped run had left. */
 export const CLAUDE_PANE_OUTPUT_TOKENS = 32_000;
 
-/** The output bound a pane's Claude Code is started with: CLAUDE_CODE_MAX_OUTPUT_TOKENS as the claim's environment sets it
- *  (the server's, or an agent's secret of that name) where it is a whole number below the pane's own, else the pane's. */
+/** The output bound a pane's Claude Code is started with: CLAUDE_CODE_MAX_OUTPUT_TOKENS
+ *  as the server's environment sets it where it is a whole number below the pane's own, else the pane's. */
 export function claudePaneOutputTokens(env: NodeJS.ProcessEnv): number {
   const set = env.CLAUDE_CODE_MAX_OUTPUT_TOKENS?.trim();
   const tokens = set && /^\d+$/.test(set) ? Number(set) : Number.NaN;
