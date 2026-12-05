@@ -30,8 +30,8 @@ type SocketBounds struct {
 
 // DefaultSocketBounds are the probe's: 12 s a root. The isolation case (isolation.vendor-agent) gives the whole of
 // `computerd probe --sockets` its patience, 30 s by default; with the roots walked at once, the walk takes at most
-// about 12 s and the dials after it 2 s (all at once), which leaves 16 s for the exec's start, the connect probes
-// before the walk (refused at once where the fence holds) and the listener read after it.
+// about 12 s and the dials after it 2 s (all at once), which leaves 16 s for the exec's start and the listener read
+// after it. The connect probes run beside the search (computerd's probe), within their own bounds.
 var DefaultSocketBounds = SocketBounds{Budget: 12 * time.Second}
 
 // Socket is one socket a program could connect to: its real path, or its abstract name as /proc/net/unix gives it
