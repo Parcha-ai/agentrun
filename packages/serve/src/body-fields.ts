@@ -71,6 +71,8 @@ export const BODY_FIELDS = {
   createTrigger: TRIGGER_FIELDS,
   updateTrigger: TRIGGER_FIELDS,
   releaseTriggerFiring: ["error"],
+  // Stream's secret, given to a trigger whose sender makes it (server.ts setTriggerSecret).
+  setTriggerSecret: ["secret"],
   importTemplate: ["source", "files", "dry_run", "trust_publisher"],
   // Refused whole, one input_invalid naming both fields, not unknownFields' issue per field.
   resolveSourceSync: ["revision", "snapshot"],
