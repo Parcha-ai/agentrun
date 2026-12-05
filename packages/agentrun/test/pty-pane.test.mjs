@@ -247,3 +247,30 @@ test("a release of Ctrl-], a bare ] and Ctrl-Shift-] reach the CLI and do not le
   term.type(String.fromCharCode(ESCAPE));
   assert.equal((await within(running)).left, "escape");
 });
+
+test("Ctrl-] split across reads (over SSH a sequence can arrive in pieces) still leaves", async (t) => {
+  for (const pieces of [["\x1b[93;5", "u"], ["\x1b", "[93;5u"], ["\x1b[", "93;5:1u"], ["\x1b[27;5;9", "3~"], ["\x1b[27", ";5;93~"]]) {
+    const h = await host(t, "while read line; do echo \"got=$line\"; done");
+    const term = terminal();
+    const running = pane(t, h, term);
+    term.type("before\r");
+    await term.sees("got=before");
+    for (const piece of pieces) term.type(piece), await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal((await within(running)).left, "escape", JSON.stringify(pieces));
+  }
+});
+
+test("a start of a sequence held for a possible Ctrl-] reaches the CLI in order: with what follows, or alone after a moment (a bare Esc)", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  const running = pane(t, h, term);
+  term.type("a\x1b[9");
+  term.type("x\r");
+  await term.sees("got=a033[9x");
+  term.type("b\x1b");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  term.type("\r");
+  await term.sees("got=b033\\n");
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});

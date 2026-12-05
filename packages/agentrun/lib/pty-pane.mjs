@@ -22,6 +22,11 @@ export const ESCAPE = 0x1d;
 const LEAVE_KEYS = /\x1d|\x1b\[93(?::\d*)*;(\d+)(?::[12])?(?:;[\d:]*)?u|\x1b\[27;(\d+);93~/g;
 /** Caps lock and num lock, which a kitty modifier field carries along with Ctrl. */
 const LOCKS = 64 | 128;
+/** The end of what is typed that may still become a Ctrl-] with the next read: a terminal's sequence can arrive in
+ *  pieces (over SSH most of all). */
+const LEAVE_START = /\x1b(?:\[(?:9(?:3(?:[:;][\d:;]*)?)?|2(?:7(?:;[\d;]*)?)?)?)?$/;
+/** How long that start is held for the rest: then it is the CLI's (an Esc pressed alone is one). */
+export const HOLD_MS = 50;
 /** Where the first Ctrl-] in `bytes` starts, or -1. Ctrl with another modifier too (Shift, Alt) is the CLI's key. */
 export function leaveAt(bytes) {
   for (const match of bytes.toString("latin1").matchAll(LEAVE_KEYS)) {
@@ -113,12 +118,28 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   const size = () => ({ cols: terminal.columns, rows: terminal.rows });
   const status = (text) => terminal.write(`\r\n\x1b[0m\x1b[2m[agentrun: ${text}]\x1b[0m\r\n`);
 
-  const input = (bytes) => {
-    const escape = leaveAt(bytes);
-    const data = escape === -1 ? bytes : bytes.subarray(0, escape);
+  const forward = (data) => {
     if (data.length && live && send(data)) stats.bytesOut += data.length;
     else if (data.length && early && early.length < 256) early.push(Buffer.from(data));
-    if (escape !== -1) finished({ left: "escape" });
+  };
+  // A start of a sequence that may be a Ctrl-] split across reads, held for the next read or HOLD_MS.
+  let held;
+  let holding;
+  const input = (chunk) => {
+    clearTimeout(holding);
+    const bytes = held ? Buffer.concat([held, chunk]) : chunk;
+    held = undefined;
+    const escape = leaveAt(bytes);
+    if (escape !== -1) return forward(bytes.subarray(0, escape)), finished({ left: "escape" });
+    const start = LEAVE_START.exec(bytes.toString("latin1"))?.index ?? -1;
+    if (start === -1) return forward(bytes);
+    forward(bytes.subarray(0, start));
+    held = Buffer.from(bytes.subarray(start));
+    holding = setTimeout(() => {
+      const late = held;
+      held = undefined;
+      forward(late);
+    }, HOLD_MS);
   };
   const resize = () => send(JSON.stringify({ t: "resize", ...size() }));
 
@@ -215,6 +236,7 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   void connect(false);
   const result = await done;
   leaving = true;
+  clearTimeout(holding);
   off.abort();
   clearInterval(ping);
   for (const signal of signals) process.off(signal, onSignal);
