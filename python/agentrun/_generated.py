@@ -6368,6 +6368,7 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
     writes: bool
     most: int
     ask: bool
+    check: bool
     reason: str
 
 
@@ -8261,6 +8262,7 @@ class RunCreateInlineToolQuotasItem(_RunCreateInlineToolQuotasItemRequired, tota
     writes: bool
     most: int
     ask: bool
+    check: bool
     reason: str
 
 
@@ -8847,6 +8849,7 @@ class RunCreateToolQuotasItem(_RunCreateToolQuotasItemRequired, total=False):
     writes: bool
     most: int
     ask: bool
+    check: bool
     reason: str
 
 
@@ -9441,6 +9444,7 @@ class Features(_FeaturesRequired, total=False):
     caller: bool
     replay_only: bool
     tool_quotas: bool
+    tool_quota_check: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

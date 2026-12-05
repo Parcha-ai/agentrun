@@ -5139,6 +5139,46 @@ undecided, and `GET /v2/capabilities`' `learning` answers `kept: false`, `judged
 the hook set it answers `kept: true, judged_by: "host"`; a server that is not API-only answers
 `kept: true, judged_by: null`. An older server sends none of the three.
 
+#### A run's tool calls a quota checks
+
+A run's tool quota (RunCreate `tool_quotas[i]`) with `check: true` puts each call it covers to the same host, over the
+same hook, on any server with one (`capabilities.features.tool_quota_check`; a server with no hook refuses `check` with
+422):
+
+```json
+{ "kind": "tool_check", "event_id": "chk_...", "agent_id": "outreach", "run_id": "run_...",
+  "labels": { "job": "job_123" }, "tool": "email_send",
+  "arguments": { "to": ["ana@example.com"], "subject": "Our call", "text": "..." } }
+```
+
+`tool` is the settings key the call is asked as (`email_send`, `mcp:<server>/<tool>`), and `labels` the run's as its
+start gave them: the host's own names for whose run it is. `arguments` are the call's as the model made it, except that
+a string the tool's own input schema marks as encoded bytes (a `contentEncoding`, or a `format` of `byte`, `binary`,
+`base64` or `data-url`) is decoded and sent as the text it holds. A whole email (a mail API's `raw` MIME message) is sent
+as its headers, their encoded words decoded, and each part's text, decoded from its transfer encoding and charset; text
+(UTF-8, or UTF-16 with its byte order mark) is sent as text. Only binary, such as an attached PDF or an image, is sent as
+`[N bytes of encoded content, left out of the check]`, with what stands beside it (the file's name and type, or a MIME
+part's headers) as it is. The decision is the bytes', not a declared type's, and no field's name is read. A string that
+is not clean base64 and does not decode to text is sent as it is.
+
+The call's own text counts in full against the 256 KiB a check takes: every unmarked field, a message's headers and its
+inline parts, and the notes. Its text attachments share only the room that leaves. A text attachment is a MIME part
+attached as a file (it gives a filename, or says `Content-Disposition: attachment`) whose body is text, such as a CSV, or
+a marked field whose text is no message. Each is sent whole when there is room. Otherwise the room is shared out
+fairly, smallest first, so a small file beside a large one is read whole. One that does not fit is sent from its start
+and ends in `[N more bytes of the text attachment <name>, not checked]`, where `<name>` is the part's filename or the
+field's JSON Pointer. So a mail with a 300 KB report attached is checked on the report's first rows and its own text;
+text past that in the attachment is not.
+
+The call is asked about once it would run, after the quota's `most` and after its `ask` and the person's approval,
+so the host never hears of a call that does not run. A replay-safe call run again after a crash is asked about again
+before it reruns, a rerun a person approves too. The host answers 2xx with `{"verdict": "allow"}`, or
+`{"verdict": "refuse", "message": "..."}`, whose message (on one line, at most 500 characters) is what the model reads
+in the refusal. Any other answer, or none within 10 s, refuses the call as unchecked, in words that say it may be
+retried. A refused call is never sent and frees its slot under `most`. A call whose own text is over 256 KiB as JSON
+is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
+host, so its call of a checked tool is refused, as for any quota.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:

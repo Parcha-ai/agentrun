@@ -16,6 +16,7 @@ import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import type { Store } from "../store/store.js";
 import { postedTracing } from "../otel/tracer.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import type { HostVerdict } from "../learning-judge.js";
 
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
  *  abort and the options of the runner's own deps. */
@@ -173,6 +174,10 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     installForClaim: heldInstall as AdapterSpecDeps["installForClaim"],
     // web_save's download slots are the runner's, shared by all its runs (save-slots.ts).
     saveSlots: remoteSaveSlots(channel),
+    // A checked tool call is put to the host by the runner (run-child-host.ts checkedCallOf): the rows its ask reads and
+    // writes are the server's, which this process may not read. A channel that fails leaves the call unchecked, unrun.
+    toolCheck: (question) =>
+      (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
     ...(init.plane ? { claimedPlane: init.plane } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),
     ...(init.githubWeb ? { githubWeb: init.githubWeb } : {}),

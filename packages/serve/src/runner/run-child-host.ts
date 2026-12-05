@@ -94,6 +94,7 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import { toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed, FrameTooLarge } from "./run-channel.js";
@@ -460,6 +461,15 @@ const ownClaim: Check = (args, bound) => {
   return claim?.runId === bound.claim.runId && claim.epoch === bound.claim.epoch;
 };
 const always: Check = () => true;
+
+/** A run's process's ask of the launch hook's host about one call a tool quota checks (learning-judge.ts toolCheckOf),
+ *  as its runner puts it: the call's tool and arguments as the process sends them, and the run's agent, id and labels as
+ *  the runner's row of it says, never the process's word for them. */
+export function checkedCallOf(asked: unknown, run: { readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, runId: string): ToolCheckQuestion {
+  const call = asked as { tool?: unknown; arguments?: unknown } | null;
+  if (!call || typeof call !== "object" || typeof call.tool !== "string") throw new ClaimRefused("a run's tool check names its tool");
+  return { kind: "tool_check", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, tool: call.tool, arguments: call.arguments };
+}
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
  *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
@@ -1905,6 +1915,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // secrets, so it cannot cut them itself.
                 return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
+              case "toolCheck":
+                return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
