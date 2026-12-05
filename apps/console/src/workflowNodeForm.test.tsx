@@ -194,9 +194,9 @@ describe("NodeForm, its edits", () => {
   it("writes a JSON field once its text parses", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/4", { onDoc });
-    await type(textControl(host, "images"), '{ "page": "{facts}", "more": "{notes.summary}" }');
-    await leave(textControl(host, "images"));
-    const expected = setField(allKinds, "/root/steps/4", "images", { page: "{facts}", more: "{notes.summary}" });
+    await type(textControl(host, "metadata"), '{ "owner": "{facts}", "more": "{notes.summary}" }');
+    await leave(textControl(host, "metadata"));
+    const expected = setField(allKinds, "/root/steps/4", "metadata", { owner: "{facts}", more: "{notes.summary}" });
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
   });
   it("leaves an untouched field alone when the focus leaves it", async () => {
@@ -387,16 +387,16 @@ describe("NodeForm, what it refuses", () => {
   it("refuses text that is not JSON in a JSON field, there, and keeps what was typed", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/4", { onDoc });
-    await type(textControl(host, "images"), '{ "page": ');
-    await leave(textControl(host, "images"));
+    await type(textControl(host, "metadata"), '{ "owner": ');
+    await leave(textControl(host, "metadata"));
     expect(onDoc).not.toHaveBeenCalled();
-    expect(errorOf(host, "images")).toMatch(/^Not JSON/);
-    expect(textControl(host, "images").value).toBe('{ "page": ');
-    expect(textControl(host, "images").getAttribute("aria-invalid")).toBe("true");
-    await type(textControl(host, "images"), "[1, 2]");
-    await leave(textControl(host, "images"));
+    expect(errorOf(host, "metadata")).toMatch(/^Not JSON/);
+    expect(textControl(host, "metadata").value).toBe('{ "owner": ');
+    expect(textControl(host, "metadata").getAttribute("aria-invalid")).toBe("true");
+    await type(textControl(host, "metadata"), "[1, 2]");
+    await leave(textControl(host, "metadata"));
     expect(onDoc).not.toHaveBeenCalled();
-    expect(errorOf(host, "images")).toBe("Images takes a JSON object.");
+    expect(errorOf(host, "metadata")).toBe("Metadata takes a JSON object.");
   });
   it("refuses a number its schema does not take, there", async () => {
     const onDoc = vi.fn<Edit>();
@@ -954,9 +954,9 @@ describe("NodeForm, the names a node reads", () => {
     expect(describe.value).toBe("for {notes.summary.short} now");
   });
   it("completes inside a JSON field's strings", async () => {
-    const host = mount(allKinds, "/root/steps/4");
-    await type(textControl(host, "images"), '{ "page": "{fa');
-    expect(options()).toEqual(["facts"]);
+    const host = mount(allKinds, "/root/steps/9/branches/0");
+    await type(textControl(host, "args"), '{ "id": "{to');
+    expect(options()).toEqual(["topic"]);
   });
   it("offers nothing in a field the run does not fill, such as instructions", async () => {
     const host = mount(allKinds, "/root/steps/2");
@@ -1725,6 +1725,36 @@ describe("NodeForm, a node's state", () => {
     expect(names(referenced({ properties: { "first-name": { type: "string" }, "a.b": { type: "string" }, ok: { type: "string" } } }))).toEqual(["call.ok"]);
     const wide = Object.fromEntries(Array.from({ length: 30 }, (_, n) => [`f${n}`, { type: "object", properties: Object.fromEntries(Array.from({ length: 30 }, (_, m) => [`g${m}`, { type: "string" }])) }]));
     expect(names(referenced({ properties: wide }))).toHaveLength(60);
+  });
+  it("edits a decision node's images as rows, a token and the image it names picked among the paths, and offers each token to its state", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(paged, READ, { onDoc });
+    const images = fieldOf(host, "images");
+    expect([images.getAttribute("data-choice"), images.querySelector("textarea")]).toEqual(["images", null]);
+    await press(buttonNamed(images, "Add an image"));
+    await act(async () => labelled(images, "new image token")!.focus());
+    await type(labelled(images, "new image token") as HTMLInputElement, "page_1");
+    await enter(labelled(images, "new image token")!);
+    let next = setField(paged, READ, "images", { page_1: "" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    const image = picker(fieldOf(host, "images"), "page_1 image")!;
+    const offered = (await optionsOf(image)).map((option) => option.value);
+    expect(offered).toEqual(expect.arrayContaining(["{call.pages.0.image}", "*"]));
+    expect(offered).not.toContain("#");
+    await pick(image, "{call.pages.0.image}");
+    next = setField(next.doc, READ, "images", { page_1: "{call.pages.0.image}" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    // The token is a value the node's state can hold as it is, where the image belongs.
+    const page = valueOf(host, "page")!;
+    expect((await optionsOf(page)).find((option) => option.value === "page_1")?.text).toContain("The image page_1");
+    await pick(valueOf(host, "page")!, "page_1");
+    next = setField(next.doc, READ, "state", { text: "", page: "page_1" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    expect(valueOf(host, "page")!.getAttribute("data-value")).toBe("page_1");
+    // The last image removed removes the field, which takes no empty map.
+    await press(labelled(fieldOf(host, "images"), "Remove page_1"));
+    next = setField(next.doc, READ, "images", undefined);
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
   });
 });
 
