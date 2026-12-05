@@ -20,6 +20,18 @@
       "types": "./dist/edit.d.ts",
       "import": "./dist/edit.js"
     },
+    "./vocabulary": {
+      "types": "./dist/vocabulary.d.ts",
+      "import": "./dist/vocabulary.js"
+    },
+    "./pointer-warning": {
+      "types": "./dist/pointer-warning.d.ts",
+      "import": "./dist/pointer-warning.js"
+    },
+    "./system-one": {
+      "types": "./dist/system-one.d.ts",
+      "import": "./dist/system-one.js"
+    },
     "./demo": {
       "types": "./dist/demo.d.ts",
       "import": "./dist/demo.js"
