@@ -745,6 +745,7 @@ __all__ = [
     "ListComposioEventsResponseEventsItem",
     "ListComposioToolkitsBody",
     "ListComposioToolkitsResponse",
+    "ListComposioToolkitsResponseConnectedItem",
     "ListComposioToolkitsResponseToolkitsItem",
     "ListComposioToolsBody",
     "ListComposioToolsResponse",
@@ -945,6 +946,7 @@ __all__ = [
     "McpServersResource",
     "MessageCreate",
     "MessageCreateMcpAuthValue",
+    "MessageCreateTriggerFiring",
     "MessageResult",
     "Meter",
     "MoveSourceAgentBody",
@@ -2064,7 +2066,7 @@ class AgentRunBlockers(TypedDict):
 
 class _InputIssueRequired(TypedDict):
     field: str
-    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "built_in_web", "not_granted", "fallback_metadata"]
+    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "unread", "refused", "built_in_web", "not_granted", "fallback_metadata"]
     message: str
 
 
@@ -3898,7 +3900,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "workflow_failed"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -5873,13 +5875,28 @@ class ListComposioToolkitsBody(TypedDict, total=False):
     api_key_env: Literal["COMPOSIO_API_KEY", "AGENTRUN_COMPOSIO_API_KEY"]
 
 
-class ListComposioToolkitsResponse(TypedDict):
+class _ListComposioToolkitsResponseRequired(TypedDict):
     toolkits: list[ListComposioToolkitsResponseToolkitsItem]
+
+
+class ListComposioToolkitsResponse(_ListComposioToolkitsResponseRequired, total=False):
+    connected: list[ListComposioToolkitsResponseConnectedItem]
 
 
 class ListComposioToolkitsResponseToolkitsItem(TypedDict):
     slug: str
     name: str
+
+
+class _ListComposioToolkitsResponseConnectedItemRequired(TypedDict):
+    toolkit: str
+    user_id: str
+    auth_config_id: str
+    account_id: str
+
+
+class ListComposioToolkitsResponseConnectedItem(_ListComposioToolkitsResponseConnectedItemRequired, total=False):
+    label: str
 
 
 class _ListComposioToolsBodyRequired(TypedDict):
@@ -8195,7 +8212,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
-    pane: Literal["codex"]
+    pane: Literal["codex", "pi", "claude", "agy"]
 
 
 class ExternalRef(TypedDict):
@@ -8664,11 +8681,17 @@ class MessageCreate(_MessageCreateRequired, total=False):
     learn: bool
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
+    trigger_firing: MessageCreateTriggerFiring
     keys: dict[str, str]
 
 
 class MessageCreateMcpAuthValue(TypedDict):
     headers: dict[str, str]
+
+
+class MessageCreateTriggerFiring(TypedDict):
+    trigger_id: str
+    firing_id: str
 
 
 SendMessageResponse: TypeAlias = "MessageResult"
@@ -8770,7 +8793,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
-    pane: Literal["codex"]
+    pane: Literal["codex", "pi", "claude", "agy"]
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -9798,6 +9821,7 @@ class CapabilitiesWorkflowsDecisionsProvidersItem(_CapabilitiesWorkflowsDecision
     reason: str
     note: str
     route: Literal["parallel", "openrouter"]
+    models: list[str]
 
 
 class CapabilitiesLinks(TypedDict):

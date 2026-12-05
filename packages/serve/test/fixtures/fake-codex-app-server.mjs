@@ -1,13 +1,20 @@
 #!/usr/bin/env node
-// A stand-in for `codex app-server` (pane-loop.test.mjs), as far as a pane reads one: it says where it listens as Codex's
-// does, takes WebSocket clients, and keeps one thread file in its home's sessions/. At start it writes a line saying how
+// A stand-in for `codex app-server --listen stdio://` (pane-loop.test.mjs), as far as a pane reads one: JSON-RPC on its
+// stdin and stdout, one message a line, each request answered with its method echoed (an initialize as Codex answers
+// one), and one thread file kept in its home's sessions/. At start it writes a line saying how
 // many lines the file had (a restored home has the earlier claims' lines), connects once to its environment (the
 // environments.toml url) with an initialize, and sends one model request through the provider config.toml names. Given
 // the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line,
 // and calls a web tool its instructions name.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket } from "ws";
+
+// Asked its version (the pane jail's probe, runner/pane-jail.ts paneIsolation), it answers as Codex does: exit 0.
+if (process.argv[2] === "--version") {
+  process.stdout.write("codex-cli 0.0.0-stand-in\n");
+  process.exit(0);
+}
 
 const home = process.env.CODEX_HOME;
 const thread = join(home, "sessions", "2026", "11", "30", "rollout-pane.jsonl");
@@ -16,9 +23,18 @@ const seen = existsSync(thread) ? readFileSync(thread, "utf8").split("\n").filte
 appendFileSync(thread, `${JSON.stringify({ seen })}\n`);
 const report = (what) => appendFileSync(join(home, "stand-in.log"), `${what}\n`);
 
-const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-server.on("connection", (ws) => ws.on("message", (data) => ws.send(data.toString())));
-server.on("listening", () => console.error(`codex app-server listening on: ws://127.0.0.1:${server.address().port}`));
+let partial = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  const lines = (partial + chunk).split("\n");
+  partial = lines.pop();
+  for (const line of lines) {
+    const message = JSON.parse(line);
+    if (message.method === undefined || message.id === undefined) continue;
+    const result = message.method === "initialize" ? { userAgent: "stand-in/0.172.0", platformFamily: "unix", platformOs: "linux" } : { echoed: message.method };
+    process.stdout.write(`${JSON.stringify({ id: message.id, result })}\n`);
+  }
+});
 
 const url = /url = "([^"]+)"/.exec(readFileSync(join(home, "environments.toml"), "utf8"))[1];
 const env = new WebSocket(url);
@@ -63,5 +79,19 @@ if (mcp) {
     }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
     appendFileSync(thread, `${JSON.stringify({ called: asked[1], answer: called.slice(0, 2000) })}\n`);
   }
+}
+// The agent's own MCP servers the pane serves (pane-mcp.ts `servers`), each its own [mcp_servers."<name>"] on the same
+// token: listed, and its add called once with {a: 2, b: 3} where it offers one, kept as a thread line of its own.
+for (const [, name, url, tokenEnv] of config.matchAll(/^\[mcp_servers\."([^"]+)"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/gm)) {
+  if (name === "agentrun") continue;
+  const rpc = (id, method, params) => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${process.env[tokenEnv]}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
+  const listed = await rpc(1, "tools/list", {});
+  const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
+  const added = tools.includes("add") ? await rpc(2, "tools/call", { name: "add", arguments: { a: 2, b: 3 } }) : undefined;
+  appendFileSync(thread, `${JSON.stringify({ server: name, tools, add: added === undefined ? null : (/"text":"([^"]*)"/.exec(added)?.[1] ?? added.slice(0, 200)) })}\n`);
 }
 writeFileSync(join(home, "stand-in.ready"), "1");

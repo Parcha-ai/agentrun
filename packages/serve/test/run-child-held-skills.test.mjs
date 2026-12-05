@@ -116,7 +116,7 @@ test("a lay that fails says it was the lay of the run's skills, with the path, t
   await assert.rejects(layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n" }), (error) => {
     assert.ok(error instanceof WorkspaceError, `a ${error?.constructor?.name}: ${error?.message}`);
     assert.equal(error.code, "UNAVAILABLE");
-    assert.equal(error.message, `laying the run's skills in .agents/skills/: write ".agents/skills/cite/SKILL.md": Archil couldn't be reached. Try again, or pick another place in Settings.`);
+    assert.equal(error.message, `laying the run's skills in .agents/skills/: write ".agents/skills/cite/SKILL.md": Archil answered with an error (HTTP 503). Try again in a minute. The server log has its answer.`);
     return true;
   });
 });

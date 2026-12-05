@@ -1,18 +1,19 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a person's own agent CLI attached to a pane's live agent session.
 //
 // A run started with `pane: "codex"` runs a Codex session on its runner (runner/pane-loop.ts, runner/codex-attach.ts):
-// `codex app-server` headless, its commands in a sandbox. The session listens on an ephemeral port of the runner
+// `codex app-server` headless, its commands in a sandbox; one started with `pane: "pi"`, a pi session
+// (runner/pi-attach.ts): `pi --mode rpc`, its tools in a sandbox. The session listens on an ephemeral port of the runner
 // (loopback, or the runner's live host when it is on another host than its server, live-reach.ts) behind a capability
 // token minted on the runner, which hands the port and the token over in the store under the run's claim
 // (store.agentAttaches, the token sealed), as a live viewer is handed over (browser-live.ts). The server reads the row for
-// GET /v2/runs/{id}/attach/codex, a WebSocket on the owner's bearer, and proxies the person's socket to the session with
+// GET /v2/runs/{id}/attach/<cli>, a WebSocket on the owner's bearer, and proxies the person's socket to the session with
 // the session's token in place of the bearer: the person's CLI never holds the session's token, and the session never
 // sees the person's key. A pane parked while nothing used it is woken by the attach, which waits for its hand-over.
 //
-// What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC), unread: the server checks who dials and
+// What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
 import type { IncomingMessage } from "node:http";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dialHost, isLiveHost, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
@@ -20,6 +21,14 @@ import type { AttachCli, Claim, Store } from "./store/store.js";
 
 import { ATTACH_CLIS } from "./attach-clis.js";
 
+
+/** The run and CLI an attach's path names (`/v2/runs/<run>/attach/<cli>`, `[path, run, cli]` as a match is), or
+ *  undefined when it is no attach's or its CLI is none a run attaches. */
+export function attachRoute(path: string): readonly [string, string, AttachCli] | undefined {
+  const match = /^\/v2\/runs\/([^/]+)\/attach\/([a-z-]+)$/.exec(path);
+  const cli = ATTACH_CLIS.find((one) => one === match?.[2]);
+  return match && cli ? [match[0], match[1]!, cli] : undefined;
+}
 
 /** A session's token: 32 random bytes, base64url. */
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -90,14 +99,18 @@ const refuse = (socket: Duplex, status: string): void => {
 /** The person's WebSocket handshake, checked by the caller (the owner's bearer), re-sent to the session with its own token
  *  in place of the bearer and no Origin, then piped both ways unread. A session on a runner on another host is dialled
  *  only when `reach` counts that host among this server's runners' (live-reach.ts dialHost); else 404. `onPiping`: once
- *  the session's bytes may be on the socket, so a later failure only ends it. */
-export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, reach: LiveReach | undefined, onPiping?: () => void): void {
+ *  the session's bytes may be on the socket, so a later failure only ends it. Both sockets go with Nagle off: what crosses
+ *  is a person's keystrokes and a terminal's frames, each small, and one held back for the last one's ACK is a
+ *  round trip of lag on every keystroke typed fast. `dial`: the session's socket (tests).
+ */
+export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, reach: LiveReach | undefined, onPiping?: () => void, dial: (options: { host: string; port: number; noDelay: boolean }) => Socket = (options) => connect(options)): void {
   const key = String(req.headers["sec-websocket-key"] ?? "");
   const version = String(req.headers["sec-websocket-version"] ?? "");
   if (!/^[A-Za-z0-9+/]{22}==$/.test(key) || version !== "13") return refuse(socket, "400 Bad Request");
   const host = dialHost(handover.host, reach);
   if (host === undefined) return refuse(socket, "404 Not Found");
-  const upstream = connect({ host, port: handover.port });
+  (socket as Partial<Socket>).setNoDelay?.(true);
+  const upstream = dial({ host, port: handover.port, noDelay: true });
   let piping = false;
   upstream.once("connect", () => {
     const protocol = req.headers["sec-websocket-protocol"];

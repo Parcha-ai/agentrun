@@ -914,8 +914,9 @@ the server keeps what it cut so each text is cut once, not on every read. `AGENT
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
 bytes, not by a count of runs, so runs read in turn stay kept however many there are while they fit. A run of 60 web
 searches keeps about 300 KiB, so the default keeps about 440 such runs; the whole answers a run's view serves are kept
-in two more memos of an eighth of the bound each. What is kept is counted at 2 bytes a character, more than it costs the
-heap. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
+in two more memos of an eighth of the bound each, and the rows a read rendered (so a run read again with nothing
+changed, a Timeline's long-poll among them, is not rendered again) in one of half the bound. What is kept is counted at
+2 bytes a character, more than it costs the heap. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
 as 4096. A value that is not a number reads as the default.
 
 A run that waits in its claim on its person (ask_person with its browser open, a browser hand-over) changes nothing the
@@ -1280,6 +1281,48 @@ where `bash`'s setting came from:
 - The run's end ends them: before its box is copied back and destroyed, the server sends each running group `TERM`,
   then `KILL` after 3 s, and marks each with `ended` beside its log, which stays in the run's files; the server's log says
   `background_ended` with how many. A follow-up's box starts with none running, and its ids go on from the last.
+
+### A pane's jail
+
+EXPERIMENTAL (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`, a run started with `pane: "codex"`). A pane's agent loop (Codex's
+`app-server`) runs on this server, beside the server's keys and other runs' folders, so it runs in a jail of its own:
+`agentrun-jail pane`, which the image carries at `/usr/local/bin/agentrun-jail`. Inside it, the CLI reads its own install
+and nothing else of the disk, writes its home and its working folder, connects over TCP to its model proxy, its sandbox's
+bridge and its MCP server on the server's loopback (each behind a key of its own) and to no port below 1024, starts with
+the environment its driver names and none of the server's, and can signal its own processes alone. Its commands run in
+the run's sandbox, never in the jail.
+
+That last rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
+Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
+does, the CLI runs in the jail. Where neither does (an older kernel, no uid of the pane's own, or no jail installed),
+the CLI runs without it, as the server's own user (a server running as root, or root's group, too). The server's log then says
+`pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
+the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
+it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
+the CLI sees it. Its file reads and connects are not confined then. As the server's user, the CLI can read the
+server's keys (the server process's environment under /proc, the server's files), so on such a host a pane is for a
+server whose users all trust each other.
+
+A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
+jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
+of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says
+`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, but an `@path` in a
+prompt reads that file on the server.
+
+An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy runs
+unconfined everywhere. It starts no terminal UI without its language server, which listens on a loopback port, and the
+jail takes no listening socket, so the server's log says `pane_isolation: none` with that reason wherever the jail would
+otherwise hold. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
+are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
+picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
+address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
+`AGENTRUN_SERVE_HARNESSES` names it; a list, once set, is the whole offer, so it names every harness the server offers.
+The start's `harness_offers` log line names the harnesses off for serving others and that setting, which the API's
+`harness_not_allowed` refusal never names.
+
+The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
+nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
+those ports is not.
 
 ### The box's image
 
@@ -3332,7 +3375,10 @@ preset: you give your Composio API key, a toolkit (`github`, `slack`...), the ac
 toolkit's list) and a server name, and the server has Composio make a managed MCP server for them, then saves it as an
 ordinary MCP server with the key sealed as an `x-api-key` header. `POST /v2/settings/mcp-servers/composio/tools`
 `{api_key, toolkit}` lists the actions, and `POST /v2/settings/mcp-servers/composio/toolkits` `{api_key}` lists the
-toolkits Composio offers (`{toolkits: [{slug, name}]}`, by name) for the console's toolkit picker;
+toolkits Composio offers (`{toolkits: [{slug, name}]}`, by name) for the console's toolkit picker, and, to the
+console's page alone (never an API token), the ACTIVE accounts the key's project has connected already
+(`connected: [{toolkit, user_id, auth_config_id, account_id, label?}]`), which a save stands on by naming its toolkit,
+`user_id` and `auth_config_id`;
 `PUT /v2/settings/mcp-servers/{name}/composio` `{api_key, toolkit, tools, user_id?, auth_config_id?, price_usd?}` makes
 and saves the server. In place of `api_key`, `"api_key_env":
 "COMPOSIO_API_KEY"` or `"AGENTRUN_COMPOSIO_API_KEY"` (in the save and both listings) reads the key from that variable, as the server and each runner were started with it, at each use and keeps no copy: the
@@ -4040,13 +4086,15 @@ trigger's pause. An event with `opens: false` in a thread with no run is `skippe
 The answer is the firing, with its `conversation` and its `run_id`: at once for an event that reaches a run, `null`
 for one that starts a run until that run has started. A client reads it then from
 `GET /v2/triggers/{trigger_id}/firings/{firing_key}`, the one firing by its key, readable with a token and scoped to the
-workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active, and
-past it a thread's first event waits due, as does an event that would open a completed run again. A thread's later
+workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active (a
+thread's run counts once while it works, a completed one a later event opened again included), and past it a thread's
+first event waits due, as does an event that would open a completed run again. A thread's later
 events received while its first still waits (due, or handed to the launch hook's host, which has not started its run)
 wait behind it and reach the run it starts. If the first ends with no run (it failed, or its host released it), the
 next waiting event that opens starts the thread's run in its place, and one that does not is `skipped`. The trigger
 keeps a thread 30 days after its last event, and its 1,000 latest threads: past either, the thread's next event that
-opens starts a new run. A trigger moved to another agent forgets its threads.
+opens starts a new run. A trigger moved to another agent forgets its threads in the write that moves it: an event
+already on its way to a thread's run is read again, and never reaches a run of the agent it left.
 
 `GET /v2/triggers/{trigger_id}/conversations/{key}` reads a thread as the trigger does: `{key, state, run_id, last_at}`,
 `state` being `none` (no run to reach), `opening` (its first event has not started its run yet) or `open` (`run_id`
@@ -5003,8 +5051,46 @@ sends `trigger.failed`. A host whose start lands while its firing waits on a ret
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
-A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`. A
-`message_run` target starts no run and is unchanged.
+A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`.
+
+A trigger message goes to the host too, and this server delivers none itself: a `message_run` target's firing, and
+each later event of a webhook conversation (the events after the one that started its run). The POST is signed the
+same way and carries `kind: "message"`, which a start never does:
+
+```json
+{ "kind": "message", "firing_id": "fir_...", "trigger_id": "trg_...", "agent_id": "support", "run_id": "019...",
+  "conversation": "T01:C02:1733300000.000100",
+  "input": { "content": "\n\n<trigger-payload source=\"webhook\" untrusted>\nAnd the rollback?\n</trigger-payload>..." },
+  "fired_at": "2026-06-01T00:10:00Z" }
+```
+
+`run_id` is the run the target or the conversation names, `conversation` the conversation's key (`null` for a
+`message_run` firing), and `input` what the run would be told. The host delivers it with
+`POST /v2/runs/{run_id}/messages`, its `content` the input's, and `"trigger_firing": { "trigger_id": ..., "firing_id": ... }`
+as it was sent. The message is the trigger's, as one this server would send: its origin is the trigger's, never the
+host's key, it waits within the trigger's bound, and a conversation's event steers the run, answers its question or
+opens a completed run again. The firing is the message's key: a second delivery writes nothing and answers the same
+`message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
+handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
+the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
+no answer is a failed try, as for a start. Any other answer is final: the firing is `skipped`, its `reason` the `code`
+of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
+`kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
+
+Only the host delivers one: `trigger_firing` on a message is taken from a request a server token (`AGENTRUN_TOKENS`)
+opened that names no person (no `AgentRun-Caller`). A key made in the console, a console or owner session, or a server
+token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_firing`, and nothing is written. (A host's
+RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
+starts no run: RunCreate given it is 422 `not_due`.
+
+A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
+2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
+`due` with a reason that says so, and goes once the earlier one is `sent` or `skipped`; a restart keeps that order.
+Another conversation's events are not held by it. The hook is called for one firing of a trigger at a time, starts and
+messages alike, so a host that holds its answer holds that trigger's next hand.
+
+Under `max_active_runs`, a message the host took for a run that has ended holds the trigger's room until it is
+delivered or its `start_by` passes, as a start it took does: its delivery opens that run again.
 
 The start prints the hook's origin, never its path or the secret. The hook is `https`: a firing's input can carry a
 person's data, and the signature proves who sent it, not that no one else read it, so plain `http` is taken only for
@@ -5781,7 +5867,8 @@ cut also has `cut`: `{reason: "output_limit", output_tokens, message}` (`output_
 count; `message` says it, e.g. "The answer was cut at the model's output limit (32000 tokens)."). `final_answer` is then
 the text the model wrote before the cut, never with the note in it. `cut` is absent on every other run, never null; its
 `reason` is a closed set, `output_limit` alone today. An answer cut at the output the run's spend cap left still fails
-the run (`run_failed`, in the cap's words).
+the run (`run_failed`, in the cap's words, with `details.reason` `cap_cut`, read from the answer's stop on every harness
+AgentRun caps: pi, Claude Agents, Codex, Goose and agy).
 
 ## Learning
 

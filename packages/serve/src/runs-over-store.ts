@@ -22,7 +22,7 @@ import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { heldRefused, holdOf } from "./computer-held.js";
-import { paneOf } from "./attach-clis.js";
+import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
@@ -41,8 +41,8 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
@@ -187,6 +187,8 @@ export const resume = (store: RunsStore, moment: RunMoment): Promise<{ run_id: s
  *  the run asked, or a follow-up turn of its own. The runner delivers a steer command as the right one from the run's state;
  *  this is the label the v2 answer reports. */
 export type MessageMode = "steer" | "answer" | "follow_up";
+/** The mode a message to the run at `moment` takes (message's label). */
+export const modeOf = (moment: Pick<RunMoment, "working" | "steers" | "awaitingAnswer">): MessageMode => (moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up");
 
 /** One message to an agentic run: a command row the run's runner reads and delivers. A person's message that declines a tool
  *  call waiting for approval is a deny with the person's words as the reason (as runs.ts declineBy did); every other message
@@ -205,25 +207,29 @@ export type MessageMode = "steer" | "answer" | "follow_up";
  *  `learn: false` (POST /runs/{id}/messages `learn`): kept on the row in its place, so the run's learning keeps nothing of
  *  the message; the run takes `content` all the same. Refused, nothing written, while a runner of an earlier build is
  *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. `firing`: a
- *  conversation's follow-up to a run that ended (trigger-targets.ts conversationMessage, no `queue`): the firing is marked
- *  sent in the write that opens the run again (store.runs.reopen `firing`), so a firing driven again never opens it twice. */
+ *  conversation's follow-up to a run that ended (trigger-targets.ts conversationMessage): the firing is marked sent in the
+ *  write that opens the run again (store.runs.reopen `firing`), so a firing driven again never opens it twice; with
+ *  `queue` beside it, a steer to the run running (one opened again meanwhile) goes through `queue` too, so every write of
+ *  it reads its conversation again (MessageFiring). */
 export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: { triggerId: string; key: string } } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
   if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
   // And a runner that does not know said would keep the whole content in its place.
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
+  // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
+  if (moment.harness !== undefined) await refuseHarnessWhileEarlierRunner(store.runners, moment.harness);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   const launchBody = await controlLaunchBody(store, moment.id);
   if (isObject(launchBody) && launchBody.cli_learning) throw new ApiError("not_continuable", "Continue in the original CLI session.");
   if (isObject(launchBody) && launchBody.sdk) throw new ApiError("not_continuable", "Backend SDK runs are single-task sessions. Start a new SDK call for another task.");
   if (nativeOf(launchBody)) throw new ApiError("input_invalid", "Native jobs do not support in-session steering or follow-up messages. Start a new native run.");
-  if (isObject(launchBody) && launchBody.pane !== undefined) throw new ApiError("not_continuable", "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`.");
+  if (isObject(launchBody) && launchBody.pane !== undefined) throw new ApiError("not_continuable", paneMessageRefusal(launchBody.pane));
   // A held run its model kept from running at its create never runs its agent: a message would be its first turn (taken at
   // a start, or opening it again once it ended), so it is refused as its start is (computer-held.ts).
   const heldModel = readLaunchBody(launchBody)?.hold?.refused;
@@ -258,24 +264,24 @@ export async function message(
   }
   // A person's message puts no check of the run's end in front of its steer: the store's reopen alone says whether an ended
   // run opens again with it (steerOrReopen). A trigger's message to an ended run is refused here, as before.
-  if (queue && moment.terminal) throw finished(moment);
+  if (queue && moment.terminal && !firing) throw finished(moment);
   // Paused at its cap: a message would be refused for the same room, so the cap is raised first.
   if (moment.pausedWords !== undefined) {
     throw new ApiError("budget_reached", `The run is paused at its ${money(moment.maxCostUsd ?? 0)} cap: raise the cap first. ${moment.pausedWords}`, { details: { cap_usd: moment.maxCostUsd ?? null } });
   }
-  const mode: MessageMode = moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up";
+  const mode = modeOf(moment);
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
   if (mode === "answer" && answers === false) throw waitingRefusal();
   const messageId = requestId ?? newMessageId();
   const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
-  if (queue) {
+  if (queue && !firing) {
     const queued = await queue({ kind: "steer", body });
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
-  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing);
-  return { mode, messageId };
+  const skipped = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue);
+  return { mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
 /** A steer command row, as message() writes it. */
@@ -285,22 +291,25 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
  *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both).
  *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
- *  `firing`: marked sent in the reopen's own write (message `firing`). */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: { triggerId: string; key: string }): Promise<void> {
+ *  `firing`: marked sent in the reopen's own write (message `firing`). `queue`: the steer's write to a run that has not
+ *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered). */
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>): Promise<string | undefined> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const sealed = launchSealed ? { launchSealed } : undefined;
+  const send = async (): Promise<string | undefined> => (queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, sealed)));
   try {
-    await sendCommand(store, moment.id, command, sealed);
+    return await send();
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
     try {
       await store.runs.reopen(moment.id, command, { ...sealed, ...(firing ? { firing } : {}) });
+      return undefined;
     } catch (again) {
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
       // running. Refused that too, the run takes no message.
       try {
-        await sendCommand(store, moment.id, command, sealed);
+        return await send();
       } catch (last) {
         if (!(last instanceof RunFinal)) throw last;
         // Worded by the run's end as the store holds it now: the moment may have been read before that end (a race).
@@ -503,6 +512,10 @@ export interface StartDeps {
    *  runnersRefused); undefined while one can, or none is there yet. prepareLaunch, which holds no store, refuses a start
    *  with it (runner_refused); a reader that holds the store calls refuseWhileNoRunner on its runners instead. */
   runnersRefused?(): Promise<string | undefined>;
+  /** Why a run of `harness` would fail on a runner here now, a runner of an earlier build that does not run it being
+   *  there (runner/presence.ts harnessBehind); undefined while every one runs it. prepareLaunch refuses a start with it
+   *  (503 unavailable, retryable). */
+  harnessBehind?(harness: string): Promise<string | undefined>;
   /** The create body's field issues, before the agent is read (server.ts runBodyIssues). */
   runBodyIssues(body: Json): InputIssue[];
   /** The revision a run starts on (server.ts pinnedOf): the body's pin, else the agent's current; undefined when none. */
@@ -516,7 +529,7 @@ export interface StartDeps {
   /** Refuses a revision this host cannot run, by field (server.ts runnable), each tool key the run carries (`carried`, by
    *  name) read as one the host holds. `held`: the run holds its computer (hold: true), so a refusal for its model alone
    *  is returned for its launch instead of thrown (computer-held.ts). */
-  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; agent?: string }): Promise<HeldRefusal | undefined>;
+  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; agent?: string; pane?: AttachCli }): Promise<HeldRefusal | undefined>;
   /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
    *  brings one) with `input`: its
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
@@ -803,10 +816,15 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // commit keeps its name).
     if (named && (await store.runs.get(runId).then((row) => row === undefined, () => false))) await named.undo().catch(() => undefined);
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
-    // EXPERIMENTAL: the agent has a pane that has not ended. A pane start answers it, as it is now: an agent has one.
+    // EXPERIMENTAL: the agent has a pane that has not ended. A pane start answers it, as it is now: an agent has one. A
+    // start of a pane of another CLI is refused: the live one is not the session it asked for.
     if (error instanceof PaneLive) {
       const live = await store.runs.get(error.runId);
-      if (live) return { ...live, existing: true };
+      if (live) {
+        const cli = ((await store.runs.launch(error.runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+        if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
+        return { ...live, existing: true };
+      }
     }
     // Another writer of the store got here first: under the same origin key and body its run is the one asked for, under
     // another body or with this run's id, the start is refused (refusedStart).
@@ -1060,6 +1078,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // right and before anything is pinned or made for it (runner/presence.ts).
   const refused = await deps.runnersRefused?.();
   if (refused !== undefined) throw new ApiError("runner_refused", refused);
+  // Nor one a runner of an earlier build would claim and fail for good, for a harness its build does not run: refused for
+  // now, retryable, while such a runner is there (a deploy that rolls the server before its runners).
+  const harness = harnessOfBody(revision.body);
+  const behind = await deps.harnessBehind?.(harness);
+  if (behind !== undefined) throw new ApiError("unavailable", behind, { retry_after_ms: PRESENCE_RENEW_MS });
   const place = resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.
@@ -1084,7 +1107,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     const details = { reason: MODEL_BUDGET_SHORT, model_budget_usd: short.modelUsd, least_usd: short.leastUsd };
     throw new ApiError("input_invalid", short.message, { fields: [{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short.message }], details });
   }
-  const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id });
+  const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it.

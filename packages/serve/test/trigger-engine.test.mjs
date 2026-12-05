@@ -625,7 +625,7 @@ for (const [write, answer, on] of [["sent", 204, "runOf"], ["failed", 400, "runO
   const row = await opened.store.triggers.firing(made.id, key);
   assert.deepEqual([row.status, row.runId, row.attempts, row.error], ["started", "run-host", 0, null], JSON.stringify(row));
   assert.equal((await opened.store.triggers.get(made.id)).failuresInARow, 0, "no failure counted");
-  assert.equal((await opened.store.triggers.activeKeys(made.id, opened.clocks.current.now())).length, 1, "the host's run counts toward max_active_runs");
+  assert.equal((await opened.store.triggers.roomTaken(made.id, opened.clocks.current.now())).length, 1, "the host's run counts toward max_active_runs");
   // The next firing is driven after this one's turn ends: it waits on the host's run, and nothing was told.
   await triggers.receive(made.id, "evt-2", "{}");
   const second = firingKey("webhook", made.id, "evt-2");
@@ -711,7 +711,7 @@ test("two host starts at once for two firings waiting on their retries, with max
   const answers = await Promise.allSettled([b, c].map((key) => triggers.handedStart({ trigger_id: made.id, firing_id: key }, "a", hostRun(store, key, `run-${key}`))));
   assert.deepEqual(answers.map((one) => one.status).sort(), ["fulfilled", "rejected"], JSON.stringify(answers.map((one) => one.value ?? String(one.reason))));
   assert.ok(notDue(/max_active_runs 1/)(answers.find((one) => one.status === "rejected").reason));
-  assert.equal((await store.triggers.activeKeys(made.id, Date.parse("2026-06-01T00:00:00Z"))).length, 1, "one run: the trigger's one place");
+  assert.equal((await store.triggers.roomTaken(made.id, Date.parse("2026-06-01T00:00:00Z"))).length, 1, "one run: the trigger's one place");
 });
 
 test("a host start at its firing's start_by holds the room through its start: start_by is pushed out before the run is written, so a firing driven while it is written past the old start_by waits on it, and is never handed", async (t) => {
@@ -806,7 +806,7 @@ async function slowStart(t, atStartBy) {
   if (atStartBy) assert.equal((await store.triggers.firing(made.id, a)).startBy, startBy + 60_000, "the start pushed a's start_by out");
   // Past start_by and any push of it: only the start itself still holds the room.
   clock.to(new Date(startBy + 3_600_000).toISOString());
-  assert.equal((await store.triggers.activeKeys(made.id, clock.now())).length, 0, "the store holds nothing for a by now");
+  assert.equal((await store.triggers.roomTaken(made.id, clock.now())).length, 0, "the store holds nothing for a by now");
   await assert.rejects(triggers.handedStart({ trigger_id: made.id, firing_id: b }, "a", hostRun(store, b, "run-b")), notDue(/max_active_runs 1/));
   startA.writing.resolve();
   assert.deepEqual(await startA.done, { run_id: "run-a", replayed: false });
@@ -826,9 +826,9 @@ test("the room count takes a firing both mid-hand and in the store's runs in pro
   const a = firingKey("webhook", made.id, "evt-a");
   await until(() => host.open.length === 2, "the host has a's POST, and holds its answer");
   assert.deepEqual(await triggers.handedStart({ trigger_id: made.id, firing_id: a }, "a", hostRun(store, a, "run-a")), { run_id: "run-a", replayed: false });
-  assert.deepEqual([(await store.triggers.firing(made.id, a)).status, (await store.triggers.activeKeys(made.id, clock.now())).length], ["started", 1], "a's run is in progress, and its hook is still open");
+  assert.deepEqual([(await store.triggers.firing(made.id, a)).status, (await store.triggers.roomTaken(made.id, clock.now())).length], ["started", 1], "a's run is in progress, and its hook is still open");
   assert.deepEqual(await triggers.handedStart({ trigger_id: made.id, firing_id: b }, "a", hostRun(store, b, "run-b")), { run_id: "run-b", replayed: false }, "a counts once: one of two places taken");
-  assert.equal((await store.triggers.activeKeys(made.id, clock.now())).length, 2);
+  assert.equal((await store.triggers.roomTaken(made.id, clock.now())).length, 2);
   host.open[1].writeHead(200).end();
 });
 
@@ -941,7 +941,7 @@ test("with max_active_runs 1, a firing started between a host start's trigger re
   };
   const counted = through(on.store, {
     triggers: {
-      activeKeys: async (count) => {
+      roomTaken: async (count) => {
         if (trap.armed) {
           trap.armed = false;
           await elsewhere(trap.id, trap.key);
@@ -1170,17 +1170,19 @@ test("a tick while a firing's host start is writing its run leaves the firing to
 
 /** Firing a of a webhook trigger (hookBody), due on its retry: the tick's drive of a reads no run under a's key and its
  *  answer is held; a's host start then begins, writes run-a and starts a with it, and `between` runs. Answers once the
- *  drive, let go, has written what it decided, with the firing then and what the store's message queued meanwhile. */
-async function driveReadBeforeStart(t, between) {
+ *  drive, let go, has written what it decided (or, `done`, done what else it decided), with the firing then, what the
+ *  store's message queued meanwhile and the host's open requests. */
+async function driveReadBeforeStart(t, between, done = (trap) => trap.settles >= 1) {
   const on = await shared(t, "2026-06-01T00:00:00Z");
   const host = await heldHost(t);
   const gate = { armed: false, entered: false, answer: held() };
-  const trap = { a: null, watching: false, waiting: 0, pending: 0, settles: 0 };
+  const trap = { a: null, watching: false, waiting: 0, pending: 0, settles: 0, reads: 0 };
   const queued = [];
   const armedGate = () => gate.armed;
   const counted = through(on.store, {
     triggers: {
       settle: (write, id, key) => (trap.watching && key === trap.a ? tally(trap, "settles", () => true)(write) : write()),
+      firing: (read, id, key) => (trap.watching && key === trap.a ? tally(trap, "reads", () => true)(read) : read()),
       waiting: tally(trap, "waiting", armedGate),
       pending: tally(trap, "pending", armedGate),
     },
@@ -1219,8 +1221,8 @@ async function driveReadBeforeStart(t, between) {
   await between({ store, triggers, made });
   trap.watching = true;
   gate.answer.resolve();
-  await until(() => trap.settles >= 1, "a's drive wrote what it decided");
-  return { row: await store.triggers.firing(made.id, a), queued };
+  await until(() => done(trap), "a's drive wrote what it decided");
+  return { row: await on.store.triggers.firing(made.id, a), queued, posts: host.open.length };
 }
 
 test("a drive whose read found no run before a host start began, answered after that start wrote its run and the agent was archived, leaves the firing started with that run, never skipped over it", async (t) => {
@@ -1228,13 +1230,16 @@ test("a drive whose read found no run before a host start began, answered after 
   assert.deepEqual([row.status, row.runId, row.reason], ["started", "run-a", null], JSON.stringify(row));
 });
 
-test("a drive whose read found no run before a host start began, answered after that start wrote its run and the trigger was moved to a message_run target, sends no message and leaves the firing started with that run, never sent", async (t) => {
-  const { row, queued } = await driveReadBeforeStart(t, async ({ store, triggers, made }) => {
+test("a drive whose read found no run before a host start began, answered after that start wrote its run and the trigger was moved to a message_run target, hands no message and leaves the firing started with that run, never sent", async (t) => {
+  // With the launch hook a message firing is handed to the host, never sent here: the drive reads the firing again
+  // before the hand, finds it started, and hands nothing.
+  const { row, queued, posts } = await driveReadBeforeStart(t, async ({ store, triggers, made }) => {
     await run9(store);
     assert.equal((await triggers.update(made.id, { target: toRun9 })).target.kind, "message_run");
-  });
+  }, (trap) => trap.reads >= 1);
   assert.deepEqual([row.status, row.runId, row.reason], ["started", "run-a", null], JSON.stringify(row));
-  assert.deepEqual(queued, [undefined], "the store queued no message for a started firing");
+  assert.deepEqual(queued, [], "no message sent here");
+  assert.equal(posts, 1, "the host got a's start alone, never a message for it");
 });
 
 test("max_active_runs cleared leaves no firing held behind the old cap: a webhook with accept, a firing waiting on its cap of 1, is driven by the wait's poll once the cap is null, and starts while the trigger's other run still works", async (t) => {
@@ -2023,7 +2028,7 @@ test("a conversation's first event starts its run and keeps it as the conversati
   assert.deepEqual([reply.status, reply.runId], ["sent", "run-1"]);
   assert.equal(sent.length, 1);
   const [target, input, key, from, , options] = sent[0];
-  assert.deepEqual([target.kind, target.run_id, key, from.kind, from.owner, options], ["message_run", "run-1", next.firing.key, "trigger", false, { conversation: true }]);
+  assert.deepEqual([target.kind, target.run_id, key, from.kind, from.owner, options], ["message_run", "run-1", next.firing.key, "trigger", false, { conversation: "C1:1.0" }]);
   assert.match(input.content, /^<trigger-payload source="webhook" conversation="C1:1.0" untrusted>\nRollback\?\n<\/trigger-payload>/, "the event alone, its trigger's input told once at the start");
   assert.doesNotMatch(input.content, /Answer the thread\.|opens=/);
   assert.deepEqual((await store.triggers.firings(hook.id)).filter((f) => f.runId === "run-1").length, 2, "both firings name the one run");
@@ -2127,6 +2132,61 @@ test("a trigger moved to another agent forgets its conversations: the next event
   assert.equal((await store.runs.get("run-2")).agentId, "b");
 });
 
+test("a trigger's move forgets its conversations in its own write: with the store's conversation prune failing, the next event after the move reaches no run of the agent it left", async (t) => {
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const store = through(on.store, { triggers: { pruneConversations: () => Promise.reject(new Error("the store did not answer")) } });
+  const { triggers, hook, sent, settledFiring } = await talking(t, { on, deps: { store } });
+  const first = await triggers.receive(hook.id, "msg_1", "One", undefined, { key: "C14:1.0", opens: true });
+  assert.equal((await settledFiring(first.firing.key)).runId, "run-1");
+  await triggers.update(hook.id, { target: { kind: "start_run", agent_id: "b", input: { content: "Answer the thread." }, max_cost_usd: 0.5 } });
+  assert.equal(await on.store.triggers.conversation(hook.id, "C14:1.0"), undefined, "forgotten in the move's own write");
+  const next = await triggers.receive(hook.id, "msg_2", "Two", undefined, { key: "C14:1.0", opens: false });
+  assert.deepEqual([next.settled, next.firing.reason, sent.length], [true, "no conversation", 0], "never a message to the run of the agent it left");
+});
+
+test("a conversation's message read before its trigger moved to another agent is refused by the store's write, never sent to the run of the agent it left: read again, the conversation is none", async (t) => {
+  let w;
+  const message = async (target, input, key, from, bound, options) => {
+    // The move lands between the engine's read of the conversation and its message's write (the trigger's door).
+    await w.store.triggers.update(w.hook.id, { agentId: "b", target: { kind: "start_run", agent_id: "b", input: { content: "Answer the thread." }, max_cost_usd: 0.5 } });
+    const done = await w.store.triggers.message({ triggerId: from.trigger_id, key, conversation: options?.conversation }, target.run_id, { kind: "steer", body: { text: input.content } }, bound);
+    return done && "skipped" in done ? { skipped: done.skipped } : undefined;
+  };
+  w = await talking(t, { message });
+  const { triggers, store, hook, settledFiring, ticks } = w;
+  const first = await triggers.receive(hook.id, "msg_1", "One", undefined, { key: "C15:1.0", opens: true });
+  assert.equal((await settledFiring(first.firing.key)).runId, "run-1");
+  const next = await triggers.receive(hook.id, "msg_2", "Two", undefined, { key: "C15:1.0", opens: false });
+  await ticks(async () => (await store.triggers.firing(hook.id, next.firing.key))?.status !== "due", "the follow-up read again after the move");
+  const row = await store.triggers.firing(hook.id, next.firing.key);
+  assert.deepEqual([row.status, row.reason, row.runId], ["skipped", "no conversation", null]);
+  assert.equal((await store.commands("run-1", 0)).length, 0, "nothing written to the run of the agent it left");
+});
+
+test("under max_active_runs 1, a conversation's run opened again by its follow-up holds the room after its opener left the history: another conversation's opener waits, never a second run", async (t) => {
+  let w;
+  // The follow-up's message opens the completed run again in the store, its firing marked sent, as the run's door does.
+  const message = async (target, input, key, from, bound, options) => {
+    await w.store.runs.reopen(target.run_id, { kind: "steer", body: { text: input.content } }, { firing: { triggerId: from.trigger_id, key, conversation: options?.conversation } });
+    w.states.set(target.run_id, "working");
+  };
+  w = await talking(t, { cap: 1, message });
+  const { triggers, store, hook, states, clock, settledFiring, completed } = w;
+  const first = await triggers.receive(hook.id, "msg_1", "One", undefined, { key: "C16:1.0", opens: true });
+  assert.equal((await settledFiring(first.firing.key)).runId, "run-1");
+  await completed("run-1");
+  await store.triggers.prune(hook.id, { history: 0, dayMs: 0, keepByKey: () => false, now: clock.now() });
+  assert.equal(await store.triggers.firing(hook.id, first.firing.key), undefined, "the opener left the history");
+  const followUp = await triggers.receive(hook.id, "msg_2", "Two", undefined, { key: "C16:1.0", opens: false });
+  const reply = await settledFiring(followUp.firing.key);
+  assert.deepEqual([reply.status, reply.runId, (await store.runs.get("run-1")).state], ["sent", "run-1", "running"], "run-1 opened again by the follow-up");
+  const other = await triggers.receive(hook.id, "msg_3", "Other", undefined, { key: "C17:1.0", opens: true });
+  const reason = async () => (await store.triggers.firing(hook.id, other.firing.key))?.reason ?? "";
+  await until(async () => /max_active_runs/.test(await reason()) || states.has("run-2"), "the other conversation's opener waits or starts");
+  assert.equal(states.has("run-2"), false, "no second run while run-1 runs");
+  assert.match(await reason(), /^1 of this trigger's runs have not ended \(max_active_runs 1\)/);
+});
+
 test("a reply received while its conversation's opener is starting its run is held by the row's opener, not skipped, and reaches that run", async (t) => {
   const starting = held();
   const entered = held();
@@ -2191,11 +2251,12 @@ test("after a restart with a conversation's opener still due, a reply waits behi
   assert.deepEqual([o.status, o.runId, r.status, r.runId, second.sent.length], ["started", "run-1", "sent", "run-1", 1]);
 });
 
-test("with a launch hook, an opener its host took with no run yet holds its conversation: a reply waits and a second opener starts no second run; both reach the run the host starts", async (t) => {
+test("with a launch hook, an opener its host took with no run yet holds its conversation: a reply waits and a second opener starts no second run; both are handed to the host as messages to the run it starts, never sent here", async (t) => {
   const posts = [];
   const host = createServer((req, res) => {
-    req.resume();
-    req.on("end", () => (posts.push(req.url), res.writeHead(req.method === "POST" ? 200 : 404).end()));
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => (posts.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null")), res.writeHead(req.method === "POST" ? 200 : 404).end()));
   });
   await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => {
@@ -2221,8 +2282,9 @@ test("with a launch hook, an opener its host took with no run yet holds its conv
   const done = async () => (await firing(reply.firing.key)).status !== "due" && (await firing(again.firing.key)).status !== "due";
   await ticks(done, "both followers settled");
   const [r, a] = await Promise.all([reply, again].map((f) => firing(f.firing.key)));
-  assert.deepEqual([r.status, r.runId, a.status, a.runId, posts.length], ["sent", "run-host", "sent", "run-host", 1]);
-  assert.deepEqual(sent.map((args) => args[0].run_id), ["run-host", "run-host"]);
+  assert.deepEqual([r.status, r.runId, a.status, a.runId], ["sent", "run-host", "sent", "run-host"]);
+  assert.deepEqual(posts.slice(1).map((p) => [p.kind, p.run_id, p.conversation, p.firing_id]).sort(), [reply, again].map((f) => ["message", "run-host", "C14:1.0", f.firing.key]).sort(), "each handed once, as a message to the host's run");
+  assert.deepEqual(sent, [], "never delivered here: the host delivers them");
 });
 
 test("conversationState: none, opening or open from the row, its opener firing and its run's status alone", () => {
@@ -2283,5 +2345,5 @@ test("a follower whose read of its conversation straddles the opener's start rea
   await ticks(async () => (await firing(reply.firing.key)).status !== "due", "the reply settled");
   assert.equal(between.start, undefined, "the host's start ran between the reads");
   const row = await firing(reply.firing.key);
-  assert.deepEqual([row.status, row.runId, sent.length], ["sent", "run-host", 1], JSON.stringify(row));
+  assert.deepEqual([row.status, row.runId, sent.length], ["sent", "run-host", 0], `handed to the host for the run, never sent here: ${JSON.stringify(row)}`);
 });

@@ -49,7 +49,7 @@ c.on("data", (d) => {
 });
 `;
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0 } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [] };
   let status = "queued";
   const server = createServer(async (req, res) => {
@@ -61,6 +61,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
       return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued" }));
     }
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
+    // A server still opening its store answers 503 (a restart's first seconds).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status }));
     seen.other.push(`${req.method} ${req.url}`);
     res.writeHead(404).end();
@@ -145,6 +147,19 @@ test("agentrun codex attaches within a moment of the session coming up, and read
   assert.ok(seen.reads <= 3, `the run read ${seen.reads} times in 2.3 s`);
 });
 
+test("a server still starting (503 on the run's read, its store opening) is waited for like a pane not yet up, not a failure", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-starting");
+  const { seen, base } = await standIn(t, { readyAtMs: 4_500, startingReads: 2 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex]);
+  assert.equal(out.code, 0, out.err);
+  assert.ok(seen.reads >= 3, `read past the 503s: ${seen.reads}`);
+  assert.ok(seen.attachedAt !== undefined, "attached once the session came up");
+  assert.match(out.err, /agentrun codex: starting\n/, "the wait says the server is starting");
+});
+
 test("agentrun codex --run attaches again, in a new conversation as codex opens one; flags are checked before any request", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-run");
   const { seen, base } = await standIn(t, { readyAfter: 0 });
@@ -227,7 +242,7 @@ function checkout(dir, url, env) {
 /** A server with agents (listed `page` at a time, by cursor), their creation (409 agent_exists for `taken` ids), a pane's
  *  start of any of them (answered `existing: true` when `existing`), the run's read and its attach. `seen.requests`: every
  *  request but the run's reads and the attach, in order. */
-async function projectServer(t, { agents = [], page = 2, taken = [], existing = false } = {}) {
+async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [] } = {}) {
   const seen = { requests: [], agents: [], runs: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -252,6 +267,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(url.pathname);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
+      if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
       return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
     }
     res.writeHead(404).end();
@@ -276,7 +292,7 @@ function codexIn(dir, env) {
 }
 
 test("owner/name from a GitHub origin, https or ssh, with or without .git; any other host or form is no GitHub repo", async () => {
-  const { githubRepo } = await import("../lib/codex.mjs");
+  const { githubRepo } = await import("../lib/pane.mjs");
   const cases = {
     "https://github.com/acme/widget.git": "acme/widget",
     "https://github.com/acme/widget": "acme/widget",
@@ -298,7 +314,7 @@ test("owner/name from a GitHub origin, https or ssh, with or without .git; any o
 });
 
 test("an agent's id from its repo's name: kept to the letters an id takes, and past the ids already taken", async () => {
-  const { agentIdOf } = await import("../lib/codex.mjs");
+  const { agentIdOf } = await import("../lib/pane.mjs");
   assert.equal(agentIdOf("acme/widget", new Set()), "widget");
   assert.equal(agentIdOf("acme/widget", new Set(["widget", "widget-2"])), "widget-3");
   assert.equal(agentIdOf("acme/Widget.js", new Set()), "Widget-js");
@@ -388,6 +404,22 @@ test("--agent still names the agent in a checkout; outside one, or with an origi
   const chosen = await cli({ ...env, AGENTRUN_CODEX_AGENT: "mine" }, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
   assert.equal(chosen.code, 0, chosen.err);
   assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/mine/runs"], "no agent listed or made");
+});
+
+test("agentrun codex outside a GitHub checkout, on a server with no agent codex: says the next step (a GitHub checkout, or --agent), not the 404 alone", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-no-agent");
+  delete base0.AGENTRUN_CODEX_AGENT;
+  const { base } = await projectServer(t, { missing: ["codex", "named"] });
+  const { codex, env } = codexIn(dir, base0);
+  mkdirSync(join(dir, "plain"));
+  const none = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(none.code, 1, none.err);
+  assert.match(none.err, /no agent codex\. Run agentrun codex in a checkout whose origin is on GitHub \(its agent is made for you\), or name an agent with --agent AGENT_ID \(or AGENTRUN_CODEX_AGENT\)\./);
+  // An agent the person named: the server's words alone, as before.
+  const named = await cli(env, ["codex", "--base-url", base, "--codex", codex, "--agent", "named"], { cwd: join(dir, "plain") });
+  assert.equal(named.code, 1, named.err);
+  assert.match(named.err, /not_found: no agent named/);
+  assert.doesNotMatch(named.err, /GitHub/);
 });
 
 // The Codex the TUI runs: the person's own when it is the session's version, else the pinned one.

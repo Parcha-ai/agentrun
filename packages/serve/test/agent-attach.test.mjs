@@ -8,12 +8,14 @@ import { randomBytes } from "node:crypto";
 import { createServer as createHttp } from "node:http";
 import { createServer as createTcp, connect } from "node:net";
 import { once } from "node:events";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
-import { paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
-import { WebSocket, WebSocketServer } from "ws";
+import { startUpstream } from "../dist/runner/codex-upstream.js";
+import { WebSocket } from "ws";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 import { serve } from "./support.mjs";
 
@@ -104,10 +106,17 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   const { store } = await storeOn(t);
   await queued(store, "run-1");
   const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
-  await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "claude", port: 1, token: token() }), /CLI/);
+  await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "cursor", port: 1, token: token() }), /CLI/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: "short" }), /token/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 70_000, token: token() }), /port/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
+});
+
+test("the attach route names a run and a CLI a run attaches: Codex's, pi's and a Claude Code pane's, nothing else", () => {
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/codex"), ["/v2/runs/r1/attach/codex", "r1", "codex"]);
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/pi")?.slice(1), ["r1", "pi"]);
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/claude")?.slice(1), ["r1", "claude"]);
+  for (const path of ["/v2/runs/r1/attach/cursor", "/v2/runs/r1/attach/", "/v2/runs/r1/attach/pi/x", "/v2/runs/a/b/attach/pi", "/runs/r1/attach/pi"]) assert.equal(attachRoute(path), undefined, path);
 });
 
 test("the server's proxy sends the session's token in place of the owner's bearer, drops Origin, and pipes both ways", async (t) => {
@@ -155,6 +164,33 @@ test("the server's proxy sends the session's token in place of the owner's beare
   await echoed;
 });
 
+test("the server's proxy turns Nagle off on both of its sockets, so a person's keystrokes cross at once, never held for an ACK", async (t) => {
+  // The stand-in session answers 101 and stays: only the sockets' options are looked at.
+  const upstream = createTcp((socket) => socket.once("data", () => socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => upstream.close());
+  const dialled = [];
+  const accepted = [];
+  const server = createHttp();
+  server.on("upgrade", (req, socket, head) => {
+    const set = socket.setNoDelay.bind(socket);
+    socket.setNoDelay = (on) => (accepted.push(on), set(on));
+    proxyAgentAttach(req, socket, head, { cli: "codex", port: upstream.address().port, token: token() }, undefined, undefined, (options) => (dialled.push(options), connect(options)));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const client = connect(server.address().port, "127.0.0.1");
+  await once(client, "connect");
+  t.after(() => client.destroy());
+  client.write(["GET /v2/runs/r1/attach/codex HTTP/1.1", "Host: x", "Authorization: Bearer OWNER-KEY", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+  await once(client, "data");
+  assert.equal(dialled.length, 1);
+  assert.equal(dialled[0].noDelay, true, "the session's socket is dialled with Nagle off");
+  assert.deepEqual(accepted, [true], "the person's socket has Nagle off");
+});
+
 test("the server's proxy refuses a bad handshake and a session host it does not know", async (t) => {
   const server = createHttp();
   let handover = { cli: "codex", port: 1, token: token() };
@@ -175,17 +211,17 @@ test("the server's proxy refuses a bad handshake and a session host it does not 
   assert.equal(await ask(randomBytes(16).toString("base64")), "HTTP/1.1 404 Not Found", "a runner host outside the server's reach is never dialled");
 });
 
-test("the attach is not served in a workspace: a request that names one, or whose token must, is refused before the run is read", async (t) => {
+test("the attach is not served in a workspace, Codex's or pi's: a request that names one, or whose token must, is refused before the run is read", async (t) => {
   const [scoped, free] = [token(), token()];
   const before = process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI;
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
   t.after(() => (before === undefined ? delete process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI : (process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = before)));
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "scoped", token: scoped }, { id: "free", token: free }], workspaceTokens: ["scoped"] });
   const { port } = new URL(server.url);
-  const status = async (bearer, extra = []) => {
+  const status = async (bearer, extra = [], cli = "codex") => {
     const client = connect(Number(port), "127.0.0.1");
     await once(client, "connect");
-    client.write(["GET /v2/runs/run-none/attach/codex HTTP/1.1", `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+    client.write([`GET /v2/runs/run-none/attach/${cli} HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     let text = "";
     client.on("data", (chunk) => (text += chunk));
     await once(client, "close");
@@ -195,6 +231,11 @@ test("the attach is not served in a workspace: a request that names one, or whos
   assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "that token, naming one");
   assert.equal(await status(free, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "a free token naming one");
   assert.equal(await status(free), "HTTP/1.1 404 Not Found", "a free token naming none reaches the run's lookup (no such run)");
+  // pi's attach is the same route, refused the same way.
+  assert.equal(await status(scoped, [], "pi"), "HTTP/1.1 403 Forbidden", "pi: a token that must name a workspace, naming none");
+  assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: that token, naming one");
+  assert.equal(await status(free, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: a free token naming one");
+  assert.equal(await status(free, [], "pi"), "HTTP/1.1 404 Not Found", "pi: a free token naming none reaches the run's lookup");
 });
 
 test("the session's policy admits the tools each request offers, a namespace's among them, and nothing it does not", () => {
@@ -267,27 +308,38 @@ test("a box whose image carries the pinned Codex under the baked folder runs tha
   assert.ok(existsSync(join(dir, "npm-called")));
 });
 
-/** A stand-in app-server: its capability token, a thread whose folder it names, and every message it got. */
-async function standInAppServer(t, sessionToken) {
+/** A stand-in app-server on its stdio (the one connection the front shares, codex-upstream.ts): a thread whose folder
+ *  it names, and every message it got but the connection's own initialize. `end` ends its output, as its exit does. */
+async function standInAppServer(t) {
   const got = [];
-  /** How each connection ended: its close's code and reason, 1006 for one dropped without a close. */
-  const closes = [];
-  const conns = [];
-  const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", verifyClient: ({ req }) => req.headers.authorization === `Bearer ${sessionToken}` });
-  wss.on("connection", (ws) => conns.push(ws.on("close", (code, reason) => closes.push([code, reason.toString()]))));
-  wss.on("connection", (ws) => ws.on("message", (data) => {
-    const message = JSON.parse(data.toString());
-    got.push(message);
-    if (message.method === "thread/start" && message.params.cwd === "/workspace/nowhere") ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: "no such folder" } }));
-    else if (message.method === "thread/start") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: "th-1", environments: [{ environmentId: "box", cwd: "/workspace/app" }] } } }));
-    else if (message.method === "thread/resume") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: message.params.threadId } } }));
-    else if (message.method === "thread/inject_items") ws.send(JSON.stringify({ id: message.id, result: {} }));
-    else if (message.method === "model/list") ws.send(JSON.stringify({ id: message.id, result: { data: [{ id: "gpt-new", model: "gpt-new", isDefault: true, upgrade: null }, { id: "gpt-old", model: "gpt-old", isDefault: false, upgrade: "gpt-new", upgradeInfo: { model: "gpt-new" }, availabilityNux: { message: "try it" } }], nextCursor: "c2" } }));
-    else if (message.id !== undefined) ws.send(JSON.stringify({ id: message.id, result: { echoed: message.method } }));
-  }));
-  await once(wss, "listening");
-  t.after(() => wss.close());
-  return { port: wss.address().port, got, closes, conns };
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const say = (message) => output.write(`${JSON.stringify(message)}\n`);
+  let partial = "";
+  input.setEncoding("utf8");
+  input.on("data", (chunk) => {
+    const lines = (partial + chunk).split("\n");
+    partial = lines.pop();
+    for (const line of lines) {
+      const message = JSON.parse(line);
+      if (message.id === "agentrun-upstream-initialize") {
+        say({ id: message.id, result: { userAgent: "stand-in" } });
+        continue;
+      }
+      if (message.method === "initialized" && !got.length) continue;
+      got.push(message);
+      if (message.method === "thread/start" && message.params.cwd === "/workspace/nowhere") say({ id: message.id, error: { code: -32600, message: "no such folder" } });
+      else if (message.method === "thread/start") say({ id: message.id, result: { thread: { id: "th-1", environments: [{ environmentId: "box", cwd: "/workspace/app" }] } } });
+      else if (message.method === "thread/resume") say({ id: message.id, result: { thread: { id: message.params.threadId } } });
+      else if (message.method === "thread/inject_items") say({ id: message.id, result: {} });
+      else if (message.method === "model/list") say({ id: message.id, result: { data: [{ id: "gpt-new", model: "gpt-new", isDefault: true, upgrade: null }, { id: "gpt-old", model: "gpt-old", isDefault: false, upgrade: "gpt-new", upgradeInfo: { model: "gpt-new" }, availabilityNux: { message: "try it" } }], nextCursor: "c2" } });
+      else if (message.id !== undefined && message.method !== undefined) say({ id: message.id, result: { echoed: message.method } });
+    }
+  });
+  const upstream = startUpstream({ input, output, version: ATTACH_CODEX_VERSION });
+  await upstream.ready;
+  t.after(() => upstream.close());
+  return { upstream, got, say, end: () => output.end() };
 }
 
 /** A client of the front, and every message it got. */
@@ -308,11 +360,11 @@ async function frontClient(port, sessionToken) {
 
 test("the session's front runs a person's !command in the box, shows it as Codex does, records it for the model, and passes every other message as it is", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
-  const app = await standInAppServer(t, sessionToken);
+  const app = await standInAppServer(t);
   const ran = [];
   const touched = [];
   const front = await startCodexFront({
-    upstream: app.port, bind: "127.0.0.1", cwd: "/workspace",
+    upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace",
     run: async (command) => (ran.push(command), { exitCode: 3, stdout: "in the box\n", stderr: "", timedOut: false }),
     clock: { attach: { start: () => touched.push("attach"), end: () => touched.push("detach") }, work: { start: () => touched.push("work"), end: () => touched.push("done") } },
   });
@@ -356,10 +408,10 @@ test("the session's front runs a person's !command in the box, shows it as Codex
 
 test("a person's interrupt of their own !command stops it in the box: the front answers it, app-server never sees it, and the turn ends interrupted; an interrupt of a model turn goes to app-server", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
-  const app = await standInAppServer(t, sessionToken);
+  const app = await standInAppServer(t);
   const signals = [];
   const front = await startCodexFront({
-    upstream: app.port, bind: "127.0.0.1", cwd: "/workspace",
+    upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace",
     // A command that runs until its signal stops it, as the computer's exec.run does when its call is cancelled.
     run: (command) => new Promise((resolve, reject) => {
       signals.push(command.signal);
@@ -393,11 +445,11 @@ test("a person's interrupt of their own !command stops it in the box: the front 
 
 test("the session's front runs a view's command (command/exec: /diff's git) in the box as asked, and refuses one that needs a terminal", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
-  const app = await standInAppServer(t, sessionToken);
+  const app = await standInAppServer(t);
   const ran = [];
   const touched = [];
   const front = await startCodexFront({
-    upstream: app.port, bind: "127.0.0.1", cwd: "/workspace",
+    upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace",
     run: async (command) => (ran.push(command), command.argv[0] === "sleep" ? { exitCode: null, stdout: "", stderr: "", timedOut: true } : { exitCode: 1, stdout: "diff --git a/a.txt b/a.txt\n", stderr: "warn\n", timedOut: false }),
     clock: { attach: { start: () => touched.push("attach"), end: () => touched.push("detach") }, work: { start: () => touched.push("work"), end: () => touched.push("done") } },
   });
@@ -423,43 +475,37 @@ test("the session's front runs a view's command (command/exec: /diff's git) in t
   assert.ok(!app.got.some((m) => m.method === "command/exec"), "app-server never sees one: it has no local environment to run it in");
 });
 
-test("the session's front passes a close on, either way, with its code: app-server reads the TUI's quit as a close, not a reset; a dropped side drops the other", { timeout: 30_000 }, async (t) => {
+test("the session's front: a TUI's end leaves app-server's connection to the others, its attach ended on the clock; app-server's end closes every TUI's, said why", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
-  const app = await standInAppServer(t, sessionToken);
+  const app = await standInAppServer(t);
   const touched = [];
-  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run"), clock: { attach: { start: () => touched.push("attach"), end: () => touched.push("detach") }, work: { start: () => touched.push("work"), end: () => touched.push("done") } } });
+  const front = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run"), clock: { attach: { start: () => touched.push("attach"), end: () => touched.push("detach") }, work: { start: () => touched.push("work"), end: () => touched.push("done") } } });
   t.after(() => front.close());
-  const until = async (check) => {
-    for (const end = Date.now() + 5_000; !check(); await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) throw new Error(`timed out: ${JSON.stringify(app.closes)}`);
-  };
 
   const quits = await frontClient(front.port, sessionToken);
-  quits.ws.close(1000, "bye");
-  await until(() => app.closes.length === 1);
-  assert.deepEqual(app.closes[0], [1000, "bye"], "the TUI's close reaches app-server as it was sent");
-  assert.deepEqual(touched, ["attach", "detach"]);
-
-  const told = await frontClient(front.port, sessionToken);
-  await until(() => app.conns.length === 2);
-  const [code, reason] = await new Promise((resolve) => {
-    told.ws.once("close", (c, r) => resolve([c, r.toString()]));
-    app.conns[1].close(4001, "session over");
-  });
-  assert.deepEqual([code, reason], [4001, "session over"], "app-server's close reaches the TUI as it was sent");
-  // app-server's own close is recorded once the front's reply reaches it: wait for it, so the next drop is the third.
-  await until(() => app.closes.length === 2);
-
+  const stays = await frontClient(front.port, sessionToken);
   const drops = await frontClient(front.port, sessionToken);
-  await until(() => app.conns.length === 3);
+  quits.ws.close(1000, "bye");
   drops.ws._socket.destroy();
-  await until(() => app.closes.length === 3);
-  assert.equal(app.closes[2][0], 1006, "a TUI gone without a close is dropped at app-server too, never closed for it");
+  for (const end = Date.now() + 5_000; touched.filter((x) => x === "detach").length < 2; await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) throw new Error(`timed out: ${touched}`);
+  assert.deepEqual(touched, ["attach", "attach", "attach", "detach", "detach"], "each TUI an attach, each end its detach, once");
+  stays.send({ id: 1, method: "account/read", params: {} });
+  await stays.until(() => stays.got.some((m) => m.id === 1));
+  assert.equal(stays.got.find((m) => m.id === 1).result.echoed, "account/read", "the TUI left still reaches app-server");
+
+  const [code, reason] = await new Promise((resolve) => {
+    stays.ws.once("close", (c, r) => resolve([c, r.toString()]));
+    app.end();
+  });
+  assert.equal(code, 1011);
+  assert.match(reason, /^app-server ended: /);
+  assert.deepEqual(touched.slice(-1), ["detach"]);
 });
 
 test("the session's front gives each thread the TUI starts its rollout at once (an item Codex keeps from the model), so the TUI can resume it after its connection drops", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
-  const app = await standInAppServer(t, sessionToken);
-  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run") });
+  const app = await standInAppServer(t);
+  const front = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run") });
   t.after(() => front.close());
   const client = await frontClient(front.port, sessionToken);
   t.after(() => client.ws.terminate());
@@ -484,9 +530,9 @@ test("the session's front gives each thread the TUI starts its rollout at once (
   assert.ok(!client.got.some((m) => typeof m.id === "string" && m.id.startsWith("agentrun-front-")), "app-server's answer to the item never reaches the TUI");
 });
 
-test("the session's front lets app-server judge the token: a wrong one is refused as app-server refuses it, and nothing passes", { timeout: 30_000 }, async (t) => {
-  const app = await standInAppServer(t, token());
-  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run") });
+test("the session's front judges the token itself (app-server listens on nothing): a wrong one is refused 401, and nothing passes", { timeout: 30_000 }, async (t) => {
+  const app = await standInAppServer(t);
+  const front = await startCodexFront({ upstream: app.upstream, token: token(), bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run") });
   t.after(() => front.close());
   const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: "Bearer wrong" } });
   const [, response] = await once(ws, "unexpected-response");
@@ -515,8 +561,8 @@ test("the session's config turns Codex's sub-agents off, so a V2 model is never 
 
 test("the session's front answers /model's list with the session's model alone, no upgrade offered: the run's proxy would send any other on the run's model", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
-  const app = await standInAppServer(t, sessionToken);
-  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", model: "gpt-old", run: async () => assert.fail("no run") });
+  const app = await standInAppServer(t);
+  const front = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", model: "gpt-old", run: async () => assert.fail("no run") });
   t.after(() => front.close());
   const client = await frontClient(front.port, sessionToken);
   t.after(() => client.ws.terminate());
@@ -525,7 +571,7 @@ test("the session's front answers /model's list with the session's model alone, 
   assert.deepEqual(client.got.find((m) => m.id === 1).result, { data: [{ id: "gpt-old", model: "gpt-old", isDefault: true, upgrade: null, upgradeInfo: null, availabilityNux: null }], nextCursor: null });
   assert.ok(app.got.some((m) => m.method === "model/list"), "app-server's own entry for it: its name, efforts and the rest");
 
-  const other = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", model: "not-listed", run: async () => assert.fail("no run") });
+  const other = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", model: "not-listed", run: async () => assert.fail("no run") });
   t.after(() => other.close());
   const second = await frontClient(other.port, sessionToken);
   t.after(() => second.ws.terminate());

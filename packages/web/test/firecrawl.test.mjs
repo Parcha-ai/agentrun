@@ -24,7 +24,7 @@ async function firecrawlWeb(t, answer, { settings, order = { search: ["firecrawl
   const fees = [];
   const logs = [];
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const w = web.createWeb({ order, ...(key ? { keys: { firecrawl: key } } : {}), ...(settings ? { settings: { firecrawl: settings } } : {}), endpoints: { firecrawl: fc.url }, guard, pay: async (fee, send) => (fees.push(fee), send()), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
+  const w = web.createWeb({ order, ...(key ? { keys: { firecrawl: key } } : {}), ...(settings ? { settings: { firecrawl: settings } } : {}), endpoints: { firecrawl: fc.url }, guard, pay: async (fee, send) => (fees.push(fee), web.settledCharge(await send(fee.usd), fee.usd)), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
   return { fc, w, clock, fees, logs };
 }
 

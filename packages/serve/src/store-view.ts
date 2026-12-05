@@ -20,7 +20,7 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { CAP_CUT, cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -65,7 +65,7 @@ import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/a
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
-import { journalRecords, recordOf } from "./runner/journal-reader.js";
+import { journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -77,7 +77,7 @@ import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOv
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
-import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
+import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
@@ -236,8 +236,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   const codeEnd = codeNodeEndOf(summary);
   if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
-  // An answer cut at the model's output limit, as the run's end kept it (EndData.stop): `details.reason` output_limit.
-  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT ? { details: { reason: OUTPUT_LIMIT } } : {}) };
+  // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
+  // `details.reason` output_limit or cap_cut.
+  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
@@ -355,6 +356,20 @@ export function liveOf(runRow: RunRow, now: number): boolean {
   return !FINAL_STATES.includes(runRow.state) && runRow.runner !== null && runRow.claimedUntil !== null && runRow.claimedUntil >= now;
 }
 
+/** The instant each read of a run's row was taken at (the promise store.runs.get handed back), on the view's clock. */
+const rowReadAt = new WeakMap<Promise<RunRow | undefined>, number>();
+
+/** Run `runId`'s row, and the instant it was read at: the clock (`now`) when storedAt first sees that read. A view's
+ *  read-ahead hands its build the very promise it read (outsideSnapshot), so the build judges the lease (liveOf) at the
+ *  read, never at the end of a build that can take longer than the lease has left; a read made in the build (the old
+ *  path, inside one snapshot) is judged at its own read. */
+async function storedAt(store: Store, runId: string, now: () => number): Promise<{ readonly stored: RunRow | undefined; readonly at: number }> {
+  const read = store.runs.get(runId);
+  let at = rowReadAt.get(read);
+  if (at === undefined) rowReadAt.set(read, (at = now()));
+  return { stored: await read, at };
+}
+
 /** Whether the run's turn stands on a person: a tool call asked for their approval with no answer in its journal (the
  *  view's `approvals`, asksOf), or a browser or desktop hand-over neither answered in its journal nor by a hand-back row.
  *  By the journal alone, never by the clock: a hand-over past its expiry still holds the turn until its expiry is written
@@ -434,6 +449,9 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
  *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
  *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
 async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
+  // The row first, kept with the instant it was read: the build judges its lease at that instant (storedAt), however
+  // long the reads after it take (a running run's whole journal among them).
+  const { at } = await storedAt(store, runId, deps.now ?? Date.now);
   const context = BACKGROUND_CONTEXT;
   const read = await readRun(store, runId, context);
   const stored = await store.runs.get(runId);
@@ -454,16 +472,17 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Prom
   await store.agents.revision(stored.revisionId);
   if (!deps.factory) return;
   await store.runs.changesHead();
-  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, deps.now?.() ?? Date.now()), liveRow?.updatedAt, deps.now ?? Date.now);
+  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, at), liveRow?.updatedAt, deps.now ?? Date.now);
   if (stored.state === "running") await factoryChildren(store, runId, records, (text) => text);
 }
 
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
 async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
+  // The row first, with the instant it was read (storedAt): the read-ahead's own, or, built inside one snapshot, this one.
+  const { stored, at: readAt } = await storedAt(store, runId, deps.now ?? Date.now);
   const read = await readRun(store, runId, context);
   if (!read) return undefined;
-  const stored = await store.runs.get(runId);
   if (!stored) return undefined;
   // The run's root records (the turns it took, its asks, its ends), and its command rows, read once for what needs them:
   // the end it keeps while it looks back, a stop or a cancel asked for, a hand-over's answers, the person's messages not
@@ -510,8 +529,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Whether a runner holds the run now, and the time of its latest change: the live tick while it runs (store.live, the
   // runner's own tick), its end once ended, its start before either.
   const [liveRow] = await store.live.read([runId]);
-  // A run looking back is held by the runner that looks back: its claim is served as such.
-  const live = liveOf(stored, deps.now?.() ?? Date.now());
+  // A run looking back is held by the runner that looks back: its claim is served as such. Judged at the instant its row
+  // was read (storedAt): the build above can take longer than the lease the row carries has left.
+  const live = liveOf(stored, readAt);
   const updatedAtMs = liveRow?.updatedAt ?? runRow.endedAt ?? runRow.startedAt;
 
   // The turns the run took, rebuilt from the journal the same way the file path's noteTurns fed Turns: the root's records
@@ -557,6 +577,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   };
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], skip, liveRow?.updatedAt ?? deps.now?.() ?? Date.now());
+  // A CLI turn's model requests are its progress too, though its record says nothing while one long call runs.
+  turns.noteRequests(sessionEntriesOf(records.entries), skip);
   // Working: a runner holds it and a turn is open. A workflow run takes no turns (its nodes are its work), so a runner
   // holding it is its work going: it reads working, never queued, until it pauses or ends (statusOf reads those first).
   const working = !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
@@ -841,11 +863,32 @@ export function billableUsdOf(usd: unknown, absorbed: number | null): number | n
  *  at work (StoreRun.absorbedAtWork), the `absorbed_usd` of a run still at work here, so it is read with `own`; a run
  *  that ended since reads both from the snapshot. */
 export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null }> {
-  const read = await store.snapshot(async (snapshot) => {
+  // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
+  // no transaction open.
+  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork), async (snapshot) => {
+    buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
     return { mine, ...(mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null }) };
-  });
+  }, readAheadSaid("cost", runId));
   return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd };
+}
+
+/** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures
+ *  (runOwnOverStore: its row, revision, launch and ledger rows, read and summed as they are, a few rows each), then what
+ *  paidPartsOverStore reads (its row, launch, journal, claims' attempts and decisions), read and not summed, past the same
+ *  early returns: a run at work whose view gave `atWork` reads no journal. */
+async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined): Promise<void> {
+  if (!(await runOwnOverStore(store, runId, own))) return;
+  const runRow = await store.runs.get(runId);
+  if (!runRow) return;
+  const launch = await launchOf(store, runId);
+  if (runRow.importedFrom || launch?.native || launch?.sdk) return;
+  const ended = FINAL_STATES.includes(runRow.state);
+  if (!ended && atWork !== undefined) return;
+  await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
+  if (store.runAttempts) await store.runAttempts.forRun(runId);
+  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
 }
 
 /** How a run's cost was reached (metrics.ts CostBasis): by how its model requests were priced, as its booking says, while
@@ -896,14 +939,24 @@ function healOf(endCost: RunCost | undefined, runRow: RunRow): StoreRun["heal"] 
  *  row, its launch and its journal alone, so a sweep over many runs reads no timeline and no learning. True when
  *  it wrote the booking's figure; a failed read or write throws, for the sweep to count. */
 export async function healedOverStore(store: Store, runId: string): Promise<boolean> {
-  const heal = await store.snapshot(async (snapshot) => {
+  // Read in one snapshot, its booking summed after it commits (read-ahead.ts outsideSnapshot), so the start sweep over
+  // many runs never holds a transaction open while it sums one.
+  const heal = await outsideSnapshot(store, async (snapshot) => {
+    const runRow = await snapshot.runs.get(runId);
+    const row = runRow && (await readRun(snapshot, runId, BACKGROUND_CONTEXT));
+    if (!runRow || !row) return;
+    await launchOf(snapshot, runId);
+    await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
+  }, async (snapshot) => {
     const runRow = await snapshot.runs.get(runId);
     const row = runRow && (await readRun(snapshot, runId, BACKGROUND_CONTEXT));
     if (!runRow || !row) return undefined;
     const launch = await launchOf(snapshot, runId);
-    const booked = bookedCostOf(row, Boolean(launch?.native), (await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT)).entries);
+    const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
+    buildsOutside.seen?.("heal");
+    const booked = bookedCostOf(row, Boolean(launch?.native), records.entries);
     return healOf(booked?.requests ? booked : undefined, runRow);
-  });
+  }, readAheadSaid("heal", runId));
   return heal !== undefined && (await store.runs.healCost(runId, heal, heal));
 }
 

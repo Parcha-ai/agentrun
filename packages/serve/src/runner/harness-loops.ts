@@ -38,6 +38,7 @@ import { workflowSpecOf } from "./workflow-spec.js";
 import { storeSettings } from "./adapter-run-spec.js";
 import { claimPlane, overCeilings } from "../tool-plane.js";
 import { SECRET_NAMES } from "../secrets.js";
+import { paneHarnessOf } from "../attach-clis.js";
 import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
@@ -88,6 +89,8 @@ export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly ke
   return async (harness, launch, runId) => {
     if (!options.keysCounted) {
       await refuseHarnessOff(given, harness);
+      // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
+      if (launch.pane !== undefined) await refuseHarnessOff(given, paneHarnessOf(launch.pane));
       await refuseRecipeTriggerRun(given, harness, launch);
     }
     // The model gateway saved in the console (model-gateway.ts), read from the store at each claim and laid over the run
