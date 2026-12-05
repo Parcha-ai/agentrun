@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ended, made, runnerKnowsLearn, started } from "./learn-support.mjs";
+import { ended, made, overStore, runnerKnowsLearn, started } from "./learn-support.mjs";
 import { landWorkflows, promoteChecked } from "./learned-workflow-seed-support.mjs";
 import { agent, answerFlow, follow, scratch, serve } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
@@ -43,9 +43,10 @@ async function gateway(t) {
 }
 
 /** The keeper run claimed twice on codex, the host answering `first` then `second`: a verdict for the corrections, or one
- *  for each item by id (an item not named is kept). `flows`: the keeper has also learned FLOWS, promoted. Each claim's model
+ *  for each item by id (an item not named is kept). `flows`: the keeper has also learned FLOWS, promoted. `between`: done
+ *  after the first claim ends, before the follow-up is sent. Each claim's model
  *  requests (their bodies, input and tools, as JSON text), the run's timeline rows, and how many asks the host had. */
-async function twoClaims(t, { first, second, corrected = true, flows = false }) {
+async function twoClaims(t, { first, second, corrected = true, flows = false, between }) {
   const gw = await gateway(t);
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
@@ -86,6 +87,7 @@ async function twoClaims(t, { first, second, corrected = true, flows = false }) 
   assert.equal((await ended(server.api, runId, ["completed", "failed"])).view.status, "completed");
   const atFirst = gw.seen.length;
   verdict = second;
+  await between?.(server);
   const sent = await server.api("POST", `/runs/${runId}/messages`, { content: SECOND });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   await follow(server.api, runId, ["completed", "failed"], { deadlineMs: 90_000, done: () => gw.seen.length > atFirst });
@@ -144,4 +146,16 @@ test("the same workflow refused and then kept: the same thread", { timeout: 240_
   assert.ok(none(claims[0], "Writes the weekly brief"));
   assert.ok(all(claims[1], FIRST), "the same thread: the first claim's turn is in it");
   assert.ok(!restarted(rows));
+});
+
+test("codex, learned workflows and no corrections, both purged with the runs that wrote them before the second claim (its seed then holds neither): a new thread whose requests describe neither", { timeout: 240_000 }, async (t) => {
+  const { claims, rows, asks } = await twoClaims(t, { first: {}, second: {}, corrected: false, flows: true, between: (server) => overStore(server, async (store) => {
+    for (const runId of ["run-learned-1", "run-learned-2"]) await store.learning.purgeRun("keeper", runId);
+  }) });
+  assert.equal(asks, 1, "the second claim has nothing to ask about");
+  assert.ok(all(claims[0], "Writes the weekly brief") && all(claims[0], "Chases an overdue invoice"), "setup: the first claim's tool describes both");
+  assert.ok(none(claims[1], "Writes the weekly brief") && none(claims[1], "Chases an overdue invoice"), `no request of the second claim describes either: ${claims[1][0]?.slice(0, 1200)}`);
+  assert.ok(none(claims[1], "learned_workflow"), `no request of the second claim names the learned_workflow tool, which it does not offer: ${claims[1][0]?.slice(-1200)}`);
+  assert.ok(none(claims[1], FIRST), "a new thread: the first claim's turn is not in it");
+  assert.ok(restarted(rows), "the run's log says the conversation restarted");
 });

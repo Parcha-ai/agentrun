@@ -1109,9 +1109,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // so the run parks on the person or waits for them in its claim exactly as a pi run does.
   const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPerson as never, ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
-   *  workflow its learned_workflow tool runs, which the tool's description names and describes. Undefined for a run whose
-   *  start learned nothing. */
-  const given = seeded(undefined)?.section || seedLaid?.workflows.length ? servedDigests({ section: seeded(served)?.section, workflows: learnedTool ? workflows : [] }) : undefined;
+   *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run
+   *  that learns, whatever this claim's read of its seed found: none when it gives nothing (nothing learned, its read
+   *  failed, or the text was purged since). Undefined for a run that does not learn. */
+  const given = start && !seedFailed(start) ? servedDigests({ section: seeded(served)?.section, workflows: learnedTool ? workflows : [] }) : undefined;
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,

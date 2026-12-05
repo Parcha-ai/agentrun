@@ -89,3 +89,35 @@ test("a call still running in the drive that holds the session is never told it 
   assert.equal(recoveryNote(state).calls.find((c) => c.callId === 'c3')?.status, 'running');
   assert.equal(repairOutput(state, call('c3', 'read_page')), 'Interrupted: the session stopped while this call ran. It may have taken effect: check before repeating it.');
 });
+
+test("a turn's recovery note is injected once on each thread: a resume of the thread told is not told again, a new thread in its place (a restart) is", async () => {
+  // A turn cut off, recovered, cut off again, and then resumed on a thread started in place of the one the note went to
+  // (harness.ts CONVERSATION_RESTARTED): that thread holds none of what the first was told.
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open('twice'), signal: new AbortController().signal });
+  await first.submit({ id: 's1', kind: 'prompt', text: 'Pay the invoice.' });
+  await placeSubmissions(first, [first.pending()[0]]);
+  void toolBridge(first, [tool('pay', 'never', hang)], { live: false }).call('pay', {}, 'c5').catch(() => {});
+  await pause(30);
+  const next = await openDrive({ writer: await store.open('twice'), signal: new AbortController().signal });
+  const streams = new Map();
+  const journal = {
+    append(stream, data) { streams.set(stream, [...(streams.get(stream) ?? []), { data }]); },
+    flush: async () => {},
+    read: async (stream) => streams.get(stream) ?? [],
+  };
+  const told = [];
+  const rpc = () => ({ request: async (method, params) => { if (method === 'thread/inject_items') told.push([params.threadId, params.items[0].content[0].text]); return {}; } });
+  let thread = 't1';
+  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc, guard: (p) => p, threadId: () => thread, tries: 1 });
+  const note = recoveryNote(next.state());
+  await mode.resumeTurn(note, []);
+  assert.deepEqual(told.map(([id]) => id), ['t1'], 'the thread is told once');
+  assert.match(told[0][1], /pay, call c5/);
+  await mode.resumeTurn(note, []);
+  assert.deepEqual(told.map(([id]) => id), ['t1'], 'a resume of the same thread is not told again');
+  thread = 't2';
+  await mode.resumeTurn(note, []);
+  assert.deepEqual(told.map(([id]) => id), ['t1', 't2'], 'a new thread in its place is told');
+  assert.match(told[1][1], /pay, call c5/);
+});

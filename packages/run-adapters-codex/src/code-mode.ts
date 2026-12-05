@@ -543,19 +543,22 @@ export function codeMode(deps: CodeModeDeps) {
     },
 
     /** The user's turn that resumes an interrupted one: only the user's own words, or a bare nudge. The harness's note about the turn goes to
-     *  the model as a developer message, injected once for this interrupted turn (every turn opens with `thread/resume`, so injecting on each
-     *  would repeat it). With no statuses-only note to give, nothing is injected: the full note carries tool outputs and goes in no slot of the model's. */
+     *  the model as a developer message, injected once for this interrupted turn on each thread (every turn opens with `thread/resume`, so
+     *  injecting on each would repeat it; a thread started in place of the one told, harness.ts CONVERSATION_RESTARTED, holds none of it and is
+     *  told again). A record that names no thread counts for none. With no statuses-only note to give, nothing is injected: the full note
+     *  carries tool outputs and goes in no slot of the model's. */
     async resumeTurn(note: { turn: { since: number }; pending: { text?: string }[] }, owed: { text?: string }[]): Promise<string> {
       await arm(note.turn.since);
       // The calls whose outcome a recovered script output of this turn tells: the note says it is there, not that it is not shown.
       const shown = new Set((await journal.read<{ since: number; callIds: string[] }>(SHOWN_STREAM)).filter((r) => r.data.since === note.turn.since).flatMap((r) => r.data.callIds));
       const system = recoverySystemNote(ctx.state(), shown);
-      const noted = (await journal.read<{ since: number }>(RECOVERY_NOTE_STREAM)).some((r) => r.data.since === note.turn.since);
+      const thread = deps.threadId();
+      const noted = (await journal.read<{ since: number; threadId?: string }>(RECOVERY_NOTE_STREAM)).some((r) => r.data.since === note.turn.since && r.data.threadId === thread);
       if (system !== undefined && !noted) {
-        await deps.guard(deps.rpc().request("thread/inject_items", { threadId: deps.threadId(), items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }] }));
+        await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }] }));
         // The injected item is in the log before it is recorded as injected: a record without it would leave the note out of every later resume.
         await deps.guard(synced());
-        journal.append(RECOVERY_NOTE_STREAM, { since: note.turn.since });
+        journal.append(RECOVERY_NOTE_STREAM, { since: note.turn.since, threadId: thread });
         await deps.guard(journal.flush());
       }
       return recoveryUserTurn(owed.map((s) => s.text ?? ""), note.pending.map((s) => s.text ?? ""));
