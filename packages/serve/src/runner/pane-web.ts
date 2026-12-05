@@ -7,7 +7,7 @@
 // Loaded at a pane's first search or page, so a pane that reaches no web loads no web code.
 import { searchText, webFetchText } from "@parcha/agentrun-web";
 import { FAUX_ENV } from "../model.js";
-import { fetchFor, WEB_FETCH_TOOL } from "../web-fetch.js";
+import { fetchAskOf, fetchFor, WEB_FETCH_TOOL } from "../web-fetch.js";
 import { fetchOptions } from "../web-run.js";
 import { searchFor } from "../web-search.js";
 
@@ -17,11 +17,15 @@ export async function paneSearch(env: NodeJS.ProcessEnv, args: Record<string, un
 }
 
 export async function paneFetch(env: NodeJS.ProcessEnv, args: { url?: unknown; offset?: unknown; max_chars?: unknown; objective?: unknown }, signal: AbortSignal): Promise<{ ok: boolean; text: string }> {
+  // The part asked for, as a headless run's web_fetch asks it (fetchAskOf: `part`, or with an objective `find` and its
+  // `fallback`); the Web refuses an offset or max_chars given beside it.
   const page = await fetchFor(env, args.url, {
     ...(await fetchOptions(env, FAUX_ENV)),
-    ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
-    ...(typeof args.max_chars === "number" ? { maxChars: args.max_chars } : {}),
-    ...(typeof args.objective === "string" ? { objective: args.objective } : {}),
+    ...fetchAskOf({
+      ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
+      ...(typeof args.max_chars === "number" ? { maxChars: args.max_chars } : {}),
+      objective: args.objective,
+    }),
     signal,
   });
   return { ok: (page as { ok?: boolean }).ok !== false, text: webFetchText(page, WEB_FETCH_TOOL) };

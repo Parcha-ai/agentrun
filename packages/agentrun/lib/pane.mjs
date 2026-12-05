@@ -241,7 +241,9 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
     const run = read.answer ?? {};
     if (ENDED.has(run.status)) {
       if (ended) return ended(run.status);
-      throw cli.fail(1, `Run ${runId} ended (${run.status}) before its ${label} came up.`);
+      // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
+      const why = typeof run.error?.message === "string" && run.error.message ? `: ${run.error.message}` : ".";
+      throw cli.fail(1, `Run ${runId} ended (${run.status}) before its ${label} came up${why}`);
     }
     const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
     if (phase && phase !== said) say((said = phase));

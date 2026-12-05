@@ -951,11 +951,11 @@ Route: `GET /capabilities, then its device sign-in; else GET /agents?limit=1, to
 
 ### `agentrun logout`
 
-Remove the config file login wrote, its address and token (with --share, the share host's entry alone).
+Revoke the key login kept on its server, where the server offers that, then remove the config file login wrote (with --share, the share host's entry alone).
 
-Route: none, it runs on this machine.
+Route: `DELETE /caller where capabilities.features.caller_revoke says the server serves it, with the kept key`.
 
-- `--share` (boolean, this CLI's own): remove the share host's entry alone (agentrun login --share); the server's address and token stay
+- `--share` (boolean, this CLI's own): remove the share host's entry alone (agentrun login --share); the server's address and token stay, nothing is revoked
 
 ## mcp-servers
 
@@ -1264,6 +1264,8 @@ Pause a workflow run.
 
 Route: `POST /runs/{run_id}/pause`.
 
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
+
 ### `agentrun runs raise-cap RUN_ID`
 
 Raise a run's spend cap.
@@ -1290,6 +1292,8 @@ Route: `GET /runs/{run_id}/files/{path}`. It prints the answer's bytes as they a
 Resume a paused workflow run.
 
 Route: `POST /runs/{run_id}/resume`.
+
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ### `agentrun runs start AGENT_ID`
 

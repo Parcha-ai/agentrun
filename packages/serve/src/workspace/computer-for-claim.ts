@@ -1412,7 +1412,7 @@ export async function computerForClaim(
   /** Each computer this claim makes through its provider, from its create to its proven delete. */
   const written = intervalWrites(store, deps.log, now);
   /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
-  const meterOn = (ledger: ComputeLedger, booked?: ComputeMeterOptions["booked"]) => computeMeter({ env: deps.compute!.env, ledger, ...(booked ? { booked } : {}), now, ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
+  const meterOn = (ledger: ComputeLedger, booked?: ComputeMeterOptions["booked"]) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(booked ? { booked } : {}), now, ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
   // The interval's booked time is the run's ledger's meter's to write, as it was; the runner's own meter books on its
   // ledger alone.
   const meter = deps.compute ? (deps.compute.runner ? teeMeter(meterOn(deps.compute.runner), meterOn(deps.compute.ledger, written.booked)) : meterOn(deps.compute.ledger, written.booked)) : undefined;

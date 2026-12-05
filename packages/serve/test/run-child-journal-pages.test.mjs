@@ -2,7 +2,10 @@
 // its bytes grow with what the records hold: a long run's resume read its whole journal back in pages of 500 and one page
 // came to more than the channel's frame, which failed the run for good. Here every page crosses the real channel: a page
 // past half the frame is read again with fewer records until it fits, each record is read exactly once, in order, the
-// shrink is logged once a run, and only a single record larger than the frame fails, in words naming that record.
+// shrink is logged once a run. One record larger than the frame (or an unpaged read of one) crosses in pieces the run's
+// process pulls (big-reads.ts), so a resume reads it back; only one past what a read may carry fails, naming its size.
+// A record grows past the frame with no large write of its own: a document is read as its base and every change since,
+// so one changed a little at a time comes back whole.
 import assert from "node:assert/strict";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
@@ -13,6 +16,7 @@ import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 const { Channel, FrameTooLarge } = await import("../dist/runner/run-channel.js");
 const { registerRunErrors } = await import("../dist/runner/run-errors.js");
 const { pageCapOf, storeCall } = await import("../dist/runner/run-child-host.js");
+const { journalReaderOf } = await import("../dist/runner/big-reads.js");
 
 const context = BACKGROUND_CONTEXT;
 const ROOT = 1;
@@ -29,7 +33,7 @@ async function claimed(t, runId = "run-1") {
 }
 
 /** The runner's side and the run's process's side of one channel, the runner answering `store` as a claim's runner does. */
-function channelOf(t, store, claim) {
+function channelOf(t, store, claim, held = {}) {
   registerRunErrors();
   const [a, b] = duplexPair();
   const runner = new Channel(a, { maxFrame: FRAME });
@@ -37,7 +41,7 @@ function channelOf(t, store, claim) {
   const lines = [];
   const log = (line) => void lines.push(line);
   const bound = { claim, agentId: "agent-1", revisionId: "rev-1" };
-  const pages = pageCapOf(runner.maxFrame, claim.runId, log);
+  const pages = pageCapOf(runner.maxFrame, claim.runId, log, held);
   // What the store was asked, read by read, with the limit each read asked.
   const reads = [];
   const counted = { ...store, readJournal: (runId) => {
@@ -46,18 +50,23 @@ function channelOf(t, store, claim) {
   } };
   runner.expose("store", (method, args) => storeCall(counted, method, args, bound, log, pages));
   t.after(() => {
+    pages.close?.();
     runner.close();
     child.close();
   });
   return { runner, child, lines, reads };
 }
 
+/** The run's journal as its process reads it (run-child.ts): every read one call to the runner, its answer read whole. */
+const readerOf = (child, runId) => journalReaderOf(runId, (read, args) => child.call("store", "readJournal", [runId, read, args]));
+
 /** Every entry of the root conversation, as the run's process reads them at a resume: pages of 500 until no cursor. */
 async function readAll(child, runId) {
+  const reads = readerOf(child, runId);
   const ids = [];
   let pages = 0;
   for (let cursor; ; ) {
-    const page = await child.call("store", "readJournal", [runId, "scanEntries", [{ conversationId: ROOT, order: "ascending" }, 500, cursor]]);
+    const page = await reads.scanEntries({ conversationId: ROOT, order: "ascending" }, 500, cursor);
     pages++;
     ids.push(...page.items.map((entry) => entry.data.mark));
     if (page.next === undefined) return { ids, pages };
@@ -110,16 +119,74 @@ test("a run's commits read after a seq are kept within the channel's frame the s
   assert.equal(lines.filter((line) => line.includes("(commitsAfter) of 500 records")).length, 1);
 });
 
-test("one record larger than the channel's frame fails its read in words naming that record's size, and the channel goes on", async (t) => {
+test("a resume reads back a record larger than the channel's frame, in pieces: every record once, in order, and the channel goes on", async (t) => {
   const { store, claim, journal } = await claimed(t);
+  const big = "z".repeat(3 * FRAME + 1024);
+  const writes = [{ type: "conversation", value: { id: ROOT } }];
+  const ids = [];
+  for (let i = 0; i < 40; i++) {
+    const id = await journal.mintId();
+    ids.push(id);
+    writes.push({ type: "entry", value: { id, conversationId: ROOT, kind: "message", data: { mark: i, pad: i === 17 ? big : "s".repeat(sizeOf(i)) } } });
+  }
+  await commitWrites(journal, writes, context);
+  const { child, runner } = channelOf(t, store, claim);
+  const { ids: marks } = await readAll(child, claim.runId);
+  assert.deepEqual(marks, Array.from({ length: 40 }, (_, i) => i), "every record once, in order, the big one among them");
+  // The record itself, as the loop rebuilds its conversation from it: every byte.
+  const reads = readerOf(child, claim.runId);
+  let found;
+  for (let cursor; found === undefined; ) {
+    const page = await reads.scanEntries({ conversationId: ROOT, order: "ascending" }, 500, cursor);
+    found = page.items.find((item) => item.data.mark === 17);
+    if (page.next === undefined) break;
+    cursor = page.next;
+  }
+  assert.equal(found?.data.pad, big, "the big record's whole body");
+  // An unpaged read of it crosses the same way.
+  const stored = await reads.entry(ids[17]);
+  assert.equal(stored?.entry.data.pad, big, "entry() of the big record, whole");
+  assert.equal(runner.closed, false);
+  const first = await reads.scanEntries({ conversationId: ROOT, order: "ascending" }, 1);
+  assert.deepEqual(first.items.map((e) => e.data.mark), [0], "a read after it is answered");
+});
+
+test("one record past what a read may carry fails its read in words naming its size, and the channel goes on", async (t) => {
+  const { store, claim, journal } = await claimed(t);
+  const id = await journal.mintId();
   await commitWrites(journal, [
     { type: "conversation", value: { id: ROOT } },
-    { type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "message", data: { mark: 0, pad: "s" } } },
-    { type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "message", data: { mark: 1, pad: "z".repeat(FRAME + 1024) } } },
+    { type: "entry", value: { id, conversationId: ROOT, kind: "message", data: { mark: 0, pad: "z".repeat(8 * FRAME) } } },
   ], context);
-  const { child, runner } = channelOf(t, store, claim);
-  await assert.rejects(readAll(child, claim.runId), (error) => error instanceof FrameTooLarge && /^one record of \d+ bytes is larger than the channel's 65536$/.test(error.message), "names the one record, not the run's length");
+  const { child, runner } = channelOf(t, store, claim, { max: 4 * FRAME });
+  const reads = readerOf(child, claim.runId);
+  await assert.rejects(reads.entry(id), (error) => error instanceof FrameTooLarge && /^one record of \d+ bytes is larger than the 262144 a read may carry$/.test(error.message), "names the one record and the cap");
   assert.equal(runner.closed, false);
-  const first = await child.call("store", "readJournal", [claim.runId, "scanEntries", [{ conversationId: ROOT, order: "ascending" }, 1]]);
-  assert.deepEqual(first.items.map((entry) => entry.data.mark), [0], "a read after it is answered");
+  assert.equal((await reads.conversation(ROOT))?.id, ROOT, "a read after it is answered");
+});
+
+test("a document changed a little at a time reads back past the channel's frame: its commits, each with its whole value", async (t) => {
+  const { store, claim, journal } = await claimed(t);
+  const doc = await journal.mintId();
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "document.create", record: { id: doc, kind: "test.notes", scope: { kind: "conversation", conversationId: ROOT }, history: "rewindable", fork: "asOf" }, content: { kind: "base", version: 1, value: { text: "start" } } },
+  ], context);
+  const piece = "y".repeat(FRAME / 4);
+  const changes = 12;
+  for (let i = 0; i < changes; i++) {
+    // Each change a quarter of the frame: every write crosses the channel on its own.
+    await commitWrites(journal, [{ type: "document.change", id: doc, content: { kind: "delta", version: 1, ops: [["a", ["text"], piece]] } }], context);
+  }
+  const { child, runner } = channelOf(t, store, claim);
+  const reads = readerOf(child, claim.runId);
+  const lengths = [];
+  for (let after = 0; ; ) {
+    const page = await reads.commitsAfter(after, 500);
+    lengths.push(...page.commits.flatMap((commit) => commit.documents.map((one) => one.value.text.length)));
+    if (page.next === undefined) break;
+    after = page.next;
+  }
+  assert.deepEqual(lengths, Array.from({ length: changes + 1 }, (_, i) => "start".length + i * piece.length), "each commit's whole value, the last three times the frame");
+  assert.equal(runner.closed, false);
 });

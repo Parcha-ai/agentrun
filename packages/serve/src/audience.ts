@@ -29,10 +29,10 @@ const CUSTOMER = [
   "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
   "readRunFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
-  "retireLearningFile", "reviewSourceProject", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",
-  "setCurrent", "setSourceSync", "startRun", "startSdkRun", "stopRun", "takeOverRunComputer", "unarchiveAgent",
-  "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow", "verifyNative",
-  "writeHomeFile",
+  "retireLearningFile", "reviewSourceProject", "revokeCaller", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",
+  "setCurrent", "setSourceSync", "setTriggerSecret", "startRun", "startSdkRun", "stopRun", "takeOverRunComputer",
+  "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
+  "verifyNative", "writeHomeFile",
 ];
 
 const OWNER = [

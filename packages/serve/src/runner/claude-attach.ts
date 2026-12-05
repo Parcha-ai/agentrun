@@ -42,6 +42,10 @@ export const CLAUDE_PANE_BUILTINS = ["Bash", "Agent", "AskUserQuestion", "EnterP
 
 /** The `anthropic-beta` value the pinned CLI's terminal UI sends that its headless sessions never do. */
 export const CLAUDE_PANE_BETA = "redact-thinking-2026-02-12";
+/** The beta the pinned CLI's terminal UI (2.1.286) adds to its side requests that ask a structured answer (its
+ *  `output_config.format`, which the policy already takes), recorded behind the run's proxy: admitted for this session
+ *  alone, beside CLAUDE_PANE_BETA. */
+export const CLAUDE_PANE_STRUCTURED_BETA = "structured-outputs-2025-12-15";
 
 /** The name Claude Code gives an MCP server's tool: `mcp__<server>__<tool>`. */
 export const claudeMcpToolName = (server: string, tool: string) => `mcp__${server}__${tool}`;
@@ -90,6 +94,12 @@ export type ClaudeMcp = { readonly name: string; readonly url: string; readonly 
  *  URL and the tools it offers. */
 export function claudeMcpServers(mcp: ClaudeMcp | undefined): { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] {
   return mcp ? [{ name: mcp.name, url: mcp.url, tools: mcp.tools }, ...(mcp.servers ?? [])] : [];
+}
+
+/** The run's proxy policy for a Claude pane: claude-agent's, on the run's model, offering `offered` (claudeOffered), with
+ *  the betas the pinned CLI's terminal UI adds beside its headless set. */
+export async function claudePanePolicy(route: Pick<ClaudeAttachOptions["route"], "model" | "provider">, offered: readonly string[]): Promise<ProviderPolicy> {
+  return (await import("@parcha/agentrun-harness-claude")).anthropicPolicy({ model: route.model, tools: [], builtins: [...offered], ...(route.provider.auth ? { auth: route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA] });
 }
 
 /** What claude-agent's policy offers a pane's model: the built-ins it keeps, the sandbox tools, and every tool of each
@@ -210,8 +220,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
     ...(link ? { command: (command: string) => `${link}${command}` } : {}),
     policy: async (sandboxTools) => {
       if (opts.policy) return opts.policy;
-      const offered = claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp);
-      return (await import("@parcha/agentrun-harness-claude")).anthropicPolicy({ model: opts.route.model, tools: [], builtins: offered, ...(opts.route.provider.auth ? { auth: opts.route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA] });
+      return claudePanePolicy(opts.route, claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp));
     },
     configure: async ({ bridge, sandbox, proxy }) => {
       await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)]);

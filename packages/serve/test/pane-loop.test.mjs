@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -492,7 +493,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -515,6 +516,8 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     // Only the Responses requests count: something else on the machine may probe a new loopback port.
     if (req.method !== "POST" || !req.url.endsWith("/responses")) return void res.writeHead(404).end();
     requests.push(`${req.method} ${req.url} ${body.length}`);
+    // `answer(res, n)`: the test's own answer to the n-th request instead of the whole one below (false: the whole one).
+    if (answer && answer(res, requests.length) !== false) return;
     const events = [
       { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
       { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
@@ -531,7 +534,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
   const logged = [];
   const host = {
     // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
-    env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin },
+    env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin, ...hostEnv },
     data: dir,
     journal: (claim) => store.journal(claim),
     store,
@@ -548,7 +551,11 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
   const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   const runner = startRunner({
     store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
-    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
+    // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
+    // in its runner is a process of its own; else the pane loop alone, in this process.
+    createLoop: ownProcesses
+      ? childLoops({ deps: host, isolation: { kind: "process", why: "a test's runner" }, log: host.log })
+      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
@@ -621,6 +628,8 @@ test("a pane on a host where the jail can't hold (neither tier) runs its CLI wit
   const failing = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: broken } } });
   await until(async () => (await failing.server.runs.get(RUN)).state === "failed", `the pane fails: ${failing.logged.join("\n")}`);
   assert.match((await failing.server.runs.get(RUN)).summary, /the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule/);
+  // Said in the runner's log too, with why, not only on the run's row.
+  assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
 
   const jailed = await paneRun(t, {});
@@ -1120,6 +1129,42 @@ test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as ev
   assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
 });
 
+/** Each pane CLI's launch and its runner's stand-ins (a fake CLI where the pane would fetch or install one). */
+const PANE_KINDS = {
+  codex: {},
+  pi: { launched: { pane: "pi" } },
+  claude: {
+    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+    hosted: { routeOf: async () => ({ provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" }), paneClaude: { binary: FAKE_CLAUDE } },
+  },
+  // agy is offered where the server lists it (a server that serves others drops it by default, harness-allow.ts).
+  agy: { agy: true, hostEnv: { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,agy" }, hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true } },
+};
+
+for (const [kind, given] of Object.entries(PANE_KINDS)) {
+  test(`a ${kind} pane of a Mode 2 (Archil) agent, claimed as a server's runner claims (each run that does not stay a process of its own), stays in its runner: its session is handed over, never refused for opening the agent's workspace`, { timeout: 120_000 }, async (t) => {
+    const disk = new FakeArchilDisk();
+    const control = archilControlFetch();
+    const setup = async (server) => {
+      await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+      await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+    };
+    let launched = given.launched ?? {};
+    if (given.agy) {
+      const { agyModels } = await import("../dist/harness-agy.js");
+      const { MODEL_PROVIDER } = await import("../dist/model.js");
+      launched = { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: agyModels()[0] } };
+    }
+    const { server, logged } = await paneRun(t, { setup, launched, ownProcesses: true, hostEnv: given.hostEnv ?? {}, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, ...given.hosted } });
+    const outcome = await until(async () => {
+      if (await readAgentAttach(server, SEAL_KEY, RUN, kind)) return "handed over";
+      const row = await server.runs.get(RUN);
+      return ["failed", "ended", "stopped"].includes(row.state) ? `${row.state}: ${JSON.stringify(row.error ?? row)}` : undefined;
+    }, `the ${kind} pane handed over or ended: ${logged.join("\n")}`, 60_000);
+    assert.equal(outcome, "handed over", `the ${kind} pane came up in its runner:\n${logged.join("\n")}`);
+  });
+}
+
 test("the session's environments.toml names the box alone: default = \"box\", include_local = false, its one environment the bridge on loopback, so Codex's model shell never runs on the runner", { timeout: 120_000 }, async (t) => {
   // With the pinned Codex's unified exec on, this file is what keeps the model's commands off the runner: Codex offers a
   // "local" environment (app-server's own host) unless include_local is false. The front drops every environment a TUI
@@ -1164,6 +1209,47 @@ test("a pane's model request is judged by the cap's rule before it is sent: one 
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
   await until(async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "raise").at(-1)?.takenAt, `the raise is taken: ${said()}`);
   assert.deepEqual((await entries()).filter((e) => e.kind === "agentrun.raise").map((e) => e.data.capUsd), [5], "its entry says the raised cap");
+});
+
+test("a pane's model request its client stopped part way (the CLI gone mid-answer) is booked at a figure, at most its hold, never an unknown that would refuse every later request of a capped pane", { timeout: 120_000 }, async (t) => {
+  // The model starts its answer and never ends it: the request is in flight until the CLI goes.
+  const answer = (res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+  };
+  const { server, requests, logged, entries } = await paneRun(t, { answer, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length > 0, `the request reached the model: ${said()}`);
+  // A stop ends the session, the CLI with it, its request cut part way.
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const asked = (await entries()).find((e) => e.kind === "runner.request");
+  const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === asked?.data.turn);
+  assert.ok(asked && typeof asked.data.heldUsd === "number" && asked.data.heldUsd > 0, `the cap held a figure for it: ${JSON.stringify(asked?.data)}`);
+  assert.equal(booked?.data.rule, "stopped", `booked by the rule of a request its client stopped: ${JSON.stringify(booked?.data)}`);
+  assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= asked.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
+  const row = await server.runs.get(RUN);
+  assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
+});
+
+test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {
+  // The first request's gateway times out; every later one is answered whole.
+  const answer = (res, n) => (n === 1 ? void res.writeHead(504, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "upstream timed out" } })) : false);
+  const { server, requests, logged, entries } = await paneRun(t, { answer, idleMs: 1_500, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(async () => (await entries()).some((e) => e.kind === "runner.turn"), `the timed-out request is booked: ${said()}`);
+  const lost = (await entries()).find((e) => e.kind === "runner.turn");
+  assert.equal(lost.data.usd, null, `its cost is unknown: ${JSON.stringify(lost.data)}`);
+  assert.equal(typeof lost.data.bookedUsd, "number", `booked for the cap at a figure: ${JSON.stringify(lost.data)}`);
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  // A wake sends the next request, under the cap: admitted, never refused for an unknown spend.
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke the pane: ${said()}`);
+  await until(() => requests.length === 2, `the capped pane's next request reached the model: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spent is unknown/, "no request was refused for an unknown spend");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
 test("a pane whose earlier claim was lost mid-request books that request cut at its hold, in the run's conversation, and a capped pane goes on sending: the cut answers the request it books", { timeout: 120_000 }, async (t) => {

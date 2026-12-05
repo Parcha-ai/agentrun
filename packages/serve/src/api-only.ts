@@ -8,6 +8,7 @@
 import { API_ONLY_ENV } from "./env-switch.js";
 import { TOKEN_SAVED_MCP_AUTHS } from "./mcp-api-only-origins.js";
 import type { InputIssue } from "./errors.js";
+import { FILE_CONTENT } from "./file-content.js";
 import { NOT_SET_UP } from "./runnable.js";
 import type { Route } from "./server.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
@@ -73,7 +74,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
-  "getCapabilities", "getCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
+  "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
   "listComposioToolkits", "listComposioTools",
@@ -212,12 +213,13 @@ const API_ONLY_MCP_ORIGIN_ROUTES: ReadonlySet<string> = new Set(["saveMcpServer"
 /** Whether an API-only server serves `method` on `raw` (the path as sent, its query cut): a /v2 path one of
  *  API_ONLY_ROUTES matches for that method (HEAD as GET), the generic MCP save and the preview when the operator names
  *  MCP origins (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
- *  server has the launch hook (`hooks`: each firing goes to the backend), or a GET of a run's computer live view. */
+ *  server has the launch hook (`hooks`: each firing goes to the backend), a GET of a run's computer live view, or a GET of
+ *  a ready upload's bytes (file-content.ts: the backend's read, a server token's alone). */
 export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false): boolean {
   if (!raw.startsWith("/v2/")) return false;
   const path = raw.slice(3);
   const asked = method === "HEAD" ? "GET" : method;
-  if (asked === "GET" && COMPUTER_LIVE.test(raw)) return true;
+  if (asked === "GET" && (COMPUTER_LIVE.test(raw) || FILE_CONTENT.test(raw))) return true;
   if (hooks && asked === "POST" && TRIGGER_HOOK.test(raw)) return true;
   const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
   return routes.some((route) => served(route.name) && route.method === asked && route.pattern.test(path));
@@ -285,12 +287,14 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "listComposioToolkits", "listComposioTools",
 ]);
 
-/** How a scoped request for `method` on `raw` is served: "served" for a /v2 path one of WORKSPACE_ROUTES matches,
- *  "not_scoped" for one only another operation matches, "none" for a path no operation has. */
+/** How a scoped request for `method` on `raw` is served: "served" for a /v2 path one of WORKSPACE_ROUTES matches, and
+ *  for a GET of a ready upload's bytes (file-content.ts: the workspace's own file alone, as GET /files/{file_id} reads
+ *  it), "not_scoped" for one only another operation matches, "none" for a path no operation has. */
 export function servedScoped(routes: readonly Route[], method: string | undefined, raw: string): "served" | "not_scoped" | "none" {
   if (!raw.startsWith("/v2/")) return "none";
   const path = raw.slice(3);
   const asked = method === "HEAD" ? "GET" : method;
+  if (asked === "GET" && FILE_CONTENT.test(raw)) return "served";
   const matched = routes.filter((route) => route.method === asked && route.pattern.test(path));
   if (matched.some((route) => WORKSPACE_ROUTES.has(route.name))) return "served";
   return matched.length || COMPUTER_LIVE.test(raw) ? "not_scoped" : "none";

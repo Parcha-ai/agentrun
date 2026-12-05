@@ -9,9 +9,11 @@ export const AUDIT_EXCEPTIONS = [
   // Both are fixed in 7.1.0. Before 7.1.1 it also misses that a command is a batch file when the command is not a plain
   // program name or path (quoted, or with trailing dots or spaces), so its arguments go unescaped (GHSA-w3gc-668g-rf8f,
   // published 2026-12-04, fixed in 7.1.1). All three are Windows-only. pi-coding-agent and pi-mcp pin 7.0.6 exactly
-  // (through pi 1.7.0), and npm hoists that copy to the consumer's top level, so no `under` parent names it. Taken out
-  // when pi drops the exact pin.
-  { package: 'cross-spawn', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-mcp': '1.5.2' }, advisories: ['GHSA-ghv9-86vm-4v8m', 'GHSA-m6qr-m48x-3xhh', 'GHSA-w3gc-668g-rf8f'], expires: '2026-12-15' },
+  // (through pi 1.7.0), and npm hoists that copy to the consumer's top level, so no `under` parent names it. pi 1.8.0
+  // pins 7.1.2, but moving to it also changes pi-durable's stored journals, so the exception runs to 2026-12-31, the
+  // same day as the minimatch and ws ones below: the advisories reach only Windows, and the server runs on Linux. Taken
+  // out when pi drops the exact pin.
+  { package: 'cross-spawn', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-mcp': '1.5.2' }, advisories: ['GHSA-ghv9-86vm-4v8m', 'GHSA-m6qr-m48x-3xhh', 'GHSA-w3gc-668g-rf8f'], expires: '2026-12-31' },
   // minimatch 11.0.0 through 11.0.6 compiles a long wildcard pattern in quadratic time, and through 11.0.7 keeps large
   // expansions in its global cache and escapes some literals wrongly. pi-coding-agent pins 11.0.3 exactly (through pi
   // 1.7.0), so a consumer installs that copy whatever this repository resolves elsewhere (its other copy is 11.0.9).

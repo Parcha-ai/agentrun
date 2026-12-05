@@ -478,3 +478,23 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
   input(Buffer.from("\x1d", "utf8"));
   await attached;
 });
+
+test("agy's pane on OpenRouter (no model gateway) prices each Gemini 4 model it can run, so a capped run's spend stays known after its first answer", async () => {
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  // Where no gateway is set, agy runs a Gemini model OpenRouter serves through the route's translation (provider.ts
+  // providerFor), and the pane prices it by that model's route. One with no price there is booked at an unknown cost,
+  // and the run's cap then refuses every later request: "what the run has spent is unknown".
+  const env = { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` };
+  // OpenRouter bills Google's list price for each (GET https://openrouter.ai/api/v1/models, read 2026-12-05).
+  const PRICES = { "gemini-4-neon": [3, 15, 0.15], "gemini-4-argon": [4, 20, 0.2], "gemini-4-carbon": [4, 20, 0.2], "gemini-4-hydrogen": [1.5, 7.5, 0.075] };
+  for (const [id, [input, output, cacheRead]] of Object.entries(PRICES)) {
+    const launch = id === MODEL ? {} : { model: { provider: "openrouter", modelId: `google/${id}` } };
+    const chosen = await agyDriver.model({ launch, revisionModel: undefined, env, host: { routeOf, env }, redact: (text) => text });
+    assert.equal(chosen.name, id, `${id}: the bare id on Gemini's path`);
+    assert.equal(typeof chosen.model.price, "function", `${id}: the pane's proxy has a price`);
+    const usage = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite: 0 };
+    assert.equal(chosen.model.price(id, usage), input + output + cacheRead, `${id}: Google's list price, as OpenRouter bills it`);
+    assert.ok(chosen.route, `${id}: the cap has the route it holds requests by`);
+    assert.equal(chosen.route.model, id);
+  }
+});

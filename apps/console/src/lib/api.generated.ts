@@ -238,6 +238,7 @@ export interface components {
       blurb?: string;
       nodes: boolean;
       calls: boolean;
+      output_schema?: Record<string, unknown>;
       call_only?: boolean;
       meta?: boolean;
       sandbox_only?: boolean;
@@ -651,6 +652,7 @@ export interface components {
       read: boolean;
       range: boolean;
       during_run: boolean;
+      content?: boolean;
     };
     quotes: boolean;
     usage: {
@@ -671,8 +673,10 @@ export interface components {
     thinking?: string[];
     learning?: "on" | "off";
     caller?: boolean;
+    caller_revoke?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
+    tool_quota_check?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -735,7 +739,7 @@ export interface components {
       failures_to_pause: number;
       webhook: {
         signing: "standard-webhooks/v1";
-        signatures: ("standard" | "github")[];
+        signatures: ("standard" | "github" | "stream")[];
         tolerance_s: number;
         max_body_bytes: number;
         payload_kept_bytes: number;
@@ -1067,6 +1071,7 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
       used: number;
     }[];
@@ -1262,6 +1267,7 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
     }[];
     pane?: "codex" | "pi" | "claude" | "agy";
@@ -1312,6 +1318,7 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
     }[];
     pane?: "codex" | "pi" | "claude" | "agy";
@@ -2235,7 +2242,7 @@ export interface operations {
         start_at?: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -2374,7 +2381,7 @@ export interface operations {
         start_at: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -4325,6 +4332,7 @@ export interface operations {
           schema: string;
           json_schema: Record<string, unknown> | null;
         } | null;
+        workflow: string | null;
         harness: string[] | null;
         model: {
           tier: "fast" | "balanced" | "strong";
@@ -4404,6 +4412,7 @@ export interface operations {
       };
       instructions: string;
       skill_files: Record<string, string>;
+      workflow: Record<string, unknown> | null;
       console_url: string;
     };
   };
@@ -4464,7 +4473,7 @@ export interface operations {
         start_at: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -4965,6 +4974,7 @@ export interface operations {
           schema: string;
           json_schema: Record<string, unknown> | null;
         } | null;
+        workflow: string | null;
         harness: string[] | null;
         model: {
           tier: "fast" | "balanced" | "strong";
@@ -5044,6 +5054,7 @@ export interface operations {
       };
       instructions: string;
       skill_files: Record<string, string>;
+      workflow: Record<string, unknown> | null;
       publisher_trusted: boolean;
       stored: boolean;
       replaced: string | null;
@@ -5959,6 +5970,7 @@ export interface operations {
           schema: string;
           json_schema: Record<string, unknown> | null;
         } | null;
+        workflow: string | null;
         harness: string[] | null;
         model: {
           tier: "fast" | "balanced" | "strong";
@@ -6124,7 +6136,7 @@ export interface operations {
           start_at: string;
         } | {
           kind: "webhook";
-          signature?: "standard" | "github";
+          signature?: "standard" | "github" | "stream";
           accept?: {
             event: string;
             actions?: string[];
@@ -7203,6 +7215,10 @@ export interface operations {
     body: never;
     answer: never;
   };
+  revokeCaller: {
+    body: never;
+    answer: never;
+  };
   revokeCliLearning: {
     body: never;
     answer: {
@@ -7711,6 +7727,14 @@ export interface operations {
       }[];
     };
   };
+  setTriggerSecret: {
+    body: {
+      secret: string;
+    };
+    answer: {
+      secret: components["SecretMeta"];
+    };
+  };
   signOutChatGPT: {
     body: never;
     answer: {
@@ -8123,7 +8147,7 @@ export interface operations {
         start_at?: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -8262,7 +8286,7 @@ export interface operations {
         start_at: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
