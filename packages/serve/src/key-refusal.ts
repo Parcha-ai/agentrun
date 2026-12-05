@@ -4,10 +4,10 @@
 // count, a file name, a duration, another service's status) is no refused key, and the error is left as it is.
 import { DEFAULT_HARNESS } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
-import { cutSecrets, endsInScheme, foldsHeld, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
+import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
+import { holdsPropertyName, type Marks, marksOf, privateKeyEnd, propertyNames, scanned, shortRun, shownIn, squeeze, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -217,11 +217,18 @@ type Read = { text: string; cuts: readonly Span[] };
 function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean } {
   const hold = 6 * secrets.reduce((most, value) => Math.max(most, value.length), 0) + 16;
   const fold = foldsHeld(secrets);
+  const heldForms = heldNeedles(secrets).forms.map(squeeze).filter(Boolean);
+  const showsHeldNameHead = (piece: string): boolean =>
+    propertyNames(piece).some((name) => {
+      const head = squeeze(name);
+      return head.length > 0 && heldForms.some((form) => form.startsWith(head));
+    });
   const out: string[] = [];
   const shapes: string[] = [];
   const reads: Read[] = [];
   let shown = 0;
   let unread = false;
+  let heldNameHead = false;
   // The run runCut is cutting: where it starts in `text`, and its first piece's index in `out`.
   let run: { from: number; at: number } | undefined;
   let from = 0;
@@ -244,7 +251,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       // tail (tailOf: `hold` characters the matcher sees, at most a piece), covered too, for the head of a value whose
       // rest comes after it. One read, the two joined by a line break, as each piece is one.
       const outside = marks();
-      const head = counted(() => peek(text, start, hold, fold, outside));
+      const head = counted(() => peek(text, start, hold, fold, outside, secrets));
       const tail = head === undefined ? undefined : counted(() => tailOf(text, start, to, hold, fold, outside));
       if (head === undefined || tail === undefined) unread = true;
       else {
@@ -256,6 +263,10 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       shown += "[redacted]".length;
       run = undefined;
     } else {
+      // A long value can separate the place this piece stops from a later property name that completes a held value.
+      // The whole-text matcher sees the property names joined, so a piece already showing the beginning of one must not
+      // be returned when the text goes on.
+      if (to < text.length && showsHeldNameHead(raw)) heldNameHead = true;
       const cut = cutSecrets(raw, secrets, Buffer.byteLength(raw));
       const part = cut === "whole" ? "[redacted]" : cut.out;
       reads.push({ text: raw, cuts: cut === "whole" ? [[0, raw.length]] : cut.spans });
@@ -270,12 +281,13 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
     from = to;
   }
   if (from < text.length) {
+    if (heldNameHead) unread = true;
     // Stopped inside a run runCut cut: the rest of it, to its next whitespace (at most a piece), goes to the pass too.
     const space = run ? text.slice(from, from + ANSWER_PIECE).search(/\s/) : 0;
     scanned.chars += space < 0 ? Math.min(ANSWER_PIECE, text.length - from) : space + 1;
     const runTo = from + (space < 0 ? ANSWER_PIECE : space);
     const outside = marks();
-    const ahead = counted(() => peek(text, from, hold, fold, outside));
+    const ahead = counted(() => peek(text, from, hold, fold, outside, secrets));
     if (ahead === undefined) unread = true;
     else {
       const rest = runTo > from + ahead.length ? text.slice(from, runTo) : ahead;
@@ -311,10 +323,15 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
  *  Undefined, so the caller withholds the text, where a view shows fewer than `count` in a piece of text (a run of
  *  whitespace written short): no redaction pass reads more than a piece; where a backspace in it strikes out what
  *  stands before `from`; and where the read has visited more than READ_BUDGET characters. */
-function peek(text: string, from: number, count: number, fold: boolean, marks: Marks): string | undefined {
+function peek(text: string, from: number, count: number, fold: boolean, marks: Marks, secrets: readonly string[]): string | undefined {
   let spent = scanned.chars + READ_BUDGET;
   count += marks.backspacesFrom(from);
   const open = marks.openAt(from);
+  // Look through the whitespace the widest read can shorten: a long run may stand before the name that needs this pass.
+  const beforeNames = scanned.chars;
+  const names = holdsPropertyName(collapsed(text, from, ANSWER_PIECE, marks).stretch);
+  const heldForms = names ? heldNeedles(secrets).forms.map(squeeze).filter(Boolean) : [];
+  spent += scanned.chars - beforeNames;
   for (const size of widths(count)) {
     const before = scanned.chars;
     const { stretch, whole } = collapsed(text, from, size, marks);
@@ -322,7 +339,8 @@ function peek(text: string, from: number, count: number, fold: boolean, marks: M
     spent += scanned.chars - before;
     if (whole) return stretch;
     let end = 0;
-    for (const ends of shownIn(stretch, fold, undefined, count, open)) {
+    const nameReach = { end: 0, texts: [] as string[] };
+    for (const ends of shownIn(stretch, fold, undefined, count, open, undefined, names, nameReach)) {
       if (scanned.chars > spent || ends === undefined) return undefined;
       if (ends.length < count) {
         end = -1;
@@ -330,7 +348,17 @@ function peek(text: string, from: number, count: number, fold: boolean, marks: M
       }
       end = Math.max(end, ends[count - 1]!);
     }
-    if (end >= 0) return stretch.slice(0, end);
+    // Names alone may already show the head of a held value while the bounded stretch ends in a long intervening value.
+    // The next name could complete it beyond this read, so fail closed rather than return a shorter visible prefix.
+    if (names && size === ANSWER_PIECE && !whole
+      && nameReach.texts.some((reading) => {
+        const head = squeeze(reading);
+        return head.length > 0 && heldForms.some((form) => form.startsWith(head));
+      })) return undefined;
+    if (end >= 0) end = Math.max(end, nameReach.end);
+    // A property-name pass may reach a name past the shortest stretch. Read the widest stretch before fixing the end,
+    // so a short one cannot hide a later name.
+    if (end >= 0 && (!names || size === ANSWER_PIECE)) return stretch.slice(0, end);
   }
   return undefined;
 }
