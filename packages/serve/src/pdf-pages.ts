@@ -190,7 +190,8 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
  *  the documents' own file) named by its path in the run or the documents (inputs/x.pdf), and the scratch folder as
  *  `scratch`. It reaches the run's output (a call's error, a map's unreadable row), which never names a host path. */
 function hostless(error: Error, { file, rel }: Located, scratch: string): string {
-  return String(error.message).split("\n")[0].split(file).join(rel).split(scratch).join("scratch");
+  // Replaced before the line is cut: a file name may hold a line break, which would cut the place before it is replaced.
+  return String(error.message).split(file).join(rel).split(scratch).join("scratch").split("\n")[0];
 }
 
 /** At most `limit` bytes of `file` from its start, read once: a file that grows while it is read is never read past them.

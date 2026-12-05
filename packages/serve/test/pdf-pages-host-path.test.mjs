@@ -37,6 +37,15 @@ test("a document from the server's documents poppler can't read is named by its 
   await hostless(message, "batch/corrupt.pdf", [documents, await realpath(documents)]);
 });
 
+test("a document whose name holds a line break is still said without the documents directory", async (t) => {
+  const documents = await scratch(t);
+  await mkdir(join(documents, "batch"));
+  await writeFile(join(documents, "batch", "bad\nname.pdf"), "not a pdf at all\n");
+  const work = localWorkspace(await scratch(t));
+  const message = await failure(() => pdfPages({ path: "batch/bad\nname.pdf" }, { work, documents }));
+  await hostless(message, "batch/bad", [documents, await realpath(documents)]);
+});
+
 test("a helper that fails after pdfinfo (pdftoppm, pdftotext, ffmpeg) is said without its host paths", async (t) => {
   const work = await scratch(t);
   await mkdir(join(work, "inputs"));
