@@ -559,6 +559,27 @@ test("a turn its session interrupted (a stop) is open to the next process; settl
   await c.close();
 });
 
+for (const [what, each, second] of [["a resume sends the system prompt the CLI saved at the session's first launch", false, /First claim\. KEPT-TEXT/], ["with systemEachClaim (a learning run's), every launch sends its own, and the CLI saves none", true, /^(?![\s\S]*KEPT-TEXT)[\s\S]*Second claim\./]]) test(`a session opened by a second process: ${what}`, async (t) => {
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const dir = scratch();
+  const on = async (adapter, system) => {
+    const spec = { key: `step:each-${each}`, label: 'each', system: [system], tools: [], context: 'fresh', ...(each ? { systemEachClaim: true } : {}) };
+    const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+    await session.send('go');
+    assert.equal((await session.turnEnd()).status, 'completed');
+    await session.close();
+  };
+  const systems = [];
+  await on((await claude(t, { sessionsDir: dir, sdk: { onSystem: (s) => systems.push(s) } })).adapter, 'First claim. KEPT-TEXT');
+  const atFirst = systems.length;
+  await on((await claude(t, { sessionsDir: dir, sdk: { onSystem: (s) => systems.push(s) } })).adapter, 'Second claim.');
+  assert.ok(atFirst > 0 && systems.length > atFirst, 'each process launched the CLI');
+  assert.ok(systems.slice(atFirst).every((s) => s.resumed), 'the second process resumed the session');
+  assert.ok(systems.every((s) => s.snapshot === !each), `snapshot ${!each} on every launch`);
+  for (const s of systems.slice(atFirst)) assert.match(s.sent, second);
+});
+
 test("a turn stopped before its prompt was placed: settled, its prompt stays in the conversation: a later open finds no open turn and writes no second end, and the next message's turn carries it", async (t) => {
   const spec = { key: 'step:early', label: 'early', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();

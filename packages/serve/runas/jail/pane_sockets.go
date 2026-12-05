@@ -5,8 +5,10 @@
 // Landlock's network rule is by port, for any address: alone, a pane's ports would reach another host listening on the
 // same numbers, and the runner's own addresses that aren't loopback. The pane's filter hands each socket() it lets
 // through to the jail (SECCOMP_RET_USER_NOTIF), which makes the socket itself, binds it to the loopback device
-// (SO_BINDTODEVICE), and installs it in the CLI as socket()'s answer (SECCOMP_IOCTL_NOTIF_ADDFD with
-// SECCOMP_ADDFD_FLAG_SEND). socket()'s arguments are integers the kernel hands the jail, so there is no memory the CLI
+// (SO_BINDTODEVICE), and installs it in the CLI (SECCOMP_IOCTL_NOTIF_ADDFD), then answers socket() with its number
+// (SECCOMP_IOCTL_NOTIF_SEND). Never in one step with SECCOMP_ADDFD_FLAG_SEND: that marks the call answered before the
+// CLI has installed the descriptor, and a signal to the jail's thread in its ioctl takes the descriptor back while the
+// CLI is already woken, so socket() answered 0, a descriptor the CLI holds (its stdin). socket()'s arguments are integers the kernel hands the jail, so there is no memory the CLI
 // could change between the jail's check and the call. A held socket's packets go to loopback alone: a connect to any
 // other address gets no answer. Landlock's port rule still holds every connect.
 //
@@ -75,7 +77,6 @@ const (
 	seccompIoctlNotifRecv             = 0xc0502100 // SECCOMP_IOWR(0, struct seccomp_notif)
 	seccompIoctlNotifSend             = 0xc0182101 // SECCOMP_IOWR(1, struct seccomp_notif_resp)
 	seccompIoctlNotifAddfd            = 0x40182103 // SECCOMP_IOW(3, struct seccomp_notif_addfd)
-	seccompAddfdFlagSend              = 1 << 1     // SECCOMP_ADDFD_FLAG_SEND: install the descriptor and answer with its number
 	// The longest pane-child takes to hand its listener over before the jail gives up on it.
 	listenerWait = 15 * time.Second
 )
@@ -136,10 +137,17 @@ func errnoName(err error) string {
 }
 
 func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
-	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
-		return e
+	_, err := ioctlValue(fd, req, arg)
+	return err
+}
+
+// ioctlValue is ioctlPtr with the ioctl's answer (NOTIF_ADDFD's: the descriptor's number in the CLI).
+func ioctlValue(fd int, req uintptr, arg unsafe.Pointer) (uintptr, error) {
+	r, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg))
+	if e != 0 {
+		return 0, e
 	}
-	return nil
+	return r, nil
 }
 
 // startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles).
@@ -263,11 +271,26 @@ func answerSocket(listener int, n seccompNotif) {
 	if kind&syscall.SOCK_CLOEXEC != 0 {
 		flags = syscall.O_CLOEXEC
 	}
-	add := seccompNotifAddfd{id: n.id, flags: seccompAddfdFlagSend, srcfd: uint32(fd), newfdFlags: flags}
-	if err := ioctlPtr(listener, seccompIoctlNotifAddfd, unsafe.Pointer(&add)); err != nil && err != syscall.ENOENT {
-		// ENOENT: the call is gone (its caller ended, or a signal interrupted it).
-		refuseCall(listener, n.id, errnoOf(err))
+	// Installed first, then answered with its number: the call stays unanswered until the answer, so an ioctl a signal
+	// interrupted is taken again whole (EINTR here; SA_RESTART restarts it in the kernel). An install the CLI already
+	// took answers its number, never a second descriptor.
+	add := seccompNotifAddfd{id: n.id, srcfd: uint32(fd), newfdFlags: flags}
+	var got uintptr
+	for {
+		got, err = ioctlValue(listener, seccompIoctlNotifAddfd, unsafe.Pointer(&add))
+		if err != syscall.EINTR {
+			break
+		}
 	}
+	if err == syscall.ENOENT { // the call is gone (its caller ended, or a signal interrupted it): nothing to answer
+		return
+	}
+	if err != nil {
+		refuseCall(listener, n.id, errnoOf(err))
+		return
+	}
+	resp := seccompNotifResp{id: n.id, val: int64(got)}
+	ioctlPtr(listener, seccompIoctlNotifSend, unsafe.Pointer(&resp)) // ENOENT: the caller ended with the descriptor
 }
 
 // loopbackSocket makes the socket a pane's call asked for, close-on-exec here whatever it asked, bound to the

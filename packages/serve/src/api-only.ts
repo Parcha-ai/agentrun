@@ -234,7 +234,7 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  server offers (never the operator's paired ones), the marketplace's list (its `here` naming only a package the workspace sees), its own suggested agents (with
  *  GitHub read as not connected: the server's App is the operator's), and the server's description. Every other is
  *  refused with 403 not_scoped, whatever API_ONLY_ROUTES serves an unscoped request. listAgents, createAgent,
- *  updateDefinition, getTemplate, listTemplates, deleteTemplate, listMarketplaceTemplates, getOpenapi, getRunGraph,
+ *  updateDefinition, getTemplate, getTemplateSample, listTemplates, deleteTemplate, listMarketplaceTemplates, getOpenapi, getRunGraph,
  *  pauseRun, resumeRun, archiveRun, unarchiveRun, startRun, createTrigger, deleteTrigger, fireTrigger,
  *  rotateTriggerSecret, listMcpServers, getMcpServer, previewMcpServer, refreshMcpServer and the suggestion and GitHub
  *  reads are not in API_ONLY_ROUTES: an API-only server serves them to a scoped request alone (a new trigger under
@@ -272,7 +272,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getAgentArchil", "deleteAgentArchil", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
-  "importTemplate", "applyTemplate", "getTemplate", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
+  "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
   "createRun", "sendMessage", "stopRun", "cancelRun",
   "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
