@@ -7,6 +7,17 @@ export const LLM_TOOL = "llm";
 const MAX_PROMPT = 400_000;
 
 export type LlmAnswer = { text: string; model: string; usage: { input_tokens: number; output_tokens: number; cached_input_tokens: number } | null; cost_usd: number | null };
+/** LlmAnswer as JSON Schema, served as llm's `output_schema` in capabilities.tools (tools.ts): open, as PDF_PAGES_OUTPUT_SCHEMA. */
+export const LLM_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
+  type: "object",
+  required: ["text", "model", "usage", "cost_usd"],
+  properties: {
+    text: { type: "string" },
+    model: { type: "string" },
+    usage: { type: ["object", "null"], properties: { input_tokens: { type: "integer" }, output_tokens: { type: "integer" }, cached_input_tokens: { type: "integer" } } },
+    cost_usd: { type: ["number", "null"] },
+  },
+});
 
 /** What the run's process gives the tool: one completion on its models. */
 export type Complete = (args: Record<string, unknown>, signal: AbortSignal) => Promise<LlmAnswer>;
