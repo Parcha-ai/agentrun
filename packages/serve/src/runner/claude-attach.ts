@@ -33,7 +33,7 @@ import { BOX_CWD } from "./codex-attach.js";
 import { claudeProjectFolder } from "./pane-drivers.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import { installOf, portOf } from "./pane-jail.js";
-import type { PtyPane, PtyPaneCommon, PtyPaneJailed } from "./pty-pane.js";
+import { type PtyPane, type PtyPaneCommon, type PtyPaneJailed, runnerMachineNote } from "./pty-pane.js";
 
 /** Claude Code's built-in tools a pane offers: the ones that read and run nothing on the runner. Bash's commands run in
  *  the sandbox (its shell prefix); the rest run no tool of their own. Its file, search, web, notebook and skill tools are
@@ -210,6 +210,17 @@ export async function latestConversation(folder: string, since: number, latest: 
   return latest && names.includes(`${latest}.jsonl`) ? latest : undefined;
 }
 
+/** What Claude Code is told beside its own system prompt (--append-system-prompt-file): its working directory on the
+ *  runner is the agent's workspace, the same files at /workspace in the sandbox; the system its own prompt describes is
+ *  the runner's (runnerMachineNote); then the agent's words. */
+export function claudeTold(cwd: string, instructions?: string): string {
+  return [
+    `Your working directory, ${cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${cwd}).`,
+    runnerMachineNote("Claude Code"),
+    ...(instructions ? [instructions] : []),
+  ].join("\n\n");
+}
+
 /** Starts the pane's Claude Code on a PTY pane (pty-pane.ts): its parts up, then Claude Code's home and the program each
  *  terminal runs. No terminal runs until a person attaches; no sandbox is made until a command needs one. A failure at any
  *  step leaves nothing running and throws. */
@@ -246,11 +257,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
       const mcpConfig = join(opts.dir, "mcp.json");
       await writeFile(mcpConfig, JSON.stringify(claudeMcpConfig(sandbox, opts.mcp)), { mode: 0o600 });
       const instructions = join(opts.dir, "instructions.md");
-      const told = [
-        `Your working directory, ${opts.cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${opts.cwd}).`,
-        ...(opts.instructions ? [opts.instructions] : []),
-      ].join("\n\n");
-      await writeFile(instructions, told, { mode: 0o600 });
+      await writeFile(instructions, claudeTold(opts.cwd, opts.instructions), { mode: 0o600 });
 
       const env: Record<string, string> = {
         PATH: opts.path ?? "/usr/bin:/bin",
