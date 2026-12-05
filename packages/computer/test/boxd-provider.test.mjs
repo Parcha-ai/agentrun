@@ -65,6 +65,12 @@ function recorder(answers = {}) {
 			return answers.streamExec();
 		},
 		files: { upload: call("files.upload") },
+		fs: {
+			readStream: (...args) => {
+				calls.push(["fs.readStream", ...args]);
+				return answers["fs.readStream"](...args);
+			},
+		},
 	};
 	const snapshots = { create: call("snapshots.create"), get: call("snapshots.get") };
 	const Boxd = class {
@@ -384,6 +390,73 @@ test("exec is one streamExec of the quoted argv, stdin open; wait reads a lost s
 	assert.deepEqual(events, [["write", "hi"], ["end"], ["close"]]);
 	const lost = setup({}, { streamExec: () => stream(undefined) });
 	assert.equal(await (await lost.host.exec("m-1", ["true"], ctx)).wait(), -1);
+});
+
+/** A file as boxd's fs.readStream gives it: its chunks in order, then an error if one is given; pulled and stopped counted. */
+function chunked(chunks, error) {
+	const seen = { pulled: 0, stopped: false };
+	const stream = (async function* () {
+		try {
+			for (const chunk of chunks) {
+				seen.pulled++;
+				yield chunk;
+			}
+			if (error) throw error;
+		} finally {
+			seen.stopped = true;
+		}
+	})();
+	return { seen, stream };
+}
+
+test("download reads the file whole through boxd's fs.readStream, as the machine's user that exec runs as", async () => {
+	const { seen, stream } = chunked([new Uint8Array([1, 2]), new Uint8Array([3]), new Uint8Array([4, 5, 6])]);
+	const { rec, host } = setup({}, { "fs.readStream": () => stream });
+	assert.equal(typeof host.download, "function", "boxd has a download, so a big files.read leaves exec's slow stdout");
+	assert.deepEqual([...(await host.download("m-1", "/run/agentrun-read/0f", ctx, 6))], [1, 2, 3, 4, 5, 6]);
+	assert.deepEqual(rec.calls, [["fs.readStream", "m-1", "/run/agentrun-read/0f"]]);
+	assert.equal(seen.stopped, true);
+});
+
+test("a download past maxBytes throws limit at the chunk that crossed it and stops boxd's stream there", async () => {
+	const { seen, stream } = chunked([new Uint8Array(4), new Uint8Array(4), new Uint8Array(4), new Uint8Array(4)]);
+	const { host } = setup({}, { "fs.readStream": () => stream });
+	await assert.rejects(host.download("m-1", "/run/agentrun-read/0f", ctx, 6), (error) => {
+		assert.equal(error.code, "limit", `${error.name}: ${error.message}`);
+		assert.match(error.message, /\/run\/agentrun-read\/0f/);
+		assert.match(error.message, /more than 6 bytes/);
+		return true;
+	});
+	assert.equal(seen.pulled, 2, "no chunk is asked for after the one that crossed maxBytes");
+	assert.equal(seen.stopped, true, "the stream is stopped, which cancels boxd's transfer");
+});
+
+test("a download whose caller aborts, or whose bound passes, between chunks stops boxd's stream; boxd's own error comes as it came", async () => {
+	const stop = new AbortController();
+	const aborting = chunked([new Uint8Array(1), new Uint8Array(1), new Uint8Array(1)]);
+	const first = setup({}, { "fs.readStream": () => aborting.stream });
+	stop.abort();
+	await assert.rejects(first.host.download("m-1", "/run/agentrun-read/0f", { timeoutMs: 5_000, signal: stop.signal }, 10), (error) => error.code === "aborted");
+	assert.equal(aborting.seen.stopped, true);
+	assert.ok(aborting.seen.pulled < 3, "stopped before the last chunk");
+	let lateStopped = false;
+	const slow = (async function* () {
+		try {
+			yield new Uint8Array(1);
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			yield new Uint8Array(1);
+			yield new Uint8Array(1);
+		} finally {
+			lateStopped = true;
+		}
+	})();
+	const late = setup({}, { "fs.readStream": () => slow });
+	await assert.rejects(late.host.download("m-1", "/run/agentrun-read/0f", { timeoutMs: 20 }, 10), (error) => error.code === "timeout" && /20 ms/.test(error.message));
+	assert.equal(lateStopped, true);
+	const missing = Object.assign(new Error("ENOENT: /run/agentrun-read/0f"), { name: "FilesystemError", code: "ENOENT" });
+	const broken = chunked([], missing);
+	const gone = setup({}, { "fs.readStream": () => broken.stream });
+	await assert.rejects(gone.host.download("m-1", "/run/agentrun-read/0f", ctx, 10), (error) => error === missing);
 });
 
 test("upload is files.upload, and extend sets the janitor's deadline label with updateLabels", async () => {

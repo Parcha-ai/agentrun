@@ -7,6 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { BOXD, BOXD_DEFAULT_IMAGE } from "./descriptors/boxd.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { MAX_DOWNLOAD_BYTES } from "./hosted/download.js";
 import { CALL_SLACK_MS, codeOfError, orThrow, pause, race, runChecked, until } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, mayHaveMade } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
@@ -44,6 +45,8 @@ export interface BoxdMachines {
 	delete(id: string): Promise<void>;
 	streamExec(id: string, params: { command: string }): BoxdExecStream;
 	readonly files: { upload(id: string, path: string, data: Uint8Array): Promise<number> };
+	/** A file's bytes as they arrive, read as the machine's user; stopping early cancels the transfer (MachineFs, fs.d.ts). */
+	readonly fs: { readStream(id: string, path: string): AsyncIterable<Uint8Array> };
 	waitUntilReady(id: string, params: { timeout: number }): Promise<BoxdMachine>;
 	setEgressAllow(id: string, entries: string[]): Promise<string[]>;
 	setAutoHibernateTimeout(id: string, seconds: number): Promise<void>;
@@ -325,6 +328,29 @@ class BoxdHost implements MachineHost {
 
 	async upload(id: string, path: string, bytes: Uint8Array): Promise<void> {
 		await this.machines.files.upload(id, path, bytes);
+	}
+
+	/**
+	 * The bytes of the file at path, whole, through boxd's file API (machines.fs.readStream): read as the machine's user,
+	 * the user boxd's exec runs as, so a read copy, which is given to exec's calling user (read-stage, ./hosted/scripts.ts),
+	 * is one it can open. exec's stdout on boxd carries about 0.3 MB/s (a 10 MiB read took 36 s, 12-05); a file needn't.
+	 * The stream is read a chunk at a time: the chunk that takes it past maxBytes throws limit, and a caller's abort or
+	 * ctx.timeoutMs passed, read after each chunk, throw aborted or timeout. Each stops the stream, which cancels boxd's
+	 * transfer, so no more than maxBytes and the chunk that crossed it is held. A stream that sends nothing more ends at
+	 * the client's own deadline (requestMs); hostCall's race has given up on it by then.
+	 */
+	async download(id: string, path: string, ctx: HostCall, maxBytes: number = MAX_DOWNLOAD_BYTES): Promise<Uint8Array> {
+		const end = Date.now() + ctx.timeoutMs;
+		const chunks: Uint8Array[] = [];
+		let size = 0;
+		for await (const chunk of this.machines.fs.readStream(id, path)) {
+			size += chunk.length;
+			if (size > maxBytes) throw new HostError("limit", `boxd's read of ${path} ran to more than ${maxBytes} bytes, the most it may hold`);
+			if (ctx.signal?.aborted) throw new HostError("aborted", `boxd's read of ${path} was aborted`);
+			if (Date.now() > end) throw new HostError("timeout", `boxd's read of ${path} took longer than its ${ctx.timeoutMs} ms`);
+			chunks.push(chunk);
+		}
+		return Buffer.concat(chunks, size);
 	}
 
 	/** The janitor's deadline label; the adapter holds it to the most the machine may live and reads it back. */
