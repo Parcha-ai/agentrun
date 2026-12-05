@@ -9,9 +9,10 @@
 @tailwind components;
 @tailwind utilities;
 
-/* What the views take from the console's base layer: Tailwind's border defaults (a `border` class draws a solid line in
-   the border colour, and an element draws none of its own) and the design system's square corners. */
-*, ::before, ::after { border-width: 0; border-style: solid; border-color: hsl(var(--border)); border-radius: var(--radius) !important; }
+/* What the views take from the console's base layer: Tailwind's box sizing (a `w-full` field's padding and border are
+   inside its width) and border defaults (a `border` class draws a solid line in the border colour, and an element draws
+   none of its own), and the design system's square corners. */
+*, ::before, ::after { box-sizing: border-box; border-width: 0; border-style: solid; border-color: hsl(var(--border)); border-radius: var(--radius) !important; }
 
 /* Mono caps: buttons, tabs, chips and small labels. */
 .caps { @apply font-mono uppercase tracking-[0.06em]; }
