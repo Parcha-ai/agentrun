@@ -25,6 +25,10 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
+/** A log that keeps `lines`, but the claim's step marks (step-marks.ts: a step's name and length, never a provider's
+ *  words): what is read here is what the provider said. */
+const saidTo = (lines) => (line) => void (/(?:^|\s)event=step(?:\s|$)/.test(line) || lines.push(line));
+
 /** A key-shaped dummy, built here so no literal of its shape is in the source. */
 const KEY = ["ghp_", "z".repeat(36)].join("");
 /** A host path (a box's own, not a person's home: the export's machine-path check refuses those in source). */
@@ -150,9 +154,11 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     spec,
     workspace: localWorkspace(root),
     check: { readBackOf, epoch: 3 },
-    log: (line) => void record.lines.push(line),
+    log: saidTo(record.lines),
     stopRun: async (words) => void record.stopped.push(words),
     ...(recreates === undefined ? {} : { recreates }),
+    // Each start is tried once: a provider not reached tried again is workspace-computer-launch-retry.test.mjs's.
+    launchRetry: { pausesMs: [], withinMs: 0, totalMs: 0 },
   });
   return { record, run };
 }
@@ -260,13 +266,14 @@ test("a provider error told by its text alone (the vendor's own code) reads its 
 });
 
 /** One row per class for the run's disk (Archil), each told by its structure (an HTTP status, or the disk gone), and
- *  an unknown one: no status, text that names no class. */
+ *  an unknown one: no status, text that names no class. A 5xx or a status no class names is an answer Archil gave as an
+ *  error, and its words carry the status (`words`) in place of the class's sentence. */
 const DISK_ROWS = [
   { name: "key refused", cls: "key", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(401, "Unauthorized", RAW(lead)); }) },
   { name: "quota or billing", cls: "quota", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(429, "SlowDown", RAW(lead)); }) },
-  { name: "provider down or unreachable", cls: "down", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(503, "ServiceUnavailable", RAW(lead)); }) },
+  { name: "provider down or unreachable", cls: "down", words: "Archil answered with an error (HTTP 503). Try again in a minute. The server log has its answer.", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(503, "ServiceUnavailable", RAW(lead)); }) },
   { name: "disk gone", cls: "machine", fail: (disk, lead) => (disk.gone = { region: "aws-us-east-1", words: RAW(lead) }) },
-  { name: "other", cls: "other", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(400, "InvalidRequest", RAW(lead)); }) },
+  { name: "other", cls: "other", words: "Archil answered with an error (HTTP 400). The server log has its answer.", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(400, "InvalidRequest", RAW(lead)); }) },
   { name: "unknown", cls: "other", fail: (disk, lead) => (disk.getRange = async () => { throw new Error(RAW(lead)); }) },
 ];
 
@@ -284,7 +291,11 @@ for (const [n, row] of DISK_ROWS.entries()) {
     assert.ok(error, "the read fails");
     assert.equal(error.code, "UNAVAILABLE");
     assert.ok(error.message.startsWith(`read "notes.md": `), error.message);
-    sayOnly(error.message, row.cls, "Archil", "disk", "the read's error");
+    if (row.words === undefined) sayOnly(error.message, row.cls, "Archil", "disk", "the read's error");
+    else {
+      for (const leak of LEAKS) assert.ok(!error.message.includes(leak), `no ${JSON.stringify(leak)} in ${JSON.stringify(error.message)}`);
+      assert.equal(error.message, `read "notes.md": ${row.words}`);
+    }
     loggedOnce(lines, lead, "run-1", "files", row.cls, "the read");
   });
 }
@@ -347,7 +358,7 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),
-      log: (line) => void lines.push(line),
+      log: saidTo(lines),
     });
     assert.deepEqual(lines, [], "the claim asked Archil for no mount");
     const error = await firstStart(answer);

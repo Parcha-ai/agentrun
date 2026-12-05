@@ -38,6 +38,7 @@ import { registerSecretPage, registerSecretWrite, type SecretMeta, secretMeta, s
 import { getSealedKey, putSealedKey, removeSealedKey } from "./server-keys.js";
 import type { SealedKeys, Settings } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 // Saving, removing and testing the gateway are the owner's session's alone (secret-writes.ts): each may carry its key, and
 // its address says where every model request, and the key, goes. Reading it is not: no answer holds the key.
@@ -192,8 +193,9 @@ export type GatewayView = {
   problem: string | null;
 };
 
-/** What the test answers: the model ids the gateway lists, or why it could not be asked, in words. */
-export type GatewayTest = { ok: true; models: string[] } | { ok: false; why: string };
+/** What the test answers: the model ids the gateway lists, or why it could not be asked, in words. `refused` (never
+ *  answered) marks a gateway that turned the request away, 401 or 403. */
+export type GatewayTest = { ok: true; models: string[] } | { ok: false; why: string; refused?: true };
 
 /** What the routes need of the server: its store, its seal key, the environment it started with (never a saved key), and
  *  `changed`, its reading made again after a save or a removal. `fetch` is the test's (a test's fake, else the global). */
@@ -276,7 +278,7 @@ export async function saveGateway(deps: ModelGatewayDeps, body: unknown): Promis
   const { store, sealKey, env } = deps;
   refuseWhileEnv(env);
   if (!isObject(body)) throw new ApiError("input_invalid", "the body is a JSON object: { base_url, api_key?, ids?, models: { default, fast?, strong? } }");
-  const issues: InputIssue[] = unknownFields(body, ["base_url", "api_key", "ids", "models"]);
+  const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.saveModelGateway);
   const base = typeof body.base_url === "string" ? body.base_url.trim() : undefined;
   if (base === undefined || !base) issues.push({ field: "base_url", reason: body.base_url === undefined ? "missing" : "wrong_type", message: "base_url is the gateway's address, such as https://gateway.example/v1" });
   else {
@@ -343,7 +345,7 @@ export async function testGateway(deps: ModelGatewayDeps, body: unknown, signal?
   const { store, sealKey, env } = deps;
   const given = body === undefined || body === null ? {} : body;
   if (!isObject(given)) throw new ApiError("input_invalid", "the body is a JSON object: { base_url?, api_key? } (api_key null: test with no key)");
-  const issues: InputIssue[] = unknownFields(given, ["base_url", "api_key"]);
+  const issues: InputIssue[] = unknownFields(given, BODY_FIELDS.testModelGateway);
   if (given.base_url !== undefined && (typeof given.base_url !== "string" || !given.base_url.trim())) issues.push({ field: "base_url", reason: "wrong_type", message: "base_url is the gateway's address as text" });
   else if (typeof given.base_url === "string") {
     const problem = runProblem("base_url", given.base_url.trim());
@@ -368,7 +370,8 @@ export async function testGateway(deps: ModelGatewayDeps, body: unknown, signal?
   const root = gatewayBase(field, base);
   const sameOrigin = inForce !== undefined && !baseProblem(inForce.field, inForce.base) && new URL(gatewayBase(inForce.field, inForce.base)).origin === new URL(root).origin;
   const key = typeof given.api_key === "string" ? given.api_key : given.api_key === null ? undefined : sameOrigin ? inForce!.key : undefined;
-  return listModels(root, key, deps.fetch ?? fetch, signal);
+  const tested = await listModels(root, key, deps.fetch ?? fetch, signal);
+  return tested.ok ? tested : { ok: false, why: tested.why };
 }
 
 /** The ids GET <root>/v1/models lists (OpenAI's shape: `{ data: [{ id }] }`), the first `limit` of them, or why not, with
@@ -394,7 +397,7 @@ async function listModels(root: string, key: string | undefined, fetcher: typeof
   const read = await textUpTo(answer, MAX_TEST_BYTES).catch(() => "");
   if (read === undefined) return { ok: false, why: `The gateway's answer to GET ${url} is over ${MAX_TEST_BYTES / (1024 * 1024)} MB, more than a list of models: is this an OpenAI-compatible gateway's address?` };
   const text = read;
-  if (answer.status === 401 || answer.status === 403) return { ok: false, why: `The gateway refused the key (${answer.status}): check the key, then test again.${detail(text, scrub)}` };
+  if (answer.status === 401 || answer.status === 403) return { ok: false, refused: true, why: `The gateway refused the key (${answer.status}): check the key, then test again.${detail(text, scrub)}` };
   if (!answer.ok) return { ok: false, why: `The gateway answered ${answer.status} to GET ${url}.${detail(text, scrub)}` };
   let parsed: unknown;
   try {
@@ -416,7 +419,8 @@ const listings = new Map<string, Promise<GatewayTest>>();
  * Whether serve's gateway (AGENT_MODEL_BASE_URL, asked with AGENT_MODEL_API_KEY) lists `id`, as a run sends it there, at
  * GET <base>/v1/models: `{listed: true}`, else why not, in words. The list is read once per gateway and kept; a miss
  * reads it again, so a model the gateway serves since is found, and a read that fails is not kept. Calls at once share
- * one read.
+ * one read. A server with no gateway key, whose runs each bring their own, is listed every id its gateway refuses to
+ * list to it: the server can't ask, and the run's key decides.
  */
 export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: typeof fetch = fetch): Promise<{ listed: true } | { listed: false; why: string }> {
   let root: string;
@@ -442,6 +446,9 @@ export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: 
     answer = await (now && now !== kept ? now : read());
   }
   if (answer.ok && answer.models.includes(id)) return { listed: true };
+  // A server that holds no gateway key, where each run brings its own (model_key), has no key to ask the list with: a
+  // gateway that refuses it says nothing of what it serves, so the model is kept and the run's own key decides.
+  if (!key && !answer.ok && answer.refused) return { listed: true };
   return { listed: false, why: answer.ok ? `the gateway does not list ${id} at GET ${root}/v1/models` : `the gateway's list of models could not be read: ${answer.why.replace(/\.$/, "")}` };
 }
 

@@ -1,5 +1,5 @@
 // Three host tools over the run's own tools, on every harness: tools_search finds the run's tools by what they do,
-// tools_call calls one by name, and codemode runs a script that calls them (not on Codex, which keeps its own code mode).
+// tools_call calls one by name, and codemode runs a script that calls them (not on a Codex model its own code mode runs).
 //
 // None of them is a door around the gate. Each call they make is a call of its own nested in theirs (NestedCalls, which
 // each harness gives a tool that `nests`): asked about at the gate as the tool it calls, by that tool's name, its intent
@@ -103,7 +103,8 @@ export interface MetaToolsOptions {
   tools: () => readonly HostTool[];
   /** Whether a tool is granted to search: its setting is not deny. */
   granted: (name: string) => Promise<boolean>;
-  /** Whether to offer codemode (every harness but Codex, which keeps its own, and not where its setting is deny). */
+  /** Whether to offer codemode (every session but one whose harness runs its scripts in its own code mode, Codex's on a
+   *  code-mode model; and not where its setting is deny). */
   codemode: boolean;
   /** Whether to offer tools_search and tools_call: the run's catalog tools are deferred (not listed), so the model finds
    *  and calls them through these (tool-deferral.ts; never where the harness defers them itself, or a setting is deny). */
@@ -172,11 +173,19 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
   // A few of the run's tools as the script writes them (`tools.<name>`): names that resolve, as the model's own tool list
   // may show them under a harness's prefix, which a script's `tools` has no property for.
   const examples = own().slice(0, 3).map((tool) => `\`tools.${toCodemodeIdentifier(tool.name)}\``);
+  // What a script is for where the run has nothing else to run code in (no bash among its tools and no computer bound to
+  // scripts: a run with no computer), and how it reaches the run's files where the file tools are the run's.
+  const names = new Set(own().map((tool) => tool.name));
+  const noShell = !names.has("bash") && !options.computer;
+  const files = (["read", "write"] as const).filter((name) => names.has(name));
+  const reach = files.length === 2 ? "reads and writes the run's folder" : files[0] === "read" ? "reads the run's folder" : "writes files in the run's folder";
+  const filesLine = files.length ? `It ${reach} through ${files.map((name) => `\`tools.${name}\``).join(" and ")}, and has no timers or network of its own.` : "It has no timers, network or files of its own: only the tools.";
   const codemode: HostTool = {
     name: CODEMODE,
     description: [
       `Run a JavaScript script (the body of an async function: top-level await and return work) that calls this run's tools as \`await tools.<name>(args)\`; ${options.discovery.search ? `find them with ${TOOLS_SEARCH}, and ` : ""}\`ALL_TOOLS\` lists them. A call answers its value, and a call that fails throws. A tool is called by its own name, exactly as \`ALL_TOOLS\`${options.discovery.search ? ` and ${TOOLS_SEARCH}` : ""} give it${examples.length ? ` (here: ${examples.join(", ")})` : ""}, never by the name your own tool list may show for it with a harness's prefix (\`hands_\`, \`mcp__hands__\`): leave the prefix off.`,
-      "The script's text(...) and console output, and its returned value, are the answer. It has no timers, network or files of its own: only the tools.",
+      ...(noShell ? ["This run has no shell, so this is where it runs code: reshape JSON and CSV, sum, count and group, work out dates and percentages, parse text, or call a tool once per item of a list and keep only what matters."] : []),
+      `The script's text(...) and console output, and its returned value, are the answer. ${filesLine}`,
       "Each call is asked about and recorded as that tool's own. A call that needs a person's approval stops the script: once they answer, that call runs (or is refused), its outcome is the answer, and the rest of the script does not run. A refused call ends the script with the refusal.",
       `With \`language: "python"\` it is Python (Monty's subset, no packages): \`await tools.<name>(...)\` takes a dict or keyword arguments, and print() output and the returned or last value are the answer.`,
     ].join(" ") + (options.computer ? `\n${computerWords(options.computer)}` : ""),

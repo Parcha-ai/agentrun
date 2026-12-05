@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClientError } from "./client";
 import { agentInputOf } from "./inputForm";
-import { bodyOf, capWords, disabledWords, type Draft, draftOf, type Schedule, emptyDraft, emptyWebhook, firingWords, instantOf, issuesOf, patchOf, scheduleLine, span, utcWhen, wallOf, webhookBodyOf } from "./schedules";
+import { bodyOf, capOf, capWords, disabledWords, type Draft, draftOf, type Schedule, emptyDraft, emptyWebhook, firingWords, instantOf, issuesOf, patchOf, scheduleLine, span, utcWhen, wallOf, webhookBodyOf } from "./schedules";
 import type { Firing } from "./v2";
 
 const draft = (over: Partial<Draft>): Draft => ({ ...emptyDraft(), agentId: "triage", content: "Triage last night's issues.", maxCost: "2", ...over });
@@ -321,5 +321,19 @@ describe("a schedule's typed input", () => {
     expect(bodyOf({ ...draft({ content: "", cron: "30 1 * * *" }), shape, values: { company: "Acme GmbH" } }).body?.target?.input).toEqual({ company: "Acme GmbH", content: "" });
     const json = agentInputOf({ type: "object", properties: { filters: { type: "object" } } });
     expect(bodyOf({ ...draft({ cron: "30 1 * * *" }), shape: json, json: "[1]" }).issues).toEqual({ "target.input": "The agent's input is a JSON object: this is not." });
+  });
+});
+
+describe("a trigger's cost cap, as its page says it", () => {
+  it("its own cap; else the agent's default; else none once the agent is read with none; unread, the agent's default", () => {
+    expect(capOf(2, 0.5)).toBe(capWords(2));
+    expect(capOf(undefined, 0.5)).toBe("Agent's default ($0.50)");
+    expect(capOf(undefined, null)).toBe("None");
+    expect(capOf(undefined, undefined)).toBe("Agent's default");
+  });
+  it("a body with an empty cap and no agent default is sent with none: a trigger needs no cap", () => {
+    const made = bodyOf(draft({ maxCost: "", cron: "30 1 * * *" }), "optional");
+    expect(made.issues).toBeUndefined();
+    expect(made.body?.target?.max_cost_usd).toBeUndefined();
   });
 });

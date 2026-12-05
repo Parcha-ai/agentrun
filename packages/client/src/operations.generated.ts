@@ -130,6 +130,7 @@ export type DefinitionInput = {
   output_schema?: JsonObject;
   workflow?: JsonObject;
   max_cost_usd?: number;
+  repo?: string | null;
   cli_learning?: {
     runtime: "codex" | "claude-code";
     connection_id: string;
@@ -185,7 +186,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -219,17 +220,21 @@ export type DefinitionInput = {
       permission?: "allow" | "deny";
     };
     web_fetch?: {
-      provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
     web_search?: {
-      provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
     web_save?: {
       permission?: "allow" | "ask" | "deny";
+    };
+    fal?: {
+      permission?: "allow" | "ask" | "deny";
+      models?: Record<string, number>;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -336,7 +341,7 @@ export type SecretMeta = {
 
 export type InputIssue = {
   field: string;
-  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
+  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
   expected?: string;
   message: string;
   fix?: string;
@@ -540,6 +545,11 @@ export type RunSummary = {
     needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
+    allowance?: {
+      provider: string | null;
+      allowance_left_usd: number | null;
+      pool_left_usd: number;
+    };
     said: string;
     at: string;
     node?: string | null;
@@ -605,6 +615,7 @@ export type Cost = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   unknown?: "booking_unread";
   tokens?: {
@@ -639,12 +650,12 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
   };
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -708,6 +719,7 @@ export type Run = {
   error: RunError | null;
   cost: Cost;
   poll_after_ms: number;
+  existing?: true;
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -828,6 +840,8 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  cap_pricing?: "expected";
+  raises?: "never";
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -849,7 +863,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -904,6 +918,11 @@ export type Run = {
     needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
+    allowance?: {
+      provider: string | null;
+      allowance_left_usd: number | null;
+      pool_left_usd: number;
+    };
     said: string;
     at: string;
     node?: string | null;
@@ -964,6 +983,11 @@ export type RunResult = {
   output: unknown;
   final_answer: string | null;
   output_error?: string;
+  cut?: {
+    reason: "output_limit";
+    output_tokens: number | null;
+    message: string;
+  };
 };
 
 export type CancelResult = {
@@ -990,7 +1014,11 @@ export type RunCreateInline = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1014,6 +1042,7 @@ export type RunCreateInline = {
     check?: boolean;
     reason?: string;
   }>;
+  pane?: "codex" | "pi" | "claude" | "agy";
 };
 
 export type ExternalRef = {
@@ -1052,6 +1081,10 @@ export type MessageCreate = {
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
+  trigger_firing?: {
+    trigger_id: string;
+    firing_id: string;
+  };
   keys?: Record<string, string>;
 };
 
@@ -1070,6 +1103,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  revision?: string;
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1077,7 +1111,11 @@ export type RunCreate = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1116,6 +1154,7 @@ export type RunCreate = {
     check?: boolean;
     reason?: string;
   }>;
+  pane?: "codex" | "pi" | "claude" | "agy";
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1148,6 +1187,7 @@ export type TimelinePage = {
     started_at: string | null;
     tool_use_id?: string;
     for_tool?: string;
+    execution_path?: string;
     input_tokens_max?: number;
   }>;
 };
@@ -1255,8 +1295,21 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  hosted?: boolean;
+  deployments?: boolean;
+  sign_in?: {
+    device: {
+      metadata: string;
+      scope: string;
+    };
+  };
   budgets: {
     limits: boolean;
+    ceiling?: boolean;
+    rates?: boolean;
+    cap_pricing?: boolean;
+    raises?: boolean;
+    tool_providers?: Array<string>;
     allowances: boolean;
   };
   learning_model: {
@@ -1282,7 +1335,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1294,7 +1347,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -1363,7 +1416,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -1376,6 +1429,7 @@ export type Capabilities = {
         reason?: string;
         note?: string;
         route?: "parallel" | "openrouter";
+        models?: Array<string>;
       }>;
     };
   };
@@ -1536,6 +1590,7 @@ export type Features = {
     };
     public_url?: boolean;
   };
+  launch_hook?: boolean;
   sdk_runs?: {
     started_at: boolean;
     title: boolean;
@@ -1597,6 +1652,12 @@ export type UsageLine = {
   unpriced_runs?: number;
   not_metered_calls?: number;
 };
+
+/** Approve a workflow draft that waits for its owner's OK (POST /agents/{agent_id}/learning/files/{file}/approve). */
+export type ApproveLearningFileBody = Record<string, never>;
+export interface ApproveLearningFileParams {
+  "If-Match"?: string;
+}
 
 /** Archive the agent: hidden from the lists, kept with its history (POST /agents/{agent_id}/archive). */
 export type ArchiveAgentResponse = Record<string, unknown>;
@@ -2366,6 +2427,12 @@ export type ResolveSourceSyncResponse = {
   };
 };
 
+/** Restore a retired workflow draft to the status it had before its retire (POST /agents/{agent_id}/learning/files/{file}/restore). */
+export type RestoreLearningFileBody = Record<string, never>;
+export interface RestoreLearningFileParams {
+  "If-Match"?: string;
+}
+
 /** Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review). */
 export type ReviewSourceProjectBody = {
   receipts: Array<{
@@ -2473,6 +2540,15 @@ export type SetSourceSyncResponse = {
       auth: string;
     }>;
   }>;
+};
+
+/** Re-check a learned workflow's revision on the agent's own runs: a held revision, or an edited one (POST /agents/{agent_id}/learning/workflows/{name}/revisions/{digest}/replays). */
+export type StartLearnedWorkflowReplayBody = {
+  inputs?: "held" | number;
+};
+export type StartLearnedWorkflowReplayResponse = {
+  replay: string;
+  inputs: number;
 };
 
 /** Show the archived agent in the lists again (POST /agents/{agent_id}/unarchive). */
@@ -3564,6 +3640,16 @@ export type FinishChatGPTSignInResponse = {
   hint?: string;
 };
 
+/** Whether this browser has accounts, is signed in, and may save a secret (GET /auth/session). */
+export type GetAuthSessionResponse = {
+  accounts: boolean;
+  password_set?: boolean;
+  signed_in?: boolean;
+  setup_code?: boolean;
+  secrets_writable: boolean;
+  secrets_reason?: "sign_in" | "no_accounts" | "token";
+};
+
 /** This server's calendar: its host, name and time zone, never its address (GET /settings/calendar). */
 export type GetCalendarResponse = {
   configured: boolean;
@@ -3803,6 +3889,35 @@ export type GetSuggestionResponse = {
   };
 };
 
+/** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
+export type GetTriggerConversationResponse = {
+  key: string;
+  state: "none" | "opening" | "open";
+  run_id: string | null;
+  last_at: string | null;
+};
+
+/** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
+export type GetTriggerFiringResponse = {
+  key: string;
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+  nominal_at: string;
+  status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
+  at: string;
+  run_id: string | null;
+  reason: string | null;
+  error: {
+    code: string;
+    message: string;
+  } | null;
+  conversation?: string;
+  count?: number;
+  attempts?: number;
+  retry_at?: string;
+  start_by?: string;
+  catch_up?: true;
+};
+
 /** Whether run folders are on Archil disks (Mode 2), the settings, and whether its keys are saved (GET /workspace/archil). */
 export type GetWorkspaceArchilResponse = {
   on: boolean;
@@ -3857,6 +3972,13 @@ export type ListComposioToolkitsResponse = {
   toolkits: Array<{
     slug: string;
     name: string;
+  }>;
+  connected?: Array<{
+    toolkit: string;
+    user_id: string;
+    auth_config_id: string;
+    account_id: string;
+    label?: string;
   }>;
 };
 
@@ -4191,6 +4313,14 @@ export type PullLocalModelResponse = {
   refused: string | null;
 };
 
+/** Replace the private-network hosts an MCP server's authorization server may be on (PUT /settings/mcp-servers/oauth/private-hosts). */
+export type PutMcpPrivateHostsBody = {
+  hosts: Array<string>;
+};
+export type PutMcpPrivateHostsResponse = {
+  hosts: Array<string>;
+};
+
 /** Turn Mode 2 on: run folders on Archil disks, one per agent (PUT /workspace/archil). */
 export type PutWorkspaceArchilBody = {
   region: string;
@@ -4230,6 +4360,7 @@ export type ReceiveHookComposioResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -4253,6 +4384,7 @@ export type ReceiveHookComposioResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -5184,6 +5316,13 @@ export type GetRevisionSkillsResponse = {
   skills: Record<string, string>;
 };
 
+/** Answer a tool call that waits for the owner's approval (POST /runs/{run_id}/approvals/{approval_id}). */
+export type AnswerApprovalBody = {
+  decision: "allow" | "deny";
+  note?: string;
+  confirm_destructive?: true;
+};
+
 /** Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive). */
 export type ArchiveRunResponse = Record<string, unknown>;
 
@@ -5294,6 +5433,38 @@ export type ListRunFilesResponse = RunFileList;
 /** One run (GET /runs/{run_id}). */
 export type GetRunResponse = Run;
 
+/** Watch the run's browser live and take it over: its viewer link, for the owner (GET /runs/{run_id}/browser). */
+export type GetRunBrowserResponse = {
+  state: "off";
+  reason: string;
+} | {
+  state: "none";
+} | {
+  state: "live";
+  viewer: string;
+};
+
+/** Watch the run's computer live and take it over: its viewer link, for the owner (GET /runs/{run_id}/computer). */
+export type GetRunComputerResponse = {
+  state: "off";
+  hold: "agent" | "pending" | "person";
+  why?: string;
+} | {
+  state: "none";
+  kind: "browser" | "desktop" | "phone";
+  hold: "agent" | "pending" | "person";
+  session: "unopened" | "opening" | "closed";
+  ended?: {
+    at: string;
+    why: string;
+  };
+} | {
+  state: "live";
+  kind: "browser" | "desktop" | "phone";
+  viewer: string;
+  hold: "agent" | "pending" | "person";
+};
+
 /** Grade an ended run's answer: right or wrong, and the fields a right answer holds (PUT /runs/{run_id}/grade). */
 export type GradeRunBody = {
   correct: boolean;
@@ -5392,6 +5563,14 @@ export type GetRunGraphResponse = {
     effects: number;
     elapsed_ms: number | null;
   };
+};
+
+/** Answer the agent's ask for you in its browser (POST /runs/{run_id}/browser/hand-back). */
+export type HandBackRunBrowserBody = {
+  outcome: "done" | "cancelled";
+};
+export type HandBackRunBrowserResponse = {
+  outcome: "done" | "cancelled";
 };
 
 /** Hand the run's computer back to the agent, or answer its ask for the owner (POST /runs/{run_id}/computer/hand-back). */
@@ -5503,6 +5682,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;
@@ -5523,6 +5703,7 @@ export type RaiseRunCapResponse = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   resumed: boolean;
   message_id?: string;
@@ -5640,6 +5821,7 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
     absorbed?: "create_race";
+    on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;
     unpriced?: number;
@@ -5652,6 +5834,8 @@ export type GetRunUsageResponse = {
       cache_write: number;
     };
     unmetered_requests?: number;
+    stopped_requests?: number;
+    stopped_usd?: number;
     not_metered_calls?: number;
     resource?: "vcpu" | "memory" | "gpu" | "disk";
     gpu_type?: string | null;
@@ -5842,6 +6026,10 @@ export type GetHealthResponse = {
     runner?: "refused";
   };
   runner_refused?: string;
+  read_ahead?: {
+    missed: number;
+    failed: number;
+  };
 };
 
 /** The MCP endpoint: this API's tools, for a coding agent (POST /mcp). */
@@ -6231,7 +6419,10 @@ export type GetTemplateResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6343,7 +6534,10 @@ export type ImportTemplateResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6448,7 +6642,10 @@ export type ListTemplatesResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6509,7 +6706,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
     kind: "tool" | "model";
     label: string;
     unlocks: Array<string>;
@@ -6533,6 +6730,13 @@ export type ListToolKeysResponse = {
       reason: string;
       at?: string;
     } | null;
+    run_refusal: {
+      kind: "refused" | "no_credit";
+      status: number;
+      words: string;
+      at: string;
+      run_id: string;
+    } | null;
   }>;
   reenter: {
     reason: "seal_key_changed" | "file_unreadable";
@@ -6548,11 +6752,11 @@ export type SaveToolKeyBody = {
 /** The server's tool settings (GET /settings/tools). */
 export type GetToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -6580,14 +6784,17 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "deny";
   };
   web_fetch?: {
-    provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   web_search?: {
-    provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  fal?: {
     permission?: "allow" | "ask" | "deny";
   };
   email_search?: {
@@ -6640,11 +6847,11 @@ export type PutToolSettingsBody = {
 };
 export type PutToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -6654,7 +6861,7 @@ export type PutToolSettingsResponse = {
   [key: string]: unknown;
 };
 
-/** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+/** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
 export type CreateTriggerBody = {
   name?: string;
   enabled?: boolean;
@@ -6686,6 +6893,7 @@ export type CreateTriggerBody = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -6778,6 +6986,7 @@ export type CreateTriggerBody = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -6826,6 +7035,7 @@ export type CreateTriggerResponse = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -6918,6 +7128,7 @@ export type CreateTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -6967,6 +7178,7 @@ export type CreateTriggerResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -7010,6 +7222,7 @@ export type FireTriggerResponse = {
     code: string;
     message: string;
   } | null;
+  conversation?: string;
   count?: number;
   attempts?: number;
   retry_at?: string;
@@ -7031,6 +7244,7 @@ export type ListTriggerFiringsResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -7072,6 +7286,7 @@ export type GetTriggerResponse = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -7164,6 +7379,7 @@ export type GetTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7213,6 +7429,7 @@ export type GetTriggerResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -7229,7 +7446,7 @@ export type GetTriggerResponse = {
   note?: string;
 };
 
-/** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+/** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
 export type ListTriggersResponse = {
   triggers: Array<{
     id: string;
@@ -7263,6 +7480,7 @@ export type ListTriggersResponse = {
           prefix: string;
         }>;
       }>;
+      conversation?: boolean;
     } | {
       kind: "github";
       accept: Array<{
@@ -7355,6 +7573,7 @@ export type ListTriggersResponse = {
           provider: string;
           usd: number;
         }>;
+        rates?: Record<string, number>;
       };
       effort?: Effort;
       max_cost_usd?: number;
@@ -7404,6 +7623,7 @@ export type ListTriggersResponse = {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -7437,6 +7657,7 @@ export type ReleaseTriggerFiringResponse = {
     code: string;
     message: string;
   } | null;
+  conversation?: string;
   count?: number;
   attempts?: number;
   retry_at?: string;
@@ -7482,6 +7703,7 @@ export type UpdateTriggerBody = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -7574,6 +7796,7 @@ export type UpdateTriggerBody = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7619,6 +7842,7 @@ export type UpdateTriggerResponse = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -7711,6 +7935,7 @@ export type UpdateTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7760,6 +7985,7 @@ export type UpdateTriggerResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -7994,6 +8220,7 @@ export type GetWrappedResponse = {
 
 /** Each operation as the runtime sends it, by operationId. */
 export const OPERATIONS: Readonly<Record<string, Operation>> = {
+  approveLearningFile: {"method":"POST","path":"/agents/{agent_id}/learning/files/{file}/approve","pathParams":["agent_id","file"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"text","secret":false,"publicFields":[],"tagged":true},
   archiveAgent: {"method":"POST","path":"/agents/{agent_id}/archive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   bindSourceTool: {"method":"POST","path":"/agents/{agent_id}/source/tools","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   connectNative: {"method":"POST","path":"/native/connect","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8014,9 +8241,11 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   moveSourceAgent: {"method":"POST","path":"/agents/{agent_id}/source/move","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgentPackage: {"method":"GET","path":"/agents/{agent_id}/package","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  restoreLearningFile: {"method":"POST","path":"/agents/{agent_id}/learning/files/{file}/restore","pathParams":["agent_id","file"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"text","secret":false,"publicFields":[],"tagged":true},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  startLearnedWorkflowReplay: {"method":"POST","path":"/agents/{agent_id}/learning/workflows/{name}/revisions/{digest}/replays","pathParams":["agent_id","name","digest"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   updateDefinition: {"method":"PUT","path":"/agents/{agent_id}/definition","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":true},
   verifyNative: {"method":"POST","path":"/agents/{agent_id}/native/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8076,6 +8305,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   discardSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/discard","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   disconnectGitHub: {"method":"DELETE","path":"/integrations/github","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   finishChatGPTSignIn: {"method":"POST","path":"/settings/chatgpt/sign-in/finish","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getAuthSession: {"method":"GET","path":"/auth/session","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCalendar: {"method":"GET","path":"/settings/calendar","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getChatGPTSignIn: {"method":"GET","path":"/settings/chatgpt","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getClaudeLogin: {"method":"GET","path":"/settings/claude-login","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8085,6 +8315,8 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getTriggerFiring: {"method":"GET","path":"/triggers/{trigger_id}/firings/{firing_id}","pathParams":["trigger_id","firing_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceArchil: {"method":"GET","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   gitHubCallback: {"method":"GET","path":"/integrations/github/callback","pathParams":[],"multiSegment":[],"query":["code","state"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   gitHubInstalled: {"method":"GET","path":"/integrations/github/installed","pathParams":[],"multiSegment":[],"query":["installation_id","setup_action","state"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
@@ -8100,6 +8332,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRunningComputers: {"method":"GET","path":"/computers/running","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listSuggestions: {"method":"GET","path":"/suggestions","pathParams":[],"multiSegment":[],"query":["repo","status"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pullLocalModel: {"method":"POST","path":"/settings/local-model/pull","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  putMcpPrivateHosts: {"method":"PUT","path":"/settings/mcp-servers/oauth/private-hosts","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putWorkspaceArchil: {"method":"PUT","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   receiveHook_composio: {"method":"POST","path":"/hooks/composio/{hook}","pathParams":["hook"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/restore","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8136,6 +8369,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRevisions: {"method":"GET","path":"/agents/{agent_id}/revisions","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setCurrent: {"method":"POST","path":"/agents/{agent_id}/current","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRevisionSkills: {"method":"GET","path":"/agents/{agent_id}/revisions/{revision}/skills","pathParams":["agent_id","revision"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8146,8 +8380,11 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunFiles: {"method":"GET","path":"/runs/{run_id}/files","pathParams":["run_id"],"multiSegment":[],"query":["cut"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRun: {"method":"GET","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRunBrowser: {"method":"GET","path":"/runs/{run_id}/browser","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRunComputer: {"method":"GET","path":"/runs/{run_id}/computer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   gradeRun: {"method":"PUT","path":"/runs/{run_id}/grade","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunGraph: {"method":"GET","path":"/runs/{run_id}/graph","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  handBackRunBrowser: {"method":"POST","path":"/runs/{run_id}/browser/hand-back","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   handBackRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/hand-back","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearning: {"method":"GET","path":"/runs/{run_id}/learning","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearningDiff: {"method":"GET","path":"/runs/{run_id}/learning/diff","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8420,6 +8657,10 @@ export function resources(call: Call) {
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
+      /** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
+      getTriggerConversation: (triggerId: string, key: string, options?: RequestOptions): Promise<GetTriggerConversationResponse> => call("getTriggerConversation", [triggerId, key], undefined, undefined, options),
+      /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
+      getTriggerFiring: (triggerId: string, firingId: string, options?: RequestOptions): Promise<GetTriggerFiringResponse> => call("getTriggerFiring", [triggerId, firingId], undefined, undefined, options),
       /** Whether run folders are on Archil disks (Mode 2), the settings, and whether its keys are saved (GET /workspace/archil). */
       getWorkspaceArchil: (options?: RequestOptions): Promise<GetWorkspaceArchilResponse> => call("getWorkspaceArchil", [], undefined, undefined, options),
       /** List a saved Composio server's toolkit's events, for a composio trigger (GET /settings/mcp-servers/{name}/composio/events). */
@@ -8650,7 +8891,7 @@ export function resources(call: Call) {
       save: (body: PutToolSettingsBody, options?: RequestOptions): Promise<PutToolSettingsResponse> => call("putToolSettings", [], body, undefined, options),
     },
     triggers: {
-      /** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+      /** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
       create: (body: CreateTriggerBody, params?: CreateTriggerParams, options?: RequestOptions): Promise<CreateTriggerResponse> => call("createTrigger", [], body, params, options),
       /** Delete a trigger and its firings; the runs it started stay (DELETE /triggers/{trigger_id}). */
       delete: (triggerId: string, options?: RequestOptions): Promise<DeleteTriggerResponse | undefined> => call("deleteTrigger", [triggerId], undefined, undefined, options),
@@ -8660,7 +8901,7 @@ export function resources(call: Call) {
       firings: (triggerId: string, options?: RequestOptions): Promise<ListTriggerFiringsResponse> => call("listTriggerFirings", [triggerId], undefined, undefined, options),
       /** One trigger (GET /triggers/{trigger_id}). */
       get: (triggerId: string, options?: RequestOptions): Promise<GetTriggerResponse> => call("getTrigger", [triggerId], undefined, undefined, options),
-      /** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+      /** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
       list: (options?: RequestOptions): Promise<ListTriggersResponse> => call("listTriggers", [], undefined, undefined, options),
       /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
       releaseFiring: (triggerId: string, firingId: string, body: ReleaseTriggerFiringBody, options?: RequestOptions): Promise<ReleaseTriggerFiringResponse> => call("releaseTriggerFiring", [triggerId, firingId], body, undefined, options),

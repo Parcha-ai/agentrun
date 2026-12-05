@@ -144,10 +144,10 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(PROVIDERS.find((one) => one.id === "orgo").capabilities.map((one) => one.image), ["linux"]);
 	// Who declares each of these, pinned once per field, in the registry's order: no other provider does.
 	const declaring = (field) => PROVIDERS.filter((entry) => entry[field] !== undefined).map((entry) => entry.id);
-	assert.deepEqual(declaring("settings"), ["daytona", "modal", "e2b"]);
+	assert.deepEqual(declaring("settings"), ["daytona", "modal", "e2b", "archil"]);
 	// The image made ready before the first create: Docker's built on this host; the box image registered, pulled or
 	// built as a snapshot in the key's account by the hosted ones (Cloudflare's is the one its relay was deployed FROM).
-	assert.deepEqual(declaring("prepareImage"), ["docker", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "smolcloud", "groundbox", "vercel", "northflank", "maritime", "freestyle"]);
+	assert.deepEqual(declaring("prepareImage"), ["docker", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "smolcloud", "groundbox", "vercel", "northflank", "maritime", "freestyle", "archil"]);
 	assert.ok(declaring("prepareImage").every((id) => extra[id].prepareImage === true));
 	// Docker's computers run on this machine's engine; every other provider's are remote.
 	assert.deepEqual(declaring("local"), ["docker"]);

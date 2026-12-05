@@ -313,6 +313,48 @@ test("priceOf: a catalog that answers 200 with no list of models is one that can
   assert.equal((await provider.priceOf("liquid/d1"))?.promptUsd, 0.00000002, "read again once it answers a list");
 });
 
+/** The faux catalog's Decisions models, in the order it lists them. */
+const FAUX_IDS = ["~typesafe/jev-latest", "liquid/d1", "perplexity/pplx-decider-v1.2", "cloudflare/clef", "microsoft/microsoft-decision-1"];
+
+test("listedModels: the catalog's Decisions models as its last read kept them, read without waiting: none before a read or after one that failed, and readCatalog reads it again", async () => {
+  const { default: faux } = await import("../dist/testing/faux-system-one.js");
+  let down = true;
+  const seen = [];
+  const provider = openrouterProvider({ apiKey: `not-a-secret-${"openrouter"}`, fetch: async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    seen.push(path);
+    return down && path.endsWith("/v1/models") ? new Response("{}", { status: 503 }) : faux(url, init);
+  } });
+  assert.equal(provider.listedModels(), undefined, "none before a read");
+  assert.deepEqual(seen, [], "and the look sends nothing");
+  assert.equal(await provider.readCatalog(), null, "a catalog that cannot be read lists nothing");
+  assert.equal(provider.listedModels(), undefined, "a read that failed keeps none");
+  down = false;
+  assert.deepEqual(await provider.readCatalog(), FAUX_IDS, "read again once it answers");
+  assert.deepEqual(provider.listedModels(), FAUX_IDS, "kept, in the catalog's order");
+  assert.equal((await provider.priceOf("liquid/d1"))?.promptUsd, 0.00000002, "priceOf takes the same read");
+  assert.deepEqual(await provider.readCatalog(), FAUX_IDS);
+  assert.deepEqual(seen, ["/api/v1/models", "/api/v1/models"], "the failed read and the kept one, no more");
+});
+
+test("readCatalog joins a read under way, as priceOf does; an entry with no id is not listed, and an id listed twice is listed once", async () => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let reads = 0;
+  const provider = openrouterProvider({ apiKey: `not-a-secret-${"openrouter"}`, fetch: async () => {
+    reads += 1;
+    await held;
+    return json({ data: [{ id: "acme/a", pricing: { prompt: "0", completion: "0" } }, { name: "no id" }, { id: "" }, { id: 7 }, { id: "acme/b" }, { id: "acme/a" }] });
+  } });
+  const [one, two, price] = [provider.readCatalog(), provider.readCatalog(), provider.priceOf("acme/a")];
+  assert.equal(provider.listedModels(), undefined, "none while the read is under way");
+  release();
+  assert.deepEqual(await one, ["acme/a", "acme/b"]);
+  assert.deepEqual(await two, ["acme/a", "acme/b"]);
+  assert.equal((await price)?.promptUsd, 0);
+  assert.equal(reads, 1, "one read for all three");
+});
+
 test("app: its url, title and categories go as HTTP-Referer, X-OpenRouter-Title and X-OpenRouter-Categories; no app sends none, and never a visibility", async () => {
   const sent = async (over) => {
     const { fetch, seen } = fakeFetch([answered()]);

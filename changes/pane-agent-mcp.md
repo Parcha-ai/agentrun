@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+EXPERIMENTAL (a Codex or pi pane): the agent's own MCP servers, its revision's `mcp:` grants, reach a pane's session. Before, pi and Codex were given only the pane's `agentrun` server. The runner opens the agent's servers for the claim as it does for a headless run, from the revision's pin with the server's credentials. It serves each one on the pane's MCP server under the server's own name, with only the tools the agent is granted. pi's `mcp.json` and Codex's `[mcp_servers."<name>"]` name each server and read the pane's one token from the session's environment. Neither file holds a credential. Each call passes the run's one gate first, the same one as the pane's web tools and a headless call: the tool settings (a deny or a pin refuses it, and an `ask` is refused because a pane does not ask yet), then the run's tool quotas. A priced tool is refused unsent, since a pane has no run ledger to book its price under. Each call is journaled on the run like the pane's other tools.

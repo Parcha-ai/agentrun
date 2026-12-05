@@ -3,7 +3,7 @@
 // and `webFetch` are web's, through that guard: a case moved from serve calls them as it called serve's. `withEnv` as in
 // serve's test support.
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 
 export const guard = { fetch: publicFetch, check: publicCheck, html: readPage };
 

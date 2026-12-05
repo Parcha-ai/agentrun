@@ -1,10 +1,9 @@
-// Every provider is asked the same questions in the same words, so the arms differ only in who answers them.
+// Every provider is asked the same questions in the same words, so two providers' answers differ only in who gave them.
 import { createHash } from "node:crypto";
 import type { Fee } from "../fees.js";
 import type { Hit } from "../search.js";
 import { codeOf, costOf, costTogether } from "./failure.js";
 import { PASSAGES_MAX } from "./passages.js";
-import { type JevSetup, setupOf } from "./setup.js";
 
 /** What a provider said of one item: p(needed), or null where it refused the question. What is done with it is the
  *  step's (search.ts, fetch.ts), never the decider's. */
@@ -33,8 +32,6 @@ export type PageAnswers = { wall: Record<string, number> | null; injection: numb
 
 export interface WebDecider {
   readonly id: string;
-  /** What the decide layer does with this decider's scores in each step (setup.ts); absent: as under "shipped". */
-  readonly setup?: JevSetup;
   sift(query: string, hits: readonly Hit[], task: string | undefined, ctx: DecideContext): Promise<Verdicts>;
   judge(url: string, task: string, passages: readonly string[], ctx: DecideContext): Promise<Verdicts>;
   guard(url: string, status: number, text: string, ctx: DecideContext): Promise<PageAnswers>;
@@ -129,13 +126,13 @@ export function judgeRequest(url: string, task: string, passages: readonly strin
  *  provider is sent the same states. */
 export const STATE_BUDGET_BYTES = 90_000;
 /** The most questions one request asks: within the fewest any provider takes (Parallel's 100). A judge request asks
- *  at most PASSAGES_MAX, as many passages as a part has, so looking_for's FIND_CHUNKS_MAX chunks go in several: the
- *  lab's proxy refuses an anthropic request of more than 72 questions (at any size). */
+ *  at most PASSAGES_MAX, as many passages as a part has, so a find's FIND_CHUNKS_MAX chunks go in several: some
+ *  proxies in front of Anthropic's API refuse a request of more than 72 questions (at any size). */
 export const QUESTIONS_PER_REQUEST = 100;
 /** The most requests of one ask in flight at once. */
 export const REQUESTS_AT_ONCE = 4;
 /** The Jev model a decider sends on TypeSafe's own route when the caller names none: the version its thresholds were
- *  read on (INJECTION_THRESHOLD over 507 pages; THRESHOLD and LOW_RELEVANCE in C1 and D11), never the moving alias.
+ *  read on (THRESHOLD, LOW_RELEVANCE, and INJECTION_THRESHOLD over 507 pages), never the moving alias.
  *  TypeSafe: "If you have tuned confidence thresholds against one version, send that version's ID instead of the
  *  alias." OpenRouter's route names models its own way and is sent none: the provider's own default holds there. */
 export const JEV_MODEL = "jev-1.14.0";
@@ -228,24 +225,26 @@ const choiceOf = (answer: Record<string, unknown>): Record<string, number> | und
   answer.type === "choice" && isRecord(answer.probabilities) && Object.values(answer.probabilities).every(isUnit) ? (answer.probabilities as Record<string, number>) : undefined;
 
 /** What a host hands jevWebDecider: TypeSafe's key, agentrun-jev's jevProvider (web depends on no provider), Jev's price
- *  for the run's cap, and the fetch its requests go through when not the global one (a test's fake). */
+ *  for the run's cap, and the fetch its requests go through when not the global one (a test's fake). `key` may be read
+ *  straight from the environment: a missing or blank one throws. */
 export type JevWeb = {
-  key: string;
+  key: string | undefined;
   jevProvider: (options: { apiKey: string; fetch?: typeof fetch }) => DecisionAsker;
   price: DecisionPrice;
   fetch?: typeof fetch;
 };
-/** The web decider Jev gives on TypeSafe's route, as a host's web tools run it: JEV_MODEL on every request, results
- *  ranked under rerank+label, under the Jev setup `setup` names (setup.ts; DEFAULT_JEV_SETUP when none is given, an
- *  unknown name throws). Built from what it is handed alone, never from the process's environment: `null` (no TypeSafe
- *  key, or Jev turned off) gives none. */
-export function jevWebDecider(jev: JevWeb | null, setup?: string): { decider: WebDecider; policy: "rerank+label"; model: typeof JEV_MODEL; setup: JevSetup } | undefined {
+/** The web decider Jev gives on TypeSafe's route, as a host's web tools run it (WebConfig.judge.decider): JEV_MODEL on
+ *  every request. Built from what it is handed alone, never from the process's environment: `null` (no TypeSafe key, or
+ *  Jev turned off) gives none. */
+export function jevWebDecider(jev: JevWeb): { decider: WebDecider; model: typeof JEV_MODEL };
+export function jevWebDecider(jev: null): undefined;
+export function jevWebDecider(jev: JevWeb | null): { decider: WebDecider; model: typeof JEV_MODEL } | undefined;
+export function jevWebDecider(jev: JevWeb | null): { decider: WebDecider; model: typeof JEV_MODEL } | undefined {
   if (jev === null) return undefined;
   if (typeof jev?.key !== "string" || jev.key.trim() === "") throw new TypeError("jevWebDecider needs TypeSafe's key, or null for no Jev");
-  const chosen = setupOf(setup);
   const provider = jev.jevProvider({ apiKey: jev.key, ...(jev.fetch ? { fetch: jev.fetch } : {}) });
   // Jev's provider on TypeSafe's route needs TYPESAFE_API_KEY, so deciderFrom pins JEV_MODEL (pinnedModel), as for any caller.
-  return { decider: { ...deciderFrom(provider, { price: jev.price }), setup: chosen }, policy: "rerank+label", model: JEV_MODEL, setup: chosen };
+  return { decider: deciderFrom(provider, { price: jev.price }), model: JEV_MODEL };
 }
 
 export function deciderFrom(provider: DecisionAsker, options: DeciderOptions): WebDecider {

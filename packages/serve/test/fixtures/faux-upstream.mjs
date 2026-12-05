@@ -86,6 +86,12 @@ export default async function fakeUpstream(url, init = {}) {
     return new Response("not a model request: its body is not JSON", { status: 400 });
   }
   if (process.env.AGENTRUN_TEST_FAUX_UPSTREAM_CALLS) appendFileSync(process.env.AGENTRUN_TEST_FAUX_UPSTREAM_CALLS, `${JSON.stringify({ path, key: headers.get("x-api-key") ?? headers.get("authorization"), body })}\n`);
+  if (process.env.AGENTRUN_TEST_FAUX_UPSTREAM === "hang") {
+    return new Promise((_, reject) => {
+      if (init.signal?.aborted) reject(init.signal.reason);
+      init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+    });
+  }
   const limited = LIMITS[process.env.AGENTRUN_TEST_FAUX_UPSTREAM ?? ""]?.[path];
   if (limited) return new Response(JSON.stringify(limited.body), { status: limited.status, headers: { "content-type": "application/json", "retry-after": "30" } });
   if (path === "/v1/messages") return anthropic(body);

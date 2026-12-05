@@ -136,7 +136,7 @@ test("max_cost_usd applies to a gateway model the catalog prices: its response p
   assert.equal((await api("POST", "/agents", agent("unpriced", { model: "agent-model/not-a-catalog-model" }))).status, 201);
   const refused = await api("POST", "/agents/unpriced/runs", { input: { content: "What is six times seven?" }, max_cost_usd: 1 });
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.match(JSON.stringify(refused.body), /The model agent-model\/not-a-catalog-model has no price here, so a run's spend cap cannot be kept on it/);
+  assert.match(JSON.stringify(refused.body), /The model not-a-catalog-model has no price here, so a run's spend cap cannot be kept on it/, "named as the gateway is asked for it, as under bare ids");
   assert.equal(endpoint.models.length, asked, "the gateway was asked nothing for it");
   // With no cap the same model runs, and its answer has no price: the run's cost is unknown, never $0.
   const free = await run("free", "agent-model/not-a-catalog-model", {});
@@ -237,7 +237,7 @@ test("a namespaced gateway id on the route prefix (agent-model/fireworks/kimi-k3
     for (const ref of ["agent-model/fireworks/kimi-k3", "agent-model/cerebras/qwen-3.8-27b", "agent-model/kimi-k3"]) {
       assert.deepEqual(await unpricedModels(env, ref, ["default"], harness), [], `${harness} on ${ref}: priced`);
     }
-    assert.deepEqual(await unpricedModels(env, "agent-model/fireworks/not-a-catalog-model", ["default"], harness), ["agent-model/fireworks/not-a-catalog-model"], `${harness}: an unlisted id stays unpriced`);
+    assert.deepEqual(await unpricedModels(env, "agent-model/fireworks/not-a-catalog-model", ["default"], harness), ["fireworks/not-a-catalog-model"], `${harness}: an unlisted id stays unpriced, named as the gateway is asked for it`);
   }
 });
 

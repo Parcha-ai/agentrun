@@ -24,9 +24,13 @@
 // stop or its park). So do ffmpeg ending by itself (a crash, a full disk) and the screen's watch ending past
 // RECORDING_LIMITS.rewatches tries: each says so on the run's timeline, in words. The run itself never fails because of
 // the recorder.
+//
+// In Mode 2 a server need not be on the runner's machine, so each file, once finished, goes to the run's Archil disk and
+// leaves this machine (RecordInput.keep, recordings-disk.ts): the names and bytes there count as taken, and toward the
+// cap, too. A file that can't be put there stays here, and the timeline says so.
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { mkdir, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { Result, ScreenFrame, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import type { LiveViewHost } from "@parcha/pi-browser/live-view";
@@ -57,6 +61,9 @@ export interface Recording {
   /** Ends the recording: the newest frame written once more (so the video lasts until now), ffmpeg's input closed and its
    *  file finished, the watch let go. Idempotent; never throws. */
   stop(why: RecordingStop): Promise<void>;
+  /** Resolves once each of its finished files is off this machine (RecordInput.keep), or was said not to be: so a claim
+   *  lets its computer go at the stop, and waits for this after. At once with no keep. Never throws. */
+  kept(): Promise<void>;
   facts(): RecordingFacts;
 }
 
@@ -88,6 +95,16 @@ export function sessionRecordings(view: Pick<LiveViewHost, "watch">, record: ((i
   };
 }
 
+/** Where a run's finished files go besides this machine (recordings-disk.ts diskRecordings, in Mode 2), one for every
+ *  recording of a claim: `listed`, the files already there, by name (`<computer>.mp4`) and bytes; `keep`, file `name`,
+ *  finished at `path` on this machine, put there with its facts and then removed here; `bytes`, the bytes there as this
+ *  keep knows them (its last listing and every file kept since, by any of the claim's recordings), read at each cap check. */
+export interface RecordingsKeep {
+  listed(): Promise<readonly { readonly name: string; readonly bytes: number }[]>;
+  keep(name: string, path: string): Promise<void>;
+  bytes(): number;
+}
+
 export type RecordInput = {
   readonly watch: RecordWatch;
   /** The run's recordings folder on this machine (recordingsFolder): made when the first frame comes. */
@@ -97,6 +114,8 @@ export type RecordInput = {
   readonly kind: "desktop" | "phone" | "browser";
   /** A line on the run's timeline. */
   readonly say: (words: string) => void;
+  /** Mode 2: where each finished file goes, off this machine (RecordingsKeep). Absent: the files stay here. */
+  readonly keep?: RecordingsKeep;
   /** For tests: the program run in ffmpeg's place, the bounds, and where a line for the operator goes (default stderr). */
   readonly ffmpeg?: string;
   readonly limits?: Partial<typeof RECORDING_LIMITS>;
@@ -177,6 +196,8 @@ export function startRecording(input: RecordInput): Recording {
   let written = 0;
   let dropped = 0;
   let thinned = 0;
+  /** The files being put off this machine (kept() waits on them). */
+  const keeps: Promise<void>[] = [];
   /** Watches ended in a row with no frame between. */
   let misses = 0;
   /** Set once the recording ends: why, in words, or "" when it was stopped. */
@@ -208,7 +229,8 @@ export function startRecording(input: RecordInput): Recording {
   /** The bytes of every video in the run's folder: the byte cap is the run's, so it counts a park's earlier files and the
    *  files of the run's other recordings (a browser's sessions, each its own, can record at once). */
   const runBytes = async (listed?: readonly string[]): Promise<number> => {
-    let total = 0;
+    // The run's files already off this machine (input.keep): the claim's other recordings' too, as they are kept.
+    let total = input.keep?.bytes() ?? 0;
     for (const one of (listed ?? (await readdir(input.folder).catch(() => []))).filter((name) => name.endsWith(".mp4"))) total += await stat(join(input.folder, one)).then((file) => file.size, () => 0);
     return total;
   };
@@ -222,6 +244,20 @@ export function startRecording(input: RecordInput): Recording {
       await mkdir(input.folder, { recursive: true, mode: 0o700 });
       const listed = await readdir(input.folder);
       const taken = new Set(listed);
+      if (input.keep) {
+        // The run's files already off this machine (a park's on another runner, this run's other recordings' kept ones):
+        // their names are taken, so a file never replaces one there, and their bytes count toward the cap. Names that
+        // can't be read can't be checked: the recording stops rather than risk putting a file over one there.
+        let there: Awaited<ReturnType<RecordingsKeep["listed"]>>;
+        try {
+          there = await input.keep.listed();
+        } catch (error) {
+          log(`the run's kept recordings could not be listed: ${(error as Error)?.message ?? error}`);
+          void finish("the run's disk did not answer, so the names already saved there could not be checked");
+          return undefined;
+        }
+        for (const one of there) taken.add(one.name);
+      }
       bytes = await runBytes(listed);
       let n = 1;
       while (taken.has(fileName(input.tag, n))) n += 1;
@@ -267,17 +303,41 @@ export function startRecording(input: RecordInput): Recording {
     return opened;
   };
 
+  /** File `kept`, ended, put off this machine (input.keep), beside the recording: kept() waits on it. A file that can't be
+   *  put there stays here, said on the timeline; an empty one (ffmpeg wrote nothing) is not put there. */
+  const keepPart = (kept: Part): void => {
+    const keep = input.keep;
+    if (!keep) return;
+    keeps.push((async () => {
+      const size = await stat(kept.path).then((file) => file.size, () => 0);
+      if (size === 0) return;
+      try {
+        await keep.keep(basename(kept.path), kept.path);
+      } catch (error) {
+        const why = (error as Error)?.message ?? String(error);
+        log(`${kept.name} was not put on the run's disk: ${why}`);
+        say(`${kept.name} could not be saved to the run's disk, so only this runner has it: ${why}`);
+      }
+    })());
+  };
+
   /** The file for `frame`'s format, made `part`: the one before ended (its newest frame once more, so it lasts until
    *  the change), the next opened. The end of the recording waits on it. */
   const switchPart = async (frame: ScreenFrame): Promise<void> => {
     const before = part;
     part = undefined;
-    if (before) await endPart(before, last && last.format === before.format ? last.bytes : undefined);
+    if (before) {
+      await endPart(before, last && last.format === before.format ? last.bytes : undefined);
+      keepPart(before);
+    }
     if (over !== undefined) return;
     const opened = await openPart(frame, before);
     if (!opened) return;
     // Stopped while it opened: its file ends at once.
-    if (over !== undefined) return void (await endPart(opened));
+    if (over !== undefined) {
+      await endPart(opened);
+      return keepPart(opened);
+    }
     part = opened;
   };
 
@@ -374,6 +434,7 @@ export function startRecording(input: RecordInput): Recording {
       // own): at a stop and at a cap alike; an ffmpeg that ended takes nothing.
       const newest = slot ?? last;
       await endPart(ending, !busy && newest && newest.format === ending.format ? newest.bytes : undefined);
+      keepPart(ending);
     }
     // An ended recording keeps no picture: the claim holds each of its run's recordings until its own end.
     slot = undefined;
@@ -387,6 +448,11 @@ export function startRecording(input: RecordInput): Recording {
     async stop(why) {
       if (over === undefined && why === "parked" && files.length > 0) say(`The recording of ${what} pauses while the run is parked: it goes on in a new file when the run resumes.`);
       await finish().catch(() => undefined);
+    },
+    // The files kept after the stop: each keepPart is called before the stop's end, so every one is in `keeps` by then.
+    kept: async () => {
+      await finished?.catch(() => undefined);
+      await Promise.all(keeps);
     },
     facts: () => ({ files: [...files], written, dropped, thinned, ...(over ? { ended: over } : {}) }),
   };

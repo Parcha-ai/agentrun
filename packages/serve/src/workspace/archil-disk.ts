@@ -43,6 +43,7 @@
 //   somewhere below 14 MB, measured live) and the exit code. The SDK retries it only when the connection failed, so a
 //   line never runs twice. With no image, Archil's default exec image (measured live: git 2.34.1); serve's claim names
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
+import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
@@ -200,13 +201,42 @@ function checkS3Url(s3BaseUrl: unknown, region: string, baseUrl: string | undefi
 class S3CallError extends Error {
   readonly status: number;
   readonly code: string | undefined;
-  constructor(operation: string, status: number, statusText: string, body: string) {
+  /** Archil's answer, for the runner log (archil-again.ts archilAnswer): its body (an XML error, never an object's
+   *  bytes), its request id, and how long its Retry-After asked to wait. */
+  readonly body: string;
+  readonly requestId: string | undefined;
+  readonly retryAfterMs: number | undefined;
+  constructor(operation: string, status: number, statusText: string, body: string, headers?: Headers) {
     const code = /<Code>([^<]*)<\/Code>/.exec(body)?.[1];
     super(`S3 ${operation} failed: ${status}${code === undefined ? "" : ` ${code}`} ${statusText}`.trim());
     this.name = "S3CallError";
     this.status = status;
     this.code = code;
+    this.body = body.slice(0, 2_000);
+    this.requestId = headers?.get("x-amz-request-id") ?? /<RequestId>([^<]*)<\/RequestId>/.exec(body)?.[1] ?? undefined;
+    this.retryAfterMs = retryAfterMsOf(headers?.get("retry-after"));
   }
+}
+
+/** A Retry-After header's wait in ms: seconds, or an HTTP date; undefined when there is none or it can't be read. */
+function retryAfterMsOf(value: string | null | undefined): number | undefined {
+  if (value === null || value === undefined || value.trim() === "") return undefined;
+  if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1_000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
+}
+
+/** `error` marked with how long its call ran, from `at` (its tries the SDK made again included), for the runner log
+ *  (archil-again.ts archilAnswer). The first mark stays. */
+function timed(error: unknown, at: number): unknown {
+  if (error !== null && typeof error === "object" && !Object.hasOwn(error, "archilMs")) {
+    try {
+      Object.defineProperty(error, "archilMs", { value: Date.now() - at, enumerable: false });
+    } catch {
+      // A frozen error keeps no mark.
+    }
+  }
+  return error;
 }
 
 const RANGE_TRIES = 3;
@@ -217,6 +247,12 @@ const ONE_PUT_MAX = 16 * 1024 * 1024;
 const PUT_TRIES = 3;
 /** How long one try of a create's PUT or complete may take. */
 const WRITE_TIMEOUT_MS = 300_000;
+/** The owner every write that can make an object gives it, and any folder the gateway makes above it: the tool user a
+ *  mount's commands run as (mount-archil.ts). Without it the gateway makes them root's (0:0), and an overwrite without it
+ *  turns the tool user's file into root's. No mode: a new file is 0644, a folder 0755, as without it (an overwrite sets
+ *  0644 either way). */
+const OWNER = { uid: ARCHIL_TOOL_UID, gid: ARCHIL_TOOL_UID } as const;
+const OWNER_HEADERS = { "x-archil-uid": String(ARCHIL_TOOL_UID), "x-archil-gid": String(ARCHIL_TOOL_UID) } as const;
 const transient = (status: number): boolean => status === 429 || status >= 500;
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 /** A fetch failure's words when it was a redirect, which is never followed (the key would go with it). */
@@ -313,7 +349,14 @@ class SdkArchilDisk implements ArchilDisk {
 
   /** `call` made with the client and the disk. */
   async #call<T>(call: (sdk: { readonly client: ArchilClient; readonly disk: SdkDisk }) => Promise<T>): Promise<T> {
-    return call(await this.#sdk()).catch((error: unknown) => this.#after(error));
+    const at = Date.now();
+    return call(await this.#sdk()).catch(async (error: unknown) => {
+      try {
+        return await this.#after(error);
+      } catch (thrown) {
+        throw timed(thrown, at);
+      }
+    });
   }
 
   /** Throws `error`. A 404 is a missing key, or the disk itself removed at Archil since #sdk looked it up: the disk is
@@ -338,7 +381,8 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }> {
-    const got = await this.#ranged(key, range, () => AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS));
+    const at = Date.now();
+    const got = await this.#ranged(key, range, () => AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS)).catch((error: unknown) => { throw timed(error, at); });
     if (got.response === undefined) return { status: 416, body: new Uint8Array(0) };
     // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
     return { status: got.response.status, body: await slice(got.response, got.skip, got.limit) };
@@ -365,7 +409,8 @@ class SdkArchilDisk implements ArchilDisk {
       arm();
       return idle.signal;
     };
-    const got = await this.#ranged(key, range, tried).finally(() => clearTimeout(timer));
+    const at = Date.now();
+    const got = await this.#ranged(key, range, tried).catch((error: unknown) => { throw timed(error, at); }).finally(() => clearTimeout(timer));
     if (got.response === undefined) return;
     const reader = got.response.body?.getReader();
     if (reader === undefined) return;
@@ -431,22 +476,22 @@ class SdkArchilDisk implements ArchilDisk {
         await pause(100 * 2 ** attempt);
         continue;
       }
-      return this.#after(new S3CallError("GetObject (ranged)", response.status, response.statusText, body));
+      return this.#after(new S3CallError("GetObject (ranged)", response.status, response.statusText, body, response.headers));
     }
   }
 
   async putObject(key: string, body: Uint8Array): Promise<void> {
-    await this.#call(({ disk }) => disk.putObject(key, body));
+    await this.#call(({ disk }) => disk.putObject(key, body, OWNER));
   }
 
   async createObject(key: string, body: Uint8Array): Promise<boolean> {
     return body.length <= ONE_PUT_MAX ? this.#putNew(key, body) : this.#putNewInParts(key, body);
   }
 
-  /** A conditional call of this module's own to `url` (`method`, `body`, `contentType`). A redirect is never followed:
-   *  it fails RedirectRefused, which no caller tries again. */
-  async #conditional(url: string, method: "PUT" | "POST", body: Uint8Array<ArrayBuffer> | string, contentType: string): Promise<Response> {
-    const headers = { Authorization: `Bearer ${await this.#key()}`, "Content-Type": contentType, "If-None-Match": "*" };
+  /** A conditional call of this module's own to `url` (`method`, `body`, `contentType`, and `extra` headers). A redirect
+   *  is never followed: it fails RedirectRefused, which no caller tries again. */
+  async #conditional(url: string, method: "PUT" | "POST", body: Uint8Array<ArrayBuffer> | string, contentType: string, extra: Readonly<Record<string, string>> = {}): Promise<Response> {
+    const headers = { ...extra, Authorization: `Bearer ${await this.#key()}`, "Content-Type": contentType, "If-None-Match": "*" };
     try {
       return await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) });
     } catch (error) {
@@ -467,7 +512,7 @@ class SdkArchilDisk implements ArchilDisk {
     for (let attempt = 1; ; attempt++) {
       let response: Response;
       try {
-        response = await this.#conditional(url, "PUT", sent, "application/octet-stream");
+        response = await this.#conditional(url, "PUT", sent, "application/octet-stream", OWNER_HEADERS);
       } catch (error) {
         if (error instanceof RedirectRefused) throw error;
         if (attempt >= PUT_TRIES) {
@@ -485,14 +530,14 @@ class SdkArchilDisk implements ArchilDisk {
         continue;
       }
       if (transient(response.status) && (await this.#holds(key, body).catch(() => false))) return true;
-      return this.#after(new S3CallError("PutObject (If-None-Match: *)", response.status, response.statusText, words));
+      return this.#after(new S3CallError("PutObject (If-None-Match: *)", response.status, response.statusText, words, response.headers));
     }
   }
 
   /** The SDK's multipart upload of `body` in parts of ONE_PUT_MAX, finished by a conditional complete (#completeNew); an
    *  upload that made nothing is aborted. */
   async #putNewInParts(key: string, body: Uint8Array): Promise<boolean> {
-    const { uploadId } = await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream"));
+    const { uploadId } = await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream", OWNER));
     let made = false;
     try {
       const parts: { readonly partNumber: number; readonly etag: string }[] = [];
@@ -526,7 +571,7 @@ class SdkArchilDisk implements ArchilDisk {
     if (response.ok && !failedIn200) return true;
     if (response.status === 412 || (failedIn200 && /<Code>PreconditionFailed<\/Code>/.test(words ?? ""))) return false;
     if ((failedIn200 || transient(response.status)) && (await this.#holds(key, body).catch(() => false))) return true;
-    return this.#after(new S3CallError("CompleteMultipartUpload (If-None-Match: *)", response.status, response.statusText, words ?? ""));
+    return this.#after(new S3CallError("CompleteMultipartUpload (If-None-Match: *)", response.status, response.statusText, words ?? "", response.headers));
   }
 
   /** Whether the object at `key` is `body`, byte for byte: one byte past its length is asked for, so a longer object is
@@ -542,11 +587,11 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async appendObject(key: string, body: Uint8Array): Promise<void> {
-    await this.#call(({ disk }) => disk.appendObject(key, body));
+    await this.#call(({ disk }) => disk.appendObject(key, body, OWNER));
   }
 
   async createUpload(key: string): Promise<string> {
-    return (await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream"))).uploadId;
+    return (await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream", OWNER))).uploadId;
   }
 
   async uploadPart(key: string, uploadId: string, partNumber: number, body: Uint8Array): Promise<UploadedPart> {

@@ -1,0 +1,25 @@
+{
+  "v": 2,
+  "name": "keyed",
+  "schemas": {
+    "In": { "type": "object", "required": ["topic", "items"], "properties": { "topic": { "type": "string" }, "items": { "type": "array", "items": { "type": "string" } } } },
+    "Any": { "type": "object" },
+    "Notes": { "type": "object", "required": ["summary"], "properties": { "summary": { "type": "string" } } },
+    "Verdict": { "type": "object", "additionalProperties": false, "required": ["valid"], "properties": { "valid": { "type": "boolean", "description": "Does the text say something?" } } }
+  },
+  "input": { "schemaId": "In" },
+  "output": { "schemaId": "Any", "path": "draft" },
+  "root": {
+    "node": "chain",
+    "steps": [
+      { "node": "agent", "label": "draft", "instructions": "Draft a note on {topic}.", "state": { "topic": "{topic}" }, "out": "Notes" },
+      { "node": "judge", "label": "check", "state": { "text": "{draft.summary}", "whole": "{draft}", "quoted": "About {state.draft.summary}." }, "out": "Verdict", "as": "verdict", "requires": ["draft.summary"] },
+      { "node": "code", "label": "tally", "code": "s => ({ n: s.draft.summary.length })" },
+      { "node": "map", "label": "each", "itemsPath": "items", "as": "outs", "resultPath": "line", "body": { "node": "chain", "steps": [
+        { "node": "agent", "label": "line", "instructions": "One line.", "state": { "item": "{item}", "about": "{draft.summary}" }, "out": "Notes" },
+        { "node": "judge", "label": "grade", "state": { "text": "{line.summary}" }, "out": "Verdict", "as": "graded" }
+      ] } },
+      { "node": "escalate", "label": "stop", "when": { "predicate": "empty", "path": "draft.summary" }, "kind": "review", "stage": "end", "summary": "Nothing in {draft.summary}." }
+    ]
+  }
+}

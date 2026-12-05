@@ -5,7 +5,8 @@
 // here are fakes; createWeb's holds are the ones serve hands a run's Web at its start.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createWeb, searchBreaker, searchInTurn } from "../dist/index.js";
+import { createWeb, searchBreaker } from "../dist/index.js";
+import { searchInTurn } from "../dist/server.js";
 import { SEARCH_UNAVAILABLE, withKeyBreaker } from "../dist/search.js";
 
 const NOW = Date.parse("2026-11-28T03:40:00Z");

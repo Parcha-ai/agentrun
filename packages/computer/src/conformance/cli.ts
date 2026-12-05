@@ -64,7 +64,8 @@ const USAGE = `usage: pnpm --filter @parcha/agentrun-computer run conformance --
        pnpm --filter @parcha/agentrun-computer run conformance --provider <id>|<module.js> [--image <image>] --tti <n> [--burst <n>] [--run <id>] [--json]
   --provider  a computer in the registry (${providerIds.join(", ")}), or a module path: a provider file that exports
               create(options), or a conformance module that exports createProvider() (and, for the drift case,
-              createDriftedProvider(); for the mount cases, mountFor(kind), a fresh run folder for that mount kind)
+              createDriftedProvider(); for the mount cases, mountFor(kind), a fresh run folder for that mount kind;
+              cases, its own, run beside the suite's)
   --image     the image every computer starts from (default the module's conformanceImage(), else debian:bookworm-slim)
   --only      run only these groups (health, exec, files, process, provider, drift, mount, screen, input, touch,
               apps, lifetime, gpu; browser, run alone for a provider of kind browser) or case ids; a run that leaves Core cases out is partial: no Core verdict, and exit 3 when
@@ -121,6 +122,8 @@ interface Args {
 	tti?: number;
 	/** --burst: computers timed all at once. */
 	burst?: number;
+	/** --only's names the suite's cases do not hold: each must be a case id of the module's own (ConformanceModule.cases). */
+	unknownOnly?: string[];
 	json: boolean;
 	help: boolean;
 }
@@ -136,6 +139,13 @@ function gpuOf(text: string): { type: string; count: number } {
 function computersOf(flag: string, given: string): number {
 	if (!/^[1-9][0-9]*$/.test(given) || !Number.isSafeInteger(Number(given))) throw new Usage(`${flag}: ${JSON.stringify(given)} is not a whole number of computers, 1 or more`);
 	return Number(given);
+}
+
+/** Why an --only name is neither a group nor a case id of these cases, or undefined when it is one. */
+function onlyProblem(name: string, cases: readonly Case[]): string | undefined {
+	const groups = [...new Set(cases.map((c) => c.group))];
+	if (groups.includes(name as Case["group"]) || cases.some((c) => c.id === name)) return undefined;
+	return `--only: ${name} is neither a group (${groups.join(", ")}) nor a case id`;
 }
 
 function parse(argv: string[], cases: Case[]): Args {
@@ -201,16 +211,13 @@ function parse(argv: string[], cases: Case[]): Args {
 		};
 	}
 	if (args.kind !== undefined && args.only !== undefined) throw new Usage("--kind and --only go apart: a kind runs its own cases");
-	const groups = [...new Set(cases.map((c) => c.group))];
-	for (const name of args.only ?? []) {
-		if (!groups.includes(name as Case["group"]) && !cases.some((c) => c.id === name)) {
-			throw new Usage(`--only: ${name} is neither a group (${groups.join(", ")}) nor a case id`);
-		}
-	}
+	// A name the suite lacks may be a case of the module's own, known once it loads: main checks it then.
+	const unknownOnly = (args.only ?? []).filter((name) => onlyProblem(name, cases) !== undefined);
 	return {
 		provider: args.provider,
 		...(args.image === undefined ? {} : { image: args.image }),
 		...(args.only ? { only: args.only } : {}),
+		...(unknownOnly.length > 0 ? { unknownOnly } : {}),
 		...(args.kind ? { kind: args.kind } : {}),
 		...(args.fixture ? { fixture: args.fixture } : {}),
 		...(args.gpu ? { gpu: args.gpu } : {}),
@@ -241,6 +248,8 @@ interface Target {
 	notes?: string[];
 	/** The module's clock: conformanceClock. */
 	clock?: Clock;
+	/** The module's own cases, run beside the suite's. */
+	cases?: Case[];
 }
 
 /** A bare name, which is an id; a module path has a slash or an extension. */
@@ -365,6 +374,12 @@ async function load(label: string, module: Partial<ConformanceModule>, options: 
 		if (typeof now !== "function" || typeof sleep !== "function") throw new Usage(`${label}: conformanceClock is not a clock: it has no now() and sleep(ms)`);
 		target.clock = clock as Clock;
 	}
+	const cases: unknown = module.cases;
+	if (cases !== undefined) {
+		const isCase = (one: unknown) => typeof (one as Case | null)?.id === "string" && typeof (one as Case).run === "function" && Array.isArray((one as Case).needs);
+		if (!Array.isArray(cases) || !cases.every(isCase)) throw new Usage(`${label}: cases is not an array of cases, each with an id, its needs and run(t)`);
+		target.cases = cases as Case[];
+	}
 	return target;
 }
 
@@ -404,9 +419,10 @@ async function execStreamMain(name: string, { machine, quick }: { machine: strin
 export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 	const { stdout = process.stdout, stderr = process.stderr, signal, progress = false } = io;
 	let args: Args;
+	// --only is read against every case either set holds; the set itself is chosen once the provider says its kind.
+	const suite = io.cases ?? [...conformanceCases, ...browserCases.filter((c) => !conformanceCases.includes(c))];
 	try {
-		// --only is read against every case either set holds; the set itself is chosen once the provider says its kind.
-		args = parse(argv, io.cases ?? [...conformanceCases, ...browserCases.filter((c) => !conformanceCases.includes(c))]);
+		args = parse(argv, suite);
 	} catch (error) {
 		await write(stderr, `${(error as Error).message}\n${USAGE}\n`);
 		return 2;
@@ -432,6 +448,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 		}
 		return 1;
 	}
+	// An --only name the suite lacks must be a case of the module's own.
+	const unknown = (args.unknownOnly ?? []).map((name) => onlyProblem(name, [...suite, ...(target.cases ?? [])])).find(Boolean);
+	if (unknown !== undefined) {
+		await write(stderr, `${unknown}\n${USAGE}\n`);
+		return 2;
+	}
 	// The test's clock, else the module's, else the runner's wall clock.
 	const clock = io.clock ?? target.clock;
 	const onResult = progress ? (r: CaseResult) => stderr.write(`${r.status === "pass" ? "✓" : r.status === "fail" ? "✗" : "-"} ${r.id}\n`) : undefined;
@@ -450,7 +472,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 		await write(stdout, args.json ? `${JSON.stringify(report, null, 2)}\n` : formatTti(report));
 		return report.pass ? 0 : 1;
 	}
-	const cases = io.cases ?? casesFor(target.provider.capabilities().kind);
+	const cases = [...(io.cases ?? casesFor(target.provider.capabilities().kind)), ...(target.cases ?? [])];
 	const report = await runConformance(target.provider, {
 		image: args.image ?? target.image ?? DEFAULT_IMAGE,
 		...(target.notes && target.notes.length > 0 ? { notes: target.notes } : {}),

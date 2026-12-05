@@ -267,9 +267,9 @@ describe("a decision agent", () => {
     expect(DECISION_STARTER.root.steps[0]).not.toHaveProperty("provider");
   });
 
-  // A server runs a code node only when its operator allows them (--allow-code-nodes), and refuses the run of a
-  // workflow that holds one otherwise: a starter with one would make agents whose every run a default server refuses.
-  it("has no code node anywhere, on any provider, so a default server runs it", () => {
+  // The starter is the smallest workflow that decides: no code node, and no shell or executor call, which a server
+  // refuses.
+  it("has no code node anywhere, on any provider, and no shell or executor call", () => {
     const kinds = (node: unknown): string[] => {
       if (Array.isArray(node)) return node.flatMap(kinds);
       if (!node || typeof node !== "object") return [];
@@ -302,8 +302,8 @@ describe("a general workflow agent", () => {
     expect(createBody({ name: "W", description: "", instructions: "", harness: WORKFLOW, tools: [], decisionProvider: "parallel" }).definition.workflow).toEqual(WORKFLOW_STARTER);
   });
 
-  // A default server refuses the run of a workflow with a code node (no --allow-code-nodes), and a decision node needs a
-  // decision provider: the general starter has neither, so any server runs it.
+  // A decision node needs a decision provider: the general starter has none, nor a code node, so any server runs it as
+  // one agent step.
   it("has no code node and no decision node: one agent step in a chain, with an example input", () => {
     const kinds = (node: unknown): string[] => {
       if (Array.isArray(node)) return node.flatMap(kinds);
@@ -372,6 +372,13 @@ describe("toolOffers, a tool object that doesn't say whether it's available", ()
     // No `harnesses` served: no harness runs it here.
     expect(toolOffers([{ name: "read" }])).toEqual([{ name: "read", available: true, harnesses: [] }]);
     expect(toolOffers([{ name: "read", available: false, harnesses: ["pi", "claude-agent", "codex", "opencode"] }])).toEqual([{ name: "read", available: false, harnesses: ["pi", "claude-agent", "codex", "opencode"] }]);
+  });
+});
+
+describe("the recorded capabilities", () => {
+  it("name as a workflow's node tools exactly the tools a model node may name, as the server derives the one from the other", () => {
+    const body = caps.body as unknown as { tools: { name: string; nodes?: boolean }[]; workflows: { node_tools: string[] } };
+    expect(body.workflows.node_tools).toEqual(body.tools.filter((tool) => tool.nodes).map((tool) => tool.name));
   });
 });
 

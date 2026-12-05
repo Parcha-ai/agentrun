@@ -115,6 +115,54 @@ test("a paid tool call is refused the same way: parallel, with no allowance and 
   assert.ok(Math.abs(held.heldUsd - 0.01) < TOL, JSON.stringify(held));
 });
 
+test("fal's allowance pays fal's jobs, then the pool: a job is held on what fal's allowance has left; spent, with no pool, the next is refused naming fal; with no fal allowance the pool pays it", async () => {
+  const job = (paid, id) => paid.admit({ id, name: "fal fal-ai/flux/schnell", holdUsd: 0.003, basis: "its price", chargedBy: "fal", tool: "fal", onModelKey: true });
+  // One $0.003 job spent of fal's $0.006 and no pool: the next is held on what fal's allowance has left.
+  const half = await (await capOn({ capUsd: 0.006, allowances: [allowance("fal", 0.006)], spent: [{ usd: 0.003, by: "fal" }] })).tools();
+  assert.ok(Math.abs((await job(half, "j2")).heldUsd - 0.003) < TOL, "held on fal's allowance");
+  // fal's allowance spent and no pool: refused before it is sent, naming fal, never paid by anthropic's allowance.
+  const spent = await (await capOn({ capUsd: 1.006, allowances: [allowance("fal", 0.006), allowance("anthropic", 1)], spent: [{ usd: 0.006, by: "fal" }] })).tools();
+  await assert.rejects(job(spent, "j3"), (error) => {
+    assert.equal(error.code, "spend_cap_reached");
+    assert.ok(error.message.startsWith(PAID_CODE), error.message);
+    assert.match(error.message, /fal's allowance and the run's remaining budget can't cover this request/);
+    assert.equal(error.forGood, false, "a raise can fix it: the run parks");
+    return true;
+  });
+  // Settled through the run's own booking: each job admitted and settled at its price draws fal's allowance, never the
+  // pool, so with fal's $0.006 spent the third is refused, and a model request still has anthropic's whole allowance.
+  const run = await capOn({ capUsd: 1.006, allowances: [allowance("fal", 0.006), allowance("anthropic", 1)], chargedBy: "anthropic" });
+  const booked = await run.tools();
+  for (const id of ["s1", "s2"]) {
+    await job(booked, id);
+    await booked.settle(id, 0.003);
+  }
+  await assert.rejects(job(booked, "s3"), /fal's allowance and the run's remaining budget can't cover this request/);
+  const model = await run.ask();
+  assert.ok(model && !("refuse" in model), `anthropic's request is admitted on its own allowance: ${JSON.stringify(model)}`);
+  assert.ok(model.holdUsd > 1 - TOL && model.holdUsd <= 1 + TOL, `held at anthropic's whole $1: fal's spend took none of it nor of the pool: ${model.holdUsd}`);
+  // With no fal allowance, the pool (other_usd: the workspace's cash) pays fal's job; spent, the next is refused.
+  const cash = await (await capOn({ capUsd: 1.003, allowances: [allowance("anthropic", 1)] })).tools();
+  assert.ok(Math.abs((await job(cash, "c1")).heldUsd - 0.003) < TOL, "the pool pays fal");
+  const drained = await (await capOn({ capUsd: 1.003, allowances: [allowance("anthropic", 1)], spent: [{ usd: 0.003, by: "fal" }] })).tools();
+  await assert.rejects(job(drained, "c2"), /fal has no allowance/);
+});
+
+test("a direct fal job (a server's own FAL_KEY: charged by fal, on no model key) draws fal's allowance as a gateway job does", async () => {
+  const job = (paid, id) => paid.admit({ id, name: "fal fal-ai/flux/schnell", holdUsd: 0.003, basis: "its price", chargedBy: "fal", tool: "fal" });
+  const half = await (await capOn({ capUsd: 0.006, allowances: [allowance("fal", 0.006)], spent: [{ usd: 0.003, by: "fal" }] })).tools();
+  assert.ok(Math.abs((await job(half, "d1")).heldUsd - 0.003) < TOL, "held on fal's allowance");
+  const run = await capOn({ capUsd: 1.006, allowances: [allowance("fal", 0.006), allowance("anthropic", 1)], chargedBy: "anthropic" });
+  const booked = await run.tools();
+  for (const id of ["d2", "d3"]) {
+    await job(booked, id);
+    await booked.settle(id, 0.003);
+  }
+  await assert.rejects(job(booked, "d4"), /fal's allowance and the run's remaining budget can't cover this request/);
+  const model = await run.ask();
+  assert.ok(model && !("refuse" in model) && model.holdUsd > 1 - TOL, `fal's direct spend took none of anthropic's allowance: ${JSON.stringify(model)}`);
+});
+
 test("concurrent holds can't overdraw one allowance: daytona's $1 takes one $0.60 hold, refuses the second, and openai's $5 still holds all of its own", async () => {
   const { tools } = await capOn({ capUsd: 6, allowances: [allowance("daytona", 1), allowance("openai", 5)] });
   const paid = await tools();
@@ -390,3 +438,45 @@ async function modelRequestsOf(store) {
     await harness.close(ctx);
   }
 }
+
+test("a run on its own model key leaves monid's spend and holds out of the key: $0.60 spent and $0.20 held on monid's allowance leave anthropic's request the whole $1 key; with every charge on the key it would get $0.20", async () => {
+  const keyed = async (offModelKey) => {
+    const store = memorySessionStore();
+    const rc = cap.runCap({ sessions: store, capUsd: () => 2, modelOf: () => PRICED("anthropic"), allowances: () => [allowance("anthropic", 1), allowance("monid", 1)], modelKeyUsd: () => 1, ...(offModelKey ? { offModelKey } : {}) });
+    const paid = await rc.tools(await store.open(cap.TOOL_SESSION));
+    await paid.admit({ id: "m1", name: "monid:apollo/people/match", holdUsd: 0.6, basis: "its pinned price", chargedBy: "monid" });
+    await paid.settle("m1", 0.6);
+    await paid.admit({ id: "m2", name: "monid:apollo/people/match", holdUsd: 0.2, basis: "its pinned price", chargedBy: "monid" });
+    return rc.before({ key: "main", label: "main", model: "m", turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 64_000 });
+  };
+  const off = await keyed((provider) => provider === "monid");
+  assert.ok(off && !("refuse" in off), JSON.stringify(off));
+  assert.ok(Math.abs(off.holdUsd - 1) < TOL, `the whole key, anthropic's whole allowance: ${off.holdUsd}`);
+  const on = await keyed(undefined);
+  assert.ok(on && !("refuse" in on) && Math.abs(on.holdUsd - 0.2) < TOL, `every charge against the key: ${JSON.stringify(on)}`);
+});
+
+test("off-key charges summed by provider in another order than the run's total never make the key's spend negative: $0.30 monid, $0.20 daytona and $0.10 monid leave a run with no model spend its whole $1 key", async () => {
+  const store = memorySessionStore();
+  const rc = cap.runCap({ sessions: store, capUsd: () => 3, modelOf: () => PRICED("anthropic"), allowances: () => [allowance("anthropic", 1), allowance("monid", 1), allowance("daytona", 1)], modelKeyUsd: () => 1, offModelKey: (provider) => provider === "monid" || provider === "daytona" });
+  const paid = await rc.tools(await store.open(cap.TOOL_SESSION));
+  for (const [id, usd, by] of [["a", 0.3, "monid"], ["b", 0.2, "daytona"], ["c", 0.1, "monid"]]) {
+    await paid.admit({ id, name: by === "monid" ? "monid:apollo/people/match" : "computer time", holdUsd: usd, basis: "its price", chargedBy: by });
+    await paid.settle(id, usd);
+  }
+  const answer = await rc.before({ key: "main", label: "main", model: "m", turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 64_000 });
+  assert.ok(answer && !("refuse" in answer), JSON.stringify(answer));
+  assert.ok(Math.abs(answer.holdUsd - 1) < TOL, `the whole key: ${answer.holdUsd}`);
+});
+
+test("a run with a model key and no allowances still leaves monid's spend and holds out of the key: $0.60 spent and $0.20 held on the pool leave anthropic's request the whole $1 key", async () => {
+  const store = memorySessionStore();
+  const rc = cap.runCap({ sessions: store, capUsd: () => 2, modelOf: () => PRICED("anthropic"), modelKeyUsd: () => 1, offModelKey: (provider) => provider === "monid" });
+  const paid = await rc.tools(await store.open(cap.TOOL_SESSION));
+  await paid.admit({ id: "m1", name: "monid:apollo/people/match", holdUsd: 0.6, basis: "its pinned price", chargedBy: "monid" });
+  await paid.settle("m1", 0.6);
+  await paid.admit({ id: "m2", name: "monid:apollo/people/match", holdUsd: 0.2, basis: "its pinned price", chargedBy: "monid" });
+  const answer = await rc.before({ key: "main", label: "main", model: "m", turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 64_000 });
+  assert.ok(answer && !("refuse" in answer), JSON.stringify(answer));
+  assert.ok(Math.abs(answer.holdUsd - 1) < TOL, `the whole key: ${answer.holdUsd}`);
+});

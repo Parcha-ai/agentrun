@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -86,7 +86,7 @@ function syncedComputer() {
  * lines are `record.said`, each kind told to the run's journal `record.made`, and every call the provider's machines
  * were sent `record.calls` (method names).
  */
-async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false } = {}) {
+async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -170,6 +170,13 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
   if (archil) {
     const disk = archilWorkspace(archil, SYNCED);
     own.syncStore = () => disk.syncStore();
+    // Each command on the folder (the disk's serverless exec, run here on the local folder), with how many computers had
+    // been let go when it was sent.
+    record.execs = [];
+    own.exec = (argv, options) => {
+      record.execs.push({ argv, released: record.released.length });
+      return local.exec(argv, options);
+    };
   }
   const workspace = new Proxy(local, { get: (target, key) => (key in own ? own[key] : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   /** The run's claim at `epoch`, on this store and provider: a resume is a later one. */
@@ -189,6 +196,9 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     onConnected: (said) => void record.said.push(["ready", said.kind]),
     onMade: (kind) => void record.made.push(kind),
     ...(recreates === undefined ? {} : { recreates }),
+    launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
+    ...(noExec === undefined ? {} : { noExec }),
+    ...(onLost === undefined ? {} : { onLost }),
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
@@ -198,7 +208,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
   /** One call of the computer's, inside a tool call of the run's. */
   const inCall = (method, params) => inTool(() => client.call(method, params));
   if (!lazy && answer.computer.lazy) await inTool(() => answer.computer.lazy.make());
-  return { record, answer, client, inCall, inTool, paused, store, at, workspace };
+  return { record, answer, client, inCall, inTool, paused, store, at, workspace, root };
 }
 
 const STAT = ["files.stat", { path: "/workspace" }];
@@ -240,6 +250,41 @@ test("an Archil-mounted sandbox lost and replaced, then released: the release re
   const meta = disk.calls.slice(before).filter((call) => call.op === "putObject" && call.key.endsWith("sync.json"));
   assert.equal(meta.length, 1, "sync.json written once at the release, read through c2");
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]], "the new one let go at the run's end");
+});
+
+/** The folder of a claim (`root`, the local stand-in for the Archil folder) given a script, a private folder and a link. */
+function modesAndLinks(root) {
+  writeFileSync(join(root, "tool.sh"), "#!/bin/sh\n");
+  chmodSync(join(root, "tool.sh"), 0o755);
+  mkdirSync(join(root, "private"), { mode: 0o700 });
+  chmodSync(join(root, "private"), 0o700);
+  symlinkSync("tool.sh", join(root, "latest"));
+  writeFileSync(join(root, "plain.txt"), "plain\n");
+}
+
+test("an Archil mount's release where the disk runs commands: the computer is let go first, then one command on the disk records the folder's modes and links, never a listing through the computer (a big folder's took over 60 s over the network and was cut off)", async () => {
+  const disk = new FakeArchilDisk();
+  const { record, answer, root } = await claim({ archil: disk });
+  modesAndLinks(root);
+  const listed = () => record.calls.filter((method) => method === "files.list").length;
+  const before = listed();
+  await answer.release();
+  assert.equal(listed(), before, "no listing through the computer at the release");
+  assert.deepEqual(record.released.map(([id]) => id), ["c1"]);
+  assert.equal(record.execs.length, 1, "one command on the disk");
+  assert.equal(record.execs[0].released, 1, "sent once the computer was let go");
+  assert.deepEqual(await archilWorkspace(disk, SYNCED).syncStore().readMeta(), { modes: { private: 0o700, "tool.sh": 0o755 }, links: { latest: "tool.sh" } });
+});
+
+test("an Archil mount's release where the disk's region runs no command: the folder's modes and links are listed through the computer before it is let go, as before", async () => {
+  const disk = new FakeArchilDisk();
+  const { record, answer, root } = await claim({ archil: disk, noExec: "gcp-us-central1" });
+  modesAndLinks(root);
+  const before = record.calls.filter((method) => method === "files.list").length;
+  await answer.release();
+  assert.ok(record.calls.filter((method) => method === "files.list").length > before, "listed through the computer");
+  assert.equal(record.execs.length, 0, "no command on the disk");
+  assert.deepEqual(await archilWorkspace(disk, SYNCED).syncStore().readMeta(), { modes: { private: 0o700, "tool.sh": 0o755 }, links: { latest: "tool.sh" } });
 });
 
 test("a lost synced sandbox: the new one is pushed the disk's folder and the claim's sync goes on from its listing, so the next exec puts the one file it wrote, never the whole folder", async () => {
@@ -314,6 +359,21 @@ test("a call outside the run's tool calls (the run's end, the owner's channel) g
   assert.deepEqual(await client.call(...STAT), gone, "the call that found the loss answers in serve's words");
   assert.deepEqual(await client.call(...STAT), gone, "and so does the next one");
   assert.equal(record.created.length, 1);
+  await answer.release();
+});
+
+test("a loss found outside the run's tool calls tells onLost once, in serve's words, so a caller with no tool calls (a pane) can let the claim go and make another; a loss inside one tells it too", async () => {
+  const told = [];
+  const { record, client, inCall, answer } = await claim({ onLost: (words) => void told.push(words) });
+  record.lose = (id) => id === "c1";
+  const gone = { ok: false, error: { code: "gone", message: MACHINE("Modal") } };
+  assert.deepEqual(await client.call(...STAT), gone);
+  assert.deepEqual(await client.call(...STAT), gone, "a later call outside one answers the same loss");
+  assert.deepEqual(told, [MACHINE("Modal")], "told once, for the one loss, never the provider's words");
+  assert.equal((await inCall(...STAT)).ok, true, "a tool call still starts the new one");
+  record.lose = (id) => id === "c2";
+  await inCall(...STAT);
+  assert.equal(told.length, 2, "the new one's loss is told as well");
   await answer.release();
 });
 
@@ -518,13 +578,13 @@ test("a sandbox made at its first call and then lost is started again as any is:
 
 test("a first start that fails ends the run in the start's words, at the call that asked, and every later call answers them, making nothing", async () => {
   const { record, answer, inCall, paused, store } = await claim({ lazy: true });
-  record.refuse = 1;
+  record.refuse = 3;
   const refused = await inCall(...STAT);
   assert.equal(refused.ok, false);
   assert.match(refused.error.message, /Modal couldn't be reached/, refused.error.message);
   assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[refused.error.message, true]], "the run stopped for good in them");
   assert.deepEqual(await inCall(...STAT), refused, "a later call answers the same");
-  assert.deepEqual(record.requests, ["run-1#3"], "tried once");
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1", "run-1#3#retry-2"], "a provider not reached (a 503) is tried twice more, each a new request");
   assert.deepEqual(await intervalsOf(store), []);
   assert.equal(record.revoked, 1, "the mount credential minted for it removed");
   await answer.release();

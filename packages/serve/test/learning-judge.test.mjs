@@ -240,15 +240,15 @@ test("the server writes the row at its start: an API-only server with its hook j
   }
 });
 
-test("an API-only server with no launch hook says once at its start that it keeps nothing its agents learn, with the reason and what to set; one with its hook, and one not API-only, say nothing", { timeout: 120_000 }, async (t) => {
+test("an API-only server with no launch hook names learning, once, in its start's launch_hook_off line, with what to set; one with its hook, and one not API-only, say nothing", { timeout: 120_000 }, async (t) => {
   for (const [i, options] of STARTS.entries()) {
     const lines = [];
     const { stop } = await serve(t, { runner: false, log: (line) => lines.push(line), ...options });
-    const said = lines.filter((line) => line.includes("event=learning_judge_unavailable"));
+    const said = lines.filter((line) => line.includes("event=launch_hook_off "));
     assert.equal(said.length, i === 1 ? 1 : 0, `${named(options)}: ${lines.join("\n")}`);
     if (i === 1) {
-      assert.match(said[0], / reason=no_launch_hook /);
-      for (const name of ["AGENTRUN_API_ONLY=1", "AGENTRUN_LAUNCH_HOOK_URL", "AGENTRUN_LAUNCH_HOOK_SECRET"]) assert.ok(said[0].includes(name), said[0]);
+      assert.match(said[0], / off=\S*\blearning\b/);
+      for (const name of ["AGENTRUN_API_ONLY=1", "AGENTRUN_LAUNCH_HOOK_URL", "AGENTRUN_LAUNCH_HOOK_SECRET", "learning: no correction or workflow draft"]) assert.ok(said[0].includes(name), said[0]);
     }
     await stop();
   }

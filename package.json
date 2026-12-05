@@ -11,7 +11,7 @@
     "node": ">=24.22.3"
   },
   "scripts": {
-    "build": "node scripts/check-node.mjs && node scripts/build-console.mjs && node scripts/build-workspaces.mjs",
+    "build": "node scripts/check-node.mjs && node scripts/build-workspaces.mjs --console",
     "test": "node scripts/test-workspaces.mjs",
     "test:changed": "node scripts/test-workspaces.mjs --changed",
     "test:affected": "node scripts/test-affected.mjs --run",
@@ -21,7 +21,7 @@
     "demo:triage": "node packages/dsl/dist/cli.js demo",
     "verify:packages": "node scripts/verify-packages.mjs",
     "check:direction": "node scripts/check-direction.mjs",
-    "test:release": "node --test scripts/*.test.mjs",
+    "test:release": "node --test scripts/*.test.mjs scripts/autoqa/panes/test/drivers.test.mjs",
     "test:e2e": "node apps/console/e2e/run.mjs",
     "test:examples": "node --test examples/*.test.mjs examples/harness-module/test/conformance.test.mjs",
     "test:harness-module-example": "tsc -p examples/harness-module/tsconfig.json && node --test --test-concurrency=4 examples/harness-module/test/conformance.test.mjs",

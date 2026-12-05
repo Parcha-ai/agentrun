@@ -32,7 +32,8 @@
 // was not cut, measured live).
 import { randomBytes } from "node:crypto";
 import type { ArchilDisk, ArchilExecNetwork, ArchilImage } from "./archil-disk.js";
-import { asOwnWords, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { asOwnWords, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
+import { archilSaid } from "./archil-again.js";
 import { type ExecResult, WorkspaceError } from "./workspace.js";
 
 /** Archil cuts an exec call at 300 s. */
@@ -234,7 +235,8 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
     // A 400 is a mount Archil refused (a folder missing, or held by another client past the queue's wait): the runner
     // log has which, in Archil's words.
     const why = status === 400 ? "Archil refused to mount the exec's folders" : "the Archil exec failed";
-    const said = providerFailed(error, { provider: "Archil", kind: "disk", site: "exec" }, job.tell);
+    const said = archilSaid(error, { provider: "Archil", kind: "disk" });
+    job.tell.log(providerErrorLine(job.tell.runId, "exec", said.class, error, job.tell.secrets));
     throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${why}: ${said.words}`, { path, cause: error }));
   } finally {
     clearTimeout(timer);
@@ -254,7 +256,8 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
       try {
         [out, err] = await Promise.all([readSpill(disk, keys.out, job.maxOutput), readSpill(disk, keys.err, job.maxOutput)]);
       } catch (error) {
-        const said = providerFailed(error, { provider: "Archil", kind: "disk", site: "exec" }, job.tell);
+        const said = archilSaid(error, { provider: "Archil", kind: "disk" });
+    job.tell.log(providerErrorLine(job.tell.runId, "exec", said.class, error, job.tell.secrets));
         throw asOwnWords(new WorkspaceError("UNAVAILABLE", `the Archil exec ran, but its output could not be read back: ${said.words}`, { path, cause: error }));
       }
       const truncated = out.length > job.maxOutput || err.length > job.maxOutput;

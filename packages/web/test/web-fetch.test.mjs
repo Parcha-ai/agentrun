@@ -5,9 +5,9 @@
 // web-fetch.test.mjs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as pages from "../dist/index.js";
-import * as web from "../dist/index.js";
-import { PARALLEL_EXTRACT_URL, parallelExtract } from "../dist/index.js";
+import * as pages from "./fixtures/web-entries.mjs";
+import * as web from "./fixtures/web-entries.mjs";
+import { PARALLEL_EXTRACT_URL, parallelExtract } from "../dist/server.js";
 import fakeParallel, { CANARY } from "./fixtures/faux-parallel.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 import { webFetch, withEnv } from "./support.mjs";
@@ -204,7 +204,7 @@ test("through Parallel a page is one billed extract a run, asked for its first 1
   const { asked, send } = paging((n) => (n === 1 ? { text: long, url: `${PUBLIC}final` } : 500));
   assert.equal(pages.PAGE_READ_MAX_CHARS, 1_000_000);
   const extract = parallelExtract(CANARY, send);
-  const held = new Map();
+  const held = new web.Pages();
   const parts = [];
   for (const offset of [0, 20_000, 40_000]) parts.push(await webFetch(PUBLIC, { ...network(), parallel: extract, pages: held, offset }));
   assert.deepEqual(asked, [1_000_001], "three parts, one billed extract");
@@ -227,7 +227,7 @@ test("the run keeps what it read of its last 8 pages: a page used since stays, t
   assert.equal(web.PAGES_HELD, 8);
   const reads = [];
   const fetchImpl = async (url) => (reads.push(url.href), new Response(`page ${url.href}`, { status: 200, headers: { "content-type": "text/plain" } }));
-  const held = new Map();
+  const held = new web.Pages();
   const read = (n) => webFetch(`${PUBLIC}${n}`, { ...network(), fetchImpl, pages: held });
   for (let n = 0; n < 8; n++) await read(n);
   await read(0);
@@ -244,7 +244,7 @@ test("calls for one URL at once share its one read: one extract, both parts of t
   // Parallel would answer a second extract with another version of the page.
   const { asked, send } = paging((n) => ({ text: n === 1 ? first : second }));
   const extract = parallelExtract(CANARY, send);
-  const held = new Map();
+  const held = new web.Pages();
   const [a, b] = await Promise.all([0, 20_000].map((offset) => webFetch(PUBLIC, { ...network(), parallel: extract, pages: held, offset })));
   assert.deepEqual(asked, [1_000_001], "one billed extract for both calls");
   assert.equal(a.text + b.text, first.slice(0, 40_000), "both parts of the one read");
@@ -252,7 +252,7 @@ test("calls for one URL at once share its one read: one extract, both parts of t
   assert.equal(asked.length, 1);
   let fetched = 0;
   const fetchImpl = async () => (++fetched === 1 ? new Response("down", { status: 503, headers: { "content-type": "text/plain" } }) : new Response("back", { status: 200, headers: { "content-type": "text/plain" } }));
-  const direct = new Map();
+  const direct = new web.Pages();
   const failed = await Promise.all([0, 0].map(() => webFetch(`${PUBLIC}flaky`, { ...network(), fetchImpl, pages: direct })));
   assert.deepEqual([failed.map((page) => [page.ok, page.error]), fetched, direct.size], [[[false, "the page answered 503"], [false, "the page answered 503"]], 1, 0], "one fetch for both, which failed, and nothing kept");
   const later = await webFetch(`${PUBLIC}flaky`, { ...network(), fetchImpl, pages: direct });
@@ -266,7 +266,7 @@ test("a page fetched directly is fetched once a run too, and so is one Parallel 
   const failing = paging(() => 503);
   for (const parallel of [undefined, parallelExtract(CANARY, failing.send)]) {
     fetched = 0;
-    const held = new Map();
+    const held = new web.Pages();
     const parts = [];
     for (let offset = 0, guard = 0; offset !== undefined; guard++) {
       assert.ok(guard < 10, "the parts end");
@@ -285,7 +285,7 @@ test("a part near a page's millionth character, through Parallel: the page asked
   const huge = "y".repeat(1_000_050);
   const { asked, send } = paging(() => ({ text: huge }));
   const extract = parallelExtract(CANARY, send);
-  const held = new Map();
+  const held = new web.Pages();
   const before = await webFetch(PUBLIC, { ...network(), parallel: extract, pages: held, offset: 900_000, maxChars: 50_000 });
   const last = await webFetch(PUBLIC, { ...network(), parallel: extract, pages: held, offset: 980_000, maxChars: 50_000 });
   assert.deepEqual(asked, [1_000_001], "once, never past the most a read reaches and one");
@@ -352,7 +352,7 @@ test("calls for one URL at once share one read that no single caller's stop ends
     return new Response(JSON.stringify({ results: [{ url: PUBLIC, title: "Shared", full_content: text }], errors: [] }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const extract = parallelExtract(CANARY, send);
-  const held = new Map();
+  const held = new web.Pages();
   const soon = new AbortController();
   const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const [first, second] = await Promise.all([
@@ -417,7 +417,7 @@ test("a read under way is never evicted: nine pages at once, then the first agai
     return new Response(JSON.stringify({ results: [{ url: body.urls[0], title: "Page", full_content: `page ${body.urls[0]} ${"x".repeat(200)}` }], errors: [] }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const extract = parallelExtract(CANARY, send);
-  const held = new Map();
+  const held = new web.Pages();
   const urls = Array.from({ length: web.PAGES_HELD + 1 }, (_, n) => `${PUBLIC}${n}`);
   const read = (url) => webFetch(url, { ...network(), parallel: extract, pages: held });
   const pages = await Promise.all([...urls.map(read), later(20).then(() => read(urls[0]))]);
@@ -435,7 +435,7 @@ test("a call stopped before its page arrived says so: not via direct, as no page
   };
   const extract = parallelExtract(CANARY, send);
   const soon = new AbortController();
-  const [page] = await Promise.all([webFetch(PUBLIC, { ...network(), parallel: extract, pages: new Map(), signal: soon.signal }), later(30).then(() => soon.abort())]);
+  const [page] = await Promise.all([webFetch(PUBLIC, { ...network(), parallel: extract, pages: new web.Pages(), signal: soon.signal }), later(30).then(() => soon.abort())]);
   assert.equal(page.ok, false);
   assert.notEqual(page.via, "direct", "a page never fetched is not said to have been fetched directly");
   assert.equal(page.via, "stopped");
@@ -456,7 +456,7 @@ test("only reads that have ended count toward the run's pages: one page done whi
     return new Response(JSON.stringify({ results: [{ url, title: "Page", full_content: `page ${url} ${"y ".repeat(15_000)}` }], errors: [] }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const extract = parallelExtract(CANARY, send);
-  const held = new Map();
+  const held = new web.Pages();
   const read = (url, offset) => webFetch(url, { ...network(), parallel: extract, pages: held, ...(offset ? { offset } : {}) });
   const slow = urls.slice(0, web.PAGES_HELD).map((url) => read(url));
   const first = await read(quick);
