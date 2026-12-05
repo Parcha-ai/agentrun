@@ -227,12 +227,12 @@ FROM deps AS runtime-deps
 RUN rm -rf node_modules/@anthropic-ai/claude-agent-sdk node_modules/@anthropic-ai/claude-agent-sdk-* \
       node_modules/@anthropic-ai/claude-code node_modules/.bin/claude \
       node_modules/@openai/codex node_modules/@openai/codex-* node_modules/.bin/codex \
-      node_modules/@parcha/agentrun-computer-bench node_modules/@parcha/agentrun-slack node_modules/@parcha/agentrun-workflow-ui \
+      node_modules/@parcha/agentrun-computer-bench node_modules/@parcha/agentrun-slack \
  && find /src/node_modules ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
 
 # The packages the image runs, each laid from its archive (lay-packages.mjs) beside its own node_modules from the install,
 # so the image runs the files npm ships and none of the checkout's: no source, no test, no build script. The workspace's
-# other packages (computer-bench, slack and workflow-ui, which the release does not pack) go, and their links went above. Then what the image
+# other packages (computer-bench and slack, which the release does not pack) go, and their links went above. Then what the image
 # adds that no package ships, each named: serve's docker/ (the entrypoint's start.sh, the checks the build runs), the two
 # operator scripts an image runs (dial-conformance.mjs, and bake-harnesses.mjs, which an image built from this one bakes
 # its harnesses with), phoned and the computerd fixture (their own stages). Every file ends readable by all and writable
