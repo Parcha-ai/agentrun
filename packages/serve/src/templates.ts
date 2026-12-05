@@ -33,7 +33,7 @@ import { MOVE_FIELD } from "./trigger-composio.js";
 import { firedInput, sampleFiredInput, triggerBodyIssues } from "./triggers.js";
 import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
-import { MAX_FILES_PER_RUN, MESSAGE_FILE } from "./uploads.js";
+import { MAX_FILES_PER_RUN, MESSAGE_FILE, pathProblem } from "./uploads.js";
 import { schemaCheck } from "./answer-json.js";
 import { webFixtureOf } from "./web-fake.js";
 import { workspaceNow } from "./workspace-scope.js";
@@ -1089,7 +1089,12 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   // against the package's input schema here, a workflow's input with its workflow: workflowPackageProblems). Named,
   // never inferred from an input. A file sits in samples/ itself, so its name is its place in the run, inputs/<file>.
   const runSamples: PackageSample[] = [];
-  for (const path of sampleFiles) if (path.split("/").length > 2) bad(path, "samples/ holds files alone, no folders");
+  for (const path of sampleFiles) {
+    // An import is read from memory, so a name POST /files refuses (past 255 bytes) is caught here, not at the run.
+    const input = `inputs/${path.slice("samples/".length)}`, problem = pathProblem(input);
+    if (path.split("/").length > 2) bad(path, "samples/ holds files alone, no folders");
+    else if (problem) bad(path, `a run takes it as ${input}, and the upload refuses that: ${problem}`);
+  }
   // A run's opening message is its inputs/message.md (uploads.ts MESSAGE_FILE), so an attached file of that name is renamed.
   if (sampleFiles.includes(`samples/${MESSAGE_FILE}`)) bad(`samples/${MESSAGE_FILE}`, `inputs/${MESSAGE_FILE} is a run's opening message, so a sample file takes another name`);
   if (f.samples !== undefined && !(Array.isArray(f.samples) && f.samples.length >= 1 && f.samples.length <= MAX_SAMPLES)) bad(MANIFEST, `samples is a list of 1 to ${MAX_SAMPLES} samples, each {name, title, files, input}`);

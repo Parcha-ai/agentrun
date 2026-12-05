@@ -117,14 +117,15 @@ export function nodeFields(node: WorkflowNodeJson, schema: WorkflowJsonSchema = 
 }
 
 /** Whether a value can be shown in an input as it is; one that cannot (a number where the schema says text, an enum's
- *  unknown value) is shown as JSON, so the form never loses what the document holds. */
+ *  unknown value) is shown as JSON, so the form never loses what the document holds. An enum's empty text is the
+ *  placeholder a node from the palette holds (a call's `via: ""`), which no enum lists: its picker shows nothing picked. */
 export function fits(input: FieldInput, value: unknown): boolean {
   if (value === undefined) return true;
   switch (input.kind) {
     case "text": return typeof value === "string";
     case "number": return typeof value === "number";
     case "boolean": return typeof value === "boolean";
-    case "enum": return typeof value === "string" && input.options.includes(value);
+    case "enum": return typeof value === "string" && (value === "" || input.options.includes(value));
     case "json": return true;
   }
 }
