@@ -239,8 +239,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // paid-tools session is written through, once a paid request opened it.
           let panePaid: PaidBooking | undefined;
           let paidHarness: Harness | undefined;
-          // The pane's web calls under way, and the paid requests admitted on the ledger and not yet settled (by id, at their
-          // hold). The
+          // The pane's web calls under way, and the paid requests admitted on the ledger and not yet settled (by id, at what
+          // each was sent for). The
           // run's end stops the calls and waits for them to settle, then settles any request still open at its hold (the
           // most it may have cost), before it books the run's cost: a stop never leaves a paid request out of that cost,
           // nor one whose provider answers after the end, when the paid-tools session is closed and nothing is booked.
@@ -557,8 +557,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             panePaid = {
               admit: async (request) => {
                 const admitted = await (await openTools()).admit(request);
-                // A ref already booked opens no step (`booked`): nothing to settle.
-                if (!admitted.booked) openPaid.set(request.id, admitted.heldUsd);
+                // A ref already booked opens no step (`booked`): nothing to settle. Else what it is sent for, as paidStep sends
+                // it: the admission's fit when the cap gives one (at most the price), else its price (a run with no cap holds
+                // $0 and sends it at its price all the same).
+                const fit = admitted.fitUsd;
+                if (!admitted.booked) openPaid.set(request.id, typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, request.holdUsd) : request.holdUsd);
                 return admitted;
               },
               settle: async (id, usd, options) => {

@@ -904,7 +904,7 @@ test("a pane's paid web requests count against the run's cap: one past what the 
 /** A pane stopped while its paid search is still at its provider: the provider waits for its request's signal
  *  (`abortable`), or never answers at all. The entries once the stop has ended the run, the run read's tool spend, the
  *  run's row. */
-async function stoppedMidSearch(t, { abortable }) {
+async function stoppedMidSearch(t, { abortable, capped = true }) {
   const fee = { name: "Test search", by: "parallel", usd: 0.25, basis: "a test's price" };
   const stub = {
     web_search: async (_args, signal) => {
@@ -915,7 +915,7 @@ async function stoppedMidSearch(t, { abortable }) {
     },
     web_fetch: async () => ({ ok: true, text: "page" }),
   };
-  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: 5 }, hosted: { paneWeb: () => stub } });
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: capped ? { max_cost_usd: 5 } : {}, hosted: { paneWeb: () => stub } });
   const said = () => logged.join("\n");
   await until(async () => (await entries()).some((e) => e.kind === "runner.request" && e.data?.paid === true), `the paid search sent: ${said()}`);
   await sendCommand(server, RUN, { kind: "stop" });
@@ -923,9 +923,9 @@ async function stoppedMidSearch(t, { abortable }) {
   return { fee, all: await entries(), parts: await paidPartsOverStore(server, RUN), row: await server.runs.get(RUN) };
 }
 
-for (const abortable of [true, false]) {
-  test(`a pane stopped while its paid search is at a provider that ${abortable ? "stops when told" : "never answers"}: the search is settled at its hold before the run's end, which books it in its cost`, { timeout: 120_000 }, async (t) => {
-    const { fee, all, parts, row } = await stoppedMidSearch(t, { abortable });
+for (const [abortable, capped] of [[true, true], [false, true], [false, false]]) {
+  test(`a${capped ? "" : "n uncapped"} pane stopped while its paid search is at a provider that ${abortable ? "stops when told" : "never answers"}: the search is settled at ${capped ? "its hold" : "the price it was sent at (no cap holds anything)"} before the run's end, which books it in its cost`, { timeout: 120_000 }, async (t) => {
+    const { fee, all, parts, row } = await stoppedMidSearch(t, { abortable, capped });
     const asked = all.filter((e) => e.kind === "runner.request" && e.data?.paid === true);
     assert.equal(asked.length, 1);
     const settled = all.find((e) => e.kind === "runner.turn" && String(e.conversationId) === String(asked[0].conversationId) && e.data?.turn === asked[0].data.turn);
