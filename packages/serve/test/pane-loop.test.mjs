@@ -1234,22 +1234,34 @@ test("a pane's model request its client stopped part way (the CLI gone mid-answe
 });
 
 test("a capped pane's request that finds the cap's room held by one in flight waits for it and is sent once it settles, never refused at once: a CLI's side request beside its answer", { timeout: 120_000 }, async (t) => {
-  // The first request is answered a second late; the second is sent 50 ms after it, while the first holds the room.
+  // The first request's answer is held open until the test lets it go; the second is sent 50 ms after it, while the
+  // first holds the room.
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
   const answer = (res, n) => {
     if (n !== 1) return false;
-    setTimeout(() => {
+    void released.then(() => {
       const events = [
         { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
         { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
       ];
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
-    }, 1_000);
+    });
   };
   // A cap the first request's hold takes all of (its output cut to fit), its answer costing a small part of it.
   const { server, requests, logged, entries } = await paneRun(t, { answer, instructions: "Code. [fake: 2 requests together]", launched: { max_cost_usd: 0.02 } });
+  t.after(() => release());
   const said = () => logged.join("\n");
   await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length === 1, `the first request reached the model: ${said()}`);
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+  // The second waits while the first is out: not sent, not refused.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+  release();
   await until(() => requests.length === 2, `the second request reached the model once the first settled: ${requests.join(" | ")} ${said()}`);
   assert.doesNotMatch(said(), /spend_cap_reached/, "no request was refused for room");
   await until(async () => (await entries()).filter((e) => e.kind === "runner.turn").length === 2, `both requests booked: ${said()}`);
