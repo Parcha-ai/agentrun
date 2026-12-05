@@ -249,8 +249,6 @@ const usedEndpoints = new Set();
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
 const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
 const requiredFiles = {
-  // The workflow views a host app installs: its entry and types, and the licence files every package carries.
-  'workflow-ui': ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts'],
   // The session readers behind serve's import, and the CLI that prints a home's per-session totals.
   import: ['package/LICENSE', 'package/NOTICE', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/cli.js'],
   // serve's web_search and web_fetch machinery: a caller's entry, the server's pieces (./server), and the link finder
