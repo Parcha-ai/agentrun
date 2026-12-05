@@ -2,7 +2,7 @@ import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchRunAt } from "@/demo/dwf/runs";
 import { kybWorkflow } from "@/demo/dwf/workflows";
-import { runMarks } from "@/workflow-ui/lib/runGraph";
+import { type RunGraph, runMarks } from "@/workflow-ui/lib/runGraph";
 import { drawWorkflowGraph, hitOf } from "@/workflow-ui/lib/wfGraph";
 import { nodeMeta } from "@/workflow-ui/lib/workflowDoc";
 
@@ -62,6 +62,28 @@ describe("drawWorkflowGraph", () => {
     const cell = s.querySelector(`.rcell[data-item="${done.index}"]`)!;
     expect(cell.getAttribute("class")).toContain("tone-bad");
     expect(cell.querySelector(".cell-out")?.textContent).toBe("reject");
+  });
+  it("says a judged item's answer beside its probability: a no at P(yes) 0.08 reads \"no 0.92\", never a bare 0.92", () => {
+    const workflow = { v: 2, schemas: { V: { type: "object", properties: { valid: { type: "boolean", description: "Valid?" } } } },
+      root: { node: "map", label: "each", itemsPath: "docs", as: "rows", body: { node: "judge", label: "check", state: { text: "{item}" }, out: "V", as: "v" } } };
+    const graph = workflowGraph(workflow);
+    const judged = (item: number, noul: number) => ({ id: `d${item}`, node: "/root/body", executionPath: `/root/items/${item}/body`, item, kind: "judge", provider: "jev", model: null, status: "answered" as const,
+      questions: { valid: { type: "noul" as const, instructions: "Valid?" } }, answers: { valid: { type: "noul" as const, noul } }, rule: { kind: "judge" as const }, action: null, cost_usd: 0, latency_ms: 10 });
+    const run: RunGraph = {
+      run: { id: "r", agent: "a", revision: "1", status: "completed", paused: false, startedAt: "2026-10-30T00:00:00Z", endedAt: "2026-10-30T00:00:09Z" },
+      workflow, graph, decisions: [judged(0, 0.08), judged(1, 0.97)], effects: [], totals: { cost_usd: 0, decisions: 2, effects: 0, elapsed_ms: 9000 },
+      nodes: { "/root": { status: "done", items: [{ index: 0, status: "done", executionPath: "/root/items/0", label: "a.pdf" }, { index: 1, status: "done", executionPath: "/root/items/1", label: "b.pdf" }] } },
+    };
+    const s = svg();
+    drawWorkflowGraph(s, run.graph, runMarks(run, null));
+    const p = (i: number) => s.querySelector(`.rcell[data-item="${i}"] .cell-p`)?.textContent;
+    expect([p(0), p(1)]).toEqual(["no 0.92", "yes 0.97"]);
+    // A choice reads the probability of the option taken, as the drawer does, never its confidence (0.50 for 0.75 of two).
+    run.decisions = [{ ...judged(0, 0), questions: { kind: { type: "choice", instructions: "Which?", criteria: { first: null, second: null } } },
+      answers: { kind: { type: "choice", choice: "first", probabilities: { first: 0.75, second: 0.25 }, confidence: 0.5 } } }];
+    const t = svg();
+    drawWorkflowGraph(t, run.graph, runMarks(run, null));
+    expect(t.querySelector('.rcell[data-item="0"] .cell-p')?.textContent).toBe("first 0.75");
   });
   it("puts data in text nodes only", () => {
     const w = { v: 2, root: { node: "code", label: '<img src=x onerror="alert(1)">', code: "(s) => s" } };
