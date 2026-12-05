@@ -1,0 +1,13 @@
+---
+name: certificate-check
+display_name: Certificate of incorporation check
+version: 0.1.0
+description: Checks one certificate of incorporation with decision models, no agent loop. pdf_pages draws page 1, Jev answers six typed questions about the page image (is it a certificate, does it look altered, is the seal there, is it signed, is the company name the same everywhere, is any date after the review date), and a code node holds each answer to its own pass and fail line. All clear is valid, any clear failure is invalid with the reasons, and anything unsure gets a second look from Jev; under 0.75 confidence the case goes to a person. Attach the certificate (PDF, PNG or JPEG) and name it inputs/<file> in documents. Jev needs TYPESAFE_API_KEY or OPENROUTER_API_KEY.
+license: Apache-2.0
+author: { name: Parcha Labs }
+repository: https://github.com/Parcha-ai/agentrun
+category: compliance
+tags: [kyb, documents, jev, decision-workflow]
+workflow: certificate.workflow.json
+budget: { per_run_usd: 0.25 }
+---

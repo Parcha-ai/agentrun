@@ -268,7 +268,7 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   const listed = await api("GET", "/templates");
   assert.equal(listed.status, 200);
   meets("/templates", "get", "200", listed.body);
-  assert.deepEqual(listed.body.templates.map((x) => x.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "kyb", "market-monitor", "release-notes", "stream-router"]);
+  assert.deepEqual(listed.body.templates.map((x) => x.name), ["agent-scout", "certificate-check", "code-review", "code-review-composio", "inbound-lead", "kyb", "market-monitor", "release-notes", "stream-router"]);
   for (const view of listed.body.templates) {
     assert.deepEqual(view.author, { name: "Parcha Labs" }, `${view.name} names its author`);
     // A workflow package's answer is its workflow's output (the read answers the workflow whole): it names that file.
@@ -279,7 +279,7 @@ test("code-review through the API: listed, applied with a repo it makes the agen
     assert.equal(typeof view.output?.schema, "string", `${view.name} names its answer's schema file`);
     assert.equal(view.output.json_schema.type, "object", `${view.name} shows the schema itself, for the console`);
   }
-  assert.deepEqual(Object.fromEntries(listed.body.templates.map((x) => [x.name, x.approvals_default])), { "agent-scout": "never", "code-review": "never", "code-review-composio": "never", "inbound-lead": "never", kyb: "ask", "market-monitor": "never", "release-notes": "never", "stream-router": "never" }, "a template whose job runs on triggers runs unattended by default, and so does agent-scout, which the server starts for a scan and which writes nothing");
+  assert.deepEqual(Object.fromEntries(listed.body.templates.map((x) => [x.name, x.approvals_default])), { "agent-scout": "never", "certificate-check": "ask", "code-review": "never", "code-review-composio": "never", "inbound-lead": "never", kyb: "ask", "market-monitor": "never", "release-notes": "never", "stream-router": "never" }, "a template whose job runs on triggers runs unattended by default, and so does agent-scout, which the server starts for a scan and which writes nothing");
   const review = listed.body.templates.find((x) => x.name === "code-review");
   assert.deepEqual([review.version, review.secrets, review.skills, review.evals, review.parameters.required],["0.4.0", [], ["review"], ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], ["owner", "repo"]]);
 
@@ -690,6 +690,7 @@ test("every package this server ships applies on a server with nothing saved: no
   const { api } = await serve(t);
   const parameters = {
     "agent-scout": {},
+    "certificate-check": {},
     "code-review": AGENTRUN,
     "code-review-composio": AGENTRUN,
     "inbound-lead": { icp: "B2B fintech, 50-2000 people, US or EU; never gambling operators", post_to: "none" },
