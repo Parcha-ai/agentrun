@@ -253,6 +253,66 @@ func TestASocketWithNoListenerIsENOSYS(t *testing.T) {
 	}
 }
 
+// Each socket() the jail answers is a new TCP socket of the caller's, however often the jail's thread is signaled while
+// it answers: the jail is a subreaper (SIGCHLD for each process of the pane that ends) and a Go process (SIGURG), and a
+// signal there must never answer a socket() with a descriptor the caller already holds. One answered 0 is the caller's
+// stdin: Codex's app-server made it non-blocking as its new socket's, read EAGAIN on it, and ended.
+func TestASocketAnsweredWhileTheJailIsSignaledIsANewTCPSocket(t *testing.T) {
+	const calls = 5000
+	tid := make(chan int, 1)
+	listeners := make(chan int, 1)
+	go func() {
+		runtime.LockOSThread()
+		tid <- syscall.Gettid()
+		servePaneSockets(<-listeners, os.Stderr, make(chan struct{}))
+	}()
+	jail := <-tid
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				syscall.Tgkill(os.Getpid(), jail, syscall.SIGURG) // the Go runtime's own signal, taken with SA_RESTART
+			}
+		}
+	}()
+	var wrong []string
+	err := onOwnThread(func() error {
+		if err := prctl(38, 1, 0, 0, 0); err != nil {
+			return err
+		}
+		listener, err := installListener(socketToListener(), seccompFilterFlagWaitKillableRecv)
+		if err != nil {
+			return err
+		}
+		listeners <- listener
+		for i := 0; i < calls && len(wrong) < 5; i++ {
+			fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+			if e != 0 {
+				wrong = append(wrong, fmt.Sprintf("call %d: %s", i, errText(e)))
+				continue
+			}
+			domain, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_DOMAIN)
+			if fd <= 2 || err != nil || domain != syscall.AF_INET {
+				// Not a socket of this call's: left open, since it is another descriptor of this process (stdio at 0 to 2).
+				wrong = append(wrong, fmt.Sprintf("call %d: descriptor %d (domain %d, %v)", i, fd, domain, err))
+				continue
+			}
+			syscall.Close(int(fd))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wrong) > 0 {
+		t.Errorf("a socket() answered while the jail's thread was signaled is not a new TCP socket: %s", strings.Join(wrong, "; "))
+	}
+}
+
 // A listener that fails while the pane runs is closed (each later socket() ENOSYS), said, and ends the pane.
 func TestAFailedListenerEndsThePane(t *testing.T) {
 	var p [2]int
