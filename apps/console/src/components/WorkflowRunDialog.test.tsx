@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowRunDialog } from "./WorkflowRunDialog";
 import type { Agent } from "@/lib/agentForm";
 import type { Client } from "@/lib/client";
+import type { Sample } from "@/lib/templateSamples";
 import type { Upload, UploadedFile } from "@/lib/uploads";
 import { pick, picker } from "@/test/picker";
 
@@ -21,15 +22,16 @@ const workflowWith = (properties: Record<string, unknown>, example: Record<strin
   schemas: { Input: { type: "object", properties, examples: [example] } },
 });
 
-function open(workflow: unknown) {
+function open(workflow: unknown, more: Record<string, unknown> = {}) {
   const pending: { name: string; resolve: (f: UploadedFile) => void }[] = [];
   const upload: Upload = (file) => new Promise((resolve) => { pending.push({ name: file.name, resolve }); });
   const startRun = vi.fn(async () => ({ status: 202, run: { run_id: "run_1" } }));
-  const v2 = { startRun, deleteUpload: vi.fn(async () => "") } as unknown as Client;
+  const deleteUpload = vi.fn(async (_id: string) => "");
+  const v2 = { startRun, deleteUpload } as unknown as Client;
   const agent = { agent_id: "wf", revision: "wf-r1", definition: { name: "Judge", workflow } } as unknown as Agent;
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(createElement(WorkflowRunDialog, { agent, v2, go: vi.fn(), onClose: vi.fn(), upload })));
+  act(() => root!.render(createElement(WorkflowRunDialog, { agent, v2, go: vi.fn(), onClose: vi.fn(), upload, ...more })));
   const input = () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="The workflow\'s input, as JSON"]')!;
   const attach = async (...names: string[]) => {
     await act(async () => {
@@ -49,7 +51,7 @@ function open(workflow: unknown) {
     expect(b, `a control ${label}`).toBeTruthy();
     await act(async () => { b!.click(); });
   };
-  return { input, attach, sent, text, click, startRun };
+  return { input, attach, sent, text, click, startRun, pending, deleteUpload };
 }
 
 describe("WorkflowRunDialog", () => {
@@ -99,5 +101,28 @@ describe("WorkflowRunDialog", () => {
     await page.sent(0);
     expect(JSON.parse(page.input().value)).toEqual({ company: "Acme" });
     expect(page.text()).toContain("The run finds them at inputs/a.pdf");
+  });
+
+  it("runs on a template's sample: its input, its files fetched and attached in order, their paths in the input; another sample takes their place", async () => {
+    const samples: Sample[] = [
+      { name: "clean", title: "A clean packet", files: [{ path: "samples/coi.pdf", size: 4 }, { path: "samples/bank.pdf", size: 4 }], input: { company: "Acme", documents: ["inputs/coi.pdf", "inputs/bank.pdf"] } },
+      { name: "altered", title: "An altered certificate", files: [{ path: "samples/forged.pdf", size: 4 }], input: { company: "Acme", documents: ["inputs/forged.pdf"] } },
+    ];
+    const fetched: string[] = [];
+    const fetchSample = vi.fn(async (template: string, path: string) => { fetched.push(`${template}:${path}`); return new File(["%PDF"], path.slice("samples/".length), { type: "application/pdf" }); });
+    const page = open(workflowWith({ company: { type: "string" }, documents: strings }, { company: "", documents: [] }), { samples: { template: "kyb-docs", list: samples }, fetchSample });
+    expect(page.text()).toContain("as the template serves them now");
+    await pick(picker(document, "Sample")!, "clean");
+    expect(fetched).toEqual(["kyb-docs:samples/coi.pdf", "kyb-docs:samples/bank.pdf"]);
+    expect(page.pending.map((x) => x.name)).toEqual(["coi.pdf", "bank.pdf"]);
+    await page.sent(1);
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ company: "Acme", documents: ["inputs/coi.pdf", "inputs/bank.pdf"] });
+    await pick(picker(document, "Sample")!, "altered");
+    expect(page.deleteUpload.mock.calls.map((c) => c[0]).sort()).toEqual(["file_1", "file_2"]);
+    await page.sent(2);
+    expect(JSON.parse(page.input().value)).toEqual({ company: "Acme", documents: ["inputs/forged.pdf"] });
+    await page.click(/^Start run$/);
+    expect(page.startRun).toHaveBeenCalledWith("wf", { input: { company: "Acme", documents: ["inputs/forged.pdf"] }, revision: "wf-r1", file_ids: ["file_3"] }, expect.any(String));
   });
 });

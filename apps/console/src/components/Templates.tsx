@@ -12,6 +12,9 @@ import { CopyButton } from "@/components/ui/copy-button";
 import { formColumnsClass, Input } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
+import { WorkflowRunDialog } from "@/components/WorkflowRunDialog";
+import type { Agent } from "@/lib/agentForm";
+import { sampleLine } from "@/lib/templateSamples";
 import { ListFilter } from "@/components/ListFilter";
 import { matchesFilter } from "@/lib/filter";
 import { marketplaceLine, marketplaceMatches, marketplaceNote, notHere, useMarketplace } from "@/lib/marketplace";
@@ -278,6 +281,7 @@ function InstallTemplate({ v2, source, go }: { v2: Client; source: string; go: (
       )}
       <RunInputs t={t} />
       <EvalCases t={t} />
+      <Samples t={t} />
       {read.workflow ? (
         // A workflow package's agent has no instructions of its own: each node of its workflow carries its own.
         <Section title="Workflow" note={`What the agent runs (${t.workflow}), in full: each step's instructions are what that step is told.`}>
@@ -458,6 +462,11 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
     if (fieldValid(p, value)) setIssues((was) => was.filter((i) => fieldOfIssue(i.field, "parameters") !== key));
   };
   // `onto`: the agent an Update applies onto (agent_id); none, a new agent.
+  // A workflow package with samples: the applied screen offers Run with samples, the run dialog on the agent made.
+  const runsSamples = !!t.workflow && !!t.samples?.length;
+  const [running, setRunning] = useState<Agent | null>(null);
+  const [runProblem, setRunProblem] = useState<string | null>(null);
+  const runSamples = (id: string) => { setRunProblem(null); v2.getAgent(id).then(({ agent }) => setRunning(agent), (e) => setRunProblem(refusalText(e))); };
   const apply = async (onto?: string) => {
     if (!applies || blocked || waiting.length) return;
     setApplying(true); setIssues([]); setSaid(null);
@@ -483,7 +492,7 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
       // An apply that changed the agent, made no trigger and says nothing more opens the agent at once. One that changed
       // nothing (agent_change unchanged) says so first.
       if (!shown.current) return;
-      if (done.agent_change !== "unchanged" && !done.warnings.length && !done.webhook_secrets?.length && !done.triggers.length) { go(agentHash(done.agent_id)); return; }
+      if (done.agent_change !== "unchanged" && !done.warnings.length && !done.webhook_secrets?.length && !done.triggers.length && !runsSamples) { go(agentHash(done.agent_id)); return; }
       // Otherwise its result is shown at once, in the answer's words for what it did (CHANGE_WORDS): a warning, a webhook's
       // once-shown secret, and every trigger it made or kept (the answer's own list); a schedule's line and next run are
       // added as it is read back.
@@ -572,7 +581,12 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
           </ul>
         )}
         <div className="mt-5" />
-        <a href={agentHash(made.agent_id)} className="inline-flex border px-3 py-2 font-mono text-body font-semibold hover:bg-accent">Open the agent</a>
+        <div className="flex flex-wrap items-center gap-2">
+          {runsSamples && <Button size="sm" variant="primary" onClick={() => runSamples(made.agent_id)}>Run with samples</Button>}
+          <a href={agentHash(made.agent_id)} className="inline-flex border px-3 py-2 font-mono text-body font-semibold hover:bg-accent">Open the agent</a>
+        </div>
+        {runProblem && <p className="mt-2 text-body text-destructive-text" role="alert">The agent could not be read: {runProblem}</p>}
+        {running && t.samples && <WorkflowRunDialog agent={running} v2={v2} go={go} onClose={() => setRunning(null)} samples={{ template: t.id, list: t.samples }} />}
       </section>
     );
   }
@@ -708,6 +722,7 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
 
       <RunInputs t={t} />
       <EvalCases t={t} />
+      <Samples t={t} />
 
       <Section title="What it makes">
         <dl className="space-y-1 px-4 py-3 font-mono text-small">
@@ -776,6 +791,16 @@ function RunInputs({ t }: { t: TemplateView }) {
           {paramHelp(f) && <p className="mt-1 text-small text-muted-foreground">{paramHelp(f)}</p>}
         </div>
       )) : <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-input-schema>{JSON.stringify(t.input_schema, null, 2)}</pre>}
+    </Section>
+  );
+}
+
+/** The package's samples (agent.md's `samples`): files a person runs its agent on, each with its input. */
+function Samples({ t }: { t: TemplateView }) {
+  if (!t.samples?.length) return null;
+  return (
+    <Section title="Samples" note="Files to run the agent on, each with its run's input: after Apply, Run with samples attaches them.">
+      <ul className="px-4 py-3 font-mono text-small" data-samples>{t.samples.map((s) => <li key={s.name}>{sampleLine(s)}</li>)}</ul>
     </Section>
   );
 }

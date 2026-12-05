@@ -6,6 +6,7 @@ import type { Agent } from "@/lib/agentForm";
 import { type Client, ClientError, type FieldIssue } from "@/lib/client";
 import { pathFields, placedPaths, withPaths } from "@/lib/runInputs";
 import { exampleHint, exampleInput, keeper, startBody, submitStart } from "@/lib/runStart";
+import { type FetchSample, fetchSample as readSample, sampleStart, type TemplateSamples } from "@/lib/templateSamples";
 import { sendUpload, type Upload } from "@/lib/uploads";
 
 type Sent = { status: number; runId?: string; problem?: { message: string; fields?: FieldIssue[] } };
@@ -15,8 +16,10 @@ type Sent = { status: number; runId?: string; problem?: { message: string; field
  *  (`inputs/<name>`), goes into the input's list of paths: its one field that is a list of strings, or the one the person
  *  picks when there are several; with none, the dialog names the paths. A started run opens on its live page; a
  *  refusal is said in the server's words, and Start run sends the same request again (its Idempotency-Key kept), so a
- *  retry never starts a second run. Mounted while open: closing it deletes the files no run named. */
-export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload, limits }: { agent: Agent; v2: Client; go: (hash: string) => void; onClose: () => void; upload?: Upload; limits?: UploadLimits }) {
+ *  retry never starts a second run. Mounted while open: closing it deletes the files no run named. `samples`: the
+ *  template's samples (the agent's template, as served now); picking one sets the input to its input and attaches its
+ *  files in place of any attached, each path going back into the input as its file is sent. */
+export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload, limits, samples, fetchSample = readSample }: { agent: Agent; v2: Client; go: (hash: string) => void; onClose: () => void; upload?: Upload; limits?: UploadLimits; samples?: TemplateSamples; fetchSample?: FetchSample }) {
   const example = useMemo(() => exampleInput(agent.definition.workflow), [agent.definition.workflow]);
   const [text, setText] = useState(example?.text ?? "{}");
   const [sending, setSending] = useState(false);
@@ -68,6 +71,23 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
     if (r.runId) { attachments.clear(); onClose(); go(`#/runs/${encodeURIComponent(r.runId)}`); }
     else setProblem(r.problem ?? { message: `The server answered ${r.status}.` });
   };
+  const [sample, setSample] = useState("");
+  const [sampleProblem, setSampleProblem] = useState<string | null>(null);
+  const picks = useRef(0);
+  const pickSample = (name: string) => {
+    const s = samples?.list.find((x) => x.name === name);
+    setSample(name); setSampleProblem(null);
+    if (!s || !samples || sending) return;
+    const pick = ++picks.current;
+    for (const x of attachments.items) attachments.drop(x.key);
+    const begun = sampleStart(s, fields);
+    placed.current = { field: begun.field, paths: [] };
+    setField(begun.field); setText(begun.text);
+    Promise.all(s.files.map((f) => fetchSample(samples.template, f.path))).then(
+      (files) => { if (shown.current && pick === picks.current) attachments.add(files); },
+      (e) => { if (shown.current && pick === picks.current) setSampleProblem(e instanceof Error ? e.message : String(e)); },
+    );
+  };
   const more = (problem?.fields ?? []).filter((f) => f.message !== problem?.message);
   return (
     <Dialog open onClose={sending ? () => {} : onClose} size="lg" title={`Run ${agent.definition.name}`}
@@ -78,6 +98,13 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
           title={attachments.busy ? "Waiting for the files to be sent" : undefined}><Play aria-hidden />Start run</Button>
       </>}>
       <div className="space-y-4">
+        {samples && (
+          <Field label="Sample" error={sampleProblem ?? undefined}
+            note="Its input and files, as the template serves them now: a newer version of the template than this agent's may differ.">
+            <Picker label="Sample" value={sample} onChange={pickSample} placeholder="Pick a sample" small steady
+              options={[{ value: "", label: "None" }, ...samples.list.map((s) => ({ value: s.name, label: s.title }))]} />
+          </Field>
+        )}
         <Field label="Input" id="workflow-run-input" note={example ? exampleHint(example, "start") : "The workflow names no input schema: send an object, or {}."}
           error={!built.ok && text.trim() ? built.message : undefined}>
           <Textarea value={text} onChange={(e) => setText(e.target.value)} rows={8} spellCheck={false}
