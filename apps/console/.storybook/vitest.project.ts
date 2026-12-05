@@ -8,10 +8,10 @@ import { defineProject } from "vitest/config";
 // (the toolbar's test run and the MCP test tool go through it). `npm test` never loads it. It takes the console's aliases,
 // not its build plugins. storybookTest() finds this folder as `.storybook` under the working directory, apps/console for
 // both; it imports nothing of Node, so the console's typecheck needs no Node types.
-export function storybookProject(alias: Record<string, string>) {
+export function storybookProject(alias: Record<string, string>, dedupe: string[]) {
   return defineProject({
     plugins: [react(), storybookTest()],
-    resolve: { alias },
+    resolve: { alias, dedupe },
     test: {
       name: "storybook",
       browser: { enabled: true, headless: true, provider: playwright({}), instances: [{ browser: "chromium" }] },
