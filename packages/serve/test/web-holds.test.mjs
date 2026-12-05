@@ -4,7 +4,7 @@
 // they hold. A keyed provider's hold stays the run's own.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { holdingWords } from "@parcha/agentrun-web";
+import { holdingWords } from "@parcha/agentrun-web/server";
 import { activeHolds, ENDLESS_HOLD_MS, forgetHolds, holdsEnv, holdsFromEnv, noteHold, WEB_HOLDS_ENV } from "../dist/web-holds.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { FAUX_FIRECRAWL_ENV, webOf } from "../dist/web-run.js";

@@ -180,6 +180,8 @@ Tell every lead whose pull request touches the same files.
 
 1. Nothing here approves: the maintainer does, at the gated SHA.
 2. No secret, credential, machine name, internal host or path in any file, test, fixture, commit or
-   pull request text of this public repository.
+   pull request text of this public repository, and nothing from a hosted deployment: no run, agent,
+   workspace or account ID, agent or customer name, prompt, tool answer, cost, or internal link
+   (AGENTS.md). Read the commit messages and the body for these before the batch line.
 3. Live checks run on a maintainer's machine, never in GitHub Actions.
 4. A gate result is true as of the moment it was computed: re-gate before acting on a stale one.

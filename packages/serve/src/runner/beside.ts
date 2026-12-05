@@ -1,5 +1,6 @@
 // A runner beside a server on the same data directory: the CLI start's server-and-runner, the `runner` subcommand and
 // the template eval's in-process server (template-eval.ts), which would otherwise leave every run it starts queued.
+import { tmpdir } from "node:os";
 import { maxRunsOf } from "../host.js";
 import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { durationMs } from "../print.js";
@@ -130,6 +131,9 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts).
   const { sweepEndedScratch } = await import("./scratch-sweep.js");
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
+  // And the folders under this machine's temporary folder that workflow runs which ended left (runner/workflow-temp.ts).
+  const { sweepEndedWorkflowTemp } = await import("./workflow-temp.js");
+  await sweepEndedWorkflowTemp(store, tmpdir(), { log: runnerLog });
   // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
   // load (adapters.ts startCodexStateSeed). A Codex run claimed before it is made starts without it, as without one.
   // Only for runs of a uid of their own: a run of this runner's own user could rewrite it for the runs after it.
@@ -160,7 +164,9 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { runEndComputers } = await import("../workspace/run-end-computers.js");
   const { projectRunEnded } = await import("../source-sync/checkpoints.js");
   const { runCensus } = await import("../run-census.js");
-  const runEnded = projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key }));
+  // And a workflow run's own folder under this machine's temporary folder (runner/workflow-temp.ts).
+  const { removingWorkflowTemp } = await import("./workflow-temp.js");
+  const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key })));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
   // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's.
   const { containerMemory, memoryGate, startMemoryEnder } = await import("./memory-pressure.js");

@@ -140,7 +140,7 @@ test("a burst of saves on one key that monid limits by rate pins every grant: th
   const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
   assert.ok(calls.some((call) => call.limited), "monid refused some of the burst for its rate");
   const answered = calls.filter((call) => !call.limited);
-  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 10, "the listing's ten pages, read once for all eight saves");
+  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 11, "the listing's eleven pages, read once for all eight saves");
   assert.deepEqual(answered.filter((call) => call.path === "/v1/inspect").map((call) => call.endpoint).sort(), ["/news_articles/search", "/organizations/enrich", "/people/match", "/person/enrich"], "each endpoint inspected once for all eight saves");
 });
 
@@ -199,6 +199,22 @@ test("an endpoint whose propertyNames binds the keys (monid's exa/search here) i
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   const pin = await pinOf(store, "exa-search-codex");
   assert.deepEqual(pin["monid:exa/search"].input.properties.body.properties.outputSchema.propertyNames, { pattern: "^[a-z_]+$" });
+});
+
+test("monid:exa/* on codex saves all four exa endpoints prod refused (12-03), each at the pointer prod named, each pin whole", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("exa-all-codex", { harness: "codex", tools: ["monid:exa/*"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "exa-all-codex");
+  assert.deepEqual(Object.keys(pin).sort(), ["monid:exa/agent/runs", "monid:exa/answer", "monid:exa/contents", "monid:exa/search"]);
+  const at = (tool, pointer) => pointer.split("/").slice(1).reduce((node, key) => node?.[key], pin[tool].input);
+  for (const [tool, pointer] of [
+    ["monid:exa/answer", "/properties/body/properties/outputSchema/propertyNames"],
+    ["monid:exa/search", "/properties/body/properties/outputSchema/propertyNames"],
+    ["monid:exa/contents", "/properties/body/properties/summary/properties/schema/propertyNames"],
+    ["monid:exa/agent/runs", "/properties/body/properties/outputSchema/propertyNames"],
+  ]) assert.ok(at(tool, pointer), `${tool}: the pin keeps propertyNames at ${pointer}`);
 });
 
 test("a carried pin is still held to the harness when the monid key is gone: a move to a harness that refuses its input is refused, never only the key's warning", async (t) => {

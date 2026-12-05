@@ -16,7 +16,7 @@ import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, Host
 import { abortedOutcome, openDrive, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
+import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
@@ -26,7 +26,7 @@ import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
-import { serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
+import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
 
@@ -64,6 +64,10 @@ export interface CodexProvider {
   plan?: boolean;
   /** Told the credential a request was sent with when the provider answered 401 to it (ModelProxyOptions.credentialRefused). */
   refused?: (credential: string) => void | Promise<void>;
+  /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
+   *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
+   *  they never reach its process. Send a gateway's only to it. */
+  headers?: Readonly<Record<string, string>>;
 }
 
 /** Codex's own web search, as a session may turn it on: `live` (it searches the web as it runs). */
@@ -154,6 +158,8 @@ export async function resumedRollout(journal: NativeJournal): Promise<string[]> 
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   if (options.webSearch !== undefined && options.webSearch !== "live") throw new TypeError("agentrun-harness-codex: webSearch is \"live\" or absent");
+  const headersWrong = hostHeaderProblems(options.provider?.headers);
+  if (headersWrong.length) throw new Error(`agentrun-harness-codex: provider.headers: ${headersWrong.join("; ")}`);
   // The skills first: a skill Codex would skip or list under another name is the host's to fix, binary or not.
   const skills = options.skills ?? [];
   const skillsWrong = skillProblems(skills);
@@ -236,7 +242,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // call's failure. The call runs as a kernel effect, whose intent is durable before it is entered, so a crash inside
         // a `never` tool is always reported, never repeated (the copied harness's wait for Codex's own `function_call` line
         // before it runs such a tool is a second guard, not the one that protects it).
-        tools: tools.map((tool) => bridgeTool(argumentsChecked(tool), {
+        // Codex is offered its copy of each schema (codexOffered): the same meaning, in the form it carries unchanged. The
+        // check and each call's arguments are the host's schema's.
+        tools: tools.map((tool) => bridgeTool({ ...argumentsChecked(tool), inputSchema: codexOffered(tool.inputSchema) }, {
           name: codexToolName(tool.name),
           // Codex strips some keywords from the schema its model is given: they are said in plain words in the
           // description (the schema itself is the host's). A rule Codex drops whole is also checked on each call here
@@ -294,6 +302,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+              ...(options.provider.headers ? { headers: options.provider.headers } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
               // The proxy waits on a silent model as long as Codex does on one (a model on the host's own machine).
               ...(options.streamIdleMs !== undefined ? { stallMs: options.streamIdleMs } : {}),
@@ -374,6 +383,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+        ...(options.provider.headers ? { headers: options.provider.headers } : {}),
         ...(options.price ? { price: search ? withWebSearches(options.price) : options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),

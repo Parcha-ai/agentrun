@@ -202,7 +202,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
  *  and set), asks `hook`, and writes the verdict on its row; an ask its runner never took back is removed
  *  LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the next poll; close() stops it and cuts
  *  the asks in flight. */
-export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string) => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
   const now = deps.now ?? Date.now;
   const stopped = new AbortController();
   const inFlight = new Set<Promise<void>>();
@@ -221,7 +221,7 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
       if (failing) deps.log?.("learning judge: the relay reads its asks again");
       failing = false;
     } catch (error) {
-      if (!failing) deps.log?.(`learning judge: the relay could not read its asks: ${error instanceof Error ? error.message : String(error)}`);
+      if (!failing) deps.log?.(`learning judge: the relay could not read its asks: ${error instanceof Error ? error.message : String(error)}`, "error");
       failing = true;
       return;
     }

@@ -14,7 +14,7 @@ import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolSche
 import type { AdapterEvent, AdapterSession, AgentAdapter, GateCall, HostTool, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
+import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { openCodeHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { openCodePolicy, TOOL_PREFIX } from "./host/policy.js";
 import type { ConfineChild } from "./host/server.js";
@@ -36,6 +36,9 @@ export interface OpenCodeProvider {
   origin: string;
   /** The provider key, read per request in this process. It never reaches OpenCode's process. */
   credential: () => Promise<string> | string;
+  /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata). OpenCode can
+   *  neither set nor override them, and they never reach its process. Send a gateway's only to it. */
+  headers?: Readonly<Record<string, string>>;
 }
 
 export interface OpenCodeAdapterOptions {
@@ -110,6 +113,8 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
   const skills = options.skills ?? [];
   const skillsWrong = skillProblems(skills);
   if (skillsWrong.length) throw new Error(`opencode: ${skillsWrong.join("; ")}`);
+  const headersWrong = hostHeaderProblems(options.provider?.headers);
+  if (headersWrong.length) throw new Error(`opencode: provider.headers: ${headersWrong.join("; ")}`);
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (OpenCodePinMismatch, OpenCodeNotInstalled). A test's stand-in runs no OpenCode.
   if (options.standIn) {
@@ -259,6 +264,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         model: modelFor(spec),
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
+        ...(options.provider.headers ? { headers: options.provider.headers } : {}),
         ...(options.price ? { price: options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),

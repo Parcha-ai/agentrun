@@ -122,6 +122,87 @@ test("one log line per request (method, path without its query, status, ms), per
   assert.deepEqual(of("step").map((s) => [s.run, s.step]), [[run.run_id, "run.create"], [run.run_id, "run.queued"]]);
 });
 
+test("requestLevel: a 500 or another fault says error, a 502, 503 or 504 warn, a 501 and every status under 500 none", async () => {
+  const { requestLevel } = await import("../dist/print.js");
+  const said = (status) => requestLevel(status).level;
+  assert.deepEqual([200, 204, 301, 400, 401, 404, 409, 429, 499].map(said), Array(9).fill(undefined), "under 500: the request's own outcome");
+  assert.equal(said(501), undefined, "a feature this server does not offer is the request's own reason");
+  assert.deepEqual([502, 503, 504].map(said), ["warn", "warn", "warn"], "unavailable for now: an outside service, the server's stop, a busy read");
+  assert.deepEqual([500, 505, 507, 599].map(said), ["error", "error", "error", "error"]);
+});
+
+test("a request the server answers 500 is said at error and one answered 503 at warn (its line's level, which ships it at that level); one answered 2xx or 4xx says no level", { timeout: 120_000 }, async (t) => {
+  const { openStore } = await import("../dist/store/index.js");
+  const { ApiError } = await import("../dist/errors.js");
+  // The server's own store, through a double that passes every call through until `broken` names an error, then throws
+  // it on any (the double of live-route.test.mjs): a read the route makes fails, and the route answers what it maps to.
+  let broken;
+  const guarded = (fn, self) => (...args) => {
+    if (broken) throw broken();
+    return fn.apply(self, args);
+  };
+  const breaking = async (options) => {
+    const real = await openStore(options);
+    const part = (value) => new Proxy(value, {
+      get(target, key) {
+        const inner = Reflect.get(target, key);
+        if (typeof inner === "function") return guarded(inner, target);
+        return inner !== null && typeof inner === "object" ? part(inner) : inner;
+      },
+    });
+    return new Proxy(real, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value === "function") return guarded(value, target);
+        return value !== null && typeof value === "object" && value !== target ? part(value) : value;
+      },
+    });
+  };
+  const lines = [];
+  const server = await serve(t, { runner: false, openStore: breaking, log: (line) => lines.push(line) });
+  const api = client(server.baseUrl, server.token);
+  assert.equal((await api("GET", "/runs")).status, 200);
+  assert.equal((await client(server.baseUrl, "wrong-token-value")("GET", "/agents")).status, 401);
+  try {
+    broken = () => new Error("the store is down");
+    assert.equal((await api("GET", "/runs")).status, 500);
+    broken = () => new ApiError("unavailable", "the store is busy; try again", { retry_after_ms: 1_000 });
+    assert.equal((await api("GET", "/runs")).status, 503);
+  } finally {
+    broken = undefined;
+  }
+  const requests = () => lines.filter((line) => line.includes(" event=request ")).map(fields);
+  for (let i = 0; i < 100 && requests().filter((r) => r.path === "/v2/runs").length < 3; i++) await sleep(20);
+  const said = requests().map((r) => [r.method, r.path, r.status, r.level]);
+  assert.deepEqual(said.filter(([, path]) => path === "/v2/runs"), [["GET", "/v2/runs", "200", undefined], ["GET", "/v2/runs", "500", "error"], ["GET", "/v2/runs", "503", "warn"]], JSON.stringify(said));
+  assert.deepEqual(said.filter(([, path]) => path === "/v2/agents"), [["GET", "/v2/agents", "401", undefined]], "a refused credential is the caller's doing: no level");
+});
+
+test("a harness install that fails on its own says level=error; one the server's stop cuts says it failed with no level", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" });
+  // The installer of a harness that installs on first use (claude-agent), which an agent's save starts: one that fails
+  // at once, as npm exiting 1 does, then one that holds until the server's stop aborts it, as npm's SIGTERM ends it.
+  const installed = (installer) => async () => {
+    const lines = [];
+    const served = await serve(t, { faux: undefined, harnesses: false, runner: false, harnessInstall: installer, log: (line) => lines.push(line) });
+    assert.equal((await served.api("POST", "/agents", agent("claude", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" }))).status, 201);
+    return { served, failed: () => lines.filter((line) => line.includes(" event=harness_install_failed ")).map(fields) };
+  };
+  const failing = await installed(async () => { throw new Error("npm exited 1: E404"); })();
+  for (let i = 0; i < 200 && !failing.failed().length; i++) await sleep(20);
+  assert.deepEqual(failing.failed().map((f) => [f.harness, f.level]), [["claude-agent", "error"]], "a failed install is the server's trouble");
+  let began;
+  const asked = new Promise((resolve) => (began = resolve));
+  const holding = await installed((_entry, _dir, _pins, signal) => new Promise((_, reject) => {
+    began();
+    signal.addEventListener("abort", () => reject(new Error("the server stopped, and npm with it")), { once: true });
+  }))();
+  await asked;
+  await holding.served.stop();
+  for (let i = 0; i < 200 && !holding.failed().length; i++) await sleep(20);
+  assert.deepEqual(holding.failed().map((f) => [f.harness, f.level]), [["claude-agent", undefined]], "an install the stop cut is no failure of the server's");
+});
+
 test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers, start relist, run and refused-credential lines stay", async (t) => {
   withEnv(t, { AGENTRUN_LOG: "quiet" });
   const lines = [];

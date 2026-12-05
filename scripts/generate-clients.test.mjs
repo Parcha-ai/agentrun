@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { commandsOf, operationsOf } from './generate-clients.mjs';
+import { commandsOf, operationsOf, problemsOf } from './generate-clients.mjs';
+import { offered } from './clients/offered.mjs';
 import { SDK_PATHS } from '../packages/serve/dist/sdk/schema.js';
 
 const map = { commands: {}, secretBody: [], omit: {}, multiSegment: {} };
@@ -61,4 +62,24 @@ test('envelope unions and overlapping or optional discriminators keep body-only 
     [object({ kind: { const: 'a' }, input: { type: 'string' } }, ['input']), object({ kind: { const: 'b' }, input: { type: 'string' } })],
     [object({ kind: { type: 'string' }, input: { type: 'string' } }), object({ kind: { const: 'b' }, input: { type: 'string' } })],
   ]) assert.deepEqual(command({ oneOf: variants }).bodyFlags, []);
+});
+
+test('the map emits operations by the audience the document gives each, keeps the listed machine operations, and refuses an operation it cannot place', () => {
+  const op = (operationId, audience) => ({ operationId, tags: ['things'], responses: {}, ...(audience ? { 'x-agentrun-audience': audience } : {}) });
+  const ops = operationsOf({ paths: {
+    '/things': { get: op('listThings', 'customer'), post: op('createThing', 'owner') },
+    '/things/poll': { post: op('pollThings', 'machine') },
+    '/things/report': { post: op('reportThing', 'machine') },
+    '/things/ops': { get: op('operateThings', 'operator') },
+  } });
+  const emits = { ...map, emit: ['customer', 'owner'], machineKept: ['reportThing'] };
+  assert.deepEqual(ops.filter((o) => offered(o, emits)).map((o) => o.operationId), ['listThings', 'createThing', 'reportThing']);
+  assert.deepEqual(commandsOf(ops, emits).map((row) => row.operationId).sort(), ['createThing', 'listThings', 'reportThing']);
+  assert.deepEqual(ops.filter((o) => offered(o, map)).length, 5, 'a map with no emit offers every audience');
+  assert.deepEqual(problemsOf(ops, emits), []);
+  const unplaced = operationsOf({ paths: { '/x': { get: op('getX') } } });
+  assert.match(problemsOf(unplaced, emits).join('\n'), /getX says no audience the generator knows/);
+  assert.match(problemsOf(ops, { ...emits, machineKept: ['listThings'] }).join('\n'), /keeps listThings as a machine operation, which the document says is customer's/);
+  assert.match(problemsOf(ops, { ...emits, emit: ['customer', 'admin'] }).join('\n'), /emits admin, which is no audience/);
+  assert.match(problemsOf(ops, { ...emits, omit: { pollThings: 'why' } }).join('\n'), /omits pollThings, which its audience \(machine\) leaves out already/);
 });

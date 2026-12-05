@@ -14,5 +14,6 @@ export function serialWriter(writer: SessionWriter): SessionWriter {
     return run;
   };
   // The barrier goes on the same chain: it syncs what the appends before it wrote.
-  return { key: writer.key, read: () => next(() => writer.read()), append: (records) => next(() => writer.append(records)), sync: () => next(() => writer.sync()) };
+  // Its cut goes with it: a native journal on a drive of this writer names its records by what the store keeps.
+  return { key: writer.key, read: () => next(() => writer.read()), append: (records) => next(() => writer.append(records)), sync: () => next(() => writer.sync()), ...(writer.cut ? { cut: (data: unknown) => writer.cut!(data) } : {}) };
 }

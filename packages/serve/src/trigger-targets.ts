@@ -5,10 +5,10 @@
 // which are skipped — is the store's trigger side (store.triggers), not this policy; this says only which runs a
 // trigger may touch and what each refusal answers with.
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
-import { message, type RunMoment, type RunsStore, startRun, type StartDeps, type StartOptions, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { message, type RunMoment, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
-import type { FiringHooked, Store } from "./store/index.js";
+import { type FiringHooked, RunFinal, type Store } from "./store/index.js";
 import type { AgentEntry } from "./agents-store.js";
 import { NATIVE_CAP_UNSUPPORTED, NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { toldCap } from "./trigger-launch-hook.js";
@@ -196,7 +196,7 @@ export type TriggerTargets = {
   targetIssues(target: Target): Promise<InputIssue[]>;
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }): Promise<void | { skipped: string }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string }): Promise<void | { skipped: string }>;
   statusOf(runId: string): Promise<string | null>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
@@ -213,6 +213,43 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     const revision = target.kind === "message_run" ? (row ? await store.agents.revision(row.revisionId) : undefined) : (await deps.getAgent(target.agent_id))?.revision;
     const owed = revision ? deps.keysOwed(revision) : [];
     return firingsOwe(owed, target.kind, deps.hooked === true) ? keysOwedRefusal(owed) : undefined;
+  }
+  /** A conversation's event, its message to `run`, the conversation's run (TriggerTargets.message `conversation`): sent as
+   *  a person's message is (runs-over-store message, answers "question": a steer, the answer to its question, a
+   *  follow-up), from the trigger. A run that has not ended takes it through the trigger's door (store.triggers.message:
+   *  its row and the firing marked sent in one write, within `bound`); one that completed, or that a person stopped, opens
+   *  again with it as a person's follow-up does, the firing marked sent in the reopen's own write (store.runs.reopen
+   *  `firing`), so a firing driven again after a stop between the two never opens it twice. */
+  async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string): Promise<void | { skipped: string }> {
+    const triggerId = (from as { trigger_id: string }).trigger_id;
+    // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
+    // moved to another agent since) writes nothing (ConversationMoved).
+    const firing = { triggerId, key, conversation };
+    const queue = async (command: SteerCommand) => {
+      const done = await store.triggers.message(firing, run.id, command, bound);
+      return done && "skipped" in done ? { skipped: done.skipped } : undefined;
+    };
+    try {
+      // Its text is cut of what the run holds, read in the turn that writes it, as a trigger's message is.
+      const sent = await deps.runWrite(run.agentId, run.id, async () => message(store, run, await deps.cutHeld(run.id, String((input as { content?: unknown }).content)), {
+        answers: "question",
+        origin: from,
+        requestId: key,
+        ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
+        // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
+        queue, ...(run.terminal ? { firing } : {}),
+      }));
+      if (sent.skipped !== undefined) return { skipped: sent.skipped };
+    } catch (error) {
+      if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
+      if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
+      // It ended between its read and its door: read again, a run that completed opens again with the message.
+      if (error instanceof RunFinal && !run.terminal) {
+        const again = await deps.momentOf(run.id);
+        if (again?.terminal) return conversationMessage(again, input, key, from, bound, conversation);
+      }
+      throw error;
+    }
   }
   return {
     targetRefusal,
@@ -281,7 +318,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       );
       return { run_id: run.id };
     },
-    async message(target, input, key, from, bound) {
+    async message(target, input, key, from, bound, options) {
       const run = await deps.momentOf(target.run_id);
       if (!run) throw new ApiError("not_found", `There is no run ${target.run_id}.`);
       if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here.");
@@ -291,11 +328,14 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // the server may since have been started with that recipe; skipped in words, never queued.
       if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return { skipped: RECIPE_MESSAGE_PERSON_ONLY };
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
-      // person is told nothing by a trigger (skipped, never queued behind the person).
+      // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
+      // exception for a question alone: the conversation is the run's person, so its event answers the question.
       if (run.maxCostUsd === undefined) throw new ApiError("not_continuable", NO_CAP);
-      if (run.waitsOnPerson) return { skipped: WAITS_ON_A_PERSON };
+      const conversation = options?.conversation;
+      if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
       const owes = await targetRefusal(target);
       if (owes) throw owes;
+      if (conversation !== undefined) return conversationMessage(run, input, key, from, bound, conversation);
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
         // Its command row is written with its firing marked sent, in one transaction, within the trigger's bound per run

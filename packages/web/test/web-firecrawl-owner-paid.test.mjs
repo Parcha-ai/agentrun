@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { FIRECRAWL_PDF_PAGES_IN_TIME } from "../dist/providers/firecrawl.js";
 import { FIRECRAWL_CANARY, FIRECRAWL_HITS, firecrawlPage, firecrawlResults, keyedServer } from "./fixtures/fake-keyed.mjs";
 import { network } from "./fixtures/fake-network.mjs";
@@ -17,18 +17,17 @@ const START = Date.parse("2026-12-02T12:00:00Z");
 const guardOf = (net) => ({ fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage });
 
 /** A cap as serve's paidRequest books: it holds `heldOf(fee)` (the fee's price where it says none), and settles a 2xx at
- *  what `charged` says, never above the hold, a 4xx at $0. Each fee it was asked and each booking kept. */
+ *  what its send says it cost (settledUsd), never above the hold, a 4xx at $0. Each fee it was asked and each booking
+ *  kept. */
 function capOf(heldOf = () => undefined) {
   const fees = [];
   const booked = [];
-  const pay = async (fee, send, charged, settled) => {
+  const pay = async (fee, send) => {
     fees.push(fee);
     const held = heldOf(fee) ?? fee.usd;
-    const response = await send(held);
-    const said = charged?.();
-    booked.push({ by: fee.by, usd: response.status >= 400 && response.status < 500 ? 0 : typeof said === "number" ? Math.min(said, held) : held });
-    settled?.(true);
-    return response;
+    const said = await send(held);
+    booked.push({ by: fee.by, usd: web.settledUsd(said, held) });
+    return web.settledCharge(said, held);
   };
   return { pay, fees, booked };
 }
@@ -39,7 +38,7 @@ test("on the owner's key: each request goes to the endpoint's /v2 paths with the
   const fc = await keyedServer(t, ownKeyed);
   const cap = capOf();
   const w = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl", "direct"] }, keys: { firecrawl: FIRECRAWL_CANARY }, ownerPaid: ["firecrawl"], endpoints: { firecrawl: fc.url }, guard: guardOf(network()), pay: cap.pay, now: () => START });
-  const found = await w.search("widgets");
+  const found = await w.search({ objective: "widgets" });
   assert.equal(found.answer.provider, "firecrawl");
   assert.deepEqual(found.receipt.cost, { usd: 0, lines: [{ name: "Firecrawl's search", by: "firecrawl", usd: 0, basis: "Firecrawl reported 2 credits, paid on the run owner's Firecrawl account" }] });
   const read = await w.fetch(PUBLIC);
@@ -60,7 +59,7 @@ test("on the owner's key: a cap with nothing left still sends the scrape as aske
 
   const priced = capOf();
   const host = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl", "direct"] }, keys: { firecrawl: FIRECRAWL_CANARY }, endpoints: { firecrawl: fc.url }, guard: guardOf(network()), pay: priced.pay, now: () => START });
-  const found = await host.search("widgets");
+  const found = await host.search({ objective: "widgets" });
   assert.equal(found.receipt.cost.usd, Math.round(2 * web.FIRECRAWL_CREDIT_USD * 1e6) / 1e6);
   assert.match(found.receipt.cost.lines[0].basis, /at the key's plan price/);
   assert.ok(priced.fees[0].usd > 0);

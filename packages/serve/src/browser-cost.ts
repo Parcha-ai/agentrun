@@ -249,7 +249,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
       if (answer.refusal && open?.reserve === reserve.hold) open.refused = true;
       log(logLine("browser_reserve_refused", { said: `the reserve of browser session ${tag} was not held on the run's ledger (${answer.refused.slice(0, 200)}): its next stretch is held nowhere` }));
       if (answer.refusal && ledger.pause) await ledger.pause(answer.refusal);
-    }).catch((error: unknown) => void log(logLine("browser_reserve_refused", { said: `the run could not be paused on the refused reserve of browser session ${tag} (${String((error as Error)?.message ?? error).slice(0, 200)})` })));
+    }).catch((error: unknown) => void log(logLine("browser_reserve_refused", { said: `the run could not be paused on the refused reserve of browser session ${tag} (${String((error as Error)?.message ?? error).slice(0, 200)})`, level: "error" })));
     pending.add(acted);
     void acted.finally(() => pending.delete(acted));
     call?.reserves.push(acted);
@@ -280,8 +280,8 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     // (the kernel's bookCut books an owed step at its hold). A charge of an unknown amount holds nothing.
     const owes = typeof data.usd === "number" && Number.isFinite(data.usd) && data.usd > 0 ? data.usd : 0;
     const step = paidStep(booking, data.call ?? undefined, { name: "this browser session's time", holdUsd: owes, basis: `${provider}'s session time, billed as it was charged`, by: data.charged_by, tool: BROWSER_TOOL, tag: data.tag, ...OWED.charge, ref: browserChargeRef(data) }, async () => undefined, () => data.usd).then(
-      (stepped) => void ("refused" in stepped && log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it` }))),
-      (error: unknown) => void log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it` })),
+      (stepped) => void ("refused" in stepped && log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it`, level: "warn" }))),
+      (error: unknown) => void log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it`, level: "warn" })),
     );
     pending.add(step);
     void step.finally(() => pending.delete(step));
@@ -683,7 +683,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
           try {
             await chargeUnheld(harness, session, context);
           } catch (error) {
-            log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error) }));
+            log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
           }
         },
       });
@@ -710,7 +710,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         }
         await chargeUnheld(harness, session, context, through);
       } catch (error) {
-        log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error) }));
+        log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
       }
     }
   }
