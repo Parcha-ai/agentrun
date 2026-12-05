@@ -246,7 +246,7 @@ import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import type { LaunchHook } from "./trigger-launch-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { applyBodyOf, NOT_GRANTED, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TemplateRegistry, type TemplatesDeps } from "./templates.js";
+import { applyBodyOf, NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
@@ -1537,8 +1537,10 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // that is no number of ms stops the start, naming its variable.
   const listerTimes = listerTimesOf(process.env);
   if (typeof listerTimes === "string") throw new Error(listerTimes);
-  // The template packages, each checked whole (templates.ts readPackage): a broken one stops the start.
+  // The template packages, each checked whole (templates.ts readPackage, and a workflow package's workflow:
+  // checkWorkflowPackage): a broken one stops the start.
   const templates = readPackages(options.templates);
+  for (const pkg of templates) await checkWorkflowPackage(pkg, join(options.templates ?? TEMPLATES_DIR, pkg.name));
   // One server per data root: the store's owner lock (StoreOwned), then the data root's own (server-lock.ts), both taken
   // when startHolding opens the store; a data directory an earlier version wrote is refused there too
   // (StoreFromEarlierVersion), in words, to start fresh. No oldHomes/oldLayout checks, no migration.
@@ -4464,11 +4466,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** The definition an apply with agent_id writes onto agent `entry` from its package's `definition`: its id and name are
    *  the agent's own, kept from its creation, and its description is the agent's as it is now (an edit may have changed
    *  it; the package's never overwrites it); a package that names no tools gets those its agent's place
-   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. */
-  const updateDefinition = (entry: AgentEntry, definition: Json): Json => {
+   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. An agent
+   *  whose workflow package became agentic again has no box of its own (its workflow ran on the runner): it is placed as a
+   *  fresh apply places a new agent (createAgentOf's fallbackPlace), with that place's tools. */
+  const updateDefinition = async (entry: AgentEntry, definition: Json): Promise<Json> => {
     const kept = Object.fromEntries(Object.entries(definition).filter(([key]) => key !== "name" && key !== "description"));
     const current = (entry.revision?.body ?? {}) as { place?: unknown };
-    const tools = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined ? defaultToolsAt(kept.place ?? current.place) : undefined;
+    const unnamed = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined;
+    if (unnamed && kept.place === undefined && entry.revision?.kind === "workflow") {
+      const place = await fallbackPlace("agentic", NEW_AGENT_TOOLS);
+      const tools = defaultToolsAt(place);
+      return tools ? { ...kept, place, tools: [...tools] } : kept;
+    }
+    const tools = unnamed ? defaultToolsAt(kept.place ?? current.place) : undefined;
     return tools ? { ...kept, tools: [...tools] } : kept;
   };
 
@@ -4632,12 +4642,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!missing.length && !p.unsaved.some((need) => need.required)) {
       let revision: NewRevision;
       if (p.onto) {
-        const edit = checkDefinitionBody({ ...p.made.agent, definition: updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
+        const edit = checkDefinitionBody({ ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
         revision = editOn(p.onto, edit.definition, edit.skills, edit.note, true);
       } else {
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
       }
+      // A workflow package's workflow, its parameters filled, is checked there as its save checks it (saveRefusals'
+      // workflowIssues): a parameter can make a workflow its save refuses (two nodes of one label), and the plan says so first.
       const workspace = p.onto ? (await store.agents.workspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
       await saveRefusals(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? false : p.toolsUnnamed, workspace, asker: "package" });
     }
@@ -4833,7 +4845,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return [[i, keptOn ? { ...skip, message: `${skip.message} The agent's trigger ${keptOn.id} of that name ${kept}.` } : skip] as const];
     }));
     const unmade = (i: number) => emptyFeeds.has(i) || hostless.has(i);
-    const refusedTriggers = madeTriggerIssues(made.triggers, options.triggerClock?.now() ?? Date.now(), pkg.inputSchema).filter((issue) => !unmade(Number(/^triggers\.(\d+)\./.exec(issue.field)?.[1])));
+    // A workflow package's triggers start its workflow's runs, so each input is checked against the workflow's own input,
+    // filled as the apply fills it.
+    const flowInputs = pkg.workflow ? await workflowTriggerInputIssues((made.agent.definition as Json).workflow as Json, made.triggers) : [];
+    const refusedTriggers = [...madeTriggerIssues(made.triggers, options.triggerClock?.now() ?? Date.now(), pkg.inputSchema, Boolean(pkg.workflow)), ...flowInputs].filter((issue) => !unmade(Number(/^triggers\.(\d+)\./.exec(issue.field)?.[1])));
     if (refusedTriggers.length) throw invalid(refusedTriggers);
     // POST /agents' and POST /triggers' own body limit: parameters filled in more than once can grow a package past it.
     for (const one of [made.agent, ...made.triggers]) if (Buffer.byteLength(JSON.stringify(one)) > MAX_BODY) throw new ApiError("payload_too_large", `the ${pkg.name} template, its parameters filled in, makes a body over ${MAX_BODY} bytes`, { details: { limit: "max_body_bytes" } });
@@ -4914,7 +4929,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // agent's own: the package's never replace them), but what the package owns and leaves out is gone (fromPackage); only onto the
     // revision it read, else 412 with nothing changed. A fresh apply makes the agent as POST /agents does.
     const { entry, warnings } = onto
-      ? await reviseAgentOf(onto, { ...made.agent, definition: updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null }).catch((error: unknown) => {
+      ? await reviseAgentOf(onto, { ...made.agent, definition: await updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null }).catch((error: unknown) => {
         if (error instanceof ApiError && error.code === "precondition_failed") throw new ApiError("precondition_failed", `The agent ${onto.agent.id} changed while this apply of the ${pkg.name} template read it (an edit, or another apply, wrote a revision): nothing was changed. Apply it with agent_id again to update the agent as it is now.`);
         throw error;
       })
@@ -6592,7 +6607,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = (revision?.body ?? {}) as Json;
         const elsewhere = ownedElsewhere(agent) ? "another system's agent, which that system defines" : body.native ? "a native agent, which its project on its own machine defines" : body.cli_learning ? "a CLI learning agent, which its CLI's sessions define" : body.sdk ? "an SDK agent, which its application's code defines" : undefined;
         if (elsewhere) throw new ApiError("not_exportable", `The agent ${id} is ${elsewhere}: export it from there.`);
-        if (!revision || revision.kind !== "agentic") throw new ApiError("not_exportable", `The agent ${id} ${revision ? "is a workflow, and a template package holds an agent" : "has no revision to export"}.`);
+        if (!revision || revision.kind !== "agentic") throw new ApiError("not_exportable", `The agent ${id} ${revision ? "is a workflow, and an export writes an agentic package only: a workflow template's agent is its template, applied again" : "has no revision to export"}.`);
         // Its triggers: those that start its runs and those that message one of them (each row names the agent it runs as).
         const own = new Set((await store.triggers.list(id)).map((row) => row.id));
         const views = (await triggers.list()).triggers.filter((view) => own.has(view.id)) as unknown as Json[];
