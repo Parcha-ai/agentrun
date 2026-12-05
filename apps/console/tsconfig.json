@@ -12,7 +12,7 @@
     "isolatedModules": true,
     "types": ["vite/client"],
     "baseUrl": ".",
-    "paths": { "@/*": ["src/*"], "@dsl/*": ["../../packages/dsl/src/*"], "@timeline/*": ["../../packages/serve/src/timeline/*"], "@parcha/agentrun-web/text-urls": ["../../packages/web/src/text-urls.ts"], "@pi-browser/*": ["../../packages/pi-browser/src/core/*"], "@agentrun/tool-names": ["../../packages/serve/src/tool-names.ts"] }
+    "paths": { "@/workflow-ui/*": ["../../packages/workflow-ui/src/*"], "@/*": ["src/*"], "@dsl/*": ["../../packages/dsl/src/*"], "@timeline/*": ["../../packages/serve/src/timeline/*"], "@parcha/agentrun-web/text-urls": ["../../packages/web/src/text-urls.ts"], "@pi-browser/*": ["../../packages/pi-browser/src/core/*"], "@agentrun/tool-names": ["../../packages/serve/src/tool-names.ts"], "react": ["node_modules/@types/react"], "react/*": ["node_modules/@types/react/*"], "react-dom": ["node_modules/@types/react-dom"], "react-dom/*": ["node_modules/@types/react-dom/*"], "@headlessui/react": ["node_modules/@headlessui/react"], "class-variance-authority": ["node_modules/class-variance-authority"], "clsx": ["node_modules/clsx"], "lucide-react": ["node_modules/lucide-react"], "tailwind-merge": ["node_modules/tailwind-merge"] }
   },
   "include": ["src", ".storybook/*.ts", ".storybook/*.tsx"]
 }

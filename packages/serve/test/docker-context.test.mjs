@@ -325,9 +325,11 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   // And nothing more: a path its build does not read would rebuild the console for an edit that cannot change it.
   for (const source of sources.filter((path) => path !== "apps/console" && !path.startsWith("scripts/"))) assert.ok(needed.has(source), `the console's build reads ${source}`);
   // Tailwind reads class names by a glob, and a glob over a folder the stage lacks matches nothing in silence, where an
-  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole.
+  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole, or inside a
+  // folder outside it that the stage copies (the workflow views' sources).
   const content = [.../^\s*content: \[([^\]]*)\],$/m.exec(await readFile(join(ROOT, "apps/console/tailwind.config.ts"), "utf8"))[1].matchAll(/["']([^"']+)["']/g)].map(([, path]) => path);
-  assert.ok(content.length >= 2 && content.every((path) => path.startsWith("./") && !path.includes("..")), `Tailwind's content stays inside apps/console: ${content.join(", ")}`);
+  const copiedFolder = (path) => /^\.\.\/\.\.\/[^*]+\/\*\*\/[^/]+$/.test(path) && !path.slice("../../".length).includes("..") && under(path.slice("../../".length).replace(/\/\*\*\/[^/]+$/, ""), sources);
+  assert.ok(content.length >= 2 && content.every((path) => (path.startsWith("./") && !path.includes("..")) || copiedFolder(path)), `Tailwind's content stays inside apps/console or a folder the stage copies: ${content.join(", ")}`);
   const { scripts } = JSON.parse(await readFile(join(ROOT, "apps/console/package.json"), "utf8"));
   assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
   assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), await withImports("scripts/build-console.mjs"), "so the stage copies that script and what it imports, and no other");

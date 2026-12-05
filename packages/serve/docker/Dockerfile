@@ -130,11 +130,12 @@ RUN pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store 
 
 # The console (apps/console, its own lockfile), built from its own inputs alone: its folder (its test files too: its
 # build type-checks them and Tailwind reads class names from them), the sources it imports through its aliases (INPUTS in
-# scripts/build-console.mjs: the DSL's, serve's timeline and tool names, web's text-urls and pi-browser's core), the
+# scripts/build-console.mjs: the DSL's, serve's timeline and tool names, web's text-urls, pi-browser's core and the
+# workflow views'), the
 # run-export fixture its share page's fixture imports, and the scripts its build runs. An edit to anything else leaves
 # this stage cached, and an import of a file it does not copy fails its build: the stage holds nothing else to read in
 # its place. (A glob over a folder it lacks would match nothing in silence; the one its build reads, Tailwind's
-# `content`, stays inside apps/console, and docker-context.test.mjs holds it there.)
+# `content`, stays inside apps/console and the folders this stage copies, and docker-context.test.mjs holds it there.)
 FROM deps AS console
 COPY --from=inputs /out/console/ ./
 RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \
@@ -146,6 +147,7 @@ COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/web/src/text-urls.ts packages/web/src/
 COPY packages/pi-browser/src/core packages/pi-browser/src/core
+COPY packages/workflow-ui/src packages/workflow-ui/src
 COPY packages/serve/test/fixtures/run-export/golden.json packages/serve/test/fixtures/run-export/
 COPY scripts/build-console.mjs scripts/is-main.mjs scripts/pnpm-command.mjs scripts/pnpm-lock.mjs scripts/
 RUN cd apps/console && pnpm run build
