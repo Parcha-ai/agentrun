@@ -9,6 +9,7 @@
 // templates it ships with (`/templates`, the bundled ones only), with the marketplace's list beside them
 // (`/marketplace/templates`), whose entries are marked here only for a bundled one.
 import { DAY } from "./tale";
+import { dataUrlBytes } from "./dwf/pages";
 import { DEMO_REFUSAL, demoPicked } from "./mode";
 import type { GradeBody, MarketplaceList, TemplateApply, TemplateView, TriggerCreate, TriggerInput } from "@/lib/v2";
 import { createSuggestions } from "./suggestions";
@@ -204,6 +205,9 @@ export function createDemoFetch({ real, world = createWorld() }: { real: typeof 
       if (sub === "files" && get) {
         const files = world.files(id) ?? {};
         if (!rest.length) return json({ run_id: id, files: Object.entries(files).map(([p, text]) => ({ path: p, size_bytes: new TextEncoder().encode(text).length, modified_at: run.ended_at ?? run.updated_at, content_type: p.endsWith(".csv") ? "text/csv; charset=utf-8" : "text/markdown; charset=utf-8" })), complete: true, truncated: false });
+        // A page image its workflow runs name (an SVG the demo keeps as a data URL): its bytes, as a server serves an image.
+        const image = world.page(rest.join("/"));
+        if (image) { const { type, bytes } = dataUrlBytes(image); return new Response(bytes, { status: 200, headers: { "content-type": type } }); }
         const text = files[rest.join("/")];
         return text === undefined ? notFound(`file ${rest.join("/")}`) : new Response(text, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
       }

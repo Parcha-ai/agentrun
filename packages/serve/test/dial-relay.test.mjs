@@ -11,7 +11,7 @@
 // (a runner-role store, the server's seal key), machines that dial the server, and stand-in runner listeners.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -163,11 +163,11 @@ function presenceOf(t, side, runner) {
 }
 
 /** A runner's relay over the runner's side, on its presence, its log lines kept, closed at the test's end. */
-async function relayOf(t, side, address, runner = "runner-a") {
+async function relayOf(t, side, address, runner = "runner-a", env = {}) {
   const { startRunnerRelay } = await relayModule();
   const lines = [];
   const presence = presenceOf(t, side, runner);
-  const relay = await startRunnerRelay({ store: side.store, sealKey: side.seal.key, runner, presence, env: { AGENTRUN_PUBLIC_URL: address }, log: (line) => void lines.push(line) });
+  const relay = await startRunnerRelay({ store: side.store, sealKey: side.seal.key, runner, presence, env: { AGENTRUN_PUBLIC_URL: address, ...env }, log: (line) => void lines.push(line) });
   assert.ok(relay, "a runner with the server's public address has a relay");
   assert.equal(relay.incarnation, presence.incarnation, "the relay's incarnation is its runner's");
   t.after(() => relay.close());
@@ -464,6 +464,26 @@ test("the runner's attach listener answers nothing without the server's proof, o
   assert.equal(await tried(proof), 401, "the same proof again (a captured one) opens no second socket");
   assert.equal(await tried(`0${proof}`), 401, "the same proof with a leading zero on its time opens no second socket");
   assert.equal(await tried(`00${proof}`), 401, "the same proof with two leading zeros on its time opens no second socket");
+});
+
+test("a server with the relay signing key relays a machine's dial to a runner that holds the public key alone, which refuses the HMAC proof a holder of the seal key could make", { timeout: 60_000 }, async (t) => {
+  const { RELAY_SIGNING_KEY_ENV, RELAY_PUBLIC_KEY_ENV, relayProof, relayKeyOf } = await proofs();
+  const pair = generateKeyPairSync("ed25519");
+  // The server reads its signing key at its start, as the launcher hands it over (secrets.ts secret).
+  process.env[RELAY_SIGNING_KEY_ENV] = pair.privateKey.export({ type: "pkcs8", format: "pem" });
+  t.after(() => delete process.env[RELAY_SIGNING_KEY_ENV]);
+  const { data, address } = await relayServer(t);
+  delete process.env[RELAY_SIGNING_KEY_ENV];
+  const side = await runnerSide(t, data);
+  const { relay } = await relayOf(t, side, address, "runner-a", { [RELAY_PUBLIC_KEY_ENV]: pair.publicKey.export({ type: "spki", format: "pem" }) });
+  const relayed = machine(address, await relay.dial.tokens.mint("m-signed", MINT()));
+  assert.equal(await relayed.opened, true, "the server's signed proof opens the runner's listener");
+  await until(async () => relay.dial.hub.online("m-signed"), Boolean, "the runner's hub takes the machine");
+  relayed.ws.close();
+  const token = await relay.dial.tokens.mint("m-forged", MINT());
+  const to = { tokenSha256: sha256Hex(token), runner: "runner-a", incarnation: relay.incarnation };
+  const forged = await machine(`http://${relay.host}:${relay.port}`, token, { headers: { [LIVE_PROOF_HEADER]: relayProof(relayKeyOf(side.seal.key), to) } }).opened;
+  assert.equal(forged.status, 401, "an HMAC proof under the seal key opens nothing on a runner with the public key");
 });
 
 test("the runner takes a relay proof once under any spelling of its time: one taken plain is refused with one or two leading zeros, one taken with a leading zero is refused plain, and a proof at another time is still taken", async () => {

@@ -5,7 +5,7 @@
 // viewer link's own.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { computerView, lapsedOf, sessionIn } from "../dist/computer-view.js";
+import { computerView, lapsedOf, offeredViewer, sessionIn } from "../dist/computer-view.js";
 
 const LINK = "/v2/runs/run-1/computer/live/v/AbCdEfGhIjKlMnOpQrStUv#t=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const opening = () => "opening";
@@ -114,4 +114,16 @@ test("an ended run's computer is never opening: its desktop or phone closed with
   for (const kind of ["desktop", "phone"]) assert.equal(sessionIn(kind, [], true), "closed", kind);
   assert.equal(sessionIn("browser", [call("c1", "snapshot")], true), "closed", "a browser step the run ended under");
   assert.equal(sessionIn("browser", [call("c1", "web_fetch"), result("c1")], true), "unopened", "a browser no step opened stays unopened");
+});
+
+test("a parked run's open desktop or phone viewer is not offered (its park is written before its view is let go); a browser's is, parked or not, as /browser offers it", () => {
+  const link = (kind) => ({ kind, viewer: `/v2/runs/r/computer/live/v/${kind}` });
+  for (const kind of ["desktop", "phone"]) {
+    assert.equal(offeredViewer(link(kind), true), undefined, `a parked run's ${kind}`);
+    assert.deepEqual(offeredViewer(link(kind), false), link(kind), `a going run's ${kind}`);
+  }
+  assert.deepEqual(offeredViewer(link("browser"), true), link("browser"), "a parked run's browser");
+  assert.deepEqual(offeredViewer(link("browser"), false), link("browser"));
+  assert.equal(offeredViewer(undefined, true), undefined);
+  assert.equal(offeredViewer(undefined, false), undefined);
 });

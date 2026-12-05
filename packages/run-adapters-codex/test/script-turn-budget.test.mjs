@@ -57,8 +57,10 @@ test("a 16k window, 4,000 tokens held: a code-mode script's four 10k reads are e
   assert.equal(ended.length, 4, 'the script made its four calls');
   // What the script got back from each call, as Codex's exec output tells the model on its next request.
   const output = bodies[1]?.input?.find((item) => item.type === 'custom_tool_call_output' && item.call_id === 'call_exec_1')?.output;
-  assert.ok(typeof output === 'string', `the next request carries the exec's output: ${JSON.stringify(bodies[1]?.input?.map((item) => item.type))}`);
-  const got = JSON.parse(output);
+  assert.ok(Array.isArray(output), `the next request carries the exec's output: ${JSON.stringify(bodies[1]?.input?.map((item) => item.type))}`);
+  // Codex's status header first, then what the script printed (the fake's: each call's outcome, as JSON).
+  assert.match(output[0]?.text ?? '', /^Script completed\n/);
+  const got = JSON.parse(output[1]?.text ?? '');
   assert.equal(got.length, 4);
   const told = got.map((call) => `${call.text.length}:${call.text.startsWith('START-') ? 'kept' : 'refused'}`);
   assert.deepEqual(told, Array(4).fill(`${SIZE}:kept`), `each read whole, none refused: ${told.join(', ')}`);

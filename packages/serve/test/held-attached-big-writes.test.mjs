@@ -98,7 +98,8 @@ async function heldRun(t) {
     /** How many writes the runner has pulled in pieces. */
     pieced: () => pieced,
     async attach() {
-      const attachable = { id: "c1", client: computer.client, readBack: async () => ({ ok: true, value: readBackOf(await ws.mountSpec(), EPOCH) }) };
+      // The computer's read-back of the run's folder, which never holds the token (the run's process can't ask for one).
+      const attachable = { id: "c1", client: computer.client, readBack: async () => ({ ok: true, value: readBackOf({ kind: "archil", disk: disk.id, region: DISK.region, folder: ROOT }, EPOCH) }) };
       const attached = await ws.attach(attachable, { readBackOf: (spec, epoch) => readBackOf(spec, epoch), epoch: EPOCH });
       disk.delegate(ROOT);
       return attached;
@@ -209,6 +210,7 @@ test("in a run's own process, web_save through the attached Workspace refuses a 
 const { KEY, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
+const { bookedIn } = await import("../dist/paid-calls.js");
 
 const CSV = "name,program\nACME LTD,SDGT\n";
 const PRIVATE = ["http://127.0.0.1/sdn.csv", "http://10.0.0.7/sdn.csv", "http://[::1]/sdn.csv", "http://169.254.169.254/sdn.csv", "https://lists.example.org:8443/sdn.csv"];
@@ -220,21 +222,44 @@ const WEB = {
 };
 const BODY = { tools: ["read", "write", "web_save"] };
 
-/** web_save through the spec's own tool, its answer as the model reads it. */
+/** web_save through the spec's own tool, inside a tool call of the run's as the harness makes it (the sandbox starts at the
+ *  first that uses it), its answer as the model reads it. */
 async function save(spec, url, path) {
   const tool = spec.session.tools.find((one) => one.name === "web_save");
   assert.ok(tool, `the run has web_save: ${spec.session.tools.map((one) => one.name).join(", ")}`);
-  const result = await tool.call({ url, path }, { callId: `save-${path}`, signal: new AbortController().signal });
+  const callId = `save-${path}`;
+  const result = await bookedIn({ call: callId, pause: async () => {} }, () => tool.call({ url, path }, { callId, signal: new AbortController().signal }));
   const text = typeof result === "string" ? result : result.text ?? result.content?.map((part) => part.text ?? "").join("");
   return JSON.parse(text);
 }
 
+/** The run claimed and its spec built, its sandbox then made by an earlier tool call of the run's (a read: the claim
+ *  makes none, and web_save, which files in the run's folder, makes none either), so its mount holds the run's folder. */
+async function mountedClaim(t, disk, harness, build) {
+  const run = await mode2Run(t, { harness, disk, body: BODY, deps: { evalFakes: () => ({ web: WEB }) } });
+  const { spec } = await run.claimNext(build);
+  assert.deepEqual(run.mounts, [], "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+  const read = spec.session.tools.find((one) => one.name === "read");
+  await bookedIn({ call: "toolu_0", pause: async () => {} }, () => read.call({ path: "notes.md" }, { callId: "toolu_0", signal: new AbortController().signal })).catch(() => {});
+  assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
+  return { run, spec };
+}
+
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
-  test(`Mode 2, ${name}, its computer mounting the run's folder: web_save of a private host or a port other than 443 is refused on the host, and the computer is asked for no write`, { timeout: 120_000 }, async (t) => {
+  test(`Mode 2, ${name}, a sandbox not made yet: web_save files in the run's folder on the disk and makes no sandbox`, { timeout: 120_000 }, async (t) => {
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk, body: BODY, deps: { evalFakes: () => ({ web: WEB }) } });
     const { spec } = await run.claimNext(build);
-    assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
+    const saved = await save(spec, PUBLIC, "lists/sdn.csv");
+    assert.equal(saved.ok, true, JSON.stringify(saved));
+    assert.deepEqual(run.mounts, [], "no sandbox was made for it");
+    assert.equal(Buffer.from(disk.files.get(`${KEY}/lists/sdn.csv`) ?? []).toString("utf8"), CSV, "on the disk, in the run's folder");
+    assert.deepEqual(disk.refusedByDelegation, []);
+  });
+
+  test(`Mode 2, ${name}, its computer mounting the run's folder: web_save of a private host or a port other than 443 is refused on the host, and the computer is asked for no write`, { timeout: 120_000 }, async (t) => {
+    const disk = new FakeArchilDisk();
+    const { run, spec } = await mountedClaim(t, disk, harness, build);
     const from = run.computer.calls.length;
     for (const url of PRIVATE) {
       const answer = await save(spec, url, "lists/sdn.csv");
@@ -252,9 +277,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
 
   test(`Mode 2, ${name}, its computer mounting the run's folder: web_save to "..", an absolute path or through a link out of the folder is refused, and nothing lands outside it`, { timeout: 120_000 }, async (t) => {
     const disk = new FakeArchilDisk();
-    const run = await mode2Run(t, { harness, disk, body: BODY, deps: { evalFakes: () => ({ web: WEB }) } });
-    const { spec } = await run.claimNext(build);
-    assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
+    const { run, spec } = await mountedClaim(t, disk, harness, build);
     const outside = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "held-outside-"));
     t.after(() => rmSync(outside, { recursive: true, force: true }));
     // A link in the run's folder (one a program in the computer made) to a folder outside it.

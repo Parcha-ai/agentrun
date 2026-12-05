@@ -10,6 +10,30 @@
 // The POST is signed as the outbound webhook's messages are (standard-webhooks.ts): `webhook-id` (the firing's id, the
 // same each time it is handed), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of
 // "{id}.{timestamp}.{body}">` under the secret's key, so a host checks it with any Standard Webhooks library.
+// With the hook set the install delivers no trigger message itself either: a message_run firing, and each later event of
+// a conversation (triggers.ts send and converse), is handed to the same URL, signed the same way, as kind "message":
+//   { kind: "message", firing_id, trigger_id, agent_id, run_id, conversation, input, fired_at }
+// run_id is the run the trigger's target or the conversation's row names, conversation the conversation's key (null for
+// a message_run firing), input what the run would be told (the payload in the same <trigger-payload untrusted> block a
+// start carries). A start carries no kind. The host admits it and delivers it through POST /v2/runs/{run_id}/messages with
+// `trigger_firing` { trigger_id, firing_id } (triggers.ts handedMessage), written with the trigger's origin, never the
+// caller's. The answers: a 2xx records the firing sent to run_id, and the host may still deliver it within
+// LAUNCH_HOOK_LATE_START_MS of that answer (its start_by); a 429, a 5xx or no answer is a failed try under the trigger's
+// retry policy, as a start's; any other is final, and the firing is skipped with the host's `code` (its JSON body's,
+// else hook_failed and the status) as its reason. Nothing is ever delivered here instead: a host that does not know
+// kind "message" answers 4xx (unknown_kind), and the event is skipped.
+// Who delivers: trigger_firing on a message is taken only from a request a server token (AGENTRUN_TOKENS) opened naming
+// no person (no AgentRun-Caller): the host's. A key made in the console, a console or owner session, or a server token
+// with AgentRun-Caller is 403 forbidden at trigger_firing (server.ts byHost). RunCreate's trigger_firing keeps its rule:
+// a host's start may name the person it starts the run for. A firing handed as kind "message" starts no run: RunCreate
+// given it is 422 not_due (triggers.ts startRoom).
+// Order: a conversation's events are handed in order. Its next event is handed only once the one before it was
+// answered, 2xx or final: while an earlier one is due (being handed, or on its retry after a 429, a 5xx or no answer),
+// the next waits behind it (waits_on, BEHIND_EARLIER), store state that a restart keeps. Another conversation's events
+// are not held by it. The hook is called for one firing of a trigger at a time (its drives run in line), so a host that
+// holds its answer holds that trigger's next hand, start or message.
+// Room: under max_active_runs, a message the host took for a run that has ended holds the trigger's room until it is
+// delivered or its start_by passes (the store's reopensRun), as a start it took does: the delivery opens that run again.
 import { fetch as undiciFetch } from "undici";
 import { answerOf, keyBytes, MIN_KEY_BYTES, SECRET_PREFIX, signedRequest } from "./standard-webhooks.js";
 import type { Json } from "./validate.js";
@@ -39,6 +63,9 @@ export type LaunchHook = { readonly url: string; readonly secret: string; readon
  *  runs under the lower of it and the target's cap at the start (toldCap), never past what the host was last told. A
  *  null means the agent's default when the host starts the run. */
 export type HookFiring = { firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null };
+/** What the host is sent for a message firing (the header's kind "message"): the run it is for, and the conversation it is
+ *  an event of (null for a message_run firing). */
+export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string };
 
 /** A handed firing's cap: the lower of the lowest its hook told the host (`told`) and its target's now, so a target
  *  lowered after the hand lowers it and one raised after never raises it. A told null (the agent's default) takes the
@@ -56,11 +83,12 @@ export type Handed = { taken: true } | { stopped: true };
  *  answered, `timeout` or `unreachable`. No answer, no connection, a 5xx or a 429 is `retryable`, tried again under the
  *  trigger's retry policy; any other answer fails the firing. Its code is hook_failed, and its words begin with it and
  *  the failure, so a firing's error and reason say which. */
+/** `hostCode`: the `code` of the host's JSON answer to a 4xx, when it gave one (a short snake_case word). */
 export class HookFailed extends Error {
   override name = "HookFailed";
   readonly code = "hook_failed";
   readonly retryable: boolean;
-  constructor(readonly failure: number | "timeout" | "unreachable", why: string) {
+  constructor(readonly failure: number | "timeout" | "unreachable", why: string, readonly hostCode?: string) {
     super(`hook_failed (${failure}): the launch hook ${why}, so its host did not take this firing.`);
     this.retryable = typeof failure !== "number" || failure >= 500 || failure === 429;
   }
@@ -96,7 +124,7 @@ export const hookOrigin = (hook: LaunchHook): string => new URL(hook.url).origin
 
 /** `firing` handed to `hook`: one signed POST of it, stamped at `now` (the triggers' clock), within the hook's bound and
  *  cut by `stop`. A redirect is not followed. Throws HookFailed when the host does not take it. */
-export async function handToHost(hook: LaunchHook, firing: HookFiring, stop: AbortSignal, now: () => number = Date.now): Promise<Handed> {
+export async function handToHost(hook: LaunchHook, firing: HookFiring | HookMessage, stop: AbortSignal, now: () => number = Date.now): Promise<Handed> {
   const body = JSON.stringify(firing);
   const timestamp = String(Math.floor(now() / 1000));
   const headers = signedRequest(hook.secret, firing.firing_id, timestamp, body, "agentrun-serve-launch-hook/1");
@@ -110,8 +138,37 @@ export async function handToHost(hook: LaunchHook, firing: HookFiring, stop: Abo
     const code = (error as { cause?: { code?: unknown } }).cause?.code;
     throw new HookFailed("unreachable", `was not reached${typeof code === "string" ? ` (${code})` : ""}`);
   }
-  // The answer's body is not read: the run the host started is found by the firing's key, never by what it says.
+  // A 2xx's body is not read: the run the host started is found by the firing's key, never by what it says. A 4xx's
+  // code is the reason a message firing is skipped with.
+  const hostCode = res.status >= 400 && res.status < 500 ? await codeOf(res) : undefined;
   const failure = await answerOf(res);
   if (failure === undefined) return { taken: true };
-  throw new HookFailed(res.status, failure);
+  throw new HookFailed(res.status, failure, hostCode);
+}
+
+/** The most of a refusal's body read for its code. */
+const CODE_BODY_BYTES = 4096;
+
+/** The `code` of a host's JSON answer: a snake_case word of 64 characters or fewer, read from its first CODE_BODY_BYTES;
+ *  undefined for any other body, or one that does not read. */
+async function codeOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<string | undefined> {
+  const reader = res.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = (await reader.read()) as { done: boolean; value?: Uint8Array };
+      if (done || !value) break;
+      chunks.push(value);
+      size += value.byteLength;
+      if (size > CODE_BODY_BYTES) return undefined;
+    }
+    const code = (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { code?: unknown } | null)?.code;
+    return typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
 }

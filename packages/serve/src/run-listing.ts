@@ -7,22 +7,101 @@
 // again, so it is built once more.
 //
 // A run no runner holds (parked, waiting on its person, ended) is built at once, so a list reads it as its view does within
-// one pass. A run a runner holds and works on moves on every commit: it is built at most once per HELD_REBUILD_MS, or four
-// times its last build's time when that is longer, so a long run's work never turns into a view built per commit. Two
-// things outside a run's writes also move its listing: the server's keys (a failed run's error names a refused key by
-// them; relist at the start and on a key's save) and an agent's learning (a learning held for its owner's OK reads
-// as it stands there; read for the agents that have such runs, each pass). A list that finds a listing behind builds it
-// through the lister too (Lister.build), so every build of a held listing hands the lister the folder state it read.
+// one pass: such runs come first in each pass, ahead of every run a runner holds. A run a runner holds and works on moves on
+// every commit: it is built at most once per LISTING_MIN_MS (AGENTRUN_LISTING_MIN_MS), or four times its last build's time
+// when that is longer, so a long run's work never turns into a view built per commit; the one built longest ago goes first.
+// Its end releases it, so its final listing is never held back. A pass stops once its builds took PASS_MS
+// (AGENTRUN_LISTER_PASS_MS), yields to the event loop between builds, and the next starts no sooner than LISTER_IDLE_MS
+// or twice the last pass's time: the lister never fills the process by itself, however many runs work at once. Two things outside a run's writes also move its listing: the server's keys (a
+// failed run's error names a refused key by them; relist on a key's save, and at a start where they moved since the last
+// start that relisted: KEYS_SETTING) and an agent's learning (a learning held for its owner's OK reads as it stands there;
+// read for the agents that have such runs, each pass, and at a start for those FOLDERS_SETTING names: only an agent whose
+// learning moved since has its held listings relisted). A list that finds a listing behind builds it
+// through the lister too (Lister.build), so every build of a held listing hands the lister the folder state it read, and
+// a list never builds a run beside another build of it at the same mark: it joins that build, and a pass passes over a run
+// a list is building.
+import { createHash, createHmac } from "node:crypto";
+import { harnessTable } from "./harness-table.js";
+import { runKeyOf } from "./key-refusal.js";
+import { MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
+import type { ItemStatus } from "./learning.js";
 import type { RunListing, Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { LISTING_RETRY_MS, listingOverStore, type ViewDeps } from "./store-view.js";
+import { loopDoing } from "./loop-doing.js";
 
 /** Most rows one read of a pass reads. */
 const PASS_ROWS = 32;
-/** How often an idle lister looks again (ms). */
+/** The settings row holding what a failed run's error words read outside its run (the server's secrets, and the key each
+ *  harness's route names by the server's settings and keys) as the last start that relisted them read it (keysOf). A
+ *  start that reads the same rebuilds none of them: on a store of many failed runs, each start's (a crash loop's too)
+ *  would otherwise build every one's view again, each a read on the store's pool. */
+export const KEYS_SETTING = "run_listing_keys";
+/** The fixed label keysOf's HMAC starts with. */
+const KEYS_LABEL = "agentrun run listing keys v2";
+/** A provider no model key row names: every such provider's route names the same key (key-refusal.ts runKeyOf). */
+const OTHER_PROVIDER = "other";
+
+/** What a failed run's error words read outside its run, as an HMAC under the server's seal key, which never lands in the
+ *  store: the row holds no value, nor a plain hash a short secret could be found from offline (seal-key.ts keeps its own
+ *  fingerprint so). Undefined with no seal key: every start then relists, as it did before this row.
+ *  The words (run-cut.ts runErrorWordsOf) read the server's secrets, and the environment only through the key a refusal
+ *  names: runKeyOf of the run's harness and model. So the fingerprint is that key for each harness this server knows (and
+ *  none, the default) by each provider a model key row names, any other provider, and no model (the host's default),
+ *  never the environment itself: a variable no word reads (each pod's HOSTNAME, a deploy's own) moves nothing. */
+function keysOf(deps: ViewDeps): string | undefined {
+  if (!deps.sealKey) return undefined;
+  const env = (deps.keyEnv ?? (() => process.env))();
+  const harnesses = [undefined, ...Object.keys(harnessTable(env)).sort()];
+  const models = [undefined, ...[...new Set([...MODEL_KEYS.map((row) => row.id), MODEL_PROVIDER, OTHER_PROVIDER])].sort().map((provider) => `${provider}/model`)];
+  const named = harnesses.map((harness) => [harness ?? null, models.map((model) => runKeyOf(env, harness, model) ?? null)]);
+  return createHmac("sha256", deps.sealKey).update(`${KEYS_LABEL}\0`).update(JSON.stringify([...new Set(deps.serverSecrets())].sort())).update("\0").update(JSON.stringify(named)).digest("hex");
+}
+
+/** The settings row holding, for each agent with a listing that read a learning held for its owner's OK (LISTING_HELD),
+ *  the fingerprint of its learning's statuses (foldersOf) that each such listing not behind was built over. A start
+ *  relists the held listings of an agent whose statuses read otherwise now, and of every agent when the row is missing or
+ *  unreadable: a start where no learning moved builds none of them. */
+export const FOLDERS_SETTING = "run_listing_folders";
+
+/** The fingerprint of an agent's learning statuses as a listing reads them (store-view.ts currentLearning): each workflow
+ *  file's status, in file order. Workflow names and statuses only, no secret. Null when they could not be read: such an
+ *  agent is relisted at every start. */
+function foldersOf(statuses: ReadonlyMap<string, ItemStatus> | undefined): string | null {
+  if (statuses === undefined) return null;
+  const entries = [...statuses].map(([file, { status }]) => [file, status]).sort(([a], [b]) => (a! < b! ? -1 : a! > b! ? 1 : 0));
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
+/** FOLDERS_SETTING's row as a map, or undefined when there is none or it is not one this server wrote. */
+function savedFolders(row: unknown): Map<string, string | null> | undefined {
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return undefined;
+  const entries = Object.entries(row);
+  return entries.every(([, value]) => value === null || typeof value === "string") ? new Map(entries as [string, string | null][]) : undefined;
+}
+
+/** How often an idle lister looks again (ms), and the least time between two passes. */
 export const LISTER_IDLE_MS = 400;
-/** The least time between two builds of one run a runner holds (ms). */
-const HELD_REBUILD_MS = 1_000;
+/** The least time between two builds of one run a runner holds (ms), unless AGENTRUN_LISTING_MIN_MS says. */
+export const LISTING_MIN_MS = 2_000;
+/** The build time after which a pass stops (ms), unless AGENTRUN_LISTER_PASS_MS says. */
+export const PASS_MS = 50;
+
+/** AGENTRUN_LISTING_MIN_MS and AGENTRUN_LISTER_PASS_MS as ms (the defaults when unset), or the words of the one that is no
+ *  number of ms, 0 or more. */
+export function listerTimesOf(env: NodeJS.ProcessEnv): { minMs: number; passMs: number } | string {
+  const read = (name: string, fallback: number): number | string => {
+    const given = env[name];
+    if (given === undefined || given === "") return fallback;
+    const ms = Number(given);
+    return Number.isFinite(ms) && ms >= 0 ? ms : `${name} is a number of milliseconds, 0 or more`;
+  };
+  const minMs = read("AGENTRUN_LISTING_MIN_MS", LISTING_MIN_MS);
+  const passMs = read("AGENTRUN_LISTER_PASS_MS", PASS_MS);
+  if (typeof minMs === "string") return minMs;
+  if (typeof passMs === "string") return passMs;
+  return { minMs, passMs };
+}
 
 export interface Lister {
   /** Starts its own passes: the first at once, then one each idle time (none with an idle time of Infinity). */
@@ -30,7 +109,8 @@ export interface Lister {
   /** Builds run `runId`'s listing over `deps` and writes it at `mark`, the mark read before the build (Runs.putListing:
    *  not written when a write moved it since). A listing that read a workflow held for its owner's OK puts its agent's
    *  folder among those each pass reads, with the statuses this build read: an approval that lands after that read is
-   *  then seen by the next pass, whoever built the listing (a pass, or a list). Undefined for an unknown run. */
+   *  then seen by the next pass, whoever built the listing (a pass, or a list). Undefined for an unknown run. A build of
+   *  the same run at the same mark under way is joined, never made again beside it. */
   build(runId: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }>;
   /** Resolves once a pass finds nothing it may build now: every run's listing is current, but for a held run built within
    *  its rebuild time. For tests and benchmarks; the server never waits on it. */
@@ -47,10 +127,28 @@ export interface Lister {
 }
 
 /** The lister over `store`, its passes not started (Lister.start): a list may build through it before they are. */
-export function createLister(store: Store, depsOf: () => ViewDeps, options: { readonly log?: (line: string, error: Error) => void; readonly now?: () => number; readonly idleMs?: number } = {}): Lister {
+export function createLister(
+  store: Store,
+  depsOf: () => ViewDeps,
+  options: {
+    readonly log?: (line: string, error: Error) => void;
+    /** Told once per start, after its first pass marked rows: whether it relisted the failed runs' listings (`keyed`:
+     *  KEYS_SETTING moved, or the server has no seal key) and how many rows it marked behind (`marked`, held runs' too).
+     *  A boolean and a count, never a value. */
+    readonly relisted?: (fields: { keyed: boolean; marked: number }) => void;
+    readonly now?: () => number;
+    readonly idleMs?: number;
+    /** The least time between two builds of one run a runner holds (LISTING_MIN_MS). */
+    readonly minMs?: number;
+    /** The build time after which a pass stops (PASS_MS). */
+    readonly passMs?: number;
+  } = {},
+): Lister {
   const now = options.now ?? Date.now;
   /** Infinity: no pass of its own, only those settled() asks for. */
   const idleMs = options.idleMs ?? LISTER_IDLE_MS;
+  const minMs = options.minMs ?? LISTING_MIN_MS;
+  const passMs = options.passMs ?? PASS_MS;
   let closing = false;
   let timer: NodeJS.Timeout | undefined;
   let pass: Promise<number> = Promise.resolve(0);
@@ -61,80 +159,195 @@ export function createLister(store: Store, depsOf: () => ViewDeps, options: { re
   const folders = new Map<string, unknown>();
   /** When each run whose view failed to build last failed. */
   const failed = new Map<string, number>();
-  /** The first pass marks behind every listing that read outside its run: the keys or folders may have moved while no
-   *  server ran. */
+  /** The first pass marks behind each listing that read outside its run what moved while no server ran: the keys
+   *  (KEYS_SETTING) and each agent's learning (FOLDERS_SETTING). */
   let relistKeys = true;
+  /** The writes of FOLDERS_SETTING, one after another (a pass's and a list's builds may write at once). */
+  let foldersWrite: Promise<unknown> = Promise.resolve();
+  /** Sets agent `agentId`'s fingerprint in FOLDERS_SETTING to `print`; with `onlyNew`, only when the row has none for it
+   *  (a build's: an agent the row names already is the start's and the passes' to move, once they relisted it). */
+  const keepFolders = (agentId: string, print: string | null, onlyNew: boolean): Promise<void> => {
+    const write = foldersWrite.then(async () => {
+      const row = await store.settings.get(FOLDERS_SETTING);
+      const saved = savedFolders(row);
+      // No row (or one this server cannot read): the next start relists every held listing whatever this write says, so
+      // none is kept until a start did.
+      if (!saved || (onlyNew && saved.has(agentId)) || saved.get(agentId) === print) return;
+      await store.settings.put(FOLDERS_SETTING, { ...Object.fromEntries(saved), [agentId]: print });
+    });
+    foldersWrite = write.catch(() => undefined);
+    return write;
+  };
 
   const say = (what: string, error: unknown) => options.log?.(what, error instanceof Error ? error : new Error(String(error)));
 
-  /** Lister.build: the one build of a listing, a pass's or a list's. */
-  async function build(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
+  /** The build of each run under way, with the mark it builds at. */
+  const building = new Map<string, { mark: number; done: Promise<{ listing: RunListing | undefined; written: boolean }> }>();
+  /** Lister.build: a list's build of a run's listing, or a pass's. A build asked for at the mark of the one under way is
+   *  that build, so a list and a pass never build one run at once, each holding the loop as long; one at another mark
+   *  starts once it ends. A pass passes over a run whose build is under way (buildRow), so it never waits on a list. */
+  function build(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
+    const under = building.get(id);
+    if (under?.mark === mark) return under.done;
+    const done = (under ? under.done.then(() => undefined, () => undefined) : Promise.resolve()).then(() => buildOnce(id, mark, deps));
+    const entry = { mark, done };
+    building.set(id, entry);
+    const over = () => void (building.get(id) === entry && building.delete(id));
+    done.then(over, over);
+    return done;
+  }
+
+  /** One build of run `id`'s listing at `mark` (Lister.build). */
+  async function buildOnce(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
     // The folder statuses this build read, by agent: the baseline a later pass compares against, never a read made after
     // it, which a person's approval landing before this listing's write would already hold.
     const read = new Map<string, unknown>();
     const statuses = deps.statuses;
     const buildDeps: ViewDeps = statuses ? { ...deps, statuses: async (agentId) => { const seen = await statuses(agentId); if (!read.has(agentId)) read.set(agentId, seen); return seen; } } : deps;
-    const listing = await listingOverStore(store, id, buildDeps);
-    const written = listing ? await store.runs.putListing(id, mark, listing) : false;
+    // Under way while it builds, for a stall's line (loop-doing.ts). Its renderings over the run's journal yield to the
+    // loop as they go (timeline.ts timelineOfYielding), so a long run's build costs its own time, never one long hold.
+    const listing = await loopDoing.around(`listing ${id}`, () => listingOverStore(store, id, buildDeps));
     const agentId = listing ? String(listing.item.agent_id) : "";
-    if (listing && listing.flags & LISTING_HELD && !folders.has(agentId)) folders.set(agentId, read.get(agentId));
+    if (listing && listing.flags & LISTING_HELD && !folders.has(agentId)) {
+      // Kept before the listing is written: a start after a stop between the two still finds the agent named, so it
+      // relists this listing if its learning moved meanwhile. A write that fails fails the build, the listing unwritten,
+      // and the agent is not taken as met: the next build of one of its listings writes it again.
+      if (statuses) await keepFolders(agentId, foldersOf(read.get(agentId) as ReadonlyMap<string, ItemStatus> | undefined), true);
+      folders.set(agentId, read.get(agentId));
+    }
+    const written = listing ? await store.runs.putListing(id, mark, listing) : false;
+    // A held listing written over statuses that moved since this build read them (an approval that landed meanwhile) is
+    // relisted at once. A pass that saw the move first relisted only the listings already written held, so it missed this
+    // one, and kept the new fingerprint (FOLDERS_SETTING), so no later start would relist it either. A move after this
+    // read finds the listing written held, and the pass that sees it relists it.
+    if (written && listing && listing.flags & LISTING_HELD && statuses) {
+      const now = await statuses(agentId);
+      if (foldersOf(now) !== foldersOf(read.get(agentId) as ReadonlyMap<string, ItemStatus> | undefined)) await store.runs.relist({ flags: LISTING_HELD, agentId });
+    }
     return { listing, written };
+  }
+
+  /** The rows the start's relist marked behind. */
+  let startMarked = 0;
+  const marked = (count: number): void => void (startMarked += count);
+  /** The start's relist of held listings: each agent's whose learning reads otherwise than FOLDERS_SETTING says, every
+   *  one's when the row is missing or unreadable (or the server reads no learning), then the row as each agent's
+   *  learning reads now. In FOLDERS_SETTING's write order, so a list's build before the start never writes between the
+   *  read and the write. */
+  function startFolders(deps: ViewDeps): Promise<void> {
+    const statuses = deps.statuses;
+    const run = foldersWrite.then(async () => {
+      const saved = statuses ? savedFolders(await store.settings.get(FOLDERS_SETTING)) : undefined;
+      if (!saved) marked(await store.runs.relist({ flags: LISTING_HELD }));
+      if (!statuses) return;
+      const prints = new Map<string, string | null>();
+      // The agents the row names, and any a list's build met before this start (their listings are relisted above when
+      // there is no row; one the row does not name is relisted here).
+      for (const agentId of new Set([...(saved?.keys() ?? []), ...folders.keys()])) {
+        const read = await statuses(agentId);
+        if (!folders.has(agentId)) folders.set(agentId, read);
+        const print = foldersOf(read);
+        prints.set(agentId, print);
+        if (saved && (print === null || !saved.has(agentId) || saved.get(agentId) !== print)) marked(await store.runs.relist({ flags: LISTING_HELD, agentId }));
+      }
+      // Kept once the rows are marked: a start that stops between the two marks them again.
+      if (!saved || saved.size !== prints.size || [...prints].some(([agentId, print]) => saved.get(agentId) !== print)) await store.settings.put(FOLDERS_SETTING, Object.fromEntries(prints));
+    });
+    foldersWrite = run.catch(() => undefined);
+    return run;
   }
 
   /** One pass: what moved outside the runs' writes, then each behind row this pass may build. The rows it built. */
   async function once(): Promise<number> {
     const deps = depsOf();
     if (relistKeys) {
+      startMarked = 0;
+      const keys = keysOf(deps);
+      const moved = keys === undefined || (await store.settings.get(KEYS_SETTING)) !== keys;
+      if (moved) marked(await store.runs.relist({ flags: LISTING_KEYED }));
+      // Saved once the rows are marked: a start that stops between the two marks them again, as does the next pass of
+      // one whose relist failed.
+      if (moved && keys !== undefined) await store.settings.put(KEYS_SETTING, keys);
+      await startFolders(deps);
       relistKeys = false;
-      await store.runs.relist({ flags: LISTING_HELD | LISTING_KEYED });
+      options.relisted?.({ keyed: moved, marked: startMarked });
     }
     for (const [agentId, seen] of folders) {
       const statuses = await deps.statuses?.(agentId);
       if (statuses === seen) continue;
       folders.set(agentId, statuses);
       await store.runs.relist({ flags: LISTING_HELD, agentId });
+      if (deps.statuses) await keepFolders(agentId, foldersOf(statuses), false);
     }
-    // PASS_ROWS rows at a time, until a read builds one or none is left. A row passed over (a held run built within its
-    // rebuild time, a run whose view failed to build and waits for its retry, one written meanwhile) stays behind, so
-    // the next read starts after every row passed over so far: such rows never hold up the rows after them.
+    // The rows no runner holds first, PASS_ROWS at a time in the store's order (Runs.behind), so a run that ended is built
+    // ahead of every run still working; then the rows a runner holds, read whole (no more than the runs working now), the
+    // one built longest ago first, so when the budget leaves rows for the next pass each working run waits its turn and
+    // none is passed over pass after pass. The pass stops once its builds took passMs. A row passed over (a held run built
+    // within its rebuild time, a run whose view failed to build and waits for its retry, one written meanwhile) stays
+    // behind, so each read starts after every row passed over so far: such rows never hold up the rows after them.
     let count = 0;
     let passed = 0;
-    for (;;) {
-      const rows = await store.runs.behind({ limit: PASS_ROWS, offset: passed });
-      for (const { id, mark, held } of rows) {
-        if (closing) break;
-        const last = built.get(id);
-        if ((held && last && now() - last.at < Math.max(HELD_REBUILD_MS, 4 * last.ms)) || (failed.get(id) ?? -Infinity) > now() - LISTING_RETRY_MS) {
-          passed++;
-          continue;
-        }
-        const start = now();
-        let listing: RunListing | undefined;
-        let written: boolean;
-        try {
-          ({ listing, written } = await build(id, mark, deps));
-          failed.delete(id);
-        } catch (error) {
-          failed.set(id, now());
-          say("run_listing_unbuilt", error);
-          passed++;
-          continue;
-        }
-        if (!written) passed++;
-        if (!listing) continue;
-        count++;
-        if (held) built.set(id, { at: now(), ms: now() - start });
-        else built.delete(id);
+    let spent = 0;
+    /** Whether this pass tried a build: each pass tries one, whatever its budget (0 included). */
+    let tried = false;
+    const working: { id: string; mark: number }[] = [];
+    /** Builds row `id` at `mark` unless this pass's budget is spent: false once it is. */
+    const buildRow = async (id: string, mark: number, held: boolean): Promise<boolean> => {
+      if (closing || (tried && spent >= passMs)) return false;
+      const last = built.get(id);
+      // A run a list is building now is passed over: its row stays behind if that build's write misses, for the next pass.
+      if (building.has(id) || (held && last && now() - last.at < Math.max(minMs, 4 * last.ms)) || (failed.get(id) ?? -Infinity) > now() - LISTING_RETRY_MS) {
+        passed++;
+        return true;
       }
-      if (closing || count > 0 || rows.length < PASS_ROWS) return count;
+      // Each build after the first waits its turn on the event loop: requests that came in meanwhile are served first.
+      if (tried) await new Promise<void>((resolve) => setImmediate(resolve));
+      if (closing) return false;
+      tried = true;
+      const start = now();
+      let listing: RunListing | undefined;
+      let written: boolean;
+      try {
+        ({ listing, written } = await build(id, mark, deps));
+        failed.delete(id);
+      } catch (error) {
+        failed.set(id, now());
+        spent += now() - start;
+        say("run_listing_unbuilt", error);
+        passed++;
+        return true;
+      }
+      spent += now() - start;
+      if (!written) passed++;
+      if (!listing) return true;
+      count++;
+      if (held) built.set(id, { at: now(), ms: now() - start });
+      else built.delete(id);
+      return true;
+    };
+    for (;;) {
+      const rows = await store.runs.behind({ limit: PASS_ROWS, offset: passed + working.length });
+      for (const { id, mark, held } of rows) {
+        if (held) working.push({ id, mark });
+        else if (!(await buildRow(id, mark, false))) return count;
+      }
+      if (rows.length < PASS_ROWS) break;
     }
+    const lastBuilt = (id: string): number => built.get(id)?.at ?? -Infinity;
+    working.sort((a, b) => lastBuilt(a.id) - lastBuilt(b.id));
+    for (const { id, mark } of working) if (!(await buildRow(id, mark, true))) break;
+    return count;
   }
 
   /** A pass after the one under way: one at a time, whoever asks. */
   const turn = (): Promise<number> => (pass = pass.then(() => (closing ? 0 : once())).catch((error: unknown) => (say("run_listing_unbuilt", error), 0)));
+  /** The next pass after `delay`, and the one after it no sooner than idleMs, nor than twice the time this one took. */
   function next(delay: number): void {
     if (closing || !Number.isFinite(idleMs)) return;
-    timer = setTimeout(() => void turn().then((count) => next(count > 0 ? 0 : idleMs)), delay);
+    timer = setTimeout(() => {
+      const start = now();
+      void turn().then(() => next(Math.max(idleMs, 2 * (now() - start))));
+    }, delay);
     timer.unref();
   }
 

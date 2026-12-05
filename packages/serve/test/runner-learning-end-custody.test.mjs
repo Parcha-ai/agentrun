@@ -19,6 +19,9 @@ import { startRunner } from "../dist/runner/runner.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { mergesOf } from "./learn-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { learningEndOfRun } = await import("../dist/runner/learning-end.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -94,7 +97,7 @@ async function world(t, { handed, mark, pointer = POINTER, stored }) {
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: { compile_after: 1 } } });
   await saveSignIn(server, KEY, { agentId: "agent-1", provider: "browserbase", pointer: POINTER });
   const seed = await seedOf(dir, server, "agent-1");
-  const launch = { input: { content: `Log in with the session ${POINTER}.` }, title: "t", place: { mode: "runner" }, plane: { browser: "browserbase" }, learning: { seed: seed.sha, section: "" } };
+  const launch = { input: { content: `Log in with the session ${POINTER}.` }, title: "t", place: { mode: "runner" }, caller: CALLER, plane: { browser: "browserbase" }, learning: { seed: seed.sha, section: "" } };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   const words = wordsOf(pointer);
   await sendCommand(server, "run-1", { kind: "steer", body: { text: words.feedback } });

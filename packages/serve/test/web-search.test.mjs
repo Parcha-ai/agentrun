@@ -13,10 +13,11 @@ import { bookedCapSpend } from "../dist/runner/metrics.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { parallelExtract, webFetch } from "./fixtures/serve-web.mjs";
 import * as kernel from "@parcha/agentrun-kernel";
-import * as web from "@parcha/agentrun-web";
-import { PARALLEL_EXTRACT_USD, PARALLEL_SEARCH_URL, PARALLEL_SEARCH_USD, parallelSearched } from "@parcha/agentrun-web";
+import * as web from "@parcha/agentrun-web/server";
+import { searchText } from "@parcha/agentrun-web";
+import { PARALLEL_EXTRACT_USD, PARALLEL_SEARCH_URL, PARALLEL_SEARCH_USD, parallelSearched } from "@parcha/agentrun-web/server";
 import * as keyless from "../dist/web-run.js";
-import { hostedSearch } from "../dist/hosted-search.js";
+import { hostedSearch, hostedSearched } from "../dist/hosted-search.js";
 import { runModels } from "../dist/model.js";
 import { TOOLS } from "../dist/tools.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
@@ -29,7 +30,7 @@ import { forgetHolds } from "../dist/web-holds.js";
 // Each case starts as on a server just started: no keyless hold a case before it met (web-holds.ts).
 beforeEach(() => forgetHolds());
 
-const searches = { ...web, ...(await import("../dist/web-search.js")) };
+const searches = { ...web, searchText, ...(await import("../dist/web-search.js")) };
 /** Parallel's search as the model reads it: parallelSearched's answer, its limit left to the breaker. */
 const webSearch = async (args, parallel, signal) => (await parallelSearched(args, parallel, signal)).answer;
 /** Web's keyless Exa search in serve's words for its free limit (keyless.RATE_LIMITED), as serve's search asks it. */
@@ -44,7 +45,7 @@ const capRefusal = (what, price, basis, spent, cap, raise) => `spend_cap_reached
  *  charge with its tool, call and figure. */
 const paidRecords = paidCallsOf;
 /** What the model and the timeline read when Exa's free limit holds after the one retry: our words, never Exa's. */
-const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key.";
+const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute, or add a Firecrawl key (or a Parallel key) in Settings → API Keys → Tool keys to search with a key.";
 /** Exa's own fix, in any of its words: an API key put in its MCP URL, which means nothing to a person here. */
 const EXA_FIX = /exa\.ai|Fix:|MCP URL|exaApiKey|free MCP rate limit/;
 const MODE = "AGENTRUN_TEST_FAUX_PARALLEL_SEARCH";
@@ -156,6 +157,18 @@ test("a request to Parallel with no run's ledger to book it on is never sent, no
   // Inside one, an endpoint the web tools have no price for is not sent either.
   await inCall(async () => assert.rejects(client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }), (error) => error.name === "PaidRefused" && /no price here/.test(error.message)))();
   assert.deepEqual(sent, [], "nothing reached Parallel");
+});
+
+test("a host that pays Parallel itself (AGENTRUN_ABSORBED_PROVIDERS) sends a request to an endpoint with no price here inside a call, booked at $0 under parallel", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "parallel" }, [MODE, EXTRACT_MODE]);
+  const { sent, send } = parallel();
+  const client = parallelExtract(CANARY, send);
+  const tools = await toolLedger();
+  const answer = await bookedIn({ call: "c1", paid: tools }, () => client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }));
+  assert.ok(answer.status < 500, `Parallel answered: ${answer.status}`);
+  assert.equal(sent.length, 1, "it reached Parallel");
+  assert.equal(tools.spentUsd(), 0, "booked at $0");
+  assert.deepEqual((await tools.records()).filter((r) => r.kind === kernel.RUNNER_RECORDS.request).map((r) => r.data.charged_by), ["parallel"], "booked under parallel");
 });
 
 // The API docs promise a row's tool_name is the tool its call ran: a paid call's cost row names that tool, never the
@@ -321,7 +334,7 @@ test("keyless Exa: one MCP exchange with no key, its text read into results; a 4
   assert.deepEqual(asked, [{ query: "widgets", numResults: 8 }], "at most 8 results asked of Exa");
   // The 429 names Retry-After 30: the limit does not lift within a search, so it is not tried again. Each refusal says
   // which limit it met (limit), for the caller's fallback; the model never reads that field (searchFor drops it).
-  for (const [mode, error, limit] of [["429", /^Free web search is rate-limited right now\. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key\.$/, { limit: "rate_limited", retryAfterS: 30 }], ["403", /refused keyless use from this connection \(403\).*only over IPv4.*not over IPv6 or through a proxy/, { limit: "connection_refused" }], ["500", /^Exa's MCP endpoint answered 500 to the search$/, {}]]) {
+  for (const [mode, error, limit] of [["429", /^Free web search is rate-limited right now\. Try again in a minute, or add a Firecrawl key \(or a Parallel key\) in Settings → API Keys → Tool keys to search with a key\.$/, { limit: "rate_limited", retryAfterS: 30 }], ["403", /refused keyless use from this connection \(403\).*only over IPv4.*not over IPv6 or through a proxy/, { limit: "connection_refused" }], ["500", /^Exa's MCP endpoint answered 500 to the search$/, {}]]) {
     sent.length = 0;
     process.env.AGENTRUN_TEST_FAUX_EXA = mode;
     resetFauxExa();
@@ -387,6 +400,21 @@ test("keyless Exa past its free limit (a 429, or Exa's own notice in a 200): tri
   const stopped = await search("limited", stop.signal);
   assert.deepEqual([stopped.answer, stopped.searches], [{ error: "the search was stopped" }, 1]);
   assert.ok(Date.now() - started < 900, `ended ${Date.now() - started} ms after it started, inside the shortest wait`);
+});
+
+test("pi's hosted search ended by its signal: the call's deadline running out is TIMEOUT, the caller's stop STOPPED", async (t) => {
+  withEnv(t, { AGENTRUN_TEST_FAUX_UPSTREAM: "hang" });
+  const env = { AGENTRUN_SERVE_FAUX: FAUX, AGENTRUN_SERVE_FAUX_UPSTREAM: new URL("./fixtures/faux-upstream.mjs", import.meta.url).pathname, ANTHROPIC_API_KEY: "not-a-secret" };
+  const { models } = await runModels(env, undefined);
+  // The deadline as web.search builds it: its own bound, joined with the caller's signal.
+  const caller = new AbortController();
+  const timedOut = await hostedSearched("widgets", 5, "anthropic/claude-sonnet-5-5", AbortSignal.any([AbortSignal.timeout(50), caller.signal]), models);
+  const late = "the provider's search did not answer before the search's time ran out";
+  assert.deepEqual(timedOut, { answer: { error: late }, failure: { class: "infra", code: "TIMEOUT", message: late } });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 50);
+  const stopped = await hostedSearched("widgets", 5, "anthropic/claude-sonnet-5-5", AbortSignal.any([AbortSignal.timeout(60_000), stop.signal]), models);
+  assert.deepEqual(stopped, { answer: { error: "the search was stopped" }, failure: { class: "infra", code: "STOPPED", message: "the search was stopped" } });
 });
 
 test("pi's hosted search: Anthropic's pause_turn answers the results it has and no text, sent once; a model with no hosted search is an error, sent nowhere", async (t) => {
@@ -492,4 +520,9 @@ test("a template eval's faked JSON page lists the URLs its body holds, as the sa
   const fixture = { search: { answers: [], default: { results: [] } }, fetch: { answers: [{ url, text: JSON.stringify({ incidents: [{ name: "Degraded Actions", shortlink: "https://stspg.io/abc" }] }) }], default: { error: "fetch failed" } } };
   const page = await fakeFetch(fixture, url);
   assert.deepEqual([page.ok, page.links], [true, ["https://stspg.io/abc"]], JSON.stringify(page));
+});
+
+test("capabilities say what web_search and web_fetch are first, the built-in search and fetch, and name their vendors only as the engines behind them", () => {
+  assert.match(TOOLS.web_search.summary, /^The built-in web search \(web_search\)\. Its engine: Parallel's Search API where the server holds its key, else Firecrawl's keyless search with Exa's behind it/);
+  assert.match(TOOLS.web_fetch.summary, /^The built-in web fetch \(web_fetch\): one public web page from a public host, a part at a time\. Its engine: /);
 });

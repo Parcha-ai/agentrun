@@ -5,7 +5,7 @@ import { EXA_SEARCH_TYPE_USD, type ExaSearchType, exaFeeOf, type Pay } from "../
 import { clip, MAX_CHARS_MIN, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP, URL_MAX, withoutCredentials, writtenRead } from "../page.js";
 import { failed, failure, type Hit, type Searched, SNIPPET_MAX, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
-import { type Check, codeOf, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, oneOf, settingsProblems, wholeIn, yesNo } from "./keyed.js";
+import { type Check, codeOf, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, keyedOn, oneOf, settingsProblems, wholeIn, yesNo } from "./keyed.js";
 
 export const EXA_API_URL = "https://api.exa.ai";
 /** Exa's bound on one request: a deep search takes tens of seconds. */
@@ -123,17 +123,16 @@ export async function exaRead(url: string, client: Keyed | null, settings: ExaSe
   return { ok: true, url: clip(withoutCredentials(typeof row.url === "string" && URL.canParse(row.url) ? row.url : url), URL_MAX), status: 200, title: clip(typeof row.title === "string" ? row.title : "", TITLE_CAP), ...writtenRead(row.text, row.text.length < asked) };
 }
 
-/** Exa on the run's key, both tools on one client. Its search keeps the caller's signal and its own bound (a paid request
- *  is not cut short by the keyless providers' deadline); a fetch it gives no page is logged with the limit it met. With
- *  no key, each request answers so, unsent. */
+/** Exa on the run's key, both tools on one client. Its search ends at the call's deadline or its own bound, whichever
+ *  comes first; a fetch it gives no page is logged with the limit it met. With no key, each request answers so, unsent. */
 export const exa = defineProvider(
   { id: "exa", label: "Exa", key: { env: "EXA_API_KEY" }, ops: ["search", "fetch"], fetch: { miss: { log: "web_fetch_provider_failed", when: "failed" } }, settings: settingsOf<ExaSettings>(exaSettingsProblems) },
   ({ key, send, pay, endpoint, settings }): ProviderRun => {
     const asked = (settings ?? {}) as ExaSettings;
     const client = key === undefined ? null : exaClient(key, send ?? fetch, pay, endpoint ?? EXA_API_URL);
     return {
-      search: (ask, _deadline, signal) => exaSearched(ask, client, asked, signal),
-      read: (url, { signal }) => exaRead(url as string, client, asked, signal),
+      search: ({ ask, deadline, fees }) => exaSearched(ask, keyedOn(client, fees), asked, deadline),
+      read: (url, { signal, fees }) => exaRead(url as string, keyedOn(client, fees), asked, signal),
       unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Exa key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
     };
   },

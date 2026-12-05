@@ -60,6 +60,7 @@ import { FINAL_STATES, RunFinal, RunPurged, type RunRow, type Store, StoreConstr
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, learningChildrenOf, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
 import { correctedSince, roomAtEndOf } from "./learning-end.js";
+import { rateOfLimits } from "../run-limits.js";
 import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/journal.js";
 import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
@@ -460,28 +461,35 @@ const checkable = (deps: Pick<PromotionDeps, "runId">, row: RunRow): boolean =>
  *  (`unfit`, `files`). Every one of them a run of the agent's own (the named and audited ones are read by bare id, so a
  *  record naming another agent's run never makes it an input) on no named disk (one on a named disk learns nothing,
  *  learn/learning-of.ts) since the agent's learning's reset (sinceReset). */
-async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number }, audited: readonly string[] = []): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number }> {
+async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number }, audited: readonly string[], of: CheckCallers): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number }> {
   const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
   const since = await sinceReset(deps.store, deps.agentId);
   const learns = (row: RunRow) => row.agentId === deps.agentId && (row.disk ?? null) === null && since(row);
   const named = (await Promise.all(pick.of.map((id) => deps.store.runs.get(id)))).filter((row): row is RunRow => row !== undefined && checkable(deps, row) && learns(row));
-  const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId) : [];
-  const own = [...named, ...last.filter((row) => !pick.of.includes(row.id)).slice(0, pick.n)];
+  const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId, "caller" in of ? of.caller : undefined) : [];
+  const listed = [...named, ...last.filter((row) => !pick.of.includes(row.id)).slice(0, pick.n)];
   // And an audit hold's disagreeing shadow runs: the agent's answers the recompile must say too.
   for (const id of audited) {
     const row = await deps.store.runs.get(id);
-    if (row && row.state === "ended" && learns(row) && !own.some((one) => one.id === id)) own.push(row);
+    if (row && row.state === "ended" && learns(row) && !listed.some((one) => one.id === id)) listed.push(row);
   }
+  // Each with its launch; a check for one caller's run reads that caller's runs alone (run-caller.ts): the named and
+  // audited ones are read by bare id, so each is held to it here.
+  const own = (await Promise.all(listed.map(async (row) => ({ row, launch: await deps.store.runs.launch(row.id).then((one) => readLaunchBody(one.body), () => undefined) }))))
+    .filter(({ launch }) => !("caller" in of) || launch?.caller === of.caller);
   const out: ReplayInput[] = [];
   let files = 0;
-  for (const row of own) {
-    const launch = await deps.store.runs.launch(row.id).then((one) => readLaunchBody(one.body), () => undefined);
+  for (const { row, launch } of own) {
     if (launch?.files?.length) files += 1;
     if (!launch || launch.files?.length || launch.replay || !fits(workflow, launch.input, resolveSchemaForWorkflow as never)) continue;
     out.push({ run: row.id, launch });
   }
   return { inputs: out, looked: own.length, unfit: own.length - out.length - files, files };
 }
+
+/** Whose runs a check reads its inputs from (checkInputs): the caller of the run whose claim starts it (run-caller.ts),
+ *  or every caller's, for its owner's replay (askReplay), which no run of anyone's asked. */
+type CheckCallers = { readonly caller: string } | { readonly everyCaller: true };
 
 /** Starts a new revision's one check: a replay run of it on each input of the agent's last compile_after completed runs
  *  (checkInputs), at workflow cost, the agent taking the runs meanwhile; reserved with the bar its definition says now
@@ -506,6 +514,9 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
     deps.atEnd.later(() => startCheck({ ...deps, ending: true }, workflow, digest));
     return void log(`workflow-first: ${workflow.name} at ${digest} is new: it is checked at this run's end, on this run's own key, out of what its cap leaves then; it does not serve this run`);
   }
+  // Its inputs are runs of this run's caller alone (run-caller.ts): a run no caller started has none, and checks nothing.
+  const { caller } = deps.launch;
+  if (caller === undefined) return void log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: this run names no caller, so no earlier run is its own to check it against; it does not serve this run`);
   // Only the agent's newest revision is checked: a run pinned to an older save lays an older text.
   const newest = deps.newest ? await deps.newest(workflow.name) : undefined;
   if (newest !== undefined && newest !== digest) {
@@ -523,7 +534,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   }
   const loop = await loopOfRevision(deps);
   const bar: CheckBar = { ...loop, attempt: attemptOf(records, workflow.name, digest) };
-  const { inputs, looked, unfit, files } = await checkInputs(deps, workflow, { of: [], n: loop.compile_after }, auditInputsOf(records, workflow.name, digest));
+  const { inputs, looked, unfit, files } = await checkInputs(deps, workflow, { of: [], n: loop.compile_after }, auditInputsOf(records, workflow.name, digest), { caller });
   if (!inputs.length) {
     // Nothing of the agent's to check it on (a workflow landed before any run it fits): never promoted unchecked. It
     // stops, its record naming why (the compile's draft error), and asks no recompile: a revision would have nothing to be
@@ -869,7 +880,8 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
 async function keyedCapOf(deps: PromotionDeps, n: number): Promise<number | undefined | null> {
   const capUsd = deps.launch.maxCostUsd;
   if (capUsd === undefined || !deps.runId) return undefined;
-  const room = await roomAtEndOf(deps.store, deps.runId, capUsd);
+  // On a run with rates, what its cap leaves, given in the replays' dollars (learning-end.ts auditRoomOf).
+  const room = await roomAtEndOf(deps.store, deps.runId, capUsd, rateOfLimits(deps.launch.limits));
   if (room === null) return null;
   const each = Math.floor((room / n) * 1e6 + 1e-6) / 1e6;
   return each < RUN_CAP_MIN_USD ? null : each;
@@ -1070,6 +1082,8 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.model ? { model: launch.model } : {}),
     ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
     ...(launch.maxCostUsd !== undefined ? { maxCostUsd: launch.maxCostUsd } : {}),
+    // The budgets that cap adds up to, with it: a keyed replay's own cap is no split of them.
+    ...(launch.limits && !keyed ? { limits: launch.limits } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
@@ -1347,7 +1361,7 @@ export async function askReplay(ask: ReplayAsk, name: string, digest: string, in
   // earlier check, its last compile_after completed runs, as the claim's check picks them (startCheck), never the default's.
   const current = (await ask.store.agents.get(ask.agentId).catch(() => undefined))?.currentRevision;
   const loop = loopOf(await learningOfAgentNow(ask.store, ask.agentId, current ? await ask.store.agents.revision(current) : undefined));
-  const { inputs: picked } = await checkInputs({ store: ask.store, agentId: ask.agentId }, found.workflow, { of: last ?? [], n: typeof inputs === "number" ? inputs : last ? 0 : loop.compile_after });
+  const { inputs: picked } = await checkInputs({ store: ask.store, agentId: ask.agentId }, found.workflow, { of: last ?? [], n: typeof inputs === "number" ? inputs : last ? 0 : loop.compile_after }, [], { everyCaller: true });
   if (!picked.length) throw new ReplayRefused("conflict", `${name} at ${digest} has no input to replay on: none of ${typeof inputs === "number" ? `the agent's newest ${plural(inputs, "completed run")}` : last ? "the runs it was last checked on" : "the agent's last completed runs"} has an input it fits. Nothing was started.`);
   const { launch, revisionId } = await ask.launchOf(picked[0]!.launch.input as Json);
   if (launch.sourceProject || sourceSyncOf((await ask.store.agents.revision(revisionId))?.body) && !ask.admitAuxiliary) throw new ReplayRefused("conflict", PROJECT_REPLAY_REFUSED);

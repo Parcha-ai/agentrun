@@ -411,7 +411,10 @@ test("a token count is free on either answer: a provider's 200 or 404 passes thr
       await machine.close();
     }
     assert.deepEqual(hooks, { before: 0, after: 0 }, 'a token count is never a turn');
-    assert.deepEqual(logged, [{ message: 'claude-agent: the provider answered count_tokens', status }], 'said once per session');
+    // The test's own process is the caller here, not a pinned CLI: the peer check (log-only by default) says so per
+    // connection, and that is all it adds.
+    assert.ok(logged.filter((line) => line.event === 'model_proxy.peer').every((line) => line.verdict === 'would_refuse' && line.reason === 'pid-chain'));
+    assert.deepEqual(logged.filter((line) => line.event !== 'model_proxy.peer'), [{ message: 'claude-agent: the provider answered count_tokens', status }], 'said once per session');
   }
 });
 

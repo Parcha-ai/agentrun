@@ -39,9 +39,10 @@ const EGRESS = "192.0.2.40:18100:42050";
  * facts the provider's own: what the adapter does with the Daytona provider's options (archilEgress) is then what the
  * fake records, with no Daytona request.
  */
-function fakeHostFor(provider) {
-	const fake = fakeHost({ descriptor: provider.host.descriptor, facts: { ...provider.host.facts }, box: { reached: [] } });
-	for (const call of ["create", "get", "list", "delete", "exec", "upload", "errorCode"]) provider.host[call] = fake.host[call].bind(fake.host);
+function fakeHostFor(provider, options = {}) {
+	const fake = fakeHost({ descriptor: provider.host.descriptor, facts: { ...provider.host.facts }, box: { reached: [] }, ...options });
+	// run too: the fake's (oneShot) or none, so every command is the fake's and none reaches Daytona's process/execute.
+	for (const call of ["create", "get", "list", "delete", "exec", "upload", "run", "errorCode"]) provider.host[call] = fake.host[call]?.bind(fake.host);
 	return { host: provider.host, rootRuns: fake.rootRuns, fake };
 }
 
@@ -289,15 +290,18 @@ test("with an Archil egress, the helper's mount names it as its last word: the D
 	assert.ok(!mount.argv.join(" ").includes(ARCHIL_SPEC.mount.token), "the token goes on stdin alone, never in argv");
 });
 
-test("DAYTONA_LISTED_MS is the provider's listedMs, create's wait for Daytona's eventually consistent label listing: a sandbox still unlisted then that reads started is kept; a value that is not a whole number of ms above 0 is refused", async () => {
+test("DAYTONA_LISTED_MS is the provider's listedMs, how long the check after a create looks for the sandbox in Daytona's eventually consistent label listing: a sandbox still unlisted then that reads started is kept; a value that is not a whole number of ms above 0 is refused", async () => {
 	assert.deepEqual(DAYTONA.keys.find((key) => key.name === "DAYTONA_LISTED_MS"), { name: "DAYTONA_LISTED_MS", option: "listedMs", required: false });
 	const { listedMs: _unset, ...timeouts } = TIMEOUTS;
-	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts, listedMs: "300" });
+	let said;
+	const told = new Promise((done) => (said = done));
+	const onNote = ({ note }) => note.startsWith("the listing by the labels") && said(note);
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts, listedMs: "300", onNote });
 	const { host } = fakeHostFor(provider);
 	host.list = async () => [];
 	const made = await provider.create(SPEC, { requestId: "r-listed-ms" });
 	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
-	assert.match(made.value.notes.join("\n"), /did not show computer-[0-9a-f]{12} \(machine [^)]+\) on 2 polls in a row within 0\.3 s .*so it is kept/);
+	assert.match(await told, /did not show computer-[0-9a-f]{12} \(machine [^)]+\) on 2 polls in a row within 0\.3 s .*so it is kept/);
 	const make = (listedMs) => () => new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request"), listedMs });
 	for (const bad of ["0", "-5", "1.5", "15s", 0, 2.5]) assert.throws(make(bad), /listedMs \(DAYTONA_LISTED_MS\) is a whole number of ms above 0/, String(bad));
 	assert.doesNotThrow(make(" 45000 "));
@@ -573,6 +577,83 @@ test("a read past one chunk on a Daytona computer comes through the toolbox's fi
 	await connected.value.close();
 });
 
+/** A body of `bytes` handed out 64 KiB at a time as it is read, and how many bytes were read of it. */
+function counted(bytes) {
+	let at = 0;
+	const body = new ReadableStream({
+		pull(controller) {
+			if (at >= bytes.length) return controller.close();
+			const piece = bytes.subarray(at, at + 64 * 1024);
+			at += piece.length;
+			controller.enqueue(new Uint8Array(piece));
+		},
+	});
+	return { body, read: () => at };
+}
+
+test("download: a body past the byte cap it is given is cut off as it comes, never held whole, and fails limit; one within it comes whole", async () => {
+	const cap = 1024 * 1024;
+	const big = Buffer.alloc(64 * 1024 * 1024, 1);
+	let served;
+	const fetch = async (url) => {
+		const at = new URL(url);
+		if (at.pathname === `/api/sandbox/${REF.id}`) return Response.json(sandbox());
+		const path = at.searchParams.get("path");
+		served = counted(path === "/run/agentrun-read/big" ? big : big.subarray(0, cap));
+		return new Response(served.body, { headers: { "content-type": "application/octet-stream" } });
+	};
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: TIMEOUTS });
+	await assert.rejects(provider.host.download(REF.id, "/run/agentrun-read/big", { timeoutMs: 5_000 }, cap), (error) => {
+		assert.equal(error.code, "limit", `${error.code}: ${error.message}`);
+		assert.match(error.message, /past 1048576 bytes/);
+		return true;
+	});
+	// The stream reads a piece or two ahead of the reader: a few pieces past the cap at most, never the body.
+	assert.ok(served.read() <= cap + 4 * 64 * 1024, `read ${served.read()} bytes of a 64 MiB body with a cap of ${cap}: a few pieces past the cap at most`);
+	const whole = await provider.host.download(REF.id, "/run/agentrun-read/fits", { timeoutMs: 5_000 }, cap);
+	assert.equal(whole.length, cap, "a body of the cap's size comes whole");
+});
+
+test("a Daytona read of a file that grows after its first chunk downloads at most the size the daemon read and one byte, and the read still ends in the file's bytes", async () => {
+	const chunk = 512 * 1024;
+	const first = Buffer.alloc(2 * chunk + 3);
+	for (let i = 0; i < first.length; i++) first[i] = i % 251;
+	// What the run wrote while the read went on: the file 32 MiB longer than the daemon's size by the time it is copied.
+	const grown = Buffer.concat([first, Buffer.alloc(32 * 1024 * 1024, 9)]);
+	const served = [];
+	let fake;
+	const fetch = async (url, init = {}) => {
+		const at = new URL(url);
+		const sandboxAt = /^\/api\/sandbox\/([^/]+)$/.exec(at.pathname);
+		if (init.method === "GET" && sandboxAt) return Response.json(sandbox({ id: sandboxAt[1] }));
+		const fileAt = /^\/toolbox\/([^/]+)\/files\/download$/.exec(at.pathname);
+		if (init.method === "GET" && fileAt) {
+			const bytes = fake.machines.get(fileAt[1])?.files.get(at.searchParams.get("path"));
+			if (bytes === undefined) return Response.json({ statusCode: 404, message: "file not found" }, { status: 404 });
+			const body = counted(bytes);
+			served.push(body);
+			return new Response(body.body);
+		}
+		return assert.fail(`no other request to Daytona: ${init.method} ${at.pathname}`);
+	};
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: { ...TIMEOUTS, listedStableMs: 0 } });
+	const onStep = (step, m) => {
+		if (step === "exec read-stage" && m.files.get("/work/grow.bin") === first) m.files.set("/work/grow.bin", grown);
+	};
+	({ fake } = fakeHostFor(provider, { onStep }));
+	const made = await provider.create(SPEC, { requestId: "r-grow-read" });
+	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+	fake.machines.get(made.value.id).files.set("/work/grow.bin", first);
+	const connected = await provider.connect({ id: made.value.id, name: made.value.name });
+	assert.equal(connected.ok, true, connected.ok ? "" : `${connected.error.code}: ${connected.error.message}`);
+	const read = await readFile(connected.value.client, "/work/grow.bin");
+	assert.equal(served.length, 1, "the copy was asked for once");
+	assert.ok(served[0].read() <= first.length + 1 + 4 * 64 * 1024, `read ${served[0].read()} bytes of the copy for a file the daemon read as ${first.length}`);
+	assert.equal(read.ok, true, read.ok ? "" : `${read.error.code}: ${read.error.message}`);
+	assert.equal(Buffer.compare(Buffer.from(read.value).subarray(0, first.length), first), 0, "the daemon answers the read the copy could not");
+	await connected.value.close();
+});
+
 test("network(): refuses a form Daytona never makes, with refused and no request: a Daytona computer's network is fixed at create (the read is the adapter's probe from inside)", async () => {
 	const { rec, provider } = setup({ [`GET /api/sandbox/${REF.id}`]: { body: sandbox() } });
 	for (const policy of [{ allow: [] }, { allow: ["198.51.100.0/24"] }, "wifi"]) {
@@ -688,7 +769,7 @@ test("stdin: a write is never sent again where the line may have reached the com
  * A toolbox whose command cmd-1 the test drives: its log stream (send a frame, close it), its exit code in the session
  * (exitCode, unset while it runs), and every input, session read and delete recorded.
  */
-function liveCommand({ sessionRead } = {}) {
+function liveCommand({ sessionRead, deleteAnswer, pause, onNote, timeouts = TIMEOUTS } = {}) {
 	const seen = { inputs: [], reads: 0, deleted: [], closedByClient: false };
 	const command = { exitCode: undefined };
 	const rec = recorder({ [`GET /api/sandbox/${REF.id}`]: { body: sandbox() }, [`POST /toolbox/${REF.id}/process/session`]: { body: {} } });
@@ -706,6 +787,7 @@ function liveCommand({ sessionRead } = {}) {
 		}
 		if (init.method === "DELETE") {
 			seen.deleted.push(at.pathname);
+			if (deleteAnswer) return deleteAnswer(at.pathname, init);
 			return new Response(null, { status: 204 });
 		}
 		return rec.fetch(url, init);
@@ -728,7 +810,10 @@ function liveCommand({ sessionRead } = {}) {
 			},
 		};
 	};
-	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, webSocket, timeouts: TIMEOUTS });
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, webSocket, timeouts, ...(pause ? { pause } : {}), ...(onNote ? { onNote } : {}) });
+	// These are exec's session commands (the bridge's, and any command with input): runToExit takes them only on a host
+	// with no one-shot run, so the host here has none (run's own test: daytona-baked-start.test.mjs).
+	provider.host.run = undefined;
 	return {
 		provider,
 		seen,
@@ -796,6 +881,169 @@ test("exec: a failed read of the command's exit code ends the run with that fail
 	assert.equal(live.seen.reads, 1, "a 403 is never sent again");
 	assert.equal(live.seen.deleted.length, 1, "the session is removed");
 	assert.match(live.seen.deleted[0], /\/process\/session\/agentrun-[0-9a-f]{16}$/);
+});
+
+test("exec: an exit code the first read misses is read again at once, the pauses short and doubling up to pollMs: no fixed pause of pollMs", async () => {
+	const pauses = [];
+	// pollMs at its default (1 s); the pause is injected and records alone, so nothing waits on a clock.
+	const { pollMs: _pollMs, ...timeouts } = TIMEOUTS;
+	let reads = 0;
+	const live = liveCommand({
+		timeouts,
+		pause: async (ms) => void pauses.push(ms),
+		// The exit code shows on the fourth read: Daytona's session listing trails the log stream's end.
+		sessionRead: () => new Response(JSON.stringify({ commands: [{ id: "cmd-1", ...(++reads >= 4 ? { exitCode: 0 } : {}) }] }), { status: 200 }),
+	});
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 5_000, what: "a command" });
+	await live.opened;
+	live.end(0);
+	const ran = await running;
+	assert.equal(ran.ok, true, ran.ok ? "" : ran.error.message);
+	assert.equal(ran.value.exitCode, 0);
+	assert.equal(live.seen.reads, 4);
+	assert.equal(pauses.length, 3, "one pause between two reads");
+	assert.ok(pauses[0] <= 50, `the first pause is short, not pollMs: ${pauses}`);
+	assert.deepEqual(pauses, [pauses[0], pauses[0] * 2, pauses[0] * 4], "each pause twice the one before");
+});
+
+test("exec: an exit code never read ends the command within the log grace, polled with bounded pauses that add up to it; the run reads no exit (-1)", async () => {
+	const pauses = [];
+	const { pollMs: _pollMs, ...timeouts } = TIMEOUTS;
+	const live = liveCommand({ timeouts, pause: async (ms) => void pauses.push(ms), sessionRead: () => new Response(JSON.stringify({ commands: [{ id: "cmd-1" }] }), { status: 200 }) });
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 5_000, what: "a command" });
+	await live.opened;
+	live.end(0);
+	const ran = await running;
+	assert.equal(ran.ok, true, ran.ok ? "" : ran.error.message);
+	assert.equal(ran.value.exitCode, -1, "no exit code was read");
+	const total = pauses.reduce((sum, ms) => sum + ms, 0);
+	assert.ok(total <= 5_000, `the pauses add up to the 5 s grace at most: ${total}`);
+	assert.ok(total >= 4_000, `and close to it: ${total}`);
+	assert.ok(Math.max(...pauses) <= 1_000, "none past pollMs");
+	assert.equal(live.seen.reads, pauses.length + 1, "a read after each pause");
+	assert.equal(live.seen.deleted.length, 1, "the session is removed");
+});
+
+test("exec: once the exit code is read, the command ends without waiting for its session's removal; the DELETE is still sent", async () => {
+	let answer;
+	const live = liveCommand({ deleteAnswer: () => new Promise((done) => (answer = done)) });
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 1_000, what: "a command" });
+	await live.opened;
+	live.end(0);
+	const ran = await running;
+	assert.equal(ran.ok, true, ran.ok ? "" : `${ran.error.code}: ${ran.error.message}`);
+	assert.equal(ran.value.exitCode, 0, "the exit, with the session's DELETE still unanswered");
+	assert.equal(live.seen.deleted.length, 1, "the session's removal was sent");
+	answer?.(new Response(null, { status: 204 }));
+});
+
+/** Every unhandled rejection while body runs, and a turn of the loop after it, so one from a DELETE left behind shows. */
+async function rejectionsDuring(body) {
+	const seen = [];
+	const record = (reason) => seen.push(reason);
+	process.on("unhandledRejection", record);
+	try {
+		await body();
+		await new Promise((done) => setTimeout(done, 20));
+	} finally {
+		process.off("unhandledRejection", record);
+	}
+	return seen;
+}
+
+/** Waits, bounded, for a note to be said. */
+async function noteOf(notes) {
+	for (let i = 0; i < 300 && notes.length === 0; i++) await new Promise((done) => setTimeout(done, 10));
+	return notes;
+}
+
+test("exec: a session DELETE that fails (a 5xx) or never answers holds up no exit and leaks no rejection; its failure is said through onNote, never dropped", async () => {
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const cases = [
+		["a 500", () => new Response(JSON.stringify({ statusCode: 500, message: "the session store is down" }), { status: 500 }), /500 .*the session store is down/],
+		// It answers only the call's bound, as fetch does: never on its own.
+		["one that never answers", (_path, init) => new Promise((_done, refuse) => init.signal.addEventListener("abort", () => refuse(init.signal.reason))), /did not answer within 0\.3 s/],
+	];
+	for (const [what, deleteAnswer, words] of cases) {
+		const notes = [];
+		let ran;
+		const unhandled = await rejectionsDuring(async () => {
+			const live = liveCommand({ deleteAnswer, onNote: (note) => notes.push(note), timeouts: { ...TIMEOUTS, requestMs: 300 } });
+			const began = Date.now();
+			const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 2_000, what: "a command" });
+			await live.opened;
+			live.end(0);
+			ran = await running;
+			assert.ok(Date.now() - began < 250, `${what}: the exit came before the DELETE's answer or bound`);
+			assert.equal(live.seen.deleted.length, 1, `${what}: the DELETE was sent`);
+			await noteOf(notes);
+		});
+		assert.equal(ran.ok, true, `${what}: ${ran.ok ? "" : ran.error.message}`);
+		assert.equal(ran.value.exitCode, 0, what);
+		assert.deepEqual(unhandled, [], `${what}: no unhandled rejection`);
+		assert.equal(notes.length, 1, `${what}: said once`);
+		assert.equal(notes[0].computer, REF.id, what);
+		assert.match(notes[0].note, /^the session agentrun-[0-9a-f]{16} of a command that ended was not removed: /, what);
+		assert.match(notes[0].note, words, what);
+	}
+});
+
+test("exec: an onNote that throws is no failure of the command and leaks no rejection", async () => {
+	const { runToExit } = await import("../dist/hosted/process.js");
+	let told = 0;
+	let ran;
+	const unhandled = await rejectionsDuring(async () => {
+		const live = liveCommand({
+			deleteAnswer: () => new Response(null, { status: 503 }),
+			onNote: () => {
+				told++;
+				throw new Error("a log that failed");
+			},
+		});
+		const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 2_000, what: "a command" });
+		await live.opened;
+		live.end(0);
+		ran = await running;
+		for (let i = 0; i < 100 && told === 0; i++) await new Promise((done) => setTimeout(done, 10));
+	});
+	assert.equal(ran.ok, true);
+	assert.equal(told, 1, "said");
+	assert.deepEqual(unhandled, []);
+});
+
+test("delete waits for the sandbox's session DELETEs still running: the sandbox's own DELETE goes only after they answer, never racing them", async () => {
+	const { runToExit } = await import("../dist/hosted/process.js");
+	let answer;
+	const live = liveCommand({
+		deleteAnswer: (path) => (/\/process\/session\//.test(path) ? new Promise((done) => (answer = done)) : new Response(null, { status: 204 })),
+	});
+	const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 2_000, what: "a command" });
+	await live.opened;
+	live.end(0);
+	assert.equal((await running).ok, true);
+	assert.equal(live.seen.deleted.length, 1, "the session's DELETE is out, unanswered");
+	let deleted = false;
+	const deleting = live.provider.host.delete(REF.id, { timeoutMs: 2_000 }).then(() => (deleted = true));
+	for (let i = 0; i < 20; i++) await new Promise((done) => setTimeout(done, 5));
+	assert.equal(deleted, false, "the sandbox's delete waits");
+	assert.deepEqual(live.seen.deleted.filter((path) => path.startsWith("/api/sandbox/")), [], "no DELETE of the sandbox while its session's runs");
+	answer(new Response(null, { status: 204 }));
+	await deleting;
+	assert.equal(live.seen.deleted.at(-1), `/api/sandbox/${REF.id}`, "then the sandbox's");
+	assert.equal(live.seen.deleted.length, 2);
+});
+
+test("a Daytona create runs one command between the daemon's upload and the bridge: the daemon installed, /tmp's session buses closed and init started together", async () => {
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts: { ...TIMEOUTS, listedStableMs: 0 } });
+	const { fake } = fakeHostFor(provider, { sockets: ["/tmp/dbus-Y8OW6E3FDx"] });
+	const made = await provider.create(SPEC, { requestId: "r-one-start" });
+	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+	const runs = fake.events.filter(({ what }) => what.startsWith("run ")).map(({ what }) => what);
+	assert.deepEqual(runs.slice(0, 2), ["run boot", "run stdio"], "one command, not three");
+	assert.ok(made.value.notes.includes("session buses in /tmp closed to the computer's user: /tmp/dbus-Y8OW6E3FDx"), made.value.notes.join("\n"));
 });
 
 test("exec is a session command of its own: argv as one shell line, async, no input echo, and Daytona adds no word of its own", async () => {
@@ -954,7 +1202,9 @@ function dialDaytona({ states = ["started"], session, exec, routes = {} } = {}) 
 
 test("connect dial: create sends every boot name but AGENTRUN_ATTACH_URL as the sandbox's env, then starts agentrun-dial in a session of its own, async, through dialLaunch's line (E2B's), the URL a quoted assignment on it and the token on none", async () => {
 	const { rec, seen, host } = dialDaytona();
-	assert.deepEqual(await host.create(dialRequest(), { timeoutMs: 2_000 }), { id: REF.id });
+	const created = await host.create(dialRequest(), { timeoutMs: 2_000 });
+	assert.equal(created.id, REF.id);
+	assert.equal(created.machine?.id, REF.id, "create answers the machine as the POST answered it");
 	const { env } = posted(rec);
 	assert.deepEqual(Object.keys(env).sort(), BOOT_NAMES);
 	assert.equal(env.AGENTRUN_ATTACH_TOKEN, DIAL_TOKEN, "the token stays in the sandbox's env, which a session command inherits");
@@ -1191,6 +1441,29 @@ test("Daytona's descriptor offers a sandbox and, on connect dial, a desktop, and
 
 test("Daytona's descriptor declares the connect setting, with no default of its own: a server's settings pass it to create() as connect, else the provider's exec holds", () => {
 	assert.deepEqual(DAYTONA.settings, [{ name: "daytonaConnect", option: "connect" }]);
+});
+
+test("a Daytona computer bakes on exec alone, by a build (test/daytona-baked-start.test.mjs), never a machine's snapshot; with bake false, every create installs the daemon as before, from the spec's image, with no seed and no request to Daytona's snapshots", async () => {
+	const fetched = [];
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async (url) => (fetched.push(String(url)), assert.fail("no request to Daytona")), timeouts: { ...TIMEOUTS, listedStableMs: 0 }, bake: false });
+	const exec = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS });
+	assert.equal(typeof exec.host.bake?.build, "function", "exec: a bake hook that builds");
+	assert.equal(exec.host.bake.snapshot, undefined, "and never snapshots a machine");
+	assert.equal(new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf() }).host.bake, undefined, "dial: none");
+	const { fake } = fakeHostFor(provider);
+	for (const requestId of ["r-no-bake-1", "r-no-bake-2"]) {
+		const made = await provider.create(SPEC, { requestId });
+		assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+		const { id } = made.value;
+		const runs = fake.events.filter(({ machine, what }) => machine === id && what.startsWith("run ")).map(({ what }) => what);
+		assert.equal(fake.uploads.filter(({ machine }) => machine === id).length, 1, `${requestId}: the daemon uploaded`);
+		assert.equal(runs[0], "run boot", `${requestId}: then installed and init started (${runs.join(", ")})`);
+		assert.equal(fake.machines.get(id).request.image, SPEC.image, `${requestId}: from the spec's image`);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.deepEqual(fake.seeds(), [], "no seed machine");
+	assert.equal(fake.machines.size, 2, "one machine per create");
+	assert.deepEqual(fetched, [], "no request to Daytona");
 });
 
 test("the provider writes nowhere but its results, and reads no environment: its source has no console, no stdio and no process.env", () => {

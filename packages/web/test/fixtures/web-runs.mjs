@@ -32,19 +32,19 @@ const steady = (receipt) => ({ ...receipt, tries: receipt.tries.map((t) => (t.ms
 /** The fixed sequence on `web`, each step's answer, model text and receipt. */
 export async function steps(web) {
   const out = [];
-  const search = async (query, options) => {
-    const { answer, receipt } = await web.search(query, options);
+  const search = async (input, options) => {
+    const { answer, receipt } = await web.search(input, options);
     out.push({ op: "search", answer, text: searchText(answer), receipt: steady(receipt) });
   };
   const fetch = async (url, options) => {
     const { answer, receipt } = await web.fetch(url, options);
     out.push({ op: "fetch", answer, text: webFetchText(answer), receipt: steady(receipt) });
   };
-  await search("widgets delaware", { n: 4 });
-  await search("   ");
+  await search({ objective: "widgets delaware" }, { n: 4 });
+  await search({ objective: "   " });
   await fetch(PUBLIC);
-  await fetch(PUBLIC, { offset: 10, maxChars: 200 });
+  await fetch(PUBLIC, { part: { offset: 10, maxChars: 200 } });
   await fetch("http://evil.example/");
-  await fetch(PUBLIC, { maxChars: 10 });
+  await fetch(PUBLIC, { part: { maxChars: 10 } });
   return out;
 }

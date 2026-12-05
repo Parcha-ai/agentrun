@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from agentrun_cli.remote import Bridge
+from agentrun_connector.remote import Bridge
 
 
 SOURCE = r'''

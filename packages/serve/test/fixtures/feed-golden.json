@@ -1,0 +1,1485 @@
+[
+ {
+  "name": "faux-rss",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><title>Faux rss</title><link>https://feed.example/feed</link><description>Faux rss</description><item><guid isPermaLink=\"false\">post-0</guid><link>https://blog.example/post-0</link><title>Post 0 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Fri, 01 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>Hello <b>world</b> &amp; all</p><p>Second</p>]]></description><category>news</category><category>c0</category></item><item><guid isPermaLink=\"false\">post-1</guid><link>https://blog.example/post-1</link><title>Post 1 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sat, 02 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p><small>2026-06-01T00:05:00Z</small><br><strong>Investigating</strong> - We are looking into degraded actions.</p>]]></description><category>news</category><category>c1</category></item><item><guid isPermaLink=\"false\">post-2</guid><link>https://blog.example/post-2</link><title>Post 2 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sun, 03 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<div class=\"post\"><script type=\"text/javascript\">var x = \"<p>not text</p>\"; if (a < b) {}</script><h2>Release notes</h2><style>.a{color:red}</style><ul><li>One &mdash; first</li><li>Two&nbsp;&hellip;</li></ul><!-- a comment <p>hidden</p> --><p>Caf&eacute; &#233; &#x1F600; &copy; &unknown;</p></div>]]></description><category>news</category><category>c2</category></item><item><guid isPermaLink=\"false\">post-3</guid><link>https://blog.example/post-3</link><title>Post 3 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Mon, 04 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<SCRIPT>alert(1)</SCRIPT >Upper<STYLE media=\"x\">p{}</style>case<BR/>line<HR>end]]></description><category>news</category><category>c3</category></item><item><guid isPermaLink=\"false\">post-4</guid><link>https://blog.example/post-4</link><title>Post 4 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Tue, 05 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>Unclosed script <script>tail text <b>bold</b></p>]]></description><category>news</category><category>c4</category></item><item><guid isPermaLink=\"false\">post-5</guid><link>https://blog.example/post-5</link><title>Post 5 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Wed, 06 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>Unclosed comment <!-- tail <b>bold</b> and > here</p>]]></description><category>news</category><category>c5</category></item><item><guid isPermaLink=\"false\">post-6</guid><link>https://blog.example/post-6</link><title>Post 6 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Thu, 07 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table><blockquote>Quoted</blockquote><pre>  code   here  </pre>]]></description><category>news</category><category>c6</category></item><item><guid isPermaLink=\"false\">post-7</guid><link>https://blog.example/post-7</link><title>Post 7 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Fri, 08 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[< p >spaced tag< / p >< br / >x <scripts>kept</scripts> <script-x>dropped</script-x> <script>a</script\t\n>b]]></description><category>news</category><category>c7</category></item><item><guid isPermaLink=\"false\">post-8</guid><link>https://blog.example/post-8</link><title>Post 8 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sat, 09 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<figure><img src=\"a.png\" alt=\"x > y\"><figcaption>Caption</figcaption></figure><section><article><header>H</header><footer>F</footer></article></section>]]></description><category>news</category><category>c8</category></item><item><guid isPermaLink=\"false\">post-9</guid><link>https://blog.example/post-9</link><title>Post 9 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sun, 10 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[a < b and c > d, 1 <2 <3 >]]></description><category>news</category><category>c9</category></item><item><guid isPermaLink=\"false\">post-10</guid><link>https://blog.example/post-10</link><title>Post 10 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Mon, 11 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<dl><dt>Term</dt><dd>Def</dd></dl><ol><li>x</li></ol><h1>H1</h1><h6>H6</h6><h7>H7</h7>]]></description><category>news</category><category>c10</category></item><item><guid isPermaLink=\"false\">post-11</guid><link>https://blog.example/post-11</link><title>Post 11 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Tue, 12 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>tabs\tand\fform\u000bfeeds   and nbsp\r\nnew line</p>]]></description><category>news</category><category>c11</category></item></channel></rss>",
+  "expected": {
+   "list": false,
+   "title": "Faux rss",
+   "items": [
+    {
+     "key": "post-0",
+     "id": "post-0",
+     "link": "https://blog.example/post-0",
+     "title": "Post 0 <b>&amp;</b>",
+     "published": 1777593600000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Hello world & all\nSecond",
+     "categories": [
+      "news",
+      "c0"
+     ]
+    },
+    {
+     "key": "post-1",
+     "id": "post-1",
+     "link": "https://blog.example/post-1",
+     "title": "Post 1 <b>&amp;</b>",
+     "published": 1777680000000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "2026-06-01T00:05:00Z\nInvestigating - We are looking into degraded actions.",
+     "categories": [
+      "news",
+      "c1"
+     ]
+    },
+    {
+     "key": "post-2",
+     "id": "post-2",
+     "link": "https://blog.example/post-2",
+     "title": "Post 2 <b>&amp;</b>",
+     "published": 1777766400000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": [
+      "news",
+      "c2"
+     ]
+    },
+    {
+     "key": "post-3",
+     "id": "post-3",
+     "link": "https://blog.example/post-3",
+     "title": "Post 3 <b>&amp;</b>",
+     "published": 1777852800000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Uppercase\nline\nend",
+     "categories": [
+      "news",
+      "c3"
+     ]
+    },
+    {
+     "key": "post-4",
+     "id": "post-4",
+     "link": "https://blog.example/post-4",
+     "title": "Post 4 <b>&amp;</b>",
+     "published": 1777939200000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Unclosed script tail text bold",
+     "categories": [
+      "news",
+      "c4"
+     ]
+    },
+    {
+     "key": "post-5",
+     "id": "post-5",
+     "link": "https://blog.example/post-5",
+     "title": "Post 5 <b>&amp;</b>",
+     "published": 1778025600000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Unclosed comment bold and > here",
+     "categories": [
+      "news",
+      "c5"
+     ]
+    },
+    {
+     "key": "post-6",
+     "id": "post-6",
+     "link": "https://blog.example/post-6",
+     "title": "Post 6 <b>&amp;</b>",
+     "published": 1778112000000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "AB\n12\nQuoted\ncode here",
+     "categories": [
+      "news",
+      "c6"
+     ]
+    },
+    {
+     "key": "post-7",
+     "id": "post-7",
+     "link": "https://blog.example/post-7",
+     "title": "Post 7 <b>&amp;</b>",
+     "published": 1778198400000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "spaced tag\nx kept b",
+     "categories": [
+      "news",
+      "c7"
+     ]
+    },
+    {
+     "key": "post-8",
+     "id": "post-8",
+     "link": "https://blog.example/post-8",
+     "title": "Post 8 <b>&amp;</b>",
+     "published": 1778284800000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "y\">\nCaption\nH\nF",
+     "categories": [
+      "news",
+      "c8"
+     ]
+    },
+    {
+     "key": "post-9",
+     "id": "post-9",
+     "link": "https://blog.example/post-9",
+     "title": "Post 9 <b>&amp;</b>",
+     "published": 1778371200000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "a d, 1",
+     "categories": [
+      "news",
+      "c9"
+     ]
+    },
+    {
+     "key": "post-10",
+     "id": "post-10",
+     "link": "https://blog.example/post-10",
+     "title": "Post 10 <b>&amp;</b>",
+     "published": 1778457600000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Term\nDef\nx\nH1\nH6\nH7",
+     "categories": [
+      "news",
+      "c10"
+     ]
+    },
+    {
+     "key": "post-11",
+     "id": "post-11",
+     "link": "https://blog.example/post-11",
+     "title": "Post 11 <b>&amp;</b>",
+     "published": 1778544000000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "tabs and form feeds and nbsp\nnew line",
+     "categories": [
+      "news",
+      "c11"
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "faux-rss-content",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><title>Faux rss content</title><link>https://feed.example/feed</link><description>Faux rss content</description><item><guid isPermaLink=\"false\">post-0</guid><link>https://blog.example/post-0</link><title>Post 0 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Fri, 01 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>Hello <b>world</b> &amp; all</p><p>Second</p>]]></description><category>news</category><category>c0</category></item><item><guid isPermaLink=\"false\">post-1</guid><link>https://blog.example/post-1</link><title>Post 1 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sat, 02 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p><small>2026-06-01T00:05:00Z</small><br><strong>Investigating</strong> - We are looking into degraded actions.</p>]]></description><category>news</category><category>c1</category></item><item><guid isPermaLink=\"false\">post-2</guid><link>https://blog.example/post-2</link><title>Post 2 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sun, 03 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<div class=\"post\"><script type=\"text/javascript\">var x = \"<p>not text</p>\"; if (a < b) {}</script><h2>Release notes</h2><style>.a{color:red}</style><ul><li>One &mdash; first</li><li>Two&nbsp;&hellip;</li></ul><!-- a comment <p>hidden</p> --><p>Caf&eacute; &#233; &#x1F600; &copy; &unknown;</p></div>]]></description><category>news</category><category>c2</category></item><item><guid isPermaLink=\"false\">post-3</guid><link>https://blog.example/post-3</link><title>Post 3 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Mon, 04 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<SCRIPT>alert(1)</SCRIPT >Upper<STYLE media=\"x\">p{}</style>case<BR/>line<HR>end]]></description><category>news</category><category>c3</category></item><item><guid isPermaLink=\"false\">post-4</guid><link>https://blog.example/post-4</link><title>Post 4 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Tue, 05 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>Unclosed script <script>tail text <b>bold</b></p>]]></description><category>news</category><category>c4</category></item><item><guid isPermaLink=\"false\">post-5</guid><link>https://blog.example/post-5</link><title>Post 5 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Wed, 06 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>Unclosed comment <!-- tail <b>bold</b> and > here</p>]]></description><category>news</category><category>c5</category></item><item><guid isPermaLink=\"false\">post-6</guid><link>https://blog.example/post-6</link><title>Post 6 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Thu, 07 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table><blockquote>Quoted</blockquote><pre>  code   here  </pre>]]></description><category>news</category><category>c6</category></item><item><guid isPermaLink=\"false\">post-7</guid><link>https://blog.example/post-7</link><title>Post 7 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Fri, 08 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[< p >spaced tag< / p >< br / >x <scripts>kept</scripts> <script-x>dropped</script-x> <script>a</script\t\n>b]]></description><category>news</category><category>c7</category></item><item><guid isPermaLink=\"false\">post-8</guid><link>https://blog.example/post-8</link><title>Post 8 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sat, 09 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<figure><img src=\"a.png\" alt=\"x > y\"><figcaption>Caption</figcaption></figure><section><article><header>H</header><footer>F</footer></article></section>]]></description><category>news</category><category>c8</category></item><item><guid isPermaLink=\"false\">post-9</guid><link>https://blog.example/post-9</link><title>Post 9 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Sun, 10 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[a < b and c > d, 1 <2 <3 >]]></description><category>news</category><category>c9</category></item><item><guid isPermaLink=\"false\">post-10</guid><link>https://blog.example/post-10</link><title>Post 10 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Mon, 11 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<dl><dt>Term</dt><dd>Def</dd></dl><ol><li>x</li></ol><h1>H1</h1><h6>H6</h6><h7>H7</h7>]]></description><category>news</category><category>c10</category></item><item><guid isPermaLink=\"false\">post-11</guid><link>https://blog.example/post-11</link><title>Post 11 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><pubDate>Tue, 12 May 2026 00:00:00 GMT</pubDate><dc:creator>Ana</dc:creator><description><![CDATA[<p>tabs\tand\fform\u000bfeeds   and nbsp\r\nnew line</p>]]></description><category>news</category><category>c11</category></item></channel></rss>",
+  "expected": {
+   "list": false,
+   "title": "Faux rss content",
+   "items": [
+    {
+     "key": "post-0",
+     "id": "post-0",
+     "link": "https://blog.example/post-0",
+     "title": "Post 0 <b>&amp;</b>",
+     "published": 1777593600000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Hello world & all\nSecond",
+     "categories": [
+      "news",
+      "c0"
+     ]
+    },
+    {
+     "key": "post-1",
+     "id": "post-1",
+     "link": "https://blog.example/post-1",
+     "title": "Post 1 <b>&amp;</b>",
+     "published": 1777680000000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "2026-06-01T00:05:00Z\nInvestigating - We are looking into degraded actions.",
+     "categories": [
+      "news",
+      "c1"
+     ]
+    },
+    {
+     "key": "post-2",
+     "id": "post-2",
+     "link": "https://blog.example/post-2",
+     "title": "Post 2 <b>&amp;</b>",
+     "published": 1777766400000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": [
+      "news",
+      "c2"
+     ]
+    },
+    {
+     "key": "post-3",
+     "id": "post-3",
+     "link": "https://blog.example/post-3",
+     "title": "Post 3 <b>&amp;</b>",
+     "published": 1777852800000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Uppercase\nline\nend",
+     "categories": [
+      "news",
+      "c3"
+     ]
+    },
+    {
+     "key": "post-4",
+     "id": "post-4",
+     "link": "https://blog.example/post-4",
+     "title": "Post 4 <b>&amp;</b>",
+     "published": 1777939200000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Unclosed script tail text bold",
+     "categories": [
+      "news",
+      "c4"
+     ]
+    },
+    {
+     "key": "post-5",
+     "id": "post-5",
+     "link": "https://blog.example/post-5",
+     "title": "Post 5 <b>&amp;</b>",
+     "published": 1778025600000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Unclosed comment bold and > here",
+     "categories": [
+      "news",
+      "c5"
+     ]
+    },
+    {
+     "key": "post-6",
+     "id": "post-6",
+     "link": "https://blog.example/post-6",
+     "title": "Post 6 <b>&amp;</b>",
+     "published": 1778112000000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "AB\n12\nQuoted\ncode here",
+     "categories": [
+      "news",
+      "c6"
+     ]
+    },
+    {
+     "key": "post-7",
+     "id": "post-7",
+     "link": "https://blog.example/post-7",
+     "title": "Post 7 <b>&amp;</b>",
+     "published": 1778198400000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "spaced tag\nx kept b",
+     "categories": [
+      "news",
+      "c7"
+     ]
+    },
+    {
+     "key": "post-8",
+     "id": "post-8",
+     "link": "https://blog.example/post-8",
+     "title": "Post 8 <b>&amp;</b>",
+     "published": 1778284800000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "y\">\nCaption\nH\nF",
+     "categories": [
+      "news",
+      "c8"
+     ]
+    },
+    {
+     "key": "post-9",
+     "id": "post-9",
+     "link": "https://blog.example/post-9",
+     "title": "Post 9 <b>&amp;</b>",
+     "published": 1778371200000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "a d, 1",
+     "categories": [
+      "news",
+      "c9"
+     ]
+    },
+    {
+     "key": "post-10",
+     "id": "post-10",
+     "link": "https://blog.example/post-10",
+     "title": "Post 10 <b>&amp;</b>",
+     "published": 1778457600000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "Term\nDef\nx\nH1\nH6\nH7",
+     "categories": [
+      "news",
+      "c10"
+     ]
+    },
+    {
+     "key": "post-11",
+     "id": "post-11",
+     "link": "https://blog.example/post-11",
+     "title": "Post 11 <b>&amp;</b>",
+     "published": 1778544000000,
+     "updated": null,
+     "author": "Ana",
+     "summary": "tabs and form feeds and nbsp\nnew line",
+     "categories": [
+      "news",
+      "c11"
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "faux-atom",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xml:lang=\"en-US\" xmlns=\"http://www.w3.org/2005/Atom\"><id>tag:127.0.0.1,2005:/history</id><link rel=\"alternate\" type=\"text/html\" href=\"https://feed.example\"/><link rel=\"self\" type=\"application/atom+xml\" href=\"https://feed.example/feed\"/><title>Faux atom</title><updated>2026-01-01T00:00:00Z</updated><entry><id>post-0</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-0\"/><title type=\"text\">Post 0 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-01T00:00:00.000Z</published><updated>2026-05-02T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;p&gt;Hello &lt;b&gt;world&lt;/b&gt; &amp;amp; all&lt;/p&gt;&lt;p&gt;Second&lt;/p&gt;</summary><content type=\"html\">&lt;p&gt;Hello &lt;b&gt;world&lt;/b&gt; &amp;amp; all&lt;/p&gt;&lt;p&gt;Second&lt;/p&gt;</content><category term=\"news\"/><category term=\"c0\"/></entry><entry><id>post-1</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-1\"/><title type=\"text\">Post 1 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-02T00:00:00.000Z</published><updated>2026-05-03T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;p&gt;&lt;small&gt;2026-06-01T00:05:00Z&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Investigating&lt;/strong&gt; - We are looking into degraded actions.&lt;/p&gt;</summary><content type=\"html\">&lt;p&gt;&lt;small&gt;2026-06-01T00:05:00Z&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Investigating&lt;/strong&gt; - We are looking into degraded actions.&lt;/p&gt;</content><category term=\"news\"/><category term=\"c1\"/></entry><entry><id>post-2</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-2\"/><title type=\"text\">Post 2 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-03T00:00:00.000Z</published><updated>2026-05-04T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;div class=&quot;post&quot;&gt;&lt;script type=&quot;text/javascript&quot;&gt;var x = &quot;&lt;p&gt;not text&lt;/p&gt;&quot;; if (a &lt; b) {}&lt;/script&gt;&lt;h2&gt;Release notes&lt;/h2&gt;&lt;style&gt;.a{color:red}&lt;/style&gt;&lt;ul&gt;&lt;li&gt;One &amp;mdash; first&lt;/li&gt;&lt;li&gt;Two&amp;nbsp;&amp;hellip;&lt;/li&gt;&lt;/ul&gt;&lt;!-- a comment &lt;p&gt;hidden&lt;/p&gt; --&gt;&lt;p&gt;Caf&amp;eacute; &amp;#233; &amp;#x1F600; &amp;copy; &amp;unknown;&lt;/p&gt;&lt;/div&gt;</summary><content type=\"html\">&lt;div class=&quot;post&quot;&gt;&lt;script type=&quot;text/javascript&quot;&gt;var x = &quot;&lt;p&gt;not text&lt;/p&gt;&quot;; if (a &lt; b) {}&lt;/script&gt;&lt;h2&gt;Release notes&lt;/h2&gt;&lt;style&gt;.a{color:red}&lt;/style&gt;&lt;ul&gt;&lt;li&gt;One &amp;mdash; first&lt;/li&gt;&lt;li&gt;Two&amp;nbsp;&amp;hellip;&lt;/li&gt;&lt;/ul&gt;&lt;!-- a comment &lt;p&gt;hidden&lt;/p&gt; --&gt;&lt;p&gt;Caf&amp;eacute; &amp;#233; &amp;#x1F600; &amp;copy; &amp;unknown;&lt;/p&gt;&lt;/div&gt;</content><category term=\"news\"/><category term=\"c2\"/></entry><entry><id>post-3</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-3\"/><title type=\"text\">Post 3 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-04T00:00:00.000Z</published><updated>2026-05-05T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;SCRIPT&gt;alert(1)&lt;/SCRIPT &gt;Upper&lt;STYLE media=&quot;x&quot;&gt;p{}&lt;/style&gt;case&lt;BR/&gt;line&lt;HR&gt;end</summary><content type=\"html\">&lt;SCRIPT&gt;alert(1)&lt;/SCRIPT &gt;Upper&lt;STYLE media=&quot;x&quot;&gt;p{}&lt;/style&gt;case&lt;BR/&gt;line&lt;HR&gt;end</content><category term=\"news\"/><category term=\"c3\"/></entry><entry><id>post-4</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-4\"/><title type=\"text\">Post 4 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-05T00:00:00.000Z</published><updated>2026-05-06T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;p&gt;Unclosed script &lt;script&gt;tail text &lt;b&gt;bold&lt;/b&gt;&lt;/p&gt;</summary><content type=\"html\">&lt;p&gt;Unclosed script &lt;script&gt;tail text &lt;b&gt;bold&lt;/b&gt;&lt;/p&gt;</content><category term=\"news\"/><category term=\"c4\"/></entry><entry><id>post-5</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-5\"/><title type=\"text\">Post 5 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-06T00:00:00.000Z</published><updated>2026-05-07T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;p&gt;Unclosed comment &lt;!-- tail &lt;b&gt;bold&lt;/b&gt; and &gt; here&lt;/p&gt;</summary><content type=\"html\">&lt;p&gt;Unclosed comment &lt;!-- tail &lt;b&gt;bold&lt;/b&gt; and &gt; here&lt;/p&gt;</content><category term=\"news\"/><category term=\"c5\"/></entry><entry><id>post-6</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-6\"/><title type=\"text\">Post 6 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-07T00:00:00.000Z</published><updated>2026-05-08T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;A&lt;/th&gt;&lt;th&gt;B&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td&gt;1&lt;/td&gt;&lt;td&gt;2&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;blockquote&gt;Quoted&lt;/blockquote&gt;&lt;pre&gt;  code   here  &lt;/pre&gt;</summary><content type=\"html\">&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;A&lt;/th&gt;&lt;th&gt;B&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td&gt;1&lt;/td&gt;&lt;td&gt;2&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;blockquote&gt;Quoted&lt;/blockquote&gt;&lt;pre&gt;  code   here  &lt;/pre&gt;</content><category term=\"news\"/><category term=\"c6\"/></entry><entry><id>post-7</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-7\"/><title type=\"text\">Post 7 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-08T00:00:00.000Z</published><updated>2026-05-09T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt; p &gt;spaced tag&lt; / p &gt;&lt; br / &gt;x &lt;scripts&gt;kept&lt;/scripts&gt; &lt;script-x&gt;dropped&lt;/script-x&gt; &lt;script&gt;a&lt;/script\t\n&gt;b</summary><content type=\"html\">&lt; p &gt;spaced tag&lt; / p &gt;&lt; br / &gt;x &lt;scripts&gt;kept&lt;/scripts&gt; &lt;script-x&gt;dropped&lt;/script-x&gt; &lt;script&gt;a&lt;/script\t\n&gt;b</content><category term=\"news\"/><category term=\"c7\"/></entry><entry><id>post-8</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-8\"/><title type=\"text\">Post 8 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-09T00:00:00.000Z</published><updated>2026-05-10T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;figure&gt;&lt;img src=&quot;a.png&quot; alt=&quot;x &gt; y&quot;&gt;&lt;figcaption&gt;Caption&lt;/figcaption&gt;&lt;/figure&gt;&lt;section&gt;&lt;article&gt;&lt;header&gt;H&lt;/header&gt;&lt;footer&gt;F&lt;/footer&gt;&lt;/article&gt;&lt;/section&gt;</summary><content type=\"html\">&lt;figure&gt;&lt;img src=&quot;a.png&quot; alt=&quot;x &gt; y&quot;&gt;&lt;figcaption&gt;Caption&lt;/figcaption&gt;&lt;/figure&gt;&lt;section&gt;&lt;article&gt;&lt;header&gt;H&lt;/header&gt;&lt;footer&gt;F&lt;/footer&gt;&lt;/article&gt;&lt;/section&gt;</content><category term=\"news\"/><category term=\"c8\"/></entry><entry><id>post-9</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-9\"/><title type=\"text\">Post 9 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-10T00:00:00.000Z</published><updated>2026-05-11T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">a &lt; b and c &gt; d, 1 &lt;2 &lt;3 &gt;</summary><content type=\"html\">a &lt; b and c &gt; d, 1 &lt;2 &lt;3 &gt;</content><category term=\"news\"/><category term=\"c9\"/></entry><entry><id>post-10</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-10\"/><title type=\"text\">Post 10 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-11T00:00:00.000Z</published><updated>2026-05-12T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;dl&gt;&lt;dt&gt;Term&lt;/dt&gt;&lt;dd&gt;Def&lt;/dd&gt;&lt;/dl&gt;&lt;ol&gt;&lt;li&gt;x&lt;/li&gt;&lt;/ol&gt;&lt;h1&gt;H1&lt;/h1&gt;&lt;h6&gt;H6&lt;/h6&gt;&lt;h7&gt;H7&lt;/h7&gt;</summary><content type=\"html\">&lt;dl&gt;&lt;dt&gt;Term&lt;/dt&gt;&lt;dd&gt;Def&lt;/dd&gt;&lt;/dl&gt;&lt;ol&gt;&lt;li&gt;x&lt;/li&gt;&lt;/ol&gt;&lt;h1&gt;H1&lt;/h1&gt;&lt;h6&gt;H6&lt;/h6&gt;&lt;h7&gt;H7&lt;/h7&gt;</content><category term=\"news\"/><category term=\"c10\"/></entry><entry><id>post-11</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-11\"/><title type=\"text\">Post 11 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-12T00:00:00.000Z</published><updated>2026-05-13T00:00:00.000Z</updated><author><name>Ana</name></author><summary type=\"html\">&lt;p&gt;tabs\tand\fform\u000bfeeds   and nbsp\r\nnew line&lt;/p&gt;</summary><content type=\"html\">&lt;p&gt;tabs\tand\fform\u000bfeeds   and nbsp\r\nnew line&lt;/p&gt;</content><category term=\"news\"/><category term=\"c11\"/></entry></feed>",
+  "expected": {
+   "list": false,
+   "title": "Faux atom",
+   "items": [
+    {
+     "key": "post-0",
+     "id": "post-0",
+     "link": "https://blog.example/post-0",
+     "title": "Post 0 <b>&amp;</b>",
+     "published": 1777593600000,
+     "updated": 1777680000000,
+     "author": "Ana",
+     "summary": "Hello world & all\nSecond",
+     "categories": [
+      "news",
+      "c0"
+     ]
+    },
+    {
+     "key": "post-1",
+     "id": "post-1",
+     "link": "https://blog.example/post-1",
+     "title": "Post 1 <b>&amp;</b>",
+     "published": 1777680000000,
+     "updated": 1777766400000,
+     "author": "Ana",
+     "summary": "2026-06-01T00:05:00Z\nInvestigating - We are looking into degraded actions.",
+     "categories": [
+      "news",
+      "c1"
+     ]
+    },
+    {
+     "key": "post-2",
+     "id": "post-2",
+     "link": "https://blog.example/post-2",
+     "title": "Post 2 <b>&amp;</b>",
+     "published": 1777766400000,
+     "updated": 1777852800000,
+     "author": "Ana",
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": [
+      "news",
+      "c2"
+     ]
+    },
+    {
+     "key": "post-3",
+     "id": "post-3",
+     "link": "https://blog.example/post-3",
+     "title": "Post 3 <b>&amp;</b>",
+     "published": 1777852800000,
+     "updated": 1777939200000,
+     "author": "Ana",
+     "summary": "Uppercase\nline\nend",
+     "categories": [
+      "news",
+      "c3"
+     ]
+    },
+    {
+     "key": "post-4",
+     "id": "post-4",
+     "link": "https://blog.example/post-4",
+     "title": "Post 4 <b>&amp;</b>",
+     "published": 1777939200000,
+     "updated": 1778025600000,
+     "author": "Ana",
+     "summary": "Unclosed script tail text bold",
+     "categories": [
+      "news",
+      "c4"
+     ]
+    },
+    {
+     "key": "post-5",
+     "id": "post-5",
+     "link": "https://blog.example/post-5",
+     "title": "Post 5 <b>&amp;</b>",
+     "published": 1778025600000,
+     "updated": 1778112000000,
+     "author": "Ana",
+     "summary": "Unclosed comment bold and > here",
+     "categories": [
+      "news",
+      "c5"
+     ]
+    },
+    {
+     "key": "post-6",
+     "id": "post-6",
+     "link": "https://blog.example/post-6",
+     "title": "Post 6 <b>&amp;</b>",
+     "published": 1778112000000,
+     "updated": 1778198400000,
+     "author": "Ana",
+     "summary": "AB\n12\nQuoted\ncode here",
+     "categories": [
+      "news",
+      "c6"
+     ]
+    },
+    {
+     "key": "post-7",
+     "id": "post-7",
+     "link": "https://blog.example/post-7",
+     "title": "Post 7 <b>&amp;</b>",
+     "published": 1778198400000,
+     "updated": 1778284800000,
+     "author": "Ana",
+     "summary": "spaced tag\nx kept b",
+     "categories": [
+      "news",
+      "c7"
+     ]
+    },
+    {
+     "key": "post-8",
+     "id": "post-8",
+     "link": "https://blog.example/post-8",
+     "title": "Post 8 <b>&amp;</b>",
+     "published": 1778284800000,
+     "updated": 1778371200000,
+     "author": "Ana",
+     "summary": "y\">\nCaption\nH\nF",
+     "categories": [
+      "news",
+      "c8"
+     ]
+    },
+    {
+     "key": "post-9",
+     "id": "post-9",
+     "link": "https://blog.example/post-9",
+     "title": "Post 9 <b>&amp;</b>",
+     "published": 1778371200000,
+     "updated": 1778457600000,
+     "author": "Ana",
+     "summary": "a d, 1",
+     "categories": [
+      "news",
+      "c9"
+     ]
+    },
+    {
+     "key": "post-10",
+     "id": "post-10",
+     "link": "https://blog.example/post-10",
+     "title": "Post 10 <b>&amp;</b>",
+     "published": 1778457600000,
+     "updated": 1778544000000,
+     "author": "Ana",
+     "summary": "Term\nDef\nx\nH1\nH6\nH7",
+     "categories": [
+      "news",
+      "c10"
+     ]
+    },
+    {
+     "key": "post-11",
+     "id": "post-11",
+     "link": "https://blog.example/post-11",
+     "title": "Post 11 <b>&amp;</b>",
+     "published": 1778544000000,
+     "updated": 1778630400000,
+     "author": "Ana",
+     "summary": "tabs and form feeds and nbsp\nnew line",
+     "categories": [
+      "news",
+      "c11"
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "faux-atom-content",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xml:lang=\"en-US\" xmlns=\"http://www.w3.org/2005/Atom\"><id>tag:127.0.0.1,2005:/history</id><link rel=\"alternate\" type=\"text/html\" href=\"https://feed.example\"/><link rel=\"self\" type=\"application/atom+xml\" href=\"https://feed.example/feed\"/><title>Faux atom content</title><updated>2026-01-01T00:00:00Z</updated><entry><id>post-0</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-0\"/><title type=\"text\">Post 0 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-01T00:00:00.000Z</published><updated>2026-05-02T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;p&gt;Hello &lt;b&gt;world&lt;/b&gt; &amp;amp; all&lt;/p&gt;&lt;p&gt;Second&lt;/p&gt;</content><category term=\"news\"/><category term=\"c0\"/></entry><entry><id>post-1</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-1\"/><title type=\"text\">Post 1 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-02T00:00:00.000Z</published><updated>2026-05-03T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;p&gt;&lt;small&gt;2026-06-01T00:05:00Z&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Investigating&lt;/strong&gt; - We are looking into degraded actions.&lt;/p&gt;</content><category term=\"news\"/><category term=\"c1\"/></entry><entry><id>post-2</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-2\"/><title type=\"text\">Post 2 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-03T00:00:00.000Z</published><updated>2026-05-04T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;div class=&quot;post&quot;&gt;&lt;script type=&quot;text/javascript&quot;&gt;var x = &quot;&lt;p&gt;not text&lt;/p&gt;&quot;; if (a &lt; b) {}&lt;/script&gt;&lt;h2&gt;Release notes&lt;/h2&gt;&lt;style&gt;.a{color:red}&lt;/style&gt;&lt;ul&gt;&lt;li&gt;One &amp;mdash; first&lt;/li&gt;&lt;li&gt;Two&amp;nbsp;&amp;hellip;&lt;/li&gt;&lt;/ul&gt;&lt;!-- a comment &lt;p&gt;hidden&lt;/p&gt; --&gt;&lt;p&gt;Caf&amp;eacute; &amp;#233; &amp;#x1F600; &amp;copy; &amp;unknown;&lt;/p&gt;&lt;/div&gt;</content><category term=\"news\"/><category term=\"c2\"/></entry><entry><id>post-3</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-3\"/><title type=\"text\">Post 3 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-04T00:00:00.000Z</published><updated>2026-05-05T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;SCRIPT&gt;alert(1)&lt;/SCRIPT &gt;Upper&lt;STYLE media=&quot;x&quot;&gt;p{}&lt;/style&gt;case&lt;BR/&gt;line&lt;HR&gt;end</content><category term=\"news\"/><category term=\"c3\"/></entry><entry><id>post-4</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-4\"/><title type=\"text\">Post 4 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-05T00:00:00.000Z</published><updated>2026-05-06T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;p&gt;Unclosed script &lt;script&gt;tail text &lt;b&gt;bold&lt;/b&gt;&lt;/p&gt;</content><category term=\"news\"/><category term=\"c4\"/></entry><entry><id>post-5</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-5\"/><title type=\"text\">Post 5 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-06T00:00:00.000Z</published><updated>2026-05-07T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;p&gt;Unclosed comment &lt;!-- tail &lt;b&gt;bold&lt;/b&gt; and &gt; here&lt;/p&gt;</content><category term=\"news\"/><category term=\"c5\"/></entry><entry><id>post-6</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-6\"/><title type=\"text\">Post 6 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-07T00:00:00.000Z</published><updated>2026-05-08T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;A&lt;/th&gt;&lt;th&gt;B&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td&gt;1&lt;/td&gt;&lt;td&gt;2&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;blockquote&gt;Quoted&lt;/blockquote&gt;&lt;pre&gt;  code   here  &lt;/pre&gt;</content><category term=\"news\"/><category term=\"c6\"/></entry><entry><id>post-7</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-7\"/><title type=\"text\">Post 7 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-08T00:00:00.000Z</published><updated>2026-05-09T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt; p &gt;spaced tag&lt; / p &gt;&lt; br / &gt;x &lt;scripts&gt;kept&lt;/scripts&gt; &lt;script-x&gt;dropped&lt;/script-x&gt; &lt;script&gt;a&lt;/script\t\n&gt;b</content><category term=\"news\"/><category term=\"c7\"/></entry><entry><id>post-8</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-8\"/><title type=\"text\">Post 8 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-09T00:00:00.000Z</published><updated>2026-05-10T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;figure&gt;&lt;img src=&quot;a.png&quot; alt=&quot;x &gt; y&quot;&gt;&lt;figcaption&gt;Caption&lt;/figcaption&gt;&lt;/figure&gt;&lt;section&gt;&lt;article&gt;&lt;header&gt;H&lt;/header&gt;&lt;footer&gt;F&lt;/footer&gt;&lt;/article&gt;&lt;/section&gt;</content><category term=\"news\"/><category term=\"c8\"/></entry><entry><id>post-9</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-9\"/><title type=\"text\">Post 9 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-10T00:00:00.000Z</published><updated>2026-05-11T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">a &lt; b and c &gt; d, 1 &lt;2 &lt;3 &gt;</content><category term=\"news\"/><category term=\"c9\"/></entry><entry><id>post-10</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-10\"/><title type=\"text\">Post 10 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-11T00:00:00.000Z</published><updated>2026-05-12T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;dl&gt;&lt;dt&gt;Term&lt;/dt&gt;&lt;dd&gt;Def&lt;/dd&gt;&lt;/dl&gt;&lt;ol&gt;&lt;li&gt;x&lt;/li&gt;&lt;/ol&gt;&lt;h1&gt;H1&lt;/h1&gt;&lt;h6&gt;H6&lt;/h6&gt;&lt;h7&gt;H7&lt;/h7&gt;</content><category term=\"news\"/><category term=\"c10\"/></entry><entry><id>post-11</id><link rel=\"alternate\" type=\"text/html\" href=\"https://blog.example/post-11\"/><title type=\"text\">Post 11 &lt;b&gt;&amp;amp;&lt;/b&gt;</title><published>2026-05-12T00:00:00.000Z</published><updated>2026-05-13T00:00:00.000Z</updated><author><name>Ana</name></author><content type=\"html\">&lt;p&gt;tabs\tand\fform\u000bfeeds   and nbsp\r\nnew line&lt;/p&gt;</content><category term=\"news\"/><category term=\"c11\"/></entry></feed>",
+  "expected": {
+   "list": false,
+   "title": "Faux atom content",
+   "items": [
+    {
+     "key": "post-0",
+     "id": "post-0",
+     "link": "https://blog.example/post-0",
+     "title": "Post 0 <b>&amp;</b>",
+     "published": 1777593600000,
+     "updated": 1777680000000,
+     "author": "Ana",
+     "summary": "Hello world & all\nSecond",
+     "categories": [
+      "news",
+      "c0"
+     ]
+    },
+    {
+     "key": "post-1",
+     "id": "post-1",
+     "link": "https://blog.example/post-1",
+     "title": "Post 1 <b>&amp;</b>",
+     "published": 1777680000000,
+     "updated": 1777766400000,
+     "author": "Ana",
+     "summary": "2026-06-01T00:05:00Z\nInvestigating - We are looking into degraded actions.",
+     "categories": [
+      "news",
+      "c1"
+     ]
+    },
+    {
+     "key": "post-2",
+     "id": "post-2",
+     "link": "https://blog.example/post-2",
+     "title": "Post 2 <b>&amp;</b>",
+     "published": 1777766400000,
+     "updated": 1777852800000,
+     "author": "Ana",
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": [
+      "news",
+      "c2"
+     ]
+    },
+    {
+     "key": "post-3",
+     "id": "post-3",
+     "link": "https://blog.example/post-3",
+     "title": "Post 3 <b>&amp;</b>",
+     "published": 1777852800000,
+     "updated": 1777939200000,
+     "author": "Ana",
+     "summary": "Uppercase\nline\nend",
+     "categories": [
+      "news",
+      "c3"
+     ]
+    },
+    {
+     "key": "post-4",
+     "id": "post-4",
+     "link": "https://blog.example/post-4",
+     "title": "Post 4 <b>&amp;</b>",
+     "published": 1777939200000,
+     "updated": 1778025600000,
+     "author": "Ana",
+     "summary": "Unclosed script tail text bold",
+     "categories": [
+      "news",
+      "c4"
+     ]
+    },
+    {
+     "key": "post-5",
+     "id": "post-5",
+     "link": "https://blog.example/post-5",
+     "title": "Post 5 <b>&amp;</b>",
+     "published": 1778025600000,
+     "updated": 1778112000000,
+     "author": "Ana",
+     "summary": "Unclosed comment bold and > here",
+     "categories": [
+      "news",
+      "c5"
+     ]
+    },
+    {
+     "key": "post-6",
+     "id": "post-6",
+     "link": "https://blog.example/post-6",
+     "title": "Post 6 <b>&amp;</b>",
+     "published": 1778112000000,
+     "updated": 1778198400000,
+     "author": "Ana",
+     "summary": "AB\n12\nQuoted\ncode here",
+     "categories": [
+      "news",
+      "c6"
+     ]
+    },
+    {
+     "key": "post-7",
+     "id": "post-7",
+     "link": "https://blog.example/post-7",
+     "title": "Post 7 <b>&amp;</b>",
+     "published": 1778198400000,
+     "updated": 1778284800000,
+     "author": "Ana",
+     "summary": "spaced tag\nx kept b",
+     "categories": [
+      "news",
+      "c7"
+     ]
+    },
+    {
+     "key": "post-8",
+     "id": "post-8",
+     "link": "https://blog.example/post-8",
+     "title": "Post 8 <b>&amp;</b>",
+     "published": 1778284800000,
+     "updated": 1778371200000,
+     "author": "Ana",
+     "summary": "y\">\nCaption\nH\nF",
+     "categories": [
+      "news",
+      "c8"
+     ]
+    },
+    {
+     "key": "post-9",
+     "id": "post-9",
+     "link": "https://blog.example/post-9",
+     "title": "Post 9 <b>&amp;</b>",
+     "published": 1778371200000,
+     "updated": 1778457600000,
+     "author": "Ana",
+     "summary": "a d, 1",
+     "categories": [
+      "news",
+      "c9"
+     ]
+    },
+    {
+     "key": "post-10",
+     "id": "post-10",
+     "link": "https://blog.example/post-10",
+     "title": "Post 10 <b>&amp;</b>",
+     "published": 1778457600000,
+     "updated": 1778544000000,
+     "author": "Ana",
+     "summary": "Term\nDef\nx\nH1\nH6\nH7",
+     "categories": [
+      "news",
+      "c10"
+     ]
+    },
+    {
+     "key": "post-11",
+     "id": "post-11",
+     "link": "https://blog.example/post-11",
+     "title": "Post 11 <b>&amp;</b>",
+     "published": 1778544000000,
+     "updated": 1778630400000,
+     "author": "Ana",
+     "summary": "tabs and form feeds and nbsp\nnew line",
+     "categories": [
+      "news",
+      "c11"
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "faux-json-feed",
+  "body": "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Faux json-feed\",\"home_page_url\":\"https://feed.example/feed\",\"feed_url\":\"https://feed.example/feed\",\"items\":[{\"id\":\"post-0\",\"url\":\"https://blog.example/post-0\",\"title\":\"Post 0 <b>&amp;</b>\",\"date_published\":\"2026-05-01T00:00:00.000Z\",\"date_modified\":\"2026-05-02T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<p>Hello <b>world</b> &amp; all</p><p>Second</p>\",\"content_html\":\"<p>Hello <b>world</b> &amp; all</p><p>Second</p>\",\"tags\":[\"news\",\"c0\"]},{\"id\":\"post-1\",\"url\":\"https://blog.example/post-1\",\"title\":\"Post 1 <b>&amp;</b>\",\"date_published\":\"2026-05-02T00:00:00.000Z\",\"date_modified\":\"2026-05-03T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<p><small>2026-06-01T00:05:00Z</small><br><strong>Investigating</strong> - We are looking into degraded actions.</p>\",\"content_html\":\"<p><small>2026-06-01T00:05:00Z</small><br><strong>Investigating</strong> - We are looking into degraded actions.</p>\",\"tags\":[\"news\",\"c1\"]},{\"id\":\"post-2\",\"url\":\"https://blog.example/post-2\",\"title\":\"Post 2 <b>&amp;</b>\",\"date_published\":\"2026-05-03T00:00:00.000Z\",\"date_modified\":\"2026-05-04T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<div class=\\\"post\\\"><script type=\\\"text/javascript\\\">var x = \\\"<p>not text</p>\\\"; if (a < b) {}</script><h2>Release notes</h2><style>.a{color:red}</style><ul><li>One &mdash; first</li><li>Two&nbsp;&hellip;</li></ul><!-- a comment <p>hidden</p> --><p>Caf&eacute; &#233; &#x1F600; &copy; &unknown;</p></div>\",\"content_html\":\"<div class=\\\"post\\\"><script type=\\\"text/javascript\\\">var x = \\\"<p>not text</p>\\\"; if (a < b) {}</script><h2>Release notes</h2><style>.a{color:red}</style><ul><li>One &mdash; first</li><li>Two&nbsp;&hellip;</li></ul><!-- a comment <p>hidden</p> --><p>Caf&eacute; &#233; &#x1F600; &copy; &unknown;</p></div>\",\"tags\":[\"news\",\"c2\"]},{\"id\":\"post-3\",\"url\":\"https://blog.example/post-3\",\"title\":\"Post 3 <b>&amp;</b>\",\"date_published\":\"2026-05-04T00:00:00.000Z\",\"date_modified\":\"2026-05-05T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<SCRIPT>alert(1)</SCRIPT >Upper<STYLE media=\\\"x\\\">p{}</style>case<BR/>line<HR>end\",\"content_html\":\"<SCRIPT>alert(1)</SCRIPT >Upper<STYLE media=\\\"x\\\">p{}</style>case<BR/>line<HR>end\",\"tags\":[\"news\",\"c3\"]},{\"id\":\"post-4\",\"url\":\"https://blog.example/post-4\",\"title\":\"Post 4 <b>&amp;</b>\",\"date_published\":\"2026-05-05T00:00:00.000Z\",\"date_modified\":\"2026-05-06T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<p>Unclosed script <script>tail text <b>bold</b></p>\",\"content_html\":\"<p>Unclosed script <script>tail text <b>bold</b></p>\",\"tags\":[\"news\",\"c4\"]},{\"id\":\"post-5\",\"url\":\"https://blog.example/post-5\",\"title\":\"Post 5 <b>&amp;</b>\",\"date_published\":\"2026-05-06T00:00:00.000Z\",\"date_modified\":\"2026-05-07T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<p>Unclosed comment <!-- tail <b>bold</b> and > here</p>\",\"content_html\":\"<p>Unclosed comment <!-- tail <b>bold</b> and > here</p>\",\"tags\":[\"news\",\"c5\"]},{\"id\":\"post-6\",\"url\":\"https://blog.example/post-6\",\"title\":\"Post 6 <b>&amp;</b>\",\"date_published\":\"2026-05-07T00:00:00.000Z\",\"date_modified\":\"2026-05-08T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table><blockquote>Quoted</blockquote><pre>  code   here  </pre>\",\"content_html\":\"<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table><blockquote>Quoted</blockquote><pre>  code   here  </pre>\",\"tags\":[\"news\",\"c6\"]},{\"id\":\"post-7\",\"url\":\"https://blog.example/post-7\",\"title\":\"Post 7 <b>&amp;</b>\",\"date_published\":\"2026-05-08T00:00:00.000Z\",\"date_modified\":\"2026-05-09T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"< p >spaced tag< / p >< br / >x <scripts>kept</scripts> <script-x>dropped</script-x> <script>a</script\\t\\n>b\",\"content_html\":\"< p >spaced tag< / p >< br / >x <scripts>kept</scripts> <script-x>dropped</script-x> <script>a</script\\t\\n>b\",\"tags\":[\"news\",\"c7\"]},{\"id\":\"post-8\",\"url\":\"https://blog.example/post-8\",\"title\":\"Post 8 <b>&amp;</b>\",\"date_published\":\"2026-05-09T00:00:00.000Z\",\"date_modified\":\"2026-05-10T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<figure><img src=\\\"a.png\\\" alt=\\\"x > y\\\"><figcaption>Caption</figcaption></figure><section><article><header>H</header><footer>F</footer></article></section>\",\"content_html\":\"<figure><img src=\\\"a.png\\\" alt=\\\"x > y\\\"><figcaption>Caption</figcaption></figure><section><article><header>H</header><footer>F</footer></article></section>\",\"tags\":[\"news\",\"c8\"]},{\"id\":\"post-9\",\"url\":\"https://blog.example/post-9\",\"title\":\"Post 9 <b>&amp;</b>\",\"date_published\":\"2026-05-10T00:00:00.000Z\",\"date_modified\":\"2026-05-11T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"a < b and c > d, 1 <2 <3 >\",\"content_html\":\"a < b and c > d, 1 <2 <3 >\",\"tags\":[\"news\",\"c9\"]},{\"id\":\"post-10\",\"url\":\"https://blog.example/post-10\",\"title\":\"Post 10 <b>&amp;</b>\",\"date_published\":\"2026-05-11T00:00:00.000Z\",\"date_modified\":\"2026-05-12T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<dl><dt>Term</dt><dd>Def</dd></dl><ol><li>x</li></ol><h1>H1</h1><h6>H6</h6><h7>H7</h7>\",\"content_html\":\"<dl><dt>Term</dt><dd>Def</dd></dl><ol><li>x</li></ol><h1>H1</h1><h6>H6</h6><h7>H7</h7>\",\"tags\":[\"news\",\"c10\"]},{\"id\":\"post-11\",\"url\":\"https://blog.example/post-11\",\"title\":\"Post 11 <b>&amp;</b>\",\"date_published\":\"2026-05-12T00:00:00.000Z\",\"date_modified\":\"2026-05-13T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"summary\":\"<p>tabs\\tand\\fform\\u000bfeeds   and nbsp\\r\\nnew line</p>\",\"content_html\":\"<p>tabs\\tand\\fform\\u000bfeeds   and nbsp\\r\\nnew line</p>\",\"tags\":[\"news\",\"c11\"]}]}",
+  "expected": {
+   "list": false,
+   "title": "Faux json-feed",
+   "items": [
+    {
+     "key": "post-0",
+     "id": "post-0",
+     "link": "https://blog.example/post-0",
+     "title": "Post 0 <b>&amp;</b>",
+     "published": 1777593600000,
+     "updated": 1777680000000,
+     "author": "Ana",
+     "summary": "<p>Hello <b>world</b> &amp; all</p><p>Second</p>",
+     "categories": [
+      "news",
+      "c0"
+     ]
+    },
+    {
+     "key": "post-1",
+     "id": "post-1",
+     "link": "https://blog.example/post-1",
+     "title": "Post 1 <b>&amp;</b>",
+     "published": 1777680000000,
+     "updated": 1777766400000,
+     "author": "Ana",
+     "summary": "<p><small>2026-06-01T00:05:00Z</small><br><strong>Investigating</strong> - We are looking into degraded actions.</p>",
+     "categories": [
+      "news",
+      "c1"
+     ]
+    },
+    {
+     "key": "post-2",
+     "id": "post-2",
+     "link": "https://blog.example/post-2",
+     "title": "Post 2 <b>&amp;</b>",
+     "published": 1777766400000,
+     "updated": 1777852800000,
+     "author": "Ana",
+     "summary": "<div class=\"post\"><script type=\"text/javascript\">var x = \"<p>not text</p>\"; if (a < b) {}</script><h2>Release notes</h2><style>.a{color:red}</style><ul><li>One &mdash; first</li><li>Two&nbsp;&hellip;</li></ul><!-- a comment <p>hidden</p> --><p>Caf&eacute; &#233; &#x1F600; &copy; &unknown;</p></div>",
+     "categories": [
+      "news",
+      "c2"
+     ]
+    },
+    {
+     "key": "post-3",
+     "id": "post-3",
+     "link": "https://blog.example/post-3",
+     "title": "Post 3 <b>&amp;</b>",
+     "published": 1777852800000,
+     "updated": 1777939200000,
+     "author": "Ana",
+     "summary": "<SCRIPT>alert(1)</SCRIPT >Upper<STYLE media=\"x\">p{}</style>case<BR/>line<HR>end",
+     "categories": [
+      "news",
+      "c3"
+     ]
+    },
+    {
+     "key": "post-4",
+     "id": "post-4",
+     "link": "https://blog.example/post-4",
+     "title": "Post 4 <b>&amp;</b>",
+     "published": 1777939200000,
+     "updated": 1778025600000,
+     "author": "Ana",
+     "summary": "<p>Unclosed script <script>tail text <b>bold</b></p>",
+     "categories": [
+      "news",
+      "c4"
+     ]
+    },
+    {
+     "key": "post-5",
+     "id": "post-5",
+     "link": "https://blog.example/post-5",
+     "title": "Post 5 <b>&amp;</b>",
+     "published": 1778025600000,
+     "updated": 1778112000000,
+     "author": "Ana",
+     "summary": "<p>Unclosed comment <!-- tail <b>bold</b> and > here</p>",
+     "categories": [
+      "news",
+      "c5"
+     ]
+    },
+    {
+     "key": "post-6",
+     "id": "post-6",
+     "link": "https://blog.example/post-6",
+     "title": "Post 6 <b>&amp;</b>",
+     "published": 1778112000000,
+     "updated": 1778198400000,
+     "author": "Ana",
+     "summary": "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table><blockquote>Quoted</blockquote><pre> code here </pre>",
+     "categories": [
+      "news",
+      "c6"
+     ]
+    },
+    {
+     "key": "post-7",
+     "id": "post-7",
+     "link": "https://blog.example/post-7",
+     "title": "Post 7 <b>&amp;</b>",
+     "published": 1778198400000,
+     "updated": 1778284800000,
+     "author": "Ana",
+     "summary": "< p >spaced tag< / p >< br / >x <scripts>kept</scripts> <script-x>dropped</script-x> <script>a</script\n>b",
+     "categories": [
+      "news",
+      "c7"
+     ]
+    },
+    {
+     "key": "post-8",
+     "id": "post-8",
+     "link": "https://blog.example/post-8",
+     "title": "Post 8 <b>&amp;</b>",
+     "published": 1778284800000,
+     "updated": 1778371200000,
+     "author": "Ana",
+     "summary": "<figure><img src=\"a.png\" alt=\"x > y\"><figcaption>Caption</figcaption></figure><section><article><header>H</header><footer>F</footer></article></section>",
+     "categories": [
+      "news",
+      "c8"
+     ]
+    },
+    {
+     "key": "post-9",
+     "id": "post-9",
+     "link": "https://blog.example/post-9",
+     "title": "Post 9 <b>&amp;</b>",
+     "published": 1778371200000,
+     "updated": 1778457600000,
+     "author": "Ana",
+     "summary": "a < b and c > d, 1 <2 <3 >",
+     "categories": [
+      "news",
+      "c9"
+     ]
+    },
+    {
+     "key": "post-10",
+     "id": "post-10",
+     "link": "https://blog.example/post-10",
+     "title": "Post 10 <b>&amp;</b>",
+     "published": 1778457600000,
+     "updated": 1778544000000,
+     "author": "Ana",
+     "summary": "<dl><dt>Term</dt><dd>Def</dd></dl><ol><li>x</li></ol><h1>H1</h1><h6>H6</h6><h7>H7</h7>",
+     "categories": [
+      "news",
+      "c10"
+     ]
+    },
+    {
+     "key": "post-11",
+     "id": "post-11",
+     "link": "https://blog.example/post-11",
+     "title": "Post 11 <b>&amp;</b>",
+     "published": 1778544000000,
+     "updated": 1778630400000,
+     "author": "Ana",
+     "summary": "<p>tabs and form feeds and nbsp\nnew line</p>",
+     "categories": [
+      "news",
+      "c11"
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "faux-json-feed-content",
+  "body": "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Faux json-feed content\",\"home_page_url\":\"https://feed.example/feed\",\"feed_url\":\"https://feed.example/feed\",\"items\":[{\"id\":\"post-0\",\"url\":\"https://blog.example/post-0\",\"title\":\"Post 0 <b>&amp;</b>\",\"date_published\":\"2026-05-01T00:00:00.000Z\",\"date_modified\":\"2026-05-02T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<p>Hello <b>world</b> &amp; all</p><p>Second</p>\",\"tags\":[\"news\",\"c0\"]},{\"id\":\"post-1\",\"url\":\"https://blog.example/post-1\",\"title\":\"Post 1 <b>&amp;</b>\",\"date_published\":\"2026-05-02T00:00:00.000Z\",\"date_modified\":\"2026-05-03T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<p><small>2026-06-01T00:05:00Z</small><br><strong>Investigating</strong> - We are looking into degraded actions.</p>\",\"tags\":[\"news\",\"c1\"]},{\"id\":\"post-2\",\"url\":\"https://blog.example/post-2\",\"title\":\"Post 2 <b>&amp;</b>\",\"date_published\":\"2026-05-03T00:00:00.000Z\",\"date_modified\":\"2026-05-04T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<div class=\\\"post\\\"><script type=\\\"text/javascript\\\">var x = \\\"<p>not text</p>\\\"; if (a < b) {}</script><h2>Release notes</h2><style>.a{color:red}</style><ul><li>One &mdash; first</li><li>Two&nbsp;&hellip;</li></ul><!-- a comment <p>hidden</p> --><p>Caf&eacute; &#233; &#x1F600; &copy; &unknown;</p></div>\",\"tags\":[\"news\",\"c2\"]},{\"id\":\"post-3\",\"url\":\"https://blog.example/post-3\",\"title\":\"Post 3 <b>&amp;</b>\",\"date_published\":\"2026-05-04T00:00:00.000Z\",\"date_modified\":\"2026-05-05T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<SCRIPT>alert(1)</SCRIPT >Upper<STYLE media=\\\"x\\\">p{}</style>case<BR/>line<HR>end\",\"tags\":[\"news\",\"c3\"]},{\"id\":\"post-4\",\"url\":\"https://blog.example/post-4\",\"title\":\"Post 4 <b>&amp;</b>\",\"date_published\":\"2026-05-05T00:00:00.000Z\",\"date_modified\":\"2026-05-06T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<p>Unclosed script <script>tail text <b>bold</b></p>\",\"tags\":[\"news\",\"c4\"]},{\"id\":\"post-5\",\"url\":\"https://blog.example/post-5\",\"title\":\"Post 5 <b>&amp;</b>\",\"date_published\":\"2026-05-06T00:00:00.000Z\",\"date_modified\":\"2026-05-07T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<p>Unclosed comment <!-- tail <b>bold</b> and > here</p>\",\"tags\":[\"news\",\"c5\"]},{\"id\":\"post-6\",\"url\":\"https://blog.example/post-6\",\"title\":\"Post 6 <b>&amp;</b>\",\"date_published\":\"2026-05-07T00:00:00.000Z\",\"date_modified\":\"2026-05-08T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table><blockquote>Quoted</blockquote><pre>  code   here  </pre>\",\"tags\":[\"news\",\"c6\"]},{\"id\":\"post-7\",\"url\":\"https://blog.example/post-7\",\"title\":\"Post 7 <b>&amp;</b>\",\"date_published\":\"2026-05-08T00:00:00.000Z\",\"date_modified\":\"2026-05-09T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"< p >spaced tag< / p >< br / >x <scripts>kept</scripts> <script-x>dropped</script-x> <script>a</script\\t\\n>b\",\"tags\":[\"news\",\"c7\"]},{\"id\":\"post-8\",\"url\":\"https://blog.example/post-8\",\"title\":\"Post 8 <b>&amp;</b>\",\"date_published\":\"2026-05-09T00:00:00.000Z\",\"date_modified\":\"2026-05-10T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<figure><img src=\\\"a.png\\\" alt=\\\"x > y\\\"><figcaption>Caption</figcaption></figure><section><article><header>H</header><footer>F</footer></article></section>\",\"tags\":[\"news\",\"c8\"]},{\"id\":\"post-9\",\"url\":\"https://blog.example/post-9\",\"title\":\"Post 9 <b>&amp;</b>\",\"date_published\":\"2026-05-10T00:00:00.000Z\",\"date_modified\":\"2026-05-11T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"a < b and c > d, 1 <2 <3 >\",\"tags\":[\"news\",\"c9\"]},{\"id\":\"post-10\",\"url\":\"https://blog.example/post-10\",\"title\":\"Post 10 <b>&amp;</b>\",\"date_published\":\"2026-05-11T00:00:00.000Z\",\"date_modified\":\"2026-05-12T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<dl><dt>Term</dt><dd>Def</dd></dl><ol><li>x</li></ol><h1>H1</h1><h6>H6</h6><h7>H7</h7>\",\"tags\":[\"news\",\"c10\"]},{\"id\":\"post-11\",\"url\":\"https://blog.example/post-11\",\"title\":\"Post 11 <b>&amp;</b>\",\"date_published\":\"2026-05-12T00:00:00.000Z\",\"date_modified\":\"2026-05-13T00:00:00.000Z\",\"authors\":[{\"name\":\"Ana\"}],\"content_html\":\"<p>tabs\\tand\\fform\\u000bfeeds   and nbsp\\r\\nnew line</p>\",\"tags\":[\"news\",\"c11\"]}]}",
+  "expected": {
+   "list": false,
+   "title": "Faux json-feed content",
+   "items": [
+    {
+     "key": "post-0",
+     "id": "post-0",
+     "link": "https://blog.example/post-0",
+     "title": "Post 0 <b>&amp;</b>",
+     "published": 1777593600000,
+     "updated": 1777680000000,
+     "author": "Ana",
+     "summary": "Hello world & all\nSecond",
+     "categories": [
+      "news",
+      "c0"
+     ]
+    },
+    {
+     "key": "post-1",
+     "id": "post-1",
+     "link": "https://blog.example/post-1",
+     "title": "Post 1 <b>&amp;</b>",
+     "published": 1777680000000,
+     "updated": 1777766400000,
+     "author": "Ana",
+     "summary": "2026-06-01T00:05:00Z\nInvestigating - We are looking into degraded actions.",
+     "categories": [
+      "news",
+      "c1"
+     ]
+    },
+    {
+     "key": "post-2",
+     "id": "post-2",
+     "link": "https://blog.example/post-2",
+     "title": "Post 2 <b>&amp;</b>",
+     "published": 1777766400000,
+     "updated": 1777852800000,
+     "author": "Ana",
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": [
+      "news",
+      "c2"
+     ]
+    },
+    {
+     "key": "post-3",
+     "id": "post-3",
+     "link": "https://blog.example/post-3",
+     "title": "Post 3 <b>&amp;</b>",
+     "published": 1777852800000,
+     "updated": 1777939200000,
+     "author": "Ana",
+     "summary": "Uppercase\nline\nend",
+     "categories": [
+      "news",
+      "c3"
+     ]
+    },
+    {
+     "key": "post-4",
+     "id": "post-4",
+     "link": "https://blog.example/post-4",
+     "title": "Post 4 <b>&amp;</b>",
+     "published": 1777939200000,
+     "updated": 1778025600000,
+     "author": "Ana",
+     "summary": "Unclosed script tail text bold",
+     "categories": [
+      "news",
+      "c4"
+     ]
+    },
+    {
+     "key": "post-5",
+     "id": "post-5",
+     "link": "https://blog.example/post-5",
+     "title": "Post 5 <b>&amp;</b>",
+     "published": 1778025600000,
+     "updated": 1778112000000,
+     "author": "Ana",
+     "summary": "Unclosed comment bold and > here",
+     "categories": [
+      "news",
+      "c5"
+     ]
+    },
+    {
+     "key": "post-6",
+     "id": "post-6",
+     "link": "https://blog.example/post-6",
+     "title": "Post 6 <b>&amp;</b>",
+     "published": 1778112000000,
+     "updated": 1778198400000,
+     "author": "Ana",
+     "summary": "AB\n12\nQuoted\ncode here",
+     "categories": [
+      "news",
+      "c6"
+     ]
+    },
+    {
+     "key": "post-7",
+     "id": "post-7",
+     "link": "https://blog.example/post-7",
+     "title": "Post 7 <b>&amp;</b>",
+     "published": 1778198400000,
+     "updated": 1778284800000,
+     "author": "Ana",
+     "summary": "spaced tag\nx kept b",
+     "categories": [
+      "news",
+      "c7"
+     ]
+    },
+    {
+     "key": "post-8",
+     "id": "post-8",
+     "link": "https://blog.example/post-8",
+     "title": "Post 8 <b>&amp;</b>",
+     "published": 1778284800000,
+     "updated": 1778371200000,
+     "author": "Ana",
+     "summary": "y\">\nCaption\nH\nF",
+     "categories": [
+      "news",
+      "c8"
+     ]
+    },
+    {
+     "key": "post-9",
+     "id": "post-9",
+     "link": "https://blog.example/post-9",
+     "title": "Post 9 <b>&amp;</b>",
+     "published": 1778371200000,
+     "updated": 1778457600000,
+     "author": "Ana",
+     "summary": "a d, 1",
+     "categories": [
+      "news",
+      "c9"
+     ]
+    },
+    {
+     "key": "post-10",
+     "id": "post-10",
+     "link": "https://blog.example/post-10",
+     "title": "Post 10 <b>&amp;</b>",
+     "published": 1778457600000,
+     "updated": 1778544000000,
+     "author": "Ana",
+     "summary": "Term\nDef\nx\nH1\nH6\nH7",
+     "categories": [
+      "news",
+      "c10"
+     ]
+    },
+    {
+     "key": "post-11",
+     "id": "post-11",
+     "link": "https://blog.example/post-11",
+     "title": "Post 11 <b>&amp;</b>",
+     "published": 1778544000000,
+     "updated": 1778630400000,
+     "author": "Ana",
+     "summary": "tabs and form feeds and nbsp\nnew line",
+     "categories": [
+      "news",
+      "c11"
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "faux-json-list",
+  "body": "[{\"id\":9000000,\"number\":0,\"html_url\":\"https://github.com/acme/web/pull/0\",\"title\":\"PR 0\",\"user\":{\"login\":\"dev\"},\"updated_at\":\"2026-05-20T10:00:00Z\"},{\"id\":9000001,\"number\":1,\"html_url\":\"https://github.com/acme/web/pull/1\",\"title\":\"PR 1\",\"user\":{\"login\":\"dev\"},\"updated_at\":\"2026-05-21T10:00:00Z\"},{\"id\":9000002,\"number\":2,\"html_url\":\"https://github.com/acme/web/pull/2\",\"title\":\"PR 2\",\"user\":{\"login\":\"dev\"},\"updated_at\":\"2026-05-22T10:00:00Z\"}]",
+  "pointers": {
+   "id": "/number",
+   "updated": "/updated_at"
+  },
+  "expected": {
+   "list": true,
+   "title": null,
+   "items": [
+    {
+     "key": "0",
+     "id": "0",
+     "link": "https://github.com/acme/web/pull/0",
+     "title": "PR 0",
+     "published": null,
+     "updated": 1779271200000,
+     "author": null,
+     "summary": null,
+     "categories": [],
+     "raw": {
+      "id": 9000000,
+      "number": 0,
+      "html_url": "https://github.com/acme/web/pull/0",
+      "title": "PR 0",
+      "user": {
+       "login": "dev"
+      },
+      "updated_at": "2026-05-20T10:00:00Z"
+     }
+    },
+    {
+     "key": "1",
+     "id": "1",
+     "link": "https://github.com/acme/web/pull/1",
+     "title": "PR 1",
+     "published": null,
+     "updated": 1779357600000,
+     "author": null,
+     "summary": null,
+     "categories": [],
+     "raw": {
+      "id": 9000001,
+      "number": 1,
+      "html_url": "https://github.com/acme/web/pull/1",
+      "title": "PR 1",
+      "user": {
+       "login": "dev"
+      },
+      "updated_at": "2026-05-21T10:00:00Z"
+     }
+    },
+    {
+     "key": "2",
+     "id": "2",
+     "link": "https://github.com/acme/web/pull/2",
+     "title": "PR 2",
+     "published": null,
+     "updated": 1779444000000,
+     "author": null,
+     "summary": null,
+     "categories": [],
+     "raw": {
+      "id": 9000002,
+      "number": 2,
+      "html_url": "https://github.com/acme/web/pull/2",
+      "title": "PR 2",
+      "user": {
+       "login": "dev"
+      },
+      "updated_at": "2026-05-22T10:00:00Z"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "faux-json-list-under",
+  "body": "{\"data\":{\"items\":[{\"id\":9000000,\"number\":0,\"html_url\":\"https://github.com/acme/web/pull/0\",\"title\":\"PR 0\",\"user\":{\"login\":\"dev\"},\"updated_at\":\"2026-05-20T10:00:00Z\"},{\"id\":9000001,\"number\":1,\"html_url\":\"https://github.com/acme/web/pull/1\",\"title\":\"PR 1\",\"user\":{\"login\":\"dev\"},\"updated_at\":\"2026-05-21T10:00:00Z\"},{\"id\":9000002,\"number\":2,\"html_url\":\"https://github.com/acme/web/pull/2\",\"title\":\"PR 2\",\"user\":{\"login\":\"dev\"},\"updated_at\":\"2026-05-22T10:00:00Z\"}]}}",
+  "pointers": {
+   "items": "/data/items",
+   "id": "/number",
+   "updated": "/updated_at"
+  },
+  "expected": {
+   "list": true,
+   "title": null,
+   "items": [
+    {
+     "key": "0",
+     "id": "0",
+     "link": "https://github.com/acme/web/pull/0",
+     "title": "PR 0",
+     "published": null,
+     "updated": 1779271200000,
+     "author": null,
+     "summary": null,
+     "categories": [],
+     "raw": {
+      "id": 9000000,
+      "number": 0,
+      "html_url": "https://github.com/acme/web/pull/0",
+      "title": "PR 0",
+      "user": {
+       "login": "dev"
+      },
+      "updated_at": "2026-05-20T10:00:00Z"
+     }
+    },
+    {
+     "key": "1",
+     "id": "1",
+     "link": "https://github.com/acme/web/pull/1",
+     "title": "PR 1",
+     "published": null,
+     "updated": 1779357600000,
+     "author": null,
+     "summary": null,
+     "categories": [],
+     "raw": {
+      "id": 9000001,
+      "number": 1,
+      "html_url": "https://github.com/acme/web/pull/1",
+      "title": "PR 1",
+      "user": {
+       "login": "dev"
+      },
+      "updated_at": "2026-05-21T10:00:00Z"
+     }
+    },
+    {
+     "key": "2",
+     "id": "2",
+     "link": "https://github.com/acme/web/pull/2",
+     "title": "PR 2",
+     "published": null,
+     "updated": 1779444000000,
+     "author": null,
+     "summary": null,
+     "categories": [],
+     "raw": {
+      "id": 9000002,
+      "number": 2,
+      "html_url": "https://github.com/acme/web/pull/2",
+      "title": "PR 2",
+      "user": {
+       "login": "dev"
+      },
+      "updated_at": "2026-05-22T10:00:00Z"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "rss-cdata",
+  "body": "<?xml version=\"1.0\"?><rss version=\"2.0\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><title>CDATA</title><item><guid isPermaLink=\"false\">g0</guid><title>T0</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<p>Hello <b>world</b> &amp; all</p><p>Second</p>]]></content:encoded><pubDate>Mon, 01 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g1</guid><title>T1</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<p><small>2026-06-01T00:05:00Z</small><br><strong>Investigating</strong> - We are looking into degraded actions.</p>]]></content:encoded><pubDate>Mon, 02 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g2</guid><title>T2</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<div class=\"post\"><script type=\"text/javascript\">var x = \"<p>not text</p>\"; if (a < b) {}</script><h2>Release notes</h2><style>.a{color:red}</style><ul><li>One &mdash; first</li><li>Two&nbsp;&hellip;</li></ul><!-- a comment <p>hidden</p> --><p>Caf&eacute; &#233; &#x1F600; &copy; &unknown;</p></div>]]></content:encoded><pubDate>Mon, 03 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g3</guid><title>T3</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<SCRIPT>alert(1)</SCRIPT >Upper<STYLE media=\"x\">p{}</style>case<BR/>line<HR>end]]></content:encoded><pubDate>Mon, 04 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g4</guid><title>T4</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<p>Unclosed script <script>tail text <b>bold</b></p>]]></content:encoded><pubDate>Mon, 05 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g5</guid><title>T5</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<p>Unclosed comment <!-- tail <b>bold</b> and > here</p>]]></content:encoded><pubDate>Mon, 06 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g6</guid><title>T6</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table><blockquote>Quoted</blockquote><pre>  code   here  </pre>]]></content:encoded><pubDate>Mon, 07 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g7</guid><title>T7</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[< p >spaced tag< / p >< br / >x <scripts>kept</scripts> <script-x>dropped</script-x> <script>a</script\t\n>b]]></content:encoded><pubDate>Mon, 08 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g8</guid><title>T8</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<figure><img src=\"a.png\" alt=\"x > y\"><figcaption>Caption</figcaption></figure><section><article><header>H</header><footer>F</footer></article></section>]]></content:encoded><pubDate>Mon, 09 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g9</guid><title>T9</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[a < b and c > d, 1 <2 <3 >]]></content:encoded><pubDate>Mon, 01 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g10</guid><title>T10</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<dl><dt>Term</dt><dd>Def</dd></dl><ol><li>x</li></ol><h1>H1</h1><h6>H6</h6><h7>H7</h7>]]></content:encoded><pubDate>Mon, 02 Jun 2026 10:00:00 GMT</pubDate></item><item><guid isPermaLink=\"false\">g11</guid><title>T11</title><dc:creator>Bo</dc:creator><content:encoded><![CDATA[<p>tabs\tand\fform\u000bfeeds   and nbsp\r\nnew line</p>]]></content:encoded><pubDate>Mon, 03 Jun 2026 10:00:00 GMT</pubDate></item></channel></rss>",
+  "expected": {
+   "list": false,
+   "title": "CDATA",
+   "items": [
+    {
+     "key": "g0",
+     "id": "g0",
+     "link": null,
+     "title": "T0",
+     "published": 1780308000000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "Hello world & all\nSecond",
+     "categories": []
+    },
+    {
+     "key": "g1",
+     "id": "g1",
+     "link": null,
+     "title": "T1",
+     "published": 1780394400000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "2026-06-01T00:05:00Z\nInvestigating - We are looking into degraded actions.",
+     "categories": []
+    },
+    {
+     "key": "g2",
+     "id": "g2",
+     "link": null,
+     "title": "T2",
+     "published": 1780480800000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": []
+    },
+    {
+     "key": "g3",
+     "id": "g3",
+     "link": null,
+     "title": "T3",
+     "published": 1780567200000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "Uppercase\nline\nend",
+     "categories": []
+    },
+    {
+     "key": "g4",
+     "id": "g4",
+     "link": null,
+     "title": "T4",
+     "published": 1780653600000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "Unclosed script tail text bold",
+     "categories": []
+    },
+    {
+     "key": "g5",
+     "id": "g5",
+     "link": null,
+     "title": "T5",
+     "published": 1780740000000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "Unclosed comment bold and > here",
+     "categories": []
+    },
+    {
+     "key": "g6",
+     "id": "g6",
+     "link": null,
+     "title": "T6",
+     "published": 1780826400000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "AB\n12\nQuoted\ncode here",
+     "categories": []
+    },
+    {
+     "key": "g7",
+     "id": "g7",
+     "link": null,
+     "title": "T7",
+     "published": 1780912800000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "spaced tag\nx kept b",
+     "categories": []
+    },
+    {
+     "key": "g8",
+     "id": "g8",
+     "link": null,
+     "title": "T8",
+     "published": 1780999200000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "y\">\nCaption\nH\nF",
+     "categories": []
+    },
+    {
+     "key": "g9",
+     "id": "g9",
+     "link": null,
+     "title": "T9",
+     "published": 1780308000000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "a d, 1",
+     "categories": []
+    },
+    {
+     "key": "g10",
+     "id": "g10",
+     "link": null,
+     "title": "T10",
+     "published": 1780394400000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "Term\nDef\nx\nH1\nH6\nH7",
+     "categories": []
+    },
+    {
+     "key": "g11",
+     "id": "g11",
+     "link": null,
+     "title": "T11",
+     "published": 1780480800000,
+     "updated": null,
+     "author": "Bo",
+     "summary": "tabs and form feeds and nbsp\nnew line",
+     "categories": []
+    }
+   ]
+  }
+ },
+ {
+  "name": "rdf",
+  "body": "<?xml version=\"1.0\"?><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns=\"http://purl.org/rss/1.0/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><title>RDF</title></channel><item><title>R0</title><link>https://r.example/0</link><description>&lt;p&gt;Hello &lt;b&gt;world&lt;/b&gt; &amp;amp; all&lt;/p&gt;&lt;p&gt;Second&lt;/p&gt;</description><dc:date>2026-06-01T00:00:00Z</dc:date></item><item><title>R1</title><link>https://r.example/1</link><description>&lt;p&gt;&lt;small&gt;2026-06-01T00:05:00Z&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Investigating&lt;/strong&gt; - We are looking into degraded actions.&lt;/p&gt;</description><dc:date>2026-06-02T00:00:00Z</dc:date></item><item><title>R2</title><link>https://r.example/2</link><description>&lt;div class=\"post\"&gt;&lt;script type=\"text/javascript\"&gt;var x = \"&lt;p&gt;not text&lt;/p&gt;\"; if (a &lt; b) {}&lt;/script&gt;&lt;h2&gt;Release notes&lt;/h2&gt;&lt;style&gt;.a{color:red}&lt;/style&gt;&lt;ul&gt;&lt;li&gt;One &amp;mdash; first&lt;/li&gt;&lt;li&gt;Two&amp;nbsp;&amp;hellip;&lt;/li&gt;&lt;/ul&gt;&lt;!-- a comment &lt;p&gt;hidden&lt;/p&gt; --&gt;&lt;p&gt;Caf&amp;eacute; &amp;#233; &amp;#x1F600; &amp;copy; &amp;unknown;&lt;/p&gt;&lt;/div&gt;</description><dc:date>2026-06-03T00:00:00Z</dc:date></item><item><title>R3</title><link>https://r.example/3</link><description>&lt;SCRIPT&gt;alert(1)&lt;/SCRIPT &gt;Upper&lt;STYLE media=\"x\"&gt;p{}&lt;/style&gt;case&lt;BR/&gt;line&lt;HR&gt;end</description><dc:date>2026-06-04T00:00:00Z</dc:date></item></rdf:RDF>",
+  "expected": {
+   "list": false,
+   "title": "RDF",
+   "items": [
+    {
+     "key": "https://r.example/0",
+     "id": null,
+     "link": "https://r.example/0",
+     "title": "R0",
+     "published": 1780272000000,
+     "updated": null,
+     "author": null,
+     "summary": "Hello world & all\nSecond",
+     "categories": []
+    },
+    {
+     "key": "https://r.example/1",
+     "id": null,
+     "link": "https://r.example/1",
+     "title": "R1",
+     "published": 1780358400000,
+     "updated": null,
+     "author": null,
+     "summary": "2026-06-01T00:05:00Z\nInvestigating - We are looking into degraded actions.",
+     "categories": []
+    },
+    {
+     "key": "https://r.example/2",
+     "id": null,
+     "link": "https://r.example/2",
+     "title": "R2",
+     "published": 1780444800000,
+     "updated": null,
+     "author": null,
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": []
+    },
+    {
+     "key": "https://r.example/3",
+     "id": null,
+     "link": "https://r.example/3",
+     "title": "R3",
+     "published": 1780531200000,
+     "updated": null,
+     "author": null,
+     "summary": "Uppercase\nline\nend",
+     "categories": []
+    }
+   ]
+  }
+ },
+ {
+  "name": "atom-xhtml",
+  "body": "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\">Status <em>of</em> things</div></title><entry><id>tag:s,2026:7</id><title type=\"html\">&lt;b&gt;Recovered&lt;/b&gt; &amp;amp; fine</title><updated>2026-06-01T09:30:00Z</updated><content type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\"><p>Service <b>restored</b> at 09:30.</p><ul><li>API</li><li>Console</li></ul><p>No data lost &amp; nothing <i>queued</i> &lt;anywhere&gt;.</p></div></content></entry><entry><id>tag:s,2026:6</id><title>Watching</title><updated>2026-06-01T08:00:00Z</updated><summary type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\">Service <script>x</script>restored</div></summary></entry></feed>",
+  "expected": {
+   "list": false,
+   "title": "Status of things",
+   "items": [
+    {
+     "key": "tag:s,2026:7",
+     "id": "tag:s,2026:7",
+     "link": null,
+     "title": "Recovered & fine",
+     "published": null,
+     "updated": 1780306200000,
+     "author": null,
+     "summary": "Service restored at 09:30.\nAPI\nConsole\nNo data lost & nothing queued <anywhere>.",
+     "categories": []
+    },
+    {
+     "key": "tag:s,2026:6",
+     "id": "tag:s,2026:6",
+     "link": null,
+     "title": "Watching",
+     "published": null,
+     "updated": 1780300800000,
+     "author": null,
+     "summary": "Service restored",
+     "categories": []
+    }
+   ]
+  }
+ },
+ {
+  "name": "rss-no-ids",
+  "body": "<rss version=\"2.0\"><channel><title>No ids</title><item><title>Only a title</title><description>&lt;div class=\"post\"&gt;&lt;script type=\"text/javascript\"&gt;var x = \"&lt;p&gt;not text&lt;/p&gt;\"; if (a &lt; b) {}&lt;/script&gt;&lt;h2&gt;Release notes&lt;/h2&gt;&lt;style&gt;.a{color:red}&lt;/style&gt;&lt;ul&gt;&lt;li&gt;One &amp;mdash; first&lt;/li&gt;&lt;li&gt;Two&amp;nbsp;&amp;hellip;&lt;/li&gt;&lt;/ul&gt;&lt;!-- a comment &lt;p&gt;hidden&lt;/p&gt; --&gt;&lt;p&gt;Caf&amp;eacute; &amp;#233; &amp;#x1F600; &amp;copy; &amp;unknown;&lt;/p&gt;&lt;/div&gt;</description></item><item><description>&lt;p&gt;Unclosed script &lt;script&gt;tail text &lt;b&gt;bold&lt;/b&gt;&lt;/p&gt;</description></item></channel></rss>",
+  "expected": {
+   "list": false,
+   "title": "No ids",
+   "items": [
+    {
+     "key": "hash:33697b4ac516820f",
+     "id": null,
+     "link": null,
+     "title": "Only a title",
+     "published": null,
+     "updated": null,
+     "author": null,
+     "summary": "Release notes\nOne — first\nTwo …\nCaf&eacute; é 😀 © &unknown;",
+     "categories": []
+    },
+    {
+     "key": "hash:14e4e498d8f952ea",
+     "id": null,
+     "link": null,
+     "title": null,
+     "published": null,
+     "updated": null,
+     "author": null,
+     "summary": "Unclosed script tail text bold",
+     "categories": []
+    }
+   ]
+  }
+ }
+]

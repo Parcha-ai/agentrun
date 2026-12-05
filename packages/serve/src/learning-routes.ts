@@ -20,7 +20,8 @@ import { ApiError, invalid } from "./errors.js";
 import type { ServingState } from "./learn/promote.js";
 import { type ItemStatus, detailShown, filesView, type Learning, reasonShown, type Shown } from "./learning.js";
 import type { Impact } from "./learning-run.js";
-import { isObject } from "./validate.js";
+import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf } from "./run-launch.js";
 import { type LearnedUse, runLearningEnd } from "./store-reads/learning.js";
@@ -99,20 +100,26 @@ async function logPage(rows: Rows, agentId: string, main: string, page: { limit:
 
 /** For tests: how many times an agent's statuses were read (once per save of its learning). */
 export const pendingTestHooks = { reads: 0 };
-/** By agent: its newest save and each draft's status there. */
-const statusBy = new Map<string, { main: string; status: ReadonlyMap<string, ItemStatus> }>();
+/** By agent: its newest save (none: undefined) and each draft's status there. */
+const statusBy = new Map<string, { main: string | undefined; status: ReadonlyMap<string, ItemStatus> }>();
+/** The statuses of an agent whose learning holds no folder to read: one map, so each read of them is the same answer. */
+const NO_STATUSES: ReadonlyMap<string, ItemStatus> = new Map();
 
 /** Each workflow draft's status at agent `agentId`'s newest save, by its workflow.json (as its README.md says it):
  *  `active`, `pending` or `retired`. Built once per save (a list asks for many runs): the newest save's id (of any kind,
  *  a purge's too) is read first, and the view, its items and their history, only when it moved. An agent with no save
- *  holds none; one whose learning cannot be read is undefined. */
+ *  holds none; one whose learning cannot be read is undefined. Until its newest save moves, each read answers the same
+ *  map (none included): the lister (run-listing.ts) relists an agent's held runs when the answer is another one. */
 export async function statusesOf(rows: { readonly learning: LearningRows & Pick<Store["learning"], "newestSave"> }, agentId: string): Promise<ReadonlyMap<string, ItemStatus> | undefined> {
   try {
     const known = statusBy.get(agentId);
     const newest = await rows.learning.newestSave(agentId);
-    if (newest !== undefined && known?.main === newest) return known.status;
+    if (known && known.main === newest) return known.status;
     const view = await readView(learningOf(rows, agentId));
-    if (!view) return new Map();
+    if (!view) {
+      statusBy.set(agentId, { main: newest, status: NO_STATUSES });
+      return NO_STATUSES;
+    }
     pendingTestHooks.reads += 1;
     const status = new Map<string, ItemStatus>(view.workflows.map((item): [string, ItemStatus] => [`${WORKFLOWS_DIR}/${item.name}/workflow.json`, { status: item.status }]));
     statusBy.set(agentId, { main: view.main, status });
@@ -299,7 +306,7 @@ export async function textBody(req: IncomingMessage, max: number): Promise<strin
     throw new ApiError("bad_request", "the body is not JSON");
   }
   if (!isObject(value)) throw new ApiError("bad_request", "the body is not a JSON object");
-  const issues = Object.keys(value).filter((key) => key !== "text").map((key) => ({ field: key, reason: "not_allowed", message: `The body keeps no field ${key}.` }));
+  const issues = unknownFields(value, BODY_FIELDS.putLearningCorrections);
   // A lone surrogate is no text: UTF-8 would carry it as U+FFFD, a text other than the one sent.
   if (typeof value.text !== "string" || /\p{Cs}/u.test(value.text)) issues.push({ field: "text", reason: value.text === undefined ? "missing" : "wrong_type", message: "text is the file's whole text" });
   if (issues.length) throw invalid(issues);

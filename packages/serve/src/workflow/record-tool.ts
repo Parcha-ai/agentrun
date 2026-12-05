@@ -28,6 +28,13 @@ export const RecordDoc = defineDoc<{ record: JsonValue | null; attempts: number 
   checkpointWhen: () => false,
 });
 
+/** What refused a conversation's last refused or sent-back submission (its reason and first problem, or what the second
+ *  reading disagreed with), null before any: the words a node whose attempts are spent fails with. */
+export const RefusalDoc = defineDoc<{ last: string | null }>({
+  kind: "agentrun.refusal", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ last: null }),
+  checkpointWhen: () => false,
+});
+
 /** The gate's own state beside the record: whether the second reading's round was spent, and what it still
  *  disagreed with in the delivered record. */
 export const GateDoc = defineDoc<{ bounced: boolean; disagreements: Disagreement[] }>({
@@ -46,9 +53,15 @@ export function recordStore(api: Pick<ToolExecutionApi, "commit" | "snapshot" | 
       record: (await api.snapshot(RecordDoc, id, context)) ?? { record: null, attempts: 0 },
       gate: (await api.snapshot(GateDoc, id, context)) ?? { bounced: false, disagreements: [] },
     }),
-    reject: () => api.commit(async (tx) => { const state = await tx.doc(RecordDoc, id); state.attempts += 1; return state.attempts; }, context),
-    bounce: () => api.commit(async (tx) => {
+    reject: (why) => api.commit(async (tx) => {
+      (await tx.doc(RefusalDoc, id)).last = why;
+      const state = await tx.doc(RecordDoc, id);
+      state.attempts += 1;
+      return state.attempts;
+    }, context),
+    bounce: (why) => api.commit(async (tx) => {
       (await tx.doc(GateDoc, id)).bounced = true;
+      (await tx.doc(RefusalDoc, id)).last = why;
       const state = await tx.doc(RecordDoc, id);
       state.attempts += 1;
       return state.attempts;

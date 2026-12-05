@@ -44,7 +44,8 @@
  * tool calls (`[{ "tool", "args" }]`), all at once as `Promise.allSettled`
  * does, each a nested call under an id of Codex's own (`exec-<uuid>`) whose
  * `DynamicToolCall` completion line is written as it answers, then the exec's
- * output (each call's outcome, as JSON). An answer that ends
+ * output (under Codex's "Script completed" header, each call's outcome, as JSON), or an `{ "answer" }` entry's text in its place, as Codex
+ * answers an exec itself when its code-mode host is off or could not be started. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
  * Codex 0.164's is ("Incomplete response returned, reason: ...").
  *
@@ -85,7 +86,10 @@
  * - `recall` answers with the code word an earlier message of the thread
  *   ("the code word is …") named, from the rollout it resumed;
  * - `thread/start` refuses a dynamic tool named `mcp` or `mcp__…`, as Codex
- *   0.164 does (its own MCP client's names are reserved).
+ *   0.164 does (its own MCP client's names are reserved);
+ * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
+ *   one JSON line with when it came and this process's pid
+ *   (`{ at, pid, frame }`).
  */
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -114,6 +118,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 const notify = (method, params) => send({ method, params });
 const methodLog = process.env.FAKE_CODEX_LOG;
+const frameLog = process.env.FAKE_CODEX_FRAMES;
 
 let thread; // { id, path, dynamicTools, lines: [] }
 let active; // { id, steers: [] }
@@ -317,17 +322,21 @@ async function modelTurn(turnId) {
 
 /** A code-mode `exec` of the model's: its line, then its script, a JSON list of host tool calls (`[{ tool, args }]`) made all
  *  at once (`Promise.allSettled`), each a nested call (`item/tool/call` under `exec-<uuid>`, no rollout line of its own until
- *  Codex writes its `DynamicToolCall` completion, once answered), then the exec's output: each call's outcome, in order, as
- *  JSON. A call the host never answers (it parked, and the session stopped) leaves the exec with no output. */
+ *  Codex writes its `DynamicToolCall` completion, once answered), then the exec's output: Codex's "Script completed" header,
+ *  then each call's outcome, in order, as JSON. A call the host never answers (it parked, and the session stopped) leaves the exec with no output. */
 async function runScript(turnId, exec) {
   write('response_item', { type: 'custom_tool_call', name: 'exec', input: exec.input ?? '', call_id: exec.call_id });
   let script = [];
   try {
-    script = JSON.parse(exec.input ?? '[]');
+    // A first-line pragma (`// @exec: {...}`) is Codex's, not the script's.
+    script = JSON.parse((exec.input ?? '[]').replace(/^\s*\/\/\s*@exec:[^\n]*\n/, ''));
   } catch {}
   // A `{ throw }` entry: the script throws once its calls are answered, and Codex's output says it failed, as its code mode does.
   const thrown = script.find((entry) => typeof entry?.throw === 'string')?.throw;
-  script = script.filter((entry) => typeof entry?.throw !== 'string');
+  // An `{ answer }` entry: once its calls are answered, the exec's output is that text alone, as Codex's own answer is when
+  // it could not hand the script to its code-mode host ("code-mode host is disabled", "failed to spawn code-mode host …").
+  const answered = script.find((entry) => typeof entry?.answer === 'string')?.answer;
+  script = script.filter((entry) => typeof entry?.throw !== 'string' && typeof entry?.answer !== 'string');
   const outcomes = await Promise.allSettled(script.map(async ({ tool, args }) => {
     const callId = `exec-${randomUUID()}`;
     notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
@@ -339,8 +348,10 @@ async function runScript(turnId, exec) {
     return { tool, ok: result.success !== false, text: items.map((c) => c.text ?? '').join('') };
   }));
   const output = JSON.stringify(outcomes.map((o) => (o.status === 'fulfilled' ? o.value : { ok: false, text: String(o.reason?.message ?? o.reason) })));
-  if (thrown !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: `Script failed\nWall time 0.0 seconds\nScript error:\n${thrown}` }] });
-  else write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output });
+  if (answered !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: answered });
+  else if (thrown !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: `Script failed\nWall time 0.0 seconds\nScript error:\n${thrown}` }] });
+  // Under Codex's status header, as its code mode puts it before what the script printed.
+  else write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }, { type: 'input_text', text: output }] });
 }
 
 async function say(turnId, text) {
@@ -531,6 +542,7 @@ async function runTurn(turnId, clientId, text) {
 
 async function handle(m) {
   if (methodLog) appendFileSync(methodLog, `${m.method ?? 'response'}\n`);
+  if (frameLog) appendFileSync(frameLog, `${JSON.stringify({ at: Date.now(), pid: process.pid, frame: m })}\n`);
   if (m.id != null && m.method == null) {
     const w = waiting.get(m.id);
     waiting.delete(m.id);
@@ -546,6 +558,8 @@ async function handle(m) {
       // FAKE_CODEX_START_MS: app-server takes that long to start (the drive places nothing before it has).
       return void setTimeout(() => reply({ userAgent: 'fake-app-server/0', codexHome: home }), Number(process.env.FAKE_CODEX_START_MS ?? 0));
     case 'initialized':
+      // FAKE_CODEX_SAY_AT_START: a line app-server writes once initialized, before any thread (as Codex's start notes).
+      if (process.env.FAKE_CODEX_SAY_AT_START) process.stdout.write(`${process.env.FAKE_CODEX_SAY_AT_START}\n`);
       return;
     case 'thread/start': {
       const id = randomUUID();

@@ -9,7 +9,8 @@ the user. Those judgments require the original artifacts and current repository 
 
 Use Node at the repository's floor. The CLI prints JSON, exits 0 for the requested phase's
 passing classification, and exits 1 for a blocker/invalid input. It never edits its input,
-calls a subprocess/network or reads owner configuration. No output claims an effect happened.
+calls a subprocess/network or reads owner configuration itself: owner mappings arrive in the
+snapshot. No output claims an effect happened.
 
 ```sh
 node scripts/ship-gate.mjs --facts .evidence/ship/snapshot.json --phase prepare
@@ -35,6 +36,7 @@ Top-level fields:
 | `scope` | `{prs: [authorized PR numbers], source: original user instruction reference}`; selecting a child alone does not authorize ancestors |
 | `rules` | Current effective trunk rules, including inherited rulesets, read with sufficient permissions |
 | `prs` | PR facts/receipts below, including all ancestors needed to verify membership |
+| `owners` | Approval phase: `{bot, owner, source}` per App author, copied from local configuration (`SHIP_PR_LOCAL` or ship-pr's ignored `local.md`); exactly one sourced entry per author, never a mapping kept in this repository |
 | `consents` | Approval phase only: one scoped original owner authorization per closure member |
 | `maintainers` | Approval phase: `{login, eligible: true, source}` from current code-owner/review policy and repository permissions |
 | `identities` | Only after permitted owner probing: `{login, existing: true, canReview: true, source}` from the existing wrapper's authenticated user and permissions |

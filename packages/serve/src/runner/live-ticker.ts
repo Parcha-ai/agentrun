@@ -117,6 +117,8 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
         stop: (reason) => loop.stop(reason),
         keepsComputer: (reason) => loop.keepsComputer?.(reason) ?? false,
         closing: () => loop.closing?.(),
+        // A loop that knows its run's processes is endable for memory through this one too (Runner.endable).
+        ...(loop.processes && loop.endFor ? { processes: () => loop.processes!(), endFor: (cause: string) => loop.endFor!(cause) } : {}),
       };
     },
     close: async () => {

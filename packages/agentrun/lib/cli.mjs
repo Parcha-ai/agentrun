@@ -9,7 +9,8 @@
 // package folder) is export.mjs's, share (a run's bundle published to a share host with --to, or shown with --dry-run)
 // and share delete are share.mjs's, and deploy (an agent's package sent to another AgentRun, with its lock, rollback and
 // delete) is deploy.mjs's, and race start and race show (one task on 2 to 4 harness and model lanes, as the console's
-// New race form starts one) are race.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
+// New race form starts one) are race.mjs's, and slack bridge (the Slack bridge, agentrun-slack, run against this
+// AgentRun) is slack.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
@@ -20,7 +21,7 @@ import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
 import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
-import { apiBase, checkedBase } from "./target.mjs";
+import { apiBase, checkedBase, entitlementLine } from "./target.mjs";
 
 export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
@@ -331,6 +332,8 @@ function clientOf(target, io) {
       if (!bytes.length || bytes.at(-1) !== 10) io.stderr.write("\n");
       // The server's answer stays first and whole; the CLI's own line follows it.
       if (response.status === 401 && target.keyFrom) io.stderr.write(`${keyRefused(target)}\n`);
+      const unentitled = entitlementLine(target.base, response.status, jsonOf(bytes)?.value?.error);
+      if (unentitled) io.stderr.write(`${unentitled}\n`);
       return refusalExit(response.status);
     },
     print: (value) => io.stdout.write(`${io.stdout.isTTY ? JSON.stringify(value, null, 2) : JSON.stringify(value)}\n`),
@@ -767,7 +770,8 @@ async function local(entry, argv, env, io) {
   const args = positionals.slice(entry.command.length);
   const count = entry.pathParams.length;
   // An entry whose arguments a flag can stand in for (`harness install --recipe FILE`) takes none too; its run checks.
-  if (args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
+  // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
+  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
   const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER };
   return entry.run({ values, args, env, io, cli });
 }

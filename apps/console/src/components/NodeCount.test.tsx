@@ -2,7 +2,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { WorkflowEditor } from "./WorkflowEditor";
+import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { createBody, DECISION, WORKFLOW } from "@/lib/agentForm";
 
 // The graph's node count is the nodes it draws: a new Workflow agent draws one box and says "1 node", a new Decision agent

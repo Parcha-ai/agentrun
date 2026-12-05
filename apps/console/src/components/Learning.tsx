@@ -1,5 +1,5 @@
 import { cliLearningLabel, cliLearningOf } from "@/lib/cliLearning";
-import { ChevronDown, Hourglass, Pencil, RefreshCw, RotateCcw, Sparkles, TriangleAlert, User } from "lucide-react";
+import { ChevronDown, Copy, Hourglass, Pencil, RefreshCw, RotateCcw, Sparkles, TriangleAlert, User } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { workflowGraph } from "@dsl/graph";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,7 @@ import { LoopFeed } from "@/components/LoopFeed";
 import { LoopStory } from "@/components/LoopStory";
 import { compileAfterOf, storyOf } from "@/lib/learningLoop";
 import { LearningSwitch } from "@/components/LearningSwitch";
-import { GraphLegend, WorkflowGraph } from "@/components/WorkflowGraph";
+import { GraphLegend, WorkflowGraph } from "@/workflow-ui/components/WorkflowGraph";
 import { Banner } from "@/components/ui/banner";
 import { Textarea } from "@/components/ui/field";
 import { type Agent, editBody, learningOn, learningWriteError } from "@/lib/agentForm";
@@ -24,13 +24,14 @@ import { type Client, ClientError } from "@/lib/client";
 import { markdown, runLabel, when, runTitle as shownTitle } from "@/lib/format";
 import {
   type AgentLearning, APPROVE_SIGN_IN, type Approval, approval, bytesOf, CHANGED, changeWords, correctionLines, corrections, counted, dropKind, dropWords,
-  givenToRuns, impactBase, impactWords, type LastChange, type LearnedItem, type LearningProblem, RESTORE_SIGN_IN, restores, type Retired, runsWord, shownImpact, took, tookChange, UNREADABLE_RETIRED,
+  givenToRuns, impactBase, impactWords, type LastChange, type LearnedItem, type LearningProblem, REDACTED, RESTORE_SIGN_IN, restores, type Retired, runsWord, shownImpact, took, tookChange, UNREADABLE_RETIRED,
 } from "@/lib/learning";
 import { learningPerRun } from "@/lib/learningBill";
 import { usd } from "@/lib/costPerRun";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { LearningModelSetup } from "./LearningModelSetup";
-import { metaOf } from "@/lib/runGraph";
+import { metaOf } from "@/workflow-ui/lib/runGraph";
+import { learnedCopyHash } from "@/lib/workflowSection";
 import { cn } from "@/lib/utils";
 import type { LearningCost, LearningLoop, Promotion, Run, Serving } from "@/lib/v2";
 
@@ -552,6 +553,10 @@ function LearnedCard({ item, v2, agentId, readOnly, runs, approves, onChanged, r
         {item.run && <LearnedIn run={item.run} runs={runs} />}
         {lastChangeLine(item.last_change) && <span className="flex items-center gap-1.5"><User className="size-3" aria-hidden />{lastChangeLine(item.last_change)}</span>}
         <span>{item.bytes < 1024 ? `${item.bytes} B` : `${(item.bytes / 1024).toFixed(1)} KB`}</span>
+        {/* A copy into a new workflow agent, the server's cut of the host's secrets left to set (WorkflowsPage NewWorkflow);
+            a name the server redacted names no file to copy. */}
+        {item.name !== REDACTED && <a href={learnedCopyHash(agentId, item.file)} aria-label={`Open ${item.name} as a new workflow`}
+          className="flex items-center gap-1.5 text-foreground/80 underline-offset-2 hover:text-foreground hover:underline"><Copy className="size-3" aria-hidden />Open as new workflow</a>}
       </footer>
       {retiring && <RetireConfirm name={item.name} retire={() => v2.retireWorkflow(agentId, item.readme, item.etag)} onDone={async (ok) => { if (ok) await onChanged(); setRetiring(false); }} />}
     </article>

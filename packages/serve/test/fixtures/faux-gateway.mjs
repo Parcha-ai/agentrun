@@ -32,7 +32,7 @@ export const RECORDED_HEADERS = Object.freeze(["authorization", "x-api-key", "an
 
 /**
  * Starts the gateway on 127.0.0.1, on a port of its own.
- * @param {{ text?: string | ((request: GatewayRequest) => string), call?: (request: GatewayRequest) => { name: string, input: unknown } | undefined, refuse?: (request: GatewayRequest) => { status?: number, message: string } | undefined, usage?: { input?: number, output?: number, cacheRead?: number, cacheWrite?: number }, headers?: Record<string, string>, port?: number, models?: string[], key?: string }} [options]
+ * @param {{ text?: string | ((request: GatewayRequest) => string), call?: (request: GatewayRequest) => { name: string, input: unknown, id?: string } | undefined, refuse?: (request: GatewayRequest) => { status?: number, message: string } | undefined, usage?: { input?: number, output?: number, cacheRead?: number, cacheWrite?: number }, headers?: Record<string, string>, port?: number, models?: string[], key?: string }} [options]
  *   `text`: what every answer says (or a function of the request); `call`: a tool call to answer with instead, when it
  *   returns one (Messages' tool_use, Responses' function_call; not on Chat Completions); `refuse`: a refusal to answer
  *   with instead, when it returns one (its status, default 400, and `{ error: { message } }`, as OpenRouter refuses a
@@ -48,7 +48,7 @@ export const RECORDED_HEADERS = Object.freeze(["authorization", "x-api-key", "an
  *   bearer token that list takes (else any).
  * @returns {Promise<{ url: string, requests: GatewayRequest[], close(): Promise<void> }>} `url` is the origin
  *   (`http://127.0.0.1:<port>`), with no path.
- * @typedef {{ method: string, path: string, query: string, headers: Record<string, string | undefined>, body: any }} GatewayRequest
+ * @typedef {{ method: string, path: string, query: string, headers: Record<string, string | undefined>, body: any, readonly raw: string, readonly contentLength: string | undefined, readonly bytes: number }} GatewayRequest
  */
 export async function startFauxGateway(options = {}) {
   const requests = [];
@@ -77,6 +77,13 @@ export async function startFauxGateway(options = {}) {
       // loopback port (a bare `GET /`, F2/F3). Answered 404 and never recorded among a test's requests (fixtures/stranger.mjs).
       if (stranger(req, res, { own: (at, method) => method === "POST" || at.includes("/v1/") })) return;
       const request = { method: req.method ?? "", path, query: rest.join("?"), headers: Object.fromEntries(RECORDED_HEADERS.map((name) => [name, req.headers[name]])), body };
+      // The body as it came, its length as its client declared it and its bytes as they came: not enumerable, so a test
+      // that compares requests whole compares what it did before.
+      Object.defineProperties(request, {
+        raw: { value: raw, enumerable: false },
+        contentLength: { value: req.headers["content-length"], enumerable: false },
+        bytes: { value: Buffer.byteLength(raw, "utf8"), enumerable: false },
+      });
       requests.push(request);
       const stream = body?.stream === true;
       // Every answer carries the gateway's own headers (`headers`), an error's as well as a model's.

@@ -70,7 +70,15 @@ const DISK = /^(?:dsk-[0-9a-f]{16}|[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}\/[A-Za-z0-
  */
 export const ARCHIL_REGION = "[a-z0-9]+-[a-z0-9][a-z0-9-]{0,62}";
 const REGION = new RegExp(`^${ARCHIL_REGION}$`);
-const FOLDER = /^agents\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/runs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/work$/;
+/**
+ * The folders an Archil mount may name: a run's work folder, agents/<agent>/runs/<run>/work (its run is group 2), or,
+ * EXPERIMENTAL (a Codex pane), its agent's workspace, agents/<agent>/workspace, which every pane of the agent mounts in
+ * place of its run's (group 2 undefined: it carries no run). The helper's `matches` (box/agentrun-archil) reads the same.
+ */
+const FOLDER = /^agents\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(?:runs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/work|workspace)$/;
+/** A recorded mount's place (MOUNT_LABEL's `place`): its run's work folder, or its agent's workspace. */
+type Place = "run" | "workspace";
+const folderAt = (agent: string, run: string, place: Place) => (place === "workspace" ? `agents/${agent}/workspace` : `agents/${agent}/runs/${run}/work`);
 const TOKEN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
 
 /**
@@ -95,8 +103,9 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	if (!DISK.test(text(mount.disk))) refuse("mount", "mount.disk is a disk id (dsk- and 16 hex digits) or owner/name");
 	if (!REGION.test(text(mount.region))) refuse("mount", "mount.region is a provider, a dash and its region, such as aws-us-east-1");
 	const folder = FOLDER.exec(text(mount.folder));
-	if (folder === null) refuse("mount", "mount.folder is agents/<agent>/runs/<run>/work, nothing else");
-	else if (runWrong === undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
+	if (folder === null) refuse("mount", "mount.folder is agents/<agent>/runs/<run>/work or agents/<agent>/workspace, nothing else");
+	// An agent's workspace carries no run: the folder's run is held to the labelled run where it names one.
+	else if (runWrong === undefined && folder[2] !== undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
 	if (!TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
 	return found;
 }
@@ -322,6 +331,10 @@ export function archilSync(client: ComputerClient): () => Promise<Result<void>> 
 	};
 }
 
+/** What asked a sync of syncingClient's: the first call that asked it (`why`, its computerd method), and how many calls
+ *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it). */
+export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
+
 /** The computerd calls that may change the folder: each syncs before it answers. */
 const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "exec.run", "process.start", "process.write", "process.signal", "process.wait"]);
 
@@ -335,35 +348,37 @@ const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remo
  * failed still syncs, and answers its own error (one the client timed out with no answer from the daemon does so at
  * once, not waiting for the sync, which rides the same transport; a timeout the daemon answered waits). A caller whose signal fires stops waiting, answered "aborted" in words
  * (or its own error), while the shared sync goes on for every other caller. A tar.push.begin answered with such an error
- * instead of its id first ends the push it began, so no push slot is held by a push its caller cannot name.
+ * instead of its id first ends the push it began, so no push slot is held by a push its caller cannot name. Each sync is
+ * told what asked it (SyncAsked), for its step mark alone.
  */
-export function syncingClient(client: ComputerClient, once: () => Promise<Result<void>>): ComputerClient {
+export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
 	// run to its follower happens in one step, inside the run's own settling, so no call can land between them.
 	let running: Promise<Result<void>> | undefined;
-	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void } | undefined;
-	const start = (): Promise<Result<void>> => {
-		const now = once()
+	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void; why: DaemonMethod; calls: number } | undefined;
+	const start = (asked: SyncAsked): Promise<Result<void>> => {
+		const now = once(asked)
 			.catch((error: unknown) => fail("refused", `the run's folder's sync could not be asked: ${error instanceof Error ? error.message : String(error)}`))
 			.then((result) => {
 				const next = follower;
 				follower = undefined;
-				running = next === undefined ? undefined : start();
+				running = next === undefined ? undefined : start({ why: next.why, calls: next.calls });
 				if (next !== undefined && running !== undefined) next.resolve(running);
 				return result;
 			});
 		running = now;
 		return now;
 	};
-	const sync = (): Promise<Result<void>> => {
-		if (running === undefined) return start();
+	const sync = (why: DaemonMethod): Promise<Result<void>> => {
+		if (running === undefined) return start({ why, calls: 1 });
 		if (follower === undefined) {
 			let resolve: (run: Promise<Result<void>>) => void = () => {};
 			const promise = new Promise<Result<void>>((settle) => {
 				resolve = settle;
 			});
-			follower = { promise, resolve };
+			follower = { promise, resolve, why, calls: 0 };
 		}
+		follower.calls += 1;
 		return follower.promise;
 	};
 	return {
@@ -375,7 +390,7 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
 			const pushEnded = method === "tar.push.write" && !result.ok;
 			if (!MUTATING.has(method) && !ended && !pushEnded) return result;
 			// The sync is shared and goes on whatever this caller does; a caller whose signal fires stops waiting for it.
-			const shared = sync();
+			const shared = sync(method);
 			const signal = options?.signal;
 			// A push begun whose caller gets an error instead of its id could never be ended, and would hold one of the
 			// connection's push slots for good: it is ended here, by its id, on the client beneath (no sync of its own), with
@@ -412,10 +427,13 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
 
 /**
  * The label an Archil computer carries its mount in: kind, disk, region and the folder's agent as JSON, never the token.
- * The folder's run is the computer's agentrun.run label (check holds them equal), so the label does not repeat it.
+ * A run folder's run is the computer's agentrun.run label (check holds them equal), so the label does not repeat it, and
+ * its label is as an earlier build wrote it; an agent's workspace adds `place: "workspace"`, so it reads back as itself.
  */
 export function archilLabels(mount: ArchilMount): Record<string, string> {
-	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: FOLDER.exec(mount.folder)?.[1] ?? "" }) };
+	const folder = FOLDER.exec(mount.folder);
+	const place = folder !== null && folder[2] === undefined ? { place: "workspace" } : {};
+	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: folder?.[1] ?? "", ...place }) };
 }
 
 /**
@@ -426,10 +444,14 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 	const text = labels?.[MOUNT_LABEL];
 	if (text === undefined) return undefined;
 	try {
-		const { kind, disk, region, agent, ...rest } = (JSON.parse(text) ?? {}) as Record<string, unknown>;
-		if (kind === "sync") return disk === undefined && region === undefined && agent === undefined && Object.keys(rest).length === 0 ? { kind } : undefined;
+		const parsed = (JSON.parse(text) ?? {}) as Record<string, unknown>;
+		const { kind, disk, region, agent, place: written, ...rest } = parsed;
+		if (kind === "sync") return disk === undefined && region === undefined && agent === undefined && !("place" in parsed) && Object.keys(rest).length === 0 ? { kind } : undefined;
+		// An earlier build's label has no place: a run folder's. A place written is "run" or "workspace", nothing else.
+		const place = "place" in parsed ? written : "run";
 		const run = labels?.[RUN_LABEL];
-		const folder = `agents/${String(agent)}/runs/${String(run)}/work`;
+		if (place !== "run" && place !== "workspace") return undefined;
+		const folder = folderAt(String(agent), String(run), place);
 		if (kind !== "archil" || typeof disk !== "string" || typeof region !== "string" || typeof agent !== "string" || typeof run !== "string" || Object.keys(rest).length > 0 || !FOLDER.test(folder)) return undefined;
 		return { kind, disk, region, folder };
 	} catch {

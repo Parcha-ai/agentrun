@@ -7,6 +7,7 @@ import {
   ObservationError,
   Observations,
 } from "./observer.js";
+// The control protocol's base: its addresses are pre-routes.ts's `observations`, answered before the route table.
 const PREFIX = "/api/v2/control";
 const send = (
   res: ServerResponse,
@@ -54,9 +55,6 @@ async function read(req: IncomingMessage, maxBytes = 65536): Promise<unknown> {
       throw new ObservationError(413, "request_too_large");
     throw new ObservationError(400, "connector_otlp_invalid");
   }
-}
-export function isObservationRoute(path: string) {
-  return path === PREFIX || path.startsWith(PREFIX + "/");
 }
 export async function observationHttp(
   req: IncomingMessage,

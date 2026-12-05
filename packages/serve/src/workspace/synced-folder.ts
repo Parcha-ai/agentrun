@@ -4,8 +4,9 @@
 //
 // - At the claim (resolve-computer.ts start), the store is listed and held to the caps (storedFolder) before anything is
 //   rented, so a folder over one is refused in words naming its size and the cap. Once the computer is up, the folder
-//   is pushed in (holdSynced): its files read 4 ahead into one streaming tar, its modes and links from sync.json beside
-//   it, into /workspace; then the computer's own listing is the manifest (FolderSync.baseline: extraction sets no
+//   is pushed in (holdSynced): its files read 4 ahead into one streaming tar (a file past SYNC_WINDOW_BYTES read in
+//   ranges as the tar takes them, nothing read ahead past it), each under a grant of the process's syncBudget, its
+//   modes and links from sync.json beside it, into /workspace; then the computer's own listing is the manifest (FolderSync.baseline: extraction sets no
 //   mtimes, so it is read, never guessed). A new sandbox in place of a lost one is held the same way, and the claim's
 //   sync goes on from its manifest (HeldFolder). Each FolderSync reads its own machine's client (LaunchedComputer.own):
 //   a sync that finds its machine lost fails, and the next call starts the new one before its own sync.
@@ -23,18 +24,22 @@
 //   the disk (storedFolder, holdSynced).
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
-import { type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
+import { type StepMarks, stepNow } from "../step-marks.js";
+import type { Workspace } from "./workspace.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
 export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number };
 
 /** Where the runner keeps a synced folder: what the delta writes (SyncSink), and what a push and a full pull read. */
 export interface FolderStore extends SyncSink {
-  /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws). */
-  entries(): AsyncIterable<StoredEntry>;
-  /** File `path`'s bytes, the `size` its listing gave. */
-  read(path: string, size: number): Promise<Uint8Array>;
+  /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws).
+   *  `onPage`: told each page of the store's listing read, where it lists in pages (storedFolder's mark). */
+  entries(onPage?: () => void): AsyncIterable<StoredEntry>;
+  /** File `path`'s bytes, the `size` its listing gave (fewer where it is shorter now), in ranges as they are read: a few
+   *  MiB each, so what is held is one range, never the file. */
+  read(path: string, size: number): AsyncIterable<Uint8Array>;
   /** The folder's modes and links as last written, or none where none were. */
   readMeta(): Promise<FolderMeta | undefined>;
 }
@@ -44,7 +49,7 @@ export interface FolderStore extends SyncSink {
  *  from the disk, which keeps a synced folder's links in sync.json alone. */
 export type StoredFolder = { readonly entries: readonly StoredEntry[]; readonly meta: FolderMeta; readonly linkObjects: readonly string[] };
 
-/** How many files a push reads ahead of the one the tar is writing. */
+/** How many files a push reads ahead of the one the tar is writing (each up to SYNC_WINDOW_BYTES). */
 const AHEAD = 4;
 const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
@@ -66,16 +71,19 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
  * byte is read: over one, it throws in words naming the folder's size and the cap. A file the listing has where
  * sync.json records a link is that link, made by an exec on an Archil mount (the file API lists one as a file, and an
  * Archil computer's release records it: recordMeta). A link sync.json records where the listing has a directory, or at a
- * path no sink takes, is not the folder's.
+ * path no sink takes, is not the folder's. `listing`: told, once the listing is read whole, how many pages of the store's
+ * it took and how many entries it listed (its step mark's fields, computer.stored).
  */
-export async function storedFolder(store: FolderStore): Promise<StoredFolder> {
+export async function storedFolder(store: FolderStore, listing?: (counts: { readonly pages: number; readonly entries: number }) => void): Promise<StoredFolder> {
   const listed: StoredEntry[] = [];
   let bytes = 0;
-  for await (const entry of store.entries()) {
+  let pages = 0;
+  for await (const entry of store.entries(() => void (pages += 1))) {
     listed.push(entry);
     if (entry.type === "file") bytes += entry.size;
     if (listed.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   }
+  listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
   const recorded = (await store.readMeta()) ?? { modes: {}, links: {} };
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
@@ -96,24 +104,32 @@ export function notingStore(store: FolderStore, note: (words: string) => void): 
     if (!got.ok) note(got.error.message);
     return got;
   };
-  async function* listed(): AsyncGenerator<StoredEntry> {
+  async function* listed(onPage?: () => void): AsyncGenerator<StoredEntry> {
     try {
-      yield* store.entries();
+      yield* store.entries(onPage);
     } catch (error) {
       note(message(error));
       throw error;
     }
   }
+  async function* read(path: string, size: number): AsyncGenerator<Uint8Array> {
+    try {
+      yield* store.read(path, size);
+    } catch (error) {
+      note(message(error));
+      throw error;
+    }
+  }
+  const { putStream } = store;
   return {
     put: (path, body) => seen(store.put(path, body)),
+    // A failure of the pieces (the computer's read) is thrown, never noted: it is not the disk's.
+    ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => seen(putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => seen(store.mkdir(path)),
     remove: (path, type) => seen(store.remove(path, type)),
     meta: (meta) => seen(store.meta(meta)),
     entries: listed,
-    read: (path, size) => store.read(path, size).catch((error: unknown) => {
-      note(message(error));
-      throw error;
-    }),
+    read,
     readMeta: () => store.readMeta(),
   };
 }
@@ -124,29 +140,85 @@ const quiet = <T>(promise: Promise<T>): Promise<T> => {
   return promise;
 };
 
-/** The folder's entries as tar entries, by path (a directory before what is in it), then its links: each file read
- *  AHEAD ahead of the one written, so what is held is those few, never the folder (FolderSync.push gives each file its
- *  mtime). */
-async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder): AsyncGenerator<TarEntry> {
+/** `size` bytes of `chunks` in one buffer (fewer where they end short), the one chunk as it is where it is all of them. */
+async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<Uint8Array> {
+  let body: Buffer | undefined;
+  let first: Uint8Array | undefined;
+  let at = 0;
+  for await (const chunk of chunks) {
+    if (at === 0 && body === undefined && chunk.length >= size) {
+      first = chunk.subarray(0, size);
+      at = first.length;
+      continue;
+    }
+    if (body === undefined) {
+      body = Buffer.allocUnsafeSlow(size);
+      if (first !== undefined) body.set(first, 0);
+      first = undefined;
+    }
+    const n = Math.min(chunk.length, size - at);
+    body.set(chunk.subarray(0, n), at);
+    at += n;
+  }
+  return first ?? (body === undefined ? new Uint8Array(0) : body.subarray(0, at));
+}
+
+/** The folder's entries as tar entries, by path (a directory before what is in it), then its links (FolderSync.push gives
+ *  each file its mtime). A file up to SYNC_WINDOW_BYTES is read whole, AHEAD ahead of the one written, each under a grant
+ *  of its size from `budget`, let go once the tar took it; a larger one is read in ranges as the tar takes them, under a
+ *  grant of SYNC_WINDOW_BYTES, and nothing is read ahead past it. So what is held is those few, never the folder or a
+ *  large file, and every push and sync of the process together hold at most the budget. */
+async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
   const modeOf = (path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
   const sorted = [...entries].sort(byPath);
   const files = sorted.filter((entry) => entry.type === "file");
-  const reads: Promise<Uint8Array>[] = [];
+  const whole = (entry: StoredEntry): boolean => entry.size <= SYNC_WINDOW_BYTES;
+  const readWhole = async (entry: StoredEntry): Promise<{ readonly body: Uint8Array; readonly release: Release }> => {
+    const release = await budget.acquire(entry.size, signal);
+    try {
+      return { body: await joined(store.read(entry.path, entry.size), entry.size), release };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  };
+  const reads: Promise<{ readonly body: Uint8Array; readonly release: Release }>[] = [];
   let next = 0;
   const ahead = () => {
-    for (; next < files.length && reads.length < AHEAD; next++) reads.push(quiet(store.read(files[next]!.path, files[next]!.size)));
+    for (; next < files.length && reads.length < AHEAD && whole(files[next]!); next++) reads.push(quiet(readWhole(files[next]!)));
   };
   ahead();
-  for (const entry of sorted) {
-    if (entry.type === "dir") {
-      yield { name: entry.path, type: "dir", mode: modeOf(entry.path, DIR_MODE) };
-      continue;
+  try {
+    for (const entry of sorted) {
+      if (entry.type === "dir") {
+        yield { name: entry.path, type: "dir", mode: modeOf(entry.path, DIR_MODE) };
+        continue;
+      }
+      if (whole(entry)) {
+        const { body, release } = await reads.shift()!;
+        try {
+          ahead();
+          yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), body };
+        } finally {
+          release();
+        }
+        continue;
+      }
+      // Every file before it was read and let go: reads ahead stop at it.
+      next++;
+      const release = await budget.acquire(SYNC_WINDOW_BYTES, signal);
+      try {
+        yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), size: entry.size, chunks: store.read(entry.path, entry.size) };
+      } finally {
+        release();
+      }
+      ahead();
     }
-    const body = await reads.shift()!;
-    ahead();
-    yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), body };
+    for (const [path, target] of Object.entries(meta.links)) yield { name: path, type: "symlink", mode: 0o777, link: target };
+  } finally {
+    // A read ahead the push never reached lets its grant go once it is done.
+    for (const read of reads) void read.then(({ release }) => release(), () => undefined);
   }
-  for (const [path, target] of Object.entries(meta.links)) yield { name: path, type: "symlink", mode: 0o777, link: target };
 }
 
 /** The claim's synced folder: the FolderSync of the computer that holds it now, which the claim's sync (syncOf) runs.
@@ -165,7 +237,7 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
   const folder = new FolderSync(client, store);
   const options = signal ? { signal } : {};
   // An empty folder is an empty tar, as conformance pushes it.
-  const held = await folder.push(tarEntries(store, stored), options);
+  const held = await folder.push(tarEntries(store, stored, syncBudget, signal), options);
   if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
   for (const path of stored.linkObjects) {
     const removed = await store.remove(path, "file");
@@ -225,6 +297,58 @@ export async function recordMeta(store: FolderStore, client: ComputerClient): Pr
  *  still goes at release. */
 const RECORD_MS = 60_000;
 
+/**
+ * recordMeta's record read on the disk itself: one command on the folder (`folder`, the run's Archil workspace, whose
+ * exec is the disk's serverless exec, run as root beside the disk) lists it, and its modes and links are written to
+ * sync.json as recordMeta writes them. Only once no computer holds the folder (after its release), since the exec takes
+ * the folder's hold. Over the network a computer's listing paid a round trip per entry: a repository of 8,027 entries
+ * did not list within RECORD_MS, and the release recorded nothing; the same walk on the disk took under 2 s. The caps
+ * and the path rule are the listing's: a folder over a cap records nothing and is no failure, and a path no sink keeps
+ * fails in the listing's words.
+ */
+export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspace, "exec">, signal?: AbortSignal): Promise<Result<void>> {
+  try {
+    const bound = AbortSignal.timeout(RECORD_MS);
+    // Each entry as two NUL-ended fields, "<type> <octal mode> <size> <path>" and the link's target (empty for none);
+    // one past the cap read, never the rest.
+    const listed = await folder.exec(["sh", "-c", LIST_SCRIPT, "sh", String(2 * (SYNC_MAX_ENTRIES + 1))], {
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeoutMs: RECORD_MS, maxOutput: LIST_OUTPUT_MAX,
+      signal: signal ? AbortSignal.any([signal, bound]) : bound,
+    });
+    if (listed.code !== 0 || listed.timedOut || listed.truncated) {
+      return fail("refused", `the folder's listing on the disk ${listed.timedOut ? "ran out of time" : listed.truncated ? "said more than it may" : `exited ${listed.code ?? listed.signal}`}${listed.stderr.trim() ? `: ${listed.stderr.trim().slice(-300)}` : ""}`);
+    }
+    const fields = Buffer.from(listed.stdout).toString("utf8").split("\0");
+    fields.pop();
+    if (fields.length > 2 * SYNC_MAX_ENTRIES) return ok(undefined);
+    const modes: [string, number][] = [];
+    const links: [string, string][] = [];
+    let bytes = 0;
+    for (let at = 0; at + 1 < fields.length; at += 2) {
+      const head = /^([fdl]) ([0-7]+) (\d+) (.*)$/s.exec(fields[at]!);
+      if (head === null) return fail("refused", `the folder's listing on the disk gave ${JSON.stringify(fields[at])}, which is no entry`);
+      const [, type, octal, size, path] = head;
+      const problem = folderPathProblem(path!);
+      if (problem !== undefined) return fail("refused", `the run's folder holds ${JSON.stringify(path)}, which ${problem}, so no sink can keep it: rename or remove it`);
+      const mode = Number.parseInt(octal!, 8) & 0o777;
+      if (type === "l") links.push([path!, fields[at + 1]!]);
+      else if (mode !== (type === "d" ? DIR_MODE : FILE_MODE)) modes.push([path!, mode]);
+      if (type === "f") bytes += Number(size);
+    }
+    if (bytes > SYNC_MAX_BYTES) return ok(undefined);
+    const byPath = <T>(entries: [string, T][]) => Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : 1)));
+    const wrote = await store.meta({ modes: byPath(modes), links: byPath(links) }).catch((error: unknown) => fail("refused", message(error)));
+    return wrote.ok ? wrote : fail(wrote.error.code, `the folder's modes and links: ${wrote.error.message}`);
+  } catch (error) {
+    return fail("refused", message(error));
+  }
+}
+
+/** The folder's files, folders and links (sockets, pipes and devices are none of a synced folder's), at most $1 fields. */
+const LIST_SCRIPT = `find . -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf '%y %m %s %P\\0%l\\0' | head -z -n "$1"`;
+/** The most bytes the listing may say: the cap's entries at paths of a few hundred bytes each. */
+const LIST_OUTPUT_MAX = 16 * 1024 * 1024;
+
 /** A failed recordMeta at release, in words. */
 export const recordWords = (why: string): string => `the run's folder's modes and links were not recorded in its sync.json (${why}), so a later claim that syncs the folder may not have them`;
 
@@ -259,11 +383,13 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
     }
     return held ? write() : fail("refused", CLAIM_GONE);
   };
+  const { putStream } = store;
   return {
-    entries: () => store.entries(),
+    entries: (onPage) => store.entries(onPage),
     read: (path, size) => store.read(path, size),
     readMeta: () => store.readMeta(),
     put: (path, body) => fenced(() => store.put(path, body)),
+    ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => fenced(() => putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => fenced(() => store.mkdir(path)),
     remove: (path, type) => fenced(() => store.remove(path, type)),
     meta: (meta) => fenced(() => store.meta(meta)),
@@ -271,12 +397,28 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
 }
 
 /** The sync of the folder `held` holds when it runs, one at a time (syncingClient's after each change, and the final one
- *  at release), as syncingClient takes it. `held` is set before the first. */
-export function syncOf(held: HeldFolder): () => Promise<Result<void>> {
+ *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
+ *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
+ *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
+ *  one call (`coalesced`), and `failed` where it failed. */
+export function syncOf(held: HeldFolder, mark?: StepMarks): (asked?: SyncAsked) => Promise<Result<void>> {
   let last: Promise<unknown> = Promise.resolve();
-  return () => {
+  return (asked) => {
     const run = last
-      .then(() => held.folder!.sync())
+      .then(async () => {
+        const at = stepNow();
+        const why = asked?.why ?? "claim";
+        const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
+        let listed = 0;
+        try {
+          const synced = await held.folder!.sync(mark ? { listed: (entries) => void (listed = entries) } : {});
+          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1 });
+          return synced;
+        } catch (error) {
+          mark?.("computer.sync", at, { why, listed, coalesced, failed: 1 });
+          throw error;
+        }
+      })
       .then((synced) => (synced.ok ? ok(undefined) : fail(synced.error.code, synced.error.message)), (error: unknown) => fail("refused", message(error)));
     last = run;
     return run;

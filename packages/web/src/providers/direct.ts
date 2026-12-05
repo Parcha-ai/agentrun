@@ -53,6 +53,8 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
       ...cut,
       ...(read?.converted === "text" ? { converted: "text" as const } : {}),
       ...linksWithin(page.links),
+      // The reader resolved only the page's first links (pi-browser's readPage caps): links_omitted counts within those.
+      ...(read?.links_truncated ? { links_truncated: true as const } : {}),
     };
   } catch (error) {
     // Never a URL's user name or password: an error may quote a URL whole (undici's refusal of one does).
@@ -72,5 +74,5 @@ export async function fetchPage(url: unknown, { guard, offset, maxChars, ...opti
 /** The guarded direct fetch, web_fetch only: it ends the order, answering whatever it reads (a refusal or a failure is
  *  its page). With no guard nothing is fetched. */
 export const direct = defineProvider({ id: "direct", label: "the guarded direct fetch", ops: ["fetch"], fetch: { ends: true } }, ({ guard }): ProviderRun => ({
-  read: (url, { client: _client, ...options }) => readTyped(url, guard, options),
+  read: (url, { client: _client, fees: _fees, ...options }) => readTyped(url, guard, options),
 }));

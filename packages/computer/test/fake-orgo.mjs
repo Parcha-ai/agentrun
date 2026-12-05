@@ -5,7 +5,9 @@
 // own test. It records every request with its headers. Nothing reaches the network, and no key leaves the fake.
 import { createHash } from "node:crypto";
 import { PassThrough, Writable } from "node:stream";
+import { gunzipSync } from "node:zlib";
 import { PROTOCOL_VERSION } from "../dist/protocol.js";
+import { LOOPBACK_ROUTES } from "./fake-host.mjs";
 import { scriptOf } from "./fake-shell.mjs";
 import { netDevText } from "./net-dev.mjs";
 
@@ -225,7 +227,9 @@ export function selectionsOf(box) {
  *  - x11: false, and no computer has the X server's path socket;
  *  - box: what each daemon reports over the defaults (hello patch, status patch, reached, kernel, interfaces and
  *    raised of its own network, display: false for a daemon that does not reach the display, extendAt: (at) => the
- *    time deadline.extend answers and init takes, default at itself);
+ *    time deadline.extend answers and init takes, default at itself); what network none's gate reads of the probe:
+ *    routes, routesError, nameservers, dns, and probe "no-gate" for a report with none of them; accepted, the targets
+ *    that accepted and sent nothing back; tripwire, how a probe with targets ends: "hang", "exit 1", "garbage" or "error";
  *  - notListening: how many stdio bridges find no daemon listening before one does;
  *  - startFails: words the start of init fails with;
  *  - bridge: "ok" (default), or "timeout": every stdio fails as the terminal channel does when its marker never comes;
@@ -259,7 +263,7 @@ export function fakeOrgoChannel({ install = 0, sha = "ok", x11 = true, box: boxP
 		boxes,
 		boxOf,
 		async upload(computer, path, bytes) {
-			calls.push({ op: "upload", computer, path, size: bytes.length });
+			calls.push({ op: "upload", computer, path, size: bytes.length, bytes: Buffer.from(bytes) });
 			boxOf(computer).files.set(path, Buffer.from(bytes));
 			return { ok: true, value: undefined };
 		},
@@ -269,8 +273,14 @@ export function fakeOrgoChannel({ install = 0, sha = "ok", x11 = true, box: boxP
 			const box = boxOf(computer);
 			const done = (exitCode, output = "") => ({ ok: true, value: { exitCode, output } });
 			if (mark?.kind === "install") {
+				// The staged file is the daemon's gzip, unpacked as the script's gzip -dc does: one that is not fails (exit 5).
 				const [staging, daemon] = mark.args;
-				const bytes = box.files.get(staging);
+				let bytes;
+				try {
+					bytes = box.files.has(staging) ? gunzipSync(box.files.get(staging)) : undefined;
+				} catch {
+					bytes = undefined;
+				}
 				if (install !== 0 || bytes === undefined) return done(install || 5, `installing the daemon at ${daemon} failed`);
 				box.daemon = { path: daemon, bytes };
 				box.files.delete(staging);
@@ -379,9 +389,30 @@ function answer(box, { method, params }, patch) {
 	if (method === "exec.run" && params.argv[0] === DAEMON && params.argv[1] === "probe") {
 		// Init's own network, as computerd probe reports it: the live interfaces, the quiet ones, the raised ones. Without
 		// --own-network its programs share Orgo's network and reach every target.
+		// What network none's gate reads of it: the routes (the loopback's alone in a namespace of its own, a default route
+		// out through eth0 in Orgo's; null reads routesError back), resolv.conf's nameservers and port 53's listeners.
 		const targets = params.argv.slice(2).filter((_, at) => at % 2 === 1);
 		box.probes.push(targets);
-		const report = { uid, gid, kernel: patch.kernel ?? "6.8.0", interfaces, quiet: [], raised: patch.raised ?? [], reached: patch.reached ?? (ownNetwork ? [] : targets), accepted: [] };
+		if (targets.length > 0 && patch.tripwire === "hang") return undefined;
+		if (targets.length > 0 && patch.tripwire === "error") return error("denied", "exec.run: the probe could not be started");
+		if (targets.length > 0 && patch.tripwire === "exit 1") return result({ exitCode: 1, stdout: "", stderr: Buffer.from("computerd probe: socket: too many open files\n").toString("base64"), timedOut: false, truncated: false });
+		if (targets.length > 0 && patch.tripwire === "garbage") return result({ exitCode: 0, stdout: Buffer.from("not json\n").toString("base64"), stderr: "", timedOut: false, truncated: false });
+		const routes = patch.routes === undefined ? (ownNetwork ? LOOPBACK_ROUTES : [...LOOPBACK_ROUTES, { family: "inet", dst: "0.0.0.0/0", type: "unicast", table: 254, iface: "eth0" }]) : patch.routes;
+		const report = {
+			uid,
+			gid,
+			kernel: patch.kernel ?? "6.8.0",
+			interfaces,
+			quiet: [],
+			raised: patch.raised ?? [],
+			routes,
+			...(routes === null ? { routesError: patch.routesError ?? "cannot dump the inet routes over rtnetlink: operation not supported" } : {}),
+			nameservers: patch.nameservers === undefined ? ["127.0.0.53"] : patch.nameservers,
+			dns: patch.dns ?? { listeners: [], incomplete: [] },
+			reached: patch.reached ?? (ownNetwork ? [] : targets),
+			accepted: patch.accepted ?? [],
+		};
+		if (patch.probe === "no-gate") for (const key of ["routes", "routesError", "nameservers", "dns"]) delete report[key];
 		return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 	}
 	if (method === "exec.run") return result({ exitCode: 0, stdout: Buffer.from(`${params.argv.join(" ")}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });

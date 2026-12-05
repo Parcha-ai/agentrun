@@ -37,6 +37,10 @@ export interface CapModel {
   /** `local`: a model on the host's own machine (serve's Ollama models), $0 with no provider quota behind it: a free model
    *  whose requests never count toward the run's free-model limit (free.ts limitedFree). */
   readonly local?: boolean;
+  /** Who charges for a request on it: the provider whose invoice it lands on, whose allowance pays it first on a run with
+   *  allowances (RunCapOptions.allowances). Absent: a model no provider bills the run for (a plan's, a local one, the faux
+   *  model), or one whose vendor is not known: it draws the run's pool alone. */
+  readonly chargedBy?: string;
 }
 
 /** A model request about to be sent, from any harness (pi in process, a CLI's through the model proxy). */
@@ -47,6 +51,15 @@ export interface ModelCapRequest {
   readonly model: CapModel;
   /** Its input bound: one token per UTF-8 byte of what is sent. Undefined: not measured. */
   readonly inputTokens: number | undefined;
+  /** Of its input bound, the tokens its provider is expected to read from its cache (the model proxy's `cachedAfter`: the
+   *  session's last billed request on its model, which it carries whole, within CACHE_WARM_MS): priced at the cache-read
+   *  rate (price.ts pricingOf). Set only on a run that prices "expected" (BeforeRequestOptions.capPricing). Absent: its
+   *  whole input priced uncached, the worst case. */
+  readonly cachedInputTokens?: number;
+  /** The host's dollars one of its provider's dollars counts at against the cap (serve's `limits.rates`, the port's
+   *  rateOf): its price and every figure priced from it (its hold, least and uncut figure) are multiplied by it. Set only
+   *  on a run with rates. Absent: its provider's dollars, as ever. */
+  readonly rate?: number;
   /** What its provider adds server-side, by what it carries (tools, images). */
   readonly shape?: InputShape;
   /** What its hosted tools read into its input that its body does not hold (a native search's allowance). */
@@ -123,6 +136,19 @@ export interface RefusalFigures {
   /** A paid call's refusal: the call (its name, hold and basis), so a pause that lands after the refusal can say it again
    *  with the run's spend as it is then (paidRefusal). */
   readonly step?: { readonly name: string; readonly holdUsd: number; readonly basis: string };
+  /** A refusal under a run's allowances (allowanceRefusal): what the step could draw, which its words say in place of
+   *  the cap's alone. */
+  readonly allowance?: AllowanceRoom;
+}
+
+/** What a step may draw on a run with allowances: what is left of the allowance of the provider its charge names (null:
+ *  that provider has none, or its charge names none), then what is left of the run's pool (the cap less every
+ *  allowance, less every charge that drew it: one past its own allowance, or one with none). Its room is the two
+ *  together; another provider's allowance is never in it. */
+export interface AllowanceRoom {
+  readonly provider: string | null;
+  readonly allowanceLeftUsd: number | null;
+  readonly poolLeftUsd: number;
 }
 
 /** How a step ended, for settle: a model request's as booking.ts reads it; a paid call's charge (null: it did not say). */
@@ -131,6 +157,9 @@ export type Settled = Ended | { end: "charged"; usd: number | null };
 export interface CapOptions {
   /** The run's cap, read before every paid check, so a raise holds from the next one. Undefined: no cap. */
   capUsd(): number | undefined;
+  /** Its host's ceiling (`ceiling_usd`), read with the cap: the wrap-up counts what is left against the higher of the two
+   *  (capReachOf). Undefined: the cap alone. */
+  ceilingUsd?(): number | undefined;
   /** What the run has spent when the cap opens (null: unknown). openCap reads it from `marks`. */
   spentUsd?: number | null;
   now?: () => number;

@@ -63,7 +63,7 @@ it by them alone:
 | A WebSocket per process whose binary frames carry stdin, stdout, stderr and the exit, with its kill a call apart | the socket's frames as `framedExec`'s pieces, the kill by the session id the socket names | Fly Sprites, [`src/sprites.ts`](src/sprites.ts): its exec socket, its session's kill call, and its `max_run_after_disconnect` set short, since a process whose socket is gone has no reader left |
 | A WebSocket per process whose JSON text messages carry stdin, stdout, stderr and the exit, with no kill | the messages as `framedExec`'s pieces, bytes as latin1 strings, and the shared pid wrapper for `kill` | Northflank, [`src/northflank.ts`](src/northflank.ts): its command-exec socket, the token in the first message, never the URL. Output may trail the exit message (unverified until the live run), so the exit is read once the socket closes, or 30 s after the last output |
 | SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key (the caller's, else one the provider makes, keeps in the store its descriptor's `secrets` names, and registers on the workspace before its first machine; a login refused while the vendor is still handing the key out is tried again, `deniedUntil`), over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it. InstaBox, [`src/instabox.ts`](src/instabox.ts): the same over plain TCP to the vendor's gateway, as a per-machine token its REST API mints (the username, no key), with the gateway's host key pinned by the sha256 the token's answer names (`SshLogin.hostKey`), and the pin required (`SshExecOptions.pinned`: a login with none opens no connection): a login that carries a credential pins the host it goes to |
-| An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports |
+| An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports. Archil's `sandbox.run(command, { env, collectOutput: false })`, [`src/archil.ts`](src/archil.ts): a shell command, so the argv goes in as environment variables and the command execs them; stdout and stderr come apart, with stdin, its end and a kill of the SDK's own |
 | Any binary two-way stream into the machine (a WebSocket, an open port) | runs a relay of yours in the image that starts the process and carries its three streams and its kill | none yet |
 | No exec, only screen and input calls | none: this isn't a `MachineHost`. Write a `ComputerProvider` with daemon `none` that answers the methods itself | Orgo's Windows and macOS desktops, [`src/orgo-desktop.ts`](src/orgo-desktop.ts); the phone harness, [`src/phone-harness.ts`](src/phone-harness.ts) |
 
@@ -408,6 +408,13 @@ extended: leave it out when what it moves (your timer, or with `"janitor"` your 
 checked yet. Leave out what you don't need. Settings' test of your keys is one `list` by AgentRun's label, so a
 `list` must never create anything.
 
+**Parking: `pause` and `resume`.** Where your vendor parks a machine with its memory and brings it back with its
+processes as they were, declare `parks: "pause"` in `facts` and give both. `pause(id, ctx)` parks a running machine:
+your vendor's attached connections close, the stdio bridge with them, and `get` reads it `stopped` with `parked` until
+`resume(id, ctx)` runs it again. The adapter then takes release `stop` (a run's park) as a pause and resumes a parked
+machine at attach; one stopped otherwise is gone to attach, so a run's claim replaces it. Archil's conformance module
+checks the pair live (`archil.pause-resume`, `src/conformance/archil-sandbox.ts`).
+
 **A vendor limit: boxd's reads.** On boxd, reads (`files.read`, and a process's output through `exec`) run near
 0.3 MB/s at boxd's exec round trip of about 95 ms, while uploads run near 3 MB/s (sandbox bench probes, 2026-11-24 and
 2026-11-28). A `download` hook wouldn't help: every boxd call goes through the grpc-js client of `@boxd-sh/sdk` 0.3.1,
@@ -458,7 +465,7 @@ new HostedProvider(host, { daemonPath, dial: { url: process.env.AGENTRUN_PUBLIC_
   the tool user. Where the host's facts say `windowManager`, computerd starts xfwm4 itself (init `--window-manager`;
   see `daemon/internal/windowmanager`); hello's `windowManager` says how it went, and create waits on it. A machine
   minted a desktop may say `linux` (same os and arch) until its display answers; a `connect` while it says `linux`
-  fails as drift, as on exec. Every dial provider but Render (linux alone, for now) takes one, from the box image, whose
+  fails as drift, as on exec. Every dial provider but Render and Freestyle (linux alone, for now) takes one, from the box image, whose
   `desktop` step (`box/install.sh`) installs Xvfb, xfwm4, xfce4-terminal, mousepad, firefox-esr and thunar. A desktop gets the
   sandbox's size, 2 CPUs and 4 GiB by default, which holds Xvfb at 1280x800, xfwm4 and a browser:
   - **E2B**: its default on either connect, from the box template (the template's own size).
@@ -518,6 +525,52 @@ labels: a sandbox's name gives the computer's own two, and `get` and `list` read
 `dialExit` and `redial` read and rerun the same files. The image is the box image as a sandbox build of the workspace
 (`agentrun-box-<tag>`), which `prepareImage()` imports once.
 
+Freestyle ([`src/freestyle.ts`](src/freestyle.ts)) dials alone too. Its exec (`exec-await`) answers once the command
+ends, with its stdin given whole, and its SSH gateway takes a token in the username and publishes no host key to pin,
+so nothing reaches into a VM. Its API names no env and no command a VM runs at boot, so create posts the VM from the box
+image's snapshot, waits for it to read `running`, and starts `agentrun-dial` under `setsid` in one `exec-await` as
+root, with the boot env as that command's own env: the launch script on disk holds no token, and the env stays in the
+creating process for `redial`, which another process can't do. The labels are packed into the VM's metadata, and
+`list` filters by them. `dialLog`, `dialExit` and `redial` read and rerun the same files as Render's. Once the POST has
+made the VM, a later step's failure deletes it by its id, and is never a refusal, which would tell the adapter nothing
+was made. Output that echoes the token is shown as `<AGENTRUN_ATTACH_TOKEN>` in an error.
+
+The image is the box image's snapshot in the key's account, slug `agentrun-box-<recipe hash>`. `prepareImage()` finds
+it, or builds it once the way Morph's is built:
+- boot `freestyle/ubuntu`;
+- upload the recipe's files;
+- start `install.sh` detached as root, then read its exit file through `exec-await` until it's there (an install runs
+  past exec-await's 300 s);
+- snapshot the VM under that slug (`POST /v5/vms/{id}/snapshot`).
+
+The build VM is deleted on every path, and has a two-hour `ttlSeconds` besides. A slug another build took first is the
+snapshot every caller answers. `install.sh` builds on Freestyle's Ubuntu 24.04 base: Ubuntu has no `firefox-esr`, so
+the `desktop` step takes it from Mozilla's APT repository.
+
+Maritime ([`src/maritime.ts`](src/maritime.ts)) dials alone too: a command's stdin is one string given at its start.
+Once the VM reads `running`, create runs `sudo -n /usr/local/sbin/agentrun-maritime-dial` in a background command on
+the VM's own data plane, the boot env as that command's env, and keeps the command's id; `dialLog` reads its stdout and
+stderr, `dialExit` its exit code (a killed one 128 and its signal), and `redial` starts the same command again.
+Maritime boots no OCI image, so the image is the box snapshot (`agentrun-box-<recipe hash>-<build hash>`), which
+`prepareImage()` finds in the account's snapshots or builds once on `base`.
+
+Why sudo, on Maritime alone: every data-plane command runs as the VM's `user` (uid 1000) and a command has no user
+field (maritime-sdk 0.13.0 `RunParams`, `dist/index.d.ts:338-348`; its body, `dist/index.js:2877-2886`, sends `cmd`,
+`cwd`, `env`, `stdin`, `background` and `timeoutSeconds` alone), so agentrun-dial gets root through sudo. `install.sh`
+purges sudo and every sudoers file and checks they are gone; that stays as it is for every other image. The Maritime
+build alone, in the same root shell and only once `install.sh` exited 0, puts sudo back narrowed to one command: `user`
+leaves the groups `sudo` and `admin` (the build fails if either keeps a member), the launcher
+`/usr/local/sbin/agentrun-maritime-dial` (root:root 0755, `#!/bin/sh` and the `dialLaunch()` line) is written, and
+`/etc/sudoers.d/agentrun-maritime-dial` (root:root 0440, checked by `visudo -cqf` before it moves into place) holds
+`env_keep` of the six `AGENTRUN_*` boot names and `user ALL=(root) NOPASSWD: /usr/local/sbin/agentrun-maritime-dial ""`,
+nothing else. The tool user (agentrun-tool, uid 2510) has no line and is in no group of one, and init runs it with
+no_new_privs. On `base`, uid 1000 already holds sudo for every command; the build narrows it to that one.
+
+Gap, docs only: a host whose vendor keeps a started process by an id the host was answered (Maritime's command id) holds
+that id in memory, so `dialLog`, `dialExit` and `redial` answer nothing for a machine made by an earlier process of the
+server. The adapter reads them during a create, in the process that made the machine, so nothing is lost today; the
+machine is still listed and ended by any process.
+
 #### Worked example: Fly Machines
 
 [`src/fly.ts`](src/fly.ts) is a dial host on the [Machines API](https://fly.io/docs/machines/api/machines-resource/).
@@ -548,7 +601,9 @@ COMPUTER_FLY_API_TOKEN=… COMPUTER_FLY_APP=agentrun-computers-<org slug> AGENTR
 
 Render's is `COMPUTER_RENDER_API_KEY=… COMPUTER_RENDER_WORKSPACE_ID=tea-… AGENTRUN_PUBLIC_URL=https://… PORT=8080 node
 packages/serve/scripts/dial-conformance.mjs --provider render`, with `COMPUTER_RENDER_IMAGE` naming a build of your own
-in place of the box build.
+in place of the box build. Freestyle's is `AGENTRUN_COMPUTER_LIVE_FREESTYLE=1 COMPUTER_FREESTYLE_API_KEY=… AGENTRUN_PUBLIC_URL=https://… PORT=8080 node
+packages/serve/scripts/dial-conformance.mjs --provider freestyle`. It finds or builds the box snapshot first, unless
+`COMPUTER_FREESTYLE_IMAGE` names a snapshot of your own.
 
 `COMPUTER_FLY_KIND=desktop` runs the desktop suite (unset, linux); Cloudflare, Modal and Daytona's modules read `COMPUTER_CLOUDFLARE_KIND`, `COMPUTER_MODAL_KIND` and `COMPUTER_DAYTONA_KIND` the same way.
 
@@ -703,8 +758,11 @@ The tests that cover every provider read the descriptors, so your descriptor is 
 A credential of several parts is several `keys`. A value that isn't secret but has a default that works for everyone
 (an app name) is a `setting`: the server passes its `default`, and Settings has no field for it. A value with no such
 default (a server URL, a team, project or workspace id) is a key with `required: true`, so Settings asks for it and
-names it while it's missing, as it names a missing secret. Modal's descriptor (`src/descriptors/modal.ts`) is the
-worked example:
+names it while it's missing, as it names a missing secret. A setting with no default that the provider can't be made
+without, and that the server gives from its own configuration rather than a field a person fills, says
+`required: true` (Archil's `archilRegion`, the region of its sandboxes and of the server's disks): a server that names
+none has the provider not set up, and refuses an agent's computer on it in words that name the setting. Modal's
+descriptor (`src/descriptors/modal.ts`) is the worked example:
 
 ```ts
 	keys: [
@@ -901,12 +959,56 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   sha256, so a retried create finds the machine it already made. It deletes a machine whose create landed after the
   caller gave up. When two creates race, it keeps the oldest machine and deletes the rest. A GPU computer's GPUs go in
   the label `agentrun.computer.gpu` (`<type>:<count>`), which a retry and `attach` read back. Then it waits for the
-  machine to run, checks the labels `get` reads back, closes the session buses in `/tmp` (`/tmp/dbus-*`) to the
-  computer's user on a `child` host, uploads the daemon and checks its sha256, starts it, and probes from inside that
+  machine to run, checks the labels `get` reads back, uploads the daemon and checks its sha256, then starts it. On a
+  `child` host, one command after the upload installs it (moved into place only once it reads the uploaded sha256),
+  closes the session buses in `/tmp` (`/tmp/dbus-*`) to the computer's user and starts init; it starts nothing if the
+  install fails or a bus stays open, and each failure keeps its own words. An Archil computer's install is a command of
+  its own, with its folder mounted before init starts. Then create probes from inside that
   nothing answers directly and the kernel is the runtime you declare. Under `open` or a list, init starts the egress
   proxy before it leaves the machine's network, and the probe also checks that init's relay answers and that the
   proxy serves the spec's form. If any step fails after the machine exists, it
   deletes the machine and waits until `get` answers none, twice running.
+- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot?(id, name, ctx), build?(req, ctx),
+  find?(name, ctx), forget(image, ctx), images?(prefix, ctx) }`, with `snapshot` or `build`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
+  that `create` takes as `MachineRequest.image`, and answers a `BakedImage`: its ref and, where your API drops it, when.
+  `forget` deletes the image. The name is
+  `<prefix>-<the scope, host and image, 8 hex>-<the daemon's sha256, 12>`, the same in every process, so where your
+  images outlive the process, give `find`: it answers the image of that name, or none. A process that starts again asks
+  `find` first and makes no other; your `snapshot` of a name you already hold should replace it, never add one beside.
+  After the first create of an image, AgentRun bakes once per scope, image and daemon build in the process
+  (`src/hosted/bake.ts`). It makes a seed machine for that alone: its one label `agentrun.seed`, no network, at most
+  300 s to live, a `sleep` as a `pid1` host's command. It installs the daemon in the seed, snapshots it and deletes it
+  by its id. The creates after that start a new machine from the image with no upload and no install. One command
+  (`verify` on `pid1`, `ready` on `child`) reads the daemon back and checks it against the create's sha256 before
+  init starts. If the daemon reads another sha256, the create is refused, its machine deleted and the image dropped.
+  The process never takes that image again, even when `forget` failed and `find` still answers it: the next bake
+  snapshots the same name anew, over it.
+  Archil computers, GPU computers and dial machines always install. A failed bake is said once on `onNote` and tried
+  again after 10 minutes; until then, creates install. Where your API keeps images until they are deleted, give
+  `images`: the scope's images whose names start with a prefix, each `{ image, name, lastUsedAt? }`, its id as your
+  listing gives it and its last use, or its making where your API reports no use (E2B's does not: a sandbox made from
+  a snapshot leaves its template's `lastSpawnedAt` null, so an E2B snapshot's age counts from its `createdAt`). After
+  each bake AgentRun lists the bake's own prefix (the name less the daemon's 12 hex) and deletes with `forget`, by that
+  id, every image of another daemon build last used more than `bake.sweepAfterMs` ago (`HostedOptions`, 7 days by
+  default); never the current build's, never one with no last use, never another name.
+  Where your vendor builds an image itself from a Dockerfile, give `build(req, ctx)` in `snapshot`'s place
+  (`BakeBuild`, Daytona's way): `FROM` the spec's image pinned to its digest, the daemon's bytes and an entrypoint
+  script copied in, each held to its sha256 as the build copies it, root's and mode 755. There is no seed machine. The
+  build's name holds the entrypoint's sha256 with the daemon's, so a changed script is a new image. The entrypoint
+  (`bakedStart`, `src/hosted/scripts.ts`) only idles, and a create of the image starts as one of a snapshot does: one
+  `ready` command holds the daemon to the create's sha256, passed as its argument, then starts init. So a create
+  sends nothing of its own to the machine, and a vendor's pool of machines booted ahead of it can serve it. Where
+  each command costs your host a round trip of its own, set `HostFacts.readyInBridge` (Daytona's session commands):
+  `ready` then runs in the bridge's own command, `ready && stdio`, its words on stderr and none on stdout, and a
+  refusal comes back in them when the bridge ends before `hello`. Your
+  host may keep such a pool on a bake's image in `build` and `find`, and delete it in `forget` before the image
+  (Daytona's warm pool, `src/daytona-bake.ts`): only ever on the image of the name it was given, never another.
+  A pool of n covers n creates back to back; later creates start cold until the pool refills.
+  Where your vendor runs a whole command in one call, give `run(id, argv, ctx)` beside `exec`: the adapter runs every
+  command with no input through it, as root, and your host never retries it, since a command may start init. A
+  vendor that gives one output gives it as `stdout`. A host whose names are unique (`HostFacts.uniqueNames`: a create of a name it holds is refused `exists`)
+  lists nothing before its create, and its convergence reads run beside the start; a `create` that answers its
+  `Machine` saves the read of it.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.

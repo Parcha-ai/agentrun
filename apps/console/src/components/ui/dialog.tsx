@@ -5,6 +5,9 @@ import { useRef } from "react";
 import { Button, type ButtonProps } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
+// The workflow views keep a copy of this dialog (src/workflow-ui/ui/dialog.tsx), so they import nothing of the console's: a
+// change here that a dialog of theirs should share goes there too.
+
 const SIZE = { sm: "max-w-sm", md: "max-w-lg", lg: "max-w-3xl", full: "h-full max-w-5xl" } as const;
 
 /** A modal dialog: the page dims and stops answering, the keyboard stays inside the panel, Escape or a press outside

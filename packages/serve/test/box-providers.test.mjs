@@ -10,7 +10,7 @@ import { keyReader } from "../dist/key-meta.js";
 import { BOX_IDS, enabledBoxes, placeOffers, withNetworks } from "../dist/place-offers.js";
 import { placeIssues } from "../dist/place.js";
 
-const BOXES = ["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank"];
+const BOXES = ["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"];
 
 test("every provider whose descriptor gives a box's needs is a box, in Settings' order; one that can't hold a run's shell and folder is not", () => {
   assert.deepEqual([...BOX_IDS], BOXES);
@@ -37,6 +37,13 @@ test("a vendor's box is enabled by AGENTRUN_BOXES and offered once its required 
   assert.deepEqual(asked.sort(), ["E2B_API_KEY", "FLY_API_TOKEN", "FLY_APP"], "only the listed boxes' required keys are read");
   assert.ok(!JSON.stringify(offers).includes("fake-test-key"), "no key's value in an offer");
   assert.throws(() => enabledBoxes({ AGENTRUN_BOXES: "e2b,browserbase" }), new RegExp(`AGENTRUN_BOXES names browserbase, which is not a box: list any of ${BOXES.join(", ")}`));
+});
+
+test("a vendor's box whose provider has a required setting this server names no value for is not offered, its keys set, in words naming the setting (Archil's archilRegion)", async () => {
+  const offers = await placeOffers({ AGENTRUN_BOXES: "archil", ARCHIL_API_KEY: "fake-test-key" });
+  assert.deepEqual(offers.find((offer) => offer.id === "archil"), { id: "archil", available: false, reason: "Archil needs its archilRegion setting, and this server names none" });
+  const keyless = await placeOffers({ AGENTRUN_BOXES: "archil" });
+  assert.deepEqual(keyless.find((offer) => offer.id === "archil"), { id: "archil", available: false, reason: "needs ARCHIL_API_KEY" }, "a missing key is named first");
 });
 
 test("what a vendor's box reaches is its descriptor's: the host list where its computers keep to one, nothing where they have no network", async () => {
