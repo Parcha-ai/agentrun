@@ -609,6 +609,60 @@ describe("NodeForm, choices from the server", () => {
     await enter(labelled(off, "Items path, typed")!);
     expect(at(onDoc.mock.calls.at(-1)![0], "/root/steps/5").itemsPath).toBe("item.pages");
   });
+  it("draws a tool call's args as a field for each argument its tool's input schema lists, each picked or typed", async () => {
+    const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." }, maxPages: { type: "integer", minimum: 1, maximum: 50, default: 3 }, dpi: { type: "integer", minimum: 36, maximum: 300 } } };
+    const served = { ...capabilities, tools: [...capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: PAGES_IN } : tool)] };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const args = fieldOf(host, "args");
+    expect([args.getAttribute("data-choice"), args.querySelector("textarea")]).toEqual(["args", null]);
+    expect([...args.querySelectorAll("[data-arg]")].map((row) => row.getAttribute("data-arg"))).toEqual(["path", "maxPages", "dpi"]);
+    expect(args.querySelector('[data-arg="maxPages"]')!.textContent).toContain("From 1 to 50. Default 3.");
+    const path = picker(args, "path argument")!;
+    expect(wordsOf(path)).toBe("Pick one");
+    expect((await optionsOf(path)).map((option) => option.value)).toEqual(expect.arrayContaining(["{topic}", "{items}", "*"]));
+    await pick(path, "{topic}");
+    let next = setField(doc, CALL, "args", { path: "{topic}" });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    await pick(picker(fieldOf(host, "args"), "maxPages argument")!, "*");
+    await type(labelled(host, "maxPages argument, typed") as HTMLInputElement, "1");
+    await enter(labelled(host, "maxPages argument, typed")!);
+    next = setField(next.doc, CALL, "args", { path: "{topic}", maxPages: 1 });
+    expect(onDoc.mock.calls.at(-1)).toEqual([next.doc, next]);
+    // A number out of the tool's bounds is refused there, and nothing is written.
+    await pick(picker(fieldOf(host, "args"), "dpi argument")!, "*");
+    await type(labelled(host, "dpi argument, typed") as HTMLInputElement, "500");
+    await enter(labelled(host, "dpi argument, typed")!);
+    expect(errorOf(host, "args")).toBe("dpi takes a number of at most 300.");
+    expect(onDoc).toHaveBeenCalledTimes(2);
+    drop(host);
+    // Args the schema does not describe, and a tool that serves no input schema, keep the JSON box.
+    const odd = mount(setField(doc, CALL, "args", { path: "a.pdf", other: 1 }).doc, CALL, { options: { capabilities: served } });
+    expect(fieldOf(odd, "args").querySelector("textarea")).toBeTruthy();
+    drop(odd);
+    expect(fieldOf(mount(allKinds, CALL, { options: { capabilities: served } }), "args").querySelector("textarea")).toBeTruthy();
+  });
+  it("keeps a typed text argument's line breaks: an llm prompt is a box of several lines, Enter breaking the line", async () => {
+    const LLM_IN = { type: "object", required: ["prompt"], properties: { prompt: { type: "string", pattern: "\\S" }, maxTokens: { type: "integer", minimum: 1 } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "llm" ? { ...tool, input_schema: LLM_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "llm").doc, CALL, "args", { prompt: "First line.\nSecond line." }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const prompt = labelled(host, "prompt argument, typed") as HTMLTextAreaElement;
+    expect([prompt.tagName, prompt.value]).toEqual(["TEXTAREA", "First line.\nSecond line."]);
+    await type(prompt, "First line.\nSecond line.\nThird line.");
+    await enter(prompt);
+    expect(onDoc).not.toHaveBeenCalled();
+    await leave(prompt);
+    const next = setField(doc, CALL, "args", { prompt: "First line.\nSecond line.\nThird line." });
+    expect(onDoc.mock.calls).toEqual([[next.doc, next]]);
+    // A number stays one line, written on Enter.
+    await pick(picker(fieldOf(host, "args"), "maxTokens argument")!, "*");
+    expect((labelled(host, "maxTokens argument, typed") as HTMLElement).tagName).toBe("INPUT");
+  });
   it("keeps the plain field where the server offers nothing to choose", () => {
     const none: NonNullable<NodeFormOptions["capabilities"]> = { tools: [{ name: "read", available: true, calls: false }], workflows: { node_tools: [], decisions: { providers: [] } } };
     for (const [path, name] of [["/root/steps/4", "provider"], ["/root/steps/1", "tools"], ["/root/steps/9/branches/0", "tool"]] as const) {

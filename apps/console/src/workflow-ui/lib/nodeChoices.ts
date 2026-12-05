@@ -15,8 +15,9 @@ export type NodeFormCapabilities = {
   models?: { fast?: string | null; default?: string | null; strong?: string | null };
   /** The server's tools: whether each runs here and why not, what it does, whether a call node calls it, and whether it
    *  is a host tool over the run's own (`meta`), which nothing names; `output_schema`, the JSON Schema of what a call
-   *  node gets back from it, where the tool declares one (pdf_pages, llm). */
-  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean; output_schema?: Record<string, unknown> }[];
+   *  node gets back from it, and `input_schema`, of the args a call node gives it, where the tool declares them
+   *  (pdf_pages, llm). */
+  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean; output_schema?: Record<string, unknown>; input_schema?: Record<string, unknown> }[];
   workflows?: {
     /** The tools a workflow's model node may name. */
     node_tools?: readonly string[];
