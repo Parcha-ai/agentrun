@@ -195,7 +195,7 @@ test("a pane's web_fetch is the run's own, its public-host guard included: a loo
   }
 });
 
-test("a pane's web_fetch takes offset and max_chars as a headless run's does: the part asked for, never a refusal of the options' shape", async () => {
+test("a pane's web_fetch takes offset, max_chars and objective as a headless run's does: the part asked for, never a refusal of the options' shape", async () => {
   const { paneFetch } = await import("../dist/runner/pane-web.js");
   const { fetchFor, fetchAskOf, WEB_FETCH_TOOL } = await import("../dist/web-fetch.js");
   const { fetchOptions, FAUX_WEB_ENV } = await import("../dist/web-run.js");
@@ -206,12 +206,13 @@ test("a pane's web_fetch takes offset and max_chars as a headless run's does: th
   const env = { PATH: process.env.PATH, [FAUX_ENV]: FAUX, [FAUX_WEB_ENV]: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname };
   const url = "http://public.example/long.txt";
   const signal = new AbortController().signal;
-  for (const part of [{ offset: 20_000, max_chars: 1_500 }, { max_chars: 300 }, { offset: 500 }]) {
+  // With an objective too: what it finds, the part asked for where nothing can be found (no finder runs here).
+  for (const part of [{ offset: 20_000, max_chars: 1_500 }, { max_chars: 300 }, { offset: 500 }, { objective: "paragraph 600" }, { objective: "paragraph 600", max_chars: 400 }]) {
     const pane = await paneFetch(env, { url, ...part }, signal);
-    const headless = webFetchText(await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), ...fetchAskOf({ offset: part.offset, maxChars: part.max_chars }), signal }), WEB_FETCH_TOOL);
+    const headless = webFetchText(await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), ...fetchAskOf({ offset: part.offset, maxChars: part.max_chars, objective: part.objective }), signal }), WEB_FETCH_TOOL);
     assert.equal(pane.ok, true, `${JSON.stringify(part)}: ${pane.text.slice(0, 200)}`);
     assert.equal(pane.text, headless, `${JSON.stringify(part)}: the pane's answer is the headless web_fetch's`);
-    assert.doesNotMatch(pane.text, /is now \{ part/, "no refusal of the options' shape");
+    assert.doesNotMatch(pane.text, /is now \{ (part|find)/, "no refusal of the options' shape");
   }
   // The part is the one asked for: past the offset, no longer than max_chars.
   const page = JSON.parse((await paneFetch(env, { url, offset: 20_000, max_chars: 1_500 }, signal)).text.split("\n")[0]);
