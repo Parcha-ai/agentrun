@@ -10,6 +10,8 @@ import { APPROVALS } from "./approvals.js";
 import { carriedProblem, schemaCheck, X_CARRIED } from "./answer-json.js";
 import { learningSettingIssue } from "./learning-setting.js";
 import { UUIDV7, uuidv7Ms } from "./ids.js";
+import { DEFINITION_BODY_FIELDS } from "./body-fields.js";
+import { agentRepoIssue } from "./run-repo.js";
 
 export const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** An inline agent's source or kind in its external reference (POST /runs): no colon, which the reference's key splits on. */
@@ -39,7 +41,7 @@ export function runIdIssues(value: unknown, now: number): InputIssue[] {
   return [];
 }
 
-export const DEFINITION_FIELDS = ["id", "version", "name", "description", "instructions", "workflow", "model", "model_tiers", "thinking", "harness", "place", "computer", "learning", "skills", "tools", "tool_settings", "approvals", "max_cost_usd", "max_requests", "input_schema", "output_schema", "checkout", "native", "sdk", "cli_learning"];
+export const DEFINITION_FIELDS = ["id", "version", "name", "description", "instructions", "workflow", "model", "model_tiers", "thinking", "harness", "place", "computer", "learning", "skills", "tools", "tool_settings", "approvals", "max_cost_usd", "max_requests", "input_schema", "output_schema", "checkout", "repo", "native", "sdk", "cli_learning"];
 /** What an agentic definition may ask the server to check out in each run's folder before its first turn
  *  (runner/pr-checkout.ts): `pull_request`, the pull request the run's GitHub event names, at its head, read-only, in
  *  `repo/`; `none` clears it on an edit. */
@@ -167,6 +169,13 @@ export function definitionIssues(definition: unknown, { at = "definition", creat
   }
   // The agent's limit on each run's free-model requests: see DefinitionInput.max_requests (openapi.ts).
   if (d.max_requests !== undefined && !(typeof d.max_requests === "number" && Number.isSafeInteger(d.max_requests) && d.max_requests >= 0)) out.push(issue(`${at}.max_requests`, "wrong_type", `${at}.max_requests is a whole number of at least 0: above 0 sets the most requests on free models each run makes (the server's own limit holds when it is lower), 0 clears it`));
+  // The agent's own repository (run-repo.ts): a plain binding, joined with its GitHub triggers' ones. Kept by an edit that
+  // leaves it out, cleared by null.
+  if (d.repo !== undefined && d.repo !== null) {
+    const wrong = agentRepoIssue(d.repo);
+    if (d.workflow !== undefined) out.push(issue(`${at}.repo`, "not_allowed", "A workflow revision keeps no repo: only an agentic agent is bound to a repository of its own.", `Remove ${at}.repo.`));
+    else if (wrong) out.push(issue(`${at}.repo`, "wrong_type", `${at}.repo ${wrong}: the repository the agent is bound to, which a pane of it clones into its workspace; null clears it`));
+  }
   // The server's checkout before each run's first turn: kept by an edit that leaves it out, cleared by `none`.
   if (d.checkout !== undefined) {
     if (d.workflow !== undefined) out.push(issue(`${at}.checkout`, "not_allowed", "A workflow revision keeps no checkout: only an agentic run starts in a checkout.", `Remove ${at}.checkout.`));
@@ -200,7 +209,7 @@ export type DefinitionBody = { definition: Json; skills?: Record<string, string>
 /** What is wrong with `{definition, skills?, note?}`, as checkDefinitionBody refuses it: every field issue. */
 export function definitionBodyIssues(body: Json, { creating = true, harnesses }: { creating?: boolean; harnesses?: readonly string[] } = {}): InputIssue[] {
   const out: InputIssue[] = [];
-  for (const key of Object.keys(body)) if (!["definition", "skills", "note"].includes(key)) out.push(issue(key, "not_allowed", `The body keeps no field ${key}.`, `Remove ${key}.`));
+  for (const key of Object.keys(body)) if (!(DEFINITION_BODY_FIELDS as readonly string[]).includes(key)) out.push(issue(key, "not_allowed", `The body keeps no field ${key}.`, `Remove ${key}.`));
   out.push(...definitionIssues(body.definition, { creating, ...(harnesses ? { harnesses } : {}) }));
   if (body.skills !== undefined || creating) skillFileIssues(body.skills ?? {}, out);
   if (body.note !== undefined && !(typeof body.note === "string" && body.note.length <= 2_000)) out.push(issue("note", "wrong_type", "note is text of at most 2000 characters"));

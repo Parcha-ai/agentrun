@@ -9,7 +9,8 @@ import { appJwt, GITHUB_FIELDS, GITHUB_SCOPE, GITHUB_WEB, githubCall, githubTarg
 import type { SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { registerSecretPage, registerSecretWrite } from "./secret-writes.js";
 import type { Held } from "./template-github-permissions.js";
-import { isObject, type Json } from "./validate.js";
+import { isObject, unknownFields, type Json } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 // Connecting a GitHub App seals its key and webhook secret (the webhook secret signs every GitHub delivery this server
 // takes), and disconnecting drops them: each a secret write, from the owner's session alone, whatever its request.
@@ -210,7 +211,7 @@ export class GitHubConnect {
   /** POST /integrations/github/connect: the form the console posts to GitHub (its action, with the state, and the
    *  manifest), refused while GitHub could not reach this server, nothing could be kept, or an App is connected. */
   start(body: Json, origin: string): { action: string; manifest: Json; state: string } {
-    const issues = Object.keys(body).filter((key) => key !== "org" && key !== "contents").map((key) => ({ field: key, reason: "not_allowed", message: `The body keeps no field ${key}.` }));
+    const issues = unknownFields(body, BODY_FIELDS.connectGitHub);
     if (body.org !== undefined && !(typeof body.org === "string" && LOGIN.test(body.org))) issues.push({ field: "org", reason: "invalid", message: "org is a GitHub organization's login: the App is made under it (absent: under the signed-in GitHub user)" });
     if (body.contents !== undefined && body.contents !== "read" && body.contents !== "write") issues.push({ field: "contents", reason: "not_an_option", message: "contents is read (the default) or write: write lets suggested agents open pull requests that add files" });
     if (issues.length) throw invalid(issues);
@@ -349,7 +350,7 @@ export class GitHubConnect {
     // GitHub out of reach (no answer, 429, 5xx) decides nothing: 503, so GitHub shows the delivery failed and it can be
     // sent again; the next read of the connection repairs the list from GitHub's own meanwhile (reconcile).
     const unavailable = (why: string) => {
-      this.options.say({ condition: "github_unavailable", action, installation: String(id), reason: why });
+      this.options.say({ condition: "github_unavailable", action, installation: String(id), reason: why, level: "warn" });
       return new ApiError("unavailable", "GitHub could not be asked about this installation; send the delivery again.", { retry_after_ms: 60_000 }, { "retry-after": "60" });
     };
     let answer: { status: number; json: unknown };
@@ -434,7 +435,7 @@ export class GitHubConnect {
   reconcile(turnOff: (detail: string) => number | Promise<number>, { force = false }: { force?: boolean } = {}): Promise<void> {
     if (this.stopping.signal.aborted) return Promise.resolve();
     const repair = this.repair(turnOff, force).catch((error: unknown) => {
-      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_installations_unrepaired", reason: (error as Error).message });
+      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_installations_unrepaired", reason: (error as Error).message, level: "error" });
     });
     this.track(repair);
     return repair;
@@ -480,7 +481,7 @@ export class GitHubConnect {
       for (let page = 1; page <= 20; page++) {
         const answer = await githubCall(this.options.api, `/app/installations?per_page=100&page=${page}`, { jwt: appJwt(credentials.appId, credentials.pem, this.options.now?.() ?? Date.now()), signal: this.stopping.signal });
         if (answer.status !== 200 || !Array.isArray(answer.json)) {
-          this.options.say({ condition: "github_unavailable", reason: `the App's installations: HTTP ${answer.status}` });
+          this.options.say({ condition: "github_unavailable", reason: `the App's installations: HTTP ${answer.status}`, level: "warn" });
           return undefined;
         }
         for (const item of answer.json) {
@@ -490,7 +491,7 @@ export class GitHubConnect {
         if (answer.json.length < 100) break;
       }
     } catch (error) {
-      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_unavailable", reason: `the App's installations: ${(error as Error).message}` });
+      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_unavailable", reason: `the App's installations: ${(error as Error).message}`, level: "warn" });
       return undefined;
     }
     return found;

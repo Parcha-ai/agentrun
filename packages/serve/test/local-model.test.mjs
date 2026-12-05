@@ -169,12 +169,13 @@ test("one owner's own server: the machine and the qwen3 pick read, a pull of an 
   assert.equal(failed.state, "failed");
   assert.equal(failed.error, "pull model manifest: file does not exist");
 
-  // A line at each start, end and failure: the tag, the bytes and the milliseconds, nothing else.
+  // A line at each start, end and failure: the tag, the bytes and the milliseconds, nothing else; a failure says warn.
   const said = lines.filter((line) => /event=local_model_pull_/.test(line)).map((line) => Object.fromEntries(line.split(" ").map((pair) => pair.split("="))));
   assert.deepEqual(said.map((line) => [line.event, line.tag]), [["local_model_pull_start", QWEN3_DEFAULT], ["local_model_pull_end", QWEN3_DEFAULT], ["local_model_pull_start", "qwen3:4b"], ["local_model_pull_failed", "qwen3:4b"]]);
   for (const line of said) {
     const keys = Object.keys(line).sort();
-    assert.deepEqual(keys, line.event === "local_model_pull_start" ? ["at", "event", "tag"] : ["at", "bytes", "event", "ms", "tag"], JSON.stringify(line));
+    assert.deepEqual(keys, line.event === "local_model_pull_start" ? ["at", "event", "tag"] : line.event === "local_model_pull_failed" ? ["at", "bytes", "event", "level", "ms", "tag"] : ["at", "bytes", "event", "ms", "tag"], JSON.stringify(line));
+    if (line.event === "local_model_pull_failed") assert.equal(line.level, "warn");
   }
   assert.equal(said[1].bytes, "1000");
 });

@@ -6,6 +6,7 @@
 //   codex          as it is sent (or dropped by a stop), and TURN_END, in the commit of the turn's last entries.
 // A message is open from the moment the run took it until its turn's end closes it, so a follow-up queued behind a turn
 // keeps the run open whatever the door says meanwhile.
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { KINDS } from "./runner/journal-kinds.js";
 import { ADAPTER_API, MESSAGE, MESSAGE_END, TURN_END } from "./turn-end.js";
 
@@ -24,6 +25,20 @@ const isObject = (value: unknown): value is Obj => typeof value === "object" && 
 /** An answer's whole text: its text blocks, as a run's answer has always read. */
 const textOf = (content: unknown): string =>
   typeof content === "string" ? content : Array.isArray(content) ? content.filter((b) => isObject(b) && b.type === "text").map((b) => String((b as Obj).text ?? "")).join("\n").trim() : "";
+
+/** A time an entry says, as ms: a number (the loop's `at`, a pi message's timestamp) or an ISO string (a session
+ *  record's `at`); undefined for anything else. */
+const msOf = (value: unknown): number | undefined => {
+  const ms = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+};
+/** When an entry says it was written: its `at` (the CLI record's, a session record's), else its pi-shaped message's
+ *  timestamp (an input, an end-of-run turn's prompt); undefined when it says neither. */
+export function writtenAt(value: Obj): number | undefined {
+  const at = isObject(value.data) ? msOf(value.data.at) : undefined;
+  if (at !== undefined) return at;
+  return Array.isArray(value.model) && isObject(value.model[0]) ? msOf(value.model[0].timestamp) : undefined;
+}
 
 const later = (a: Message, b: Message): boolean => (a.placed !== undefined && b.placed !== undefined ? a.placed > b.placed : a.order > b.order);
 
@@ -54,11 +69,12 @@ export class Turns {
       const fresh = id === undefined || id > this.#seen;
       if (id !== undefined && fresh) {
         this.#seen = id;
-        // A CLI record's entry says when it was written (`at`): that is the progress, since a CLI run's live tick moves only
-        // with the tool it holds, never with each entry. Any other entry's is the read's `now`. Neither takes the progress
-        // back: an entry that says no time (a tool call's computer calls, kept beside it) was written after the ones before
-        // it, and a CLI run's `now` is its tick, which can be as old as its claim.
-        if (this.open > 0) this.#advance(isObject(value.data) && typeof value.data.at === "number" ? value.data.at : now);
+        // An entry that says when it was written (writtenAt: a CLI record's `at`, else its message's timestamp): that is
+        // the progress, since a CLI run's live tick moves only with the tool it holds, never with each entry. An entry
+        // that says neither is the read's `now`. Neither takes the progress back: an entry that says no time (a tool call's
+        // computer calls, kept beside it) was written after the ones before it, and a CLI run's `now` is its tick, which
+        // can be as old as its claim.
+        if (this.open > 0) this.#advance(writtenAt(value) ?? now);
       }
       const data = isObject(value.data) ? value.data : undefined;
       const first = Array.isArray(value.model) && isObject(value.model[0]) ? value.model[0] : undefined;
@@ -148,6 +164,20 @@ export class Turns {
     this.#messages.set(key, message);
     this.#advance(now);
     return message;
+  }
+
+  /** Reads the model requests of the run's CLI sessions (`entries`: their conversations', which `note` never reads): a
+   *  request that left or was booked while a message is open is its turn's progress, at the time its record says. A
+   *  turn whose CLI sits in one long call (a subagent, a script) writes nothing on the root until the call ends, while
+   *  its requests go on. `skip`: entries of no turn of the run's own, as `note` takes it. */
+  noteRequests(entries: readonly unknown[], skip?: (id: number) => boolean): void {
+    if (this.open === 0) return;
+    for (const value of entries) {
+      if (!isObject(value) || (value.kind !== RUNNER_RECORDS.request && value.kind !== RUNNER_RECORDS.turn)) continue;
+      if (typeof value.id === "number" && skip?.(value.id)) continue;
+      const at = writtenAt(value);
+      if (at !== undefined) this.#advance(at);
+    }
   }
 
   /** The progress moved to `at`, never back. */

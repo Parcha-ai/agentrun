@@ -179,11 +179,37 @@ export interface HandoverAnswered {
 
 /** A raise taken (KINDS.raise): the cap the run goes on under, and the raise rows taken with it. `allowances`: a raise of a
  *  run's budgets that names allowances, those it goes on under (each provider's at its raised figure): absent for a run
- *  with none. */
+ *  with none. `ceilingUsd`: the ceiling its newest row named (ceiling/1), how far its host may raise the cap from here;
+ *  absent, the cap alone. `keyUsd`: what the run's own model key holds after a raise of its budgets whose host grew the
+ *  key with it (a row that names a ceiling), by the launch's rule (run-limits.ts modelKeyUsdOf); absent, the key is as
+ *  it was. */
 export interface RaiseData {
   readonly capUsd: number;
   readonly takes: readonly number[];
   readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
+  readonly ceilingUsd?: number;
+  readonly keyUsd?: number;
+}
+
+/** A KINDS.raise entry that raised the cap (above 0). */
+const raisedEntry = (entry: { readonly kind: string; readonly data?: unknown }): boolean => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0;
+const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+
+/** The ceiling a run goes on under from its journal (ceiling/1): its newest raise's, none when that raise named none (a
+ *  raise by a host that no longer grows the cap leaves the run its cap alone); with no raise, its launch's. Read beside
+ *  capNowOf, from the same raise. */
+export function ceilingNowOf(launchCeilingUsd: number | undefined, entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
+  const raised = entries.findLast(raisedEntry);
+  if (!raised) return launchCeilingUsd;
+  const ceiling = (raised.data as RaiseData).ceilingUsd;
+  return figure(ceiling) ? ceiling : undefined;
+}
+
+/** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none
+ *  (its launch's figure holds). */
+export function keyNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
+  const grown = entries.findLast((entry) => raisedEntry(entry) && figure((entry.data as RaiseData).keyUsd));
+  return grown ? (grown.data as RaiseData).keyUsd : undefined;
 }
 
 /** The allowances a run goes on under from its journal: its newest raise's (allowancesOf a KINDS.raise entry above 0),
@@ -451,9 +477,10 @@ export interface EndData {
   readonly state: "ended" | "stopped" | "failed";
   readonly summary?: string;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
-   *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). Absent on every
-   *  other end. */
-  readonly stop?: "output_limit";
+   *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
+   *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in
+   *  the cap's words. Absent on every other end. */
+  readonly stop?: "output_limit" | "cap_cut";
   /** With `stop`: the output the cut answer used, when its harness said. */
   readonly outputTokens?: number;
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'

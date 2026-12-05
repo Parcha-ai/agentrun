@@ -13,7 +13,7 @@ import { mcpGateway } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { FAUX_ENV } from "../dist/model.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV } from "../dist/monid.js";
-import { parallelSearchFee } from "@parcha/agentrun-web";
+import { parallelSearchFee } from "@parcha/agentrun-web/server";
 import { bookedIn, paidRequest } from "../dist/paid-calls.js";
 import { monidForClaim } from "../dist/runner/monid-run.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -132,8 +132,8 @@ test("a charge whose commit fails books nothing on the ledger", async () => {
 test("a paid web search's request record on the run's one ledger names the tool call it was booked under", async () => {
   const store = memorySessionStore();
   const paid = await claimOn(store);
-  const response = await bookedIn({ call: "call-7", paid }, () => paidRequest(parallelSearchFee(10), async () => new Response("{}", { status: 200 })));
-  assert.equal(response.status, 200, "the search was sent");
+  const charge = await bookedIn({ call: "call-7", paid }, () => paidRequest(parallelSearchFee(10), async () => ({ billed: true })));
+  assert.equal(charge.kind, "billed", "the search was sent");
   const requests = (await store.read(cap.TOOL_SESSION)).filter((r) => r.kind === "runner.request").map((r) => r.data);
   assert.equal(requests.length, 1, `one paid request: ${JSON.stringify(requests)}`);
   assert.equal(requests[0].call, "call-7", `its record names its call: ${JSON.stringify(requests[0])}`);

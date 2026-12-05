@@ -1,5 +1,5 @@
 // Three host tools over the run's own tools, on every harness: tools_search finds the run's tools by what they do,
-// tools_call calls one by name, and codemode runs a script that calls them (not on Codex, which keeps its own code mode).
+// tools_call calls one by name, and codemode runs a script that calls them (not on a Codex model its own code mode runs).
 //
 // None of them is a door around the gate. Each call they make is a call of its own nested in theirs (NestedCalls, which
 // each harness gives a tool that `nests`): asked about at the gate as the tool it calls, by that tool's name, its intent
@@ -107,7 +107,8 @@ export interface MetaToolsOptions {
   tools: () => readonly HostTool[];
   /** Whether a tool is granted to search: its setting is not deny. */
   granted: (name: string) => Promise<boolean>;
-  /** Whether to offer codemode (every harness but Codex, which keeps its own, and not where its setting is deny). */
+  /** Whether to offer codemode (every session but one whose harness runs its scripts in its own code mode, Codex's on a
+   *  code-mode model; and not where its setting is deny). */
   codemode: boolean;
   /** Whether to offer tools_search and tools_call: the run's catalog tools are deferred (not listed), so the model finds
    *  and calls them through these (tool-deferral.ts; never where the harness defers them itself, or a setting is deny). */

@@ -6,7 +6,7 @@ import { firecrawlChargeOf, firecrawlFeeOf, firecrawlFitOf, firecrawlOwnerCharge
 import { clip, markdownRead, type Read, TITLE_CAP } from "../page.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
 import { type Failed, failed, failure, type Hit, type Limit, retryAfterMs, type SearchAsk, type Searched, searchArgs, snippetOf, waitOf } from "../search.js";
-import { type Check, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, matching, settingsProblems, wholeIn, yesNo } from "./keyed.js";
+import { type Check, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, keyedOn, matching, settingsProblems, wholeIn, yesNo } from "./keyed.js";
 
 export const FIRECRAWL_API_URL = "https://api.firecrawl.dev";
 /** This client's bound on one request: past it, it hangs up. A scrape tells Firecrawl to stop well before it
@@ -207,8 +207,8 @@ export const firecrawl = defineProvider(
     const asked = (settings ?? {}) as FirecrawlSettings;
     const client = key === undefined ? null : firecrawlClient(key, send ?? fetch, pay, endpoint ?? FIRECRAWL_API_URL, { ownerPaid: ownerPaid === true });
     return {
-      search: (ask, _deadline, signal) => firecrawlSearched(ask, client, asked, signal),
-      read: (url, { signal }) => firecrawlRead(url as string, client, asked, signal),
+      search: ({ ask, deadline, fees }) => firecrawlSearched(ask, keyedOn(client, fees), asked, deadline),
+      read: (url, { signal, fees }) => firecrawlRead(url as string, keyedOn(client, fees), asked, signal),
       unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Firecrawl key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
     };
   },

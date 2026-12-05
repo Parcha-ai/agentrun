@@ -68,9 +68,12 @@ test('cooperatively settled timeout failures retain declared retry policy', {tim
   assert.deepEqual(result.output,{count:2});assert.equal(keys.length,2);assert.equal(new Set(keys).size,1);
 });
 
-test('throw undefined remains an effect failure for unconstrained schemas',async()=>{
+test('throw undefined remains an effect failure for unconstrained schemas',async t=>{
+  // The deadline is on the held clock, so a scheduler stalled before the effect's admission (a loaded machine, a full
+  // parallel run) never elapses it: the effect is admitted and its own failure is the run's.
+  testClock(t);
   const flow=effectWorkflow();flow.schemas.Result={};
-  await assert.rejects(runWorkflow(flow,{}, {runEffect:async()=>{throw undefined;}}),error=>error instanceof Error && error.message==='undefined');
+  await assert.rejects(runWorkflow(flow,{}, {runEffect:async()=>{throw undefined;},onEvent:event=>{if(event.type==='effect.attempt')stall(DEADLINE_MS*2);}}),error=>error instanceof Error && error.message==='undefined');
 });
 
 test('invalid direct and polled effect results retain the actual node stage',async t=>{

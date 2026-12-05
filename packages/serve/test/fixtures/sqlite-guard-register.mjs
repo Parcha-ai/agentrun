@@ -3,6 +3,8 @@
 // registerHooks runs the hook on this thread, for a test's import and its require alike. module.register ran it on a
 // loader thread that every import in the process waited on (loading dist/index.js took about twice as long) and that
 // never saw a require.
+// It also gives the process its own temporary folder (tmpdir-own.mjs), before anything reads os.tmpdir().
+import "./tmpdir-own.mjs";
 import { registerHooks } from "node:module";
 import { resolve } from "./sqlite-guard-hooks.mjs";
 

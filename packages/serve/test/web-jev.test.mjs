@@ -147,7 +147,7 @@ test("Jev's requests are booked on the run's ledger at the cost Jev reported, un
 test("a Jev request's receipt line is its ledger row: the cost Jev reported below the hold, one figure in both", async (t) => {
   jevCalls(t);
   processEnv(t, "AGENTRUN_TEST_FAUX_JEV_COST", "0.000002");
-  const { got, rows, holds } = await onLedger(() => webOf(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })).search("widgets delaware", { n: 4 }));
+  const { got, rows, holds } = await onLedger(() => webOf(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })).search({ objective: "widgets delaware" }, { n: 4 }));
   const lines = got.receipt.cost.lines.filter((line) => line.by === "jev");
   const charges = rows.filter((row) => row.charged_by === "jev" && row.kind === "agentrun.tool_cost");
   const held = holds.filter((hold) => hold.chargedBy === "jev");
@@ -168,7 +168,7 @@ test("a Jev request whose settle fails: the ledger keeps its hold, and so does i
     admit: (request) => (request.chargedBy === "jev" && jev.push(request), ledger.admit(request)),
     settle: (id, usd, options) => (jev.some((hold) => hold.id === id) ? Promise.reject(new Error("the ledger is down")) : ledger.settle(id, usd, options)),
   };
-  const got = await bookedIn({ call: "test-call", paid }, () => webOf(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })).search("widgets delaware", { n: 4 }));
+  const got = await bookedIn({ call: "test-call", paid }, () => webOf(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })).search({ objective: "widgets delaware" }, { n: 4 }));
   const rows = paidBookings(await ledger.records());
   const lines = got.receipt.cost.lines.filter((line) => line.by === "jev");
   assert.equal(lines.length, 1, `one Jev line on the receipt: ${JSON.stringify(got.receipt.cost.lines)}`);
@@ -351,7 +351,7 @@ for (const [status, code] of [["401", "auth"], ["402", "payment_required"]]) {
     const calls = jevCalls(t);
     processEnv(t, "AGENTRUN_TEST_FAUX_JEV_STATUS", status);
     const env = claimEnv({ TYPESAFE_API_KEY: JEV_KEY });
-    const first = await onLedger(() => webOf(env).search("widgets delaware", { n: 4 }));
+    const first = await onLedger(() => webOf(env).search({ objective: "widgets delaware" }, { n: 4 }));
     const asked = calls().length;
     assert.ok(asked >= 1, "Jev was asked, and refused");
     assert.ok(first.got.answer.sift?.startsWith(`not run (${code})`), `the sift names the refusal: ${first.got.answer.sift}`);
@@ -361,7 +361,7 @@ for (const [status, code] of [["401", "auth"], ["402", "payment_required"]]) {
     assert.deepEqual(lines.map(({ usd, basis }) => ({ usd, basis })), lines.map(() => ({ usd: 0, basis: `not billed (${code})` })), "each refused request is $0 on the receipt");
     assert.deepEqual(charges.map((row) => row.usd), lines.map(() => 0), `and $0 on the ledger: ${JSON.stringify(first.rows)}`);
 
-    const second = await onLedger(() => webOf(env).search("widgets delaware", { n: 4 }));
+    const second = await onLedger(() => webOf(env).search({ objective: "widgets delaware" }, { n: 4 }));
     assert.equal(calls().length, asked, "the run's next search sends Jev nothing");
     assert.ok(second.got.answer.sift?.startsWith("not run (held)"), `the sift says Jev is held: ${second.got.answer.sift}`);
     assert.deepEqual(second.got.receipt.cost.lines.filter((line) => line.by === "jev"), [], "no Jev line");

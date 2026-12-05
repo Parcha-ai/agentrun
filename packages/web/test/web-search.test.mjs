@@ -5,7 +5,7 @@
 // cap, and its runs, stay in serve's web-search test.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PARALLEL_SEARCH_URL, parallelExtract, parallelSearched } from "../dist/index.js";
+import { PARALLEL_SEARCH_URL, parallelExtract, parallelSearched } from "../dist/server.js";
 import fakeParallel, { CANARY } from "./fixtures/faux-parallel.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 import { webFetch, withEnv } from "./support.mjs";

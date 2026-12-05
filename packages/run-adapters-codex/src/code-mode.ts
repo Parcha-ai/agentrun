@@ -65,6 +65,8 @@ export interface CodeModeDeps {
   rpc(): { request(method: string, params: Record<string, unknown>): Promise<unknown> };
   guard<T>(promise: Promise<T>): Promise<T>;
   threadId(): string;
+  /** The host's gate is on (CodexHarnessOptions.gate): every fresh nested call is tied to its script's line before it runs. */
+  gated?: boolean;
   /** How often the barrier looks again for a script's line, and what a declined call is told. */
   tries: number;
   declined: string;
@@ -287,13 +289,14 @@ export function codeMode(deps: CodeModeDeps) {
   /** The script a nested call is tied to now, as the log and the proxy's latest answer have it. */
   const tieNow = () => scripts.tie(machine.announcedExec?.(), (id) => logged.has(id));
 
-  /** A `never` nested call: wait for its script's line, as the harness's barrier waits for a call's own. True: admitted. */
-  const admit = async (callId: string): Promise<boolean> => {
+  /** A nested call: wait for its script's line, as the harness's barrier waits for a call's own. True: admitted. False: a
+   *  `never` call is declined, a replay-safe one runs untied. */
+  const admit = async (callId: string, never: boolean): Promise<boolean> => {
     for (let i = 0; ; i++) {
       await synced();
       const tie = tieNow();
       if (tie.kind === "ambiguous") {
-        deps.log("codex: declined a nested call while two scripts are live", { callId, live: tie.live });
+        deps.log(never ? "codex: declined a nested call while two scripts are live" : "codex: a nested call runs untied: two scripts are live", { callId, live: tie.live });
         return false;
       }
       if (tie.kind === "tied") {
@@ -305,7 +308,7 @@ export function codeMode(deps: CodeModeDeps) {
       if (i + 1 >= deps.tries) break;
       await sleep(50 * 2 ** i);
     }
-    deps.log("codex: declined a call whose function_call line is not in the log", { callId });
+    deps.log(never ? "codex: declined a call whose function_call line is not in the log" : "codex: a nested call runs untied: its script's line is not in the log", { callId });
     return false;
   };
 
@@ -368,7 +371,11 @@ export function codeMode(deps: CodeModeDeps) {
           const again = tool?.replay === "never" ? answeredAgain(tool.name, p.arguments, callId) : undefined;
           if (again !== undefined) return { contentItems: [{ type: "inputText", text: again }], success: true };
           if (NESTED_CALL.test(callId)) {
-            if (tool?.replay === "never" && !ctx.isMemoized(toolKey(callId)) && !(await admit(callId))) return declined;
+            // A fresh call is tied to its script's line first when it may run at most once and, with the host's gate, always:
+            // a park seals the log, and a resume settles a parked call from its script's tie. A `never` call left untied is
+            // declined; a replay-safe one runs, as a replay-safe call of the model's own whose line lags does.
+            const never = tool?.replay === "never";
+            if ((never || deps.gated) && !ctx.isMemoized(toolKey(callId)) && !(await admit(callId, never)) && never) return declined;
             const tie = tieNow();
             const exec = execOf.get(callId) ?? (tie.kind === "tied" || tie.kind === "held" ? tie.exec : undefined);
             if (exec) execOf.set(callId, exec);
@@ -381,6 +388,10 @@ export function codeMode(deps: CodeModeDeps) {
             }
             // Never the unwatched-answer marker: a call tied to no known exec is journaled with none.
             journal.append(NESTED_STREAM, { callId, exec: exec === undefined || exec === UNWATCHED ? null : exec, since: openTurn(ctx.state())?.since ?? -1, tool: String(p.tool), args: p.arguments ?? {} } satisfies Tie);
+            // The tie is in the log before the call goes on to the host's gate or runs: a park seals the log, and a resume
+            // finishes a parked call only from its tie (the harness's barrier, which flushes a call of the model's own, is
+            // not run for a nested call).
+            if (never || deps.gated) await journal.flush();
           }
           // The harness answers with the result's text; its images follow as `inputImage` items, which Codex 0.164's
           // dynamic tool output takes (DynamicToolCallResponse.contentItems, its app-server schema), each a data: URL.

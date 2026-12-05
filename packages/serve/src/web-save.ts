@@ -9,7 +9,7 @@ import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { extensionOf, typeOf } from "./file-types.js";
 import { mediaSeconds } from "./media-duration.js";
-import { clip, hostOf, URL_MAX } from "@parcha/agentrun-web";
+import { clip, hostOf, URL_MAX } from "@parcha/agentrun-web/server";
 import { forModel } from "./result.js";
 import { isWorkspaceError, type Stat, type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";

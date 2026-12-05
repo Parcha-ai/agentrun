@@ -30,7 +30,7 @@ export const LAYERS = {
   server: ['packages/serve'],
   surface: ['apps/console', 'packages/agentrun', 'packages/computer-bench'],
   'api-client': ['packages/client'],
-  'host-extension': ['packages/eve'],
+  'host-extension': ['packages/eve', 'packages/slack'],
 };
 
 /** The layers each layer may reach, besides its own package. */

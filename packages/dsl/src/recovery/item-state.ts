@@ -20,10 +20,10 @@ export function canonicalJson(value: unknown): string {
 
 const sameValue = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
-/** `state` against `base`, as a map item keeps it. */
+/** `state` against `base`, as a map item keeps it. Each object is built from its entries (Object.fromEntries), so every
+ *  key is an own one, `__proto__` too: an assignment of that key would set the object's prototype and drop the key. */
 export function stateDelta(base: State, state: State, sha256: string): StateDelta {
-  const set: State = {};
-  for (const [key, value] of Object.entries(state)) if (!Object.hasOwn(base, key) || !sameValue(base[key], value)) set[key] = value;
+  const set: State = Object.fromEntries(Object.entries(state).filter(([key, value]) => !Object.hasOwn(base, key) || !sameValue(base[key], value)));
   return { set, unset: Object.keys(base).filter((key) => !Object.hasOwn(state, key)), sha256 };
 }
 
@@ -31,10 +31,10 @@ export function stateDelta(base: State, state: State, sha256: string): StateDelt
  *  base), then the keys it added. */
 export function applyStateDelta(base: State, delta: StateDelta): State {
   const unset = new Set(delta.unset);
-  const state: State = {};
-  for (const key of Object.keys(base)) if (!unset.has(key)) state[key] = Object.hasOwn(delta.set, key) ? delta.set[key] : base[key];
-  for (const [key, value] of Object.entries(delta.set)) if (!Object.hasOwn(base, key)) state[key] = value;
-  return state;
+  return Object.fromEntries([
+    ...Object.keys(base).filter((key) => !unset.has(key)).map((key) => [key, Object.hasOwn(delta.set, key) ? delta.set[key] : base[key]]),
+    ...Object.entries(delta.set).filter(([key]) => !Object.hasOwn(base, key)),
+  ]);
 }
 
 const isObject = (value: unknown): value is State => Boolean(value) && typeof value === "object" && !Array.isArray(value);

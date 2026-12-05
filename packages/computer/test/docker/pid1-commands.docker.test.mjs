@@ -1,7 +1,7 @@
 // The commands the shared adapter sends a pid1 host (Modal), run where such a host runs them: a container started as root
-// (Modal containers always run as root) with no network, whose command is the adapter's entrypoint, the daemon streamed
-// into `docker exec -i` as the adapter streams it through exec's stdin (no file API) and installed beside its path, then
-// moved into place once it reads the sha256 uploaded, and the bridge over the adapter's stdio command, and the probe
+// (Modal containers always run as root) with no network, whose command is the adapter's entrypoint, the daemon's gzip
+// streamed into `docker exec -i` as the adapter streams it through exec's stdin (no file API), unpacked by the install
+// beside its path, then moved into place once it reads the daemon's sha256, and the bridge over the adapter's stdio command, and the probe
 // through it, refused at every target. On a Debian image (coreutils) and an Alpine one (BusyBox only). The containers
 // keep Docker's default capabilities and the two init --own-network needs, or every one: init leaves itself none,
 // whatever user --user names, root included. AGENTRUN_COMPUTER_LIVE_DOCKER=1 only; needs `npm run build` and
@@ -9,14 +9,14 @@
 // and removed by that name, pass or fail.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { after, describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import "./teardown.mjs";
 import { DaemonClient } from "../../dist/index.js";
 import { hostedCommands } from "../../dist/hosted/scripts.js";
+import { daemonUpload } from "./upload.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 const VERSION = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
@@ -73,6 +73,10 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 			spawnSync("docker", ["rm", name], { stdio: "ignore" });
 		}
 	});
+	let upload;
+	before(async () => {
+		upload = await daemonUpload();
+	});
 
 	/**
 	 * A root container of image, network none, whose command is the adapter's entrypoint with init's --user user. It
@@ -88,16 +92,17 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 		return { name, deadline };
 	}
 
-	/** Streams bytes in and runs the install, as create does; answers the install's run (its status and output). */
-	function install(name, bytes, sha256) {
-		execFileSync("docker", ["exec", "-i", name, ...STAGE], { input: bytes });
+	/** Streams packed (the daemon's gzip, as the adapter uploads it) in and runs the install, which unpacks it, as create
+	 *  does; answers the install's run (its status and output). */
+	function install(name, packed, sha256) {
+		execFileSync("docker", ["exec", "-i", name, ...STAGE], { input: packed });
 		return spawnSync("docker", ["exec", name, ...pid1Commands({ sha256 }).install], { encoding: "utf8" });
 	}
 
-	/** Streams the daemon in and installs it, as create does. */
-	function upload(name) {
-		const { bytes, sha } = daemon();
-		const installed = install(name, bytes, sha);
+	/** Streams the daemon's upload in and installs it, as create does. */
+	function uploadInto(name) {
+		const { packed, sha } = daemon();
+		const installed = install(name, packed, sha);
 		assert.equal(installed.status, 0, installed.stdout + installed.stderr);
 		assert.match(installed.stdout, new RegExp(`^sha256 ${sha}$`, "m"), "the install prints the sha256 of what it put in place");
 	}
@@ -118,11 +123,9 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 		}
 	}
 
-	/** The daemon for this Docker host's architecture, and its sha256. */
+	/** The daemon for this Docker host's architecture: { arch, bytes, sha, packed }, packed its upload (the shared read's gzip). */
 	function daemon() {
-		const arch = docker("version", "--format", "{{.Server.Arch}}").trim();
-		const bytes = readFileSync(fileURLToPath(new URL(`../../dist/computerd-linux-${arch}`, import.meta.url)));
-		return { arch, bytes, sha: createHash("sha256").update(bytes).digest("hex") };
+		return upload;
 	}
 
 	/** PID 1's status, once it is the daemon dropped to its user: init execs and drops itself, so it may take a moment. */
@@ -138,23 +141,23 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 
 	for (const image of IMAGES) {
 		it(`${image}: the install refuses a daemon path another user can change, makes the daemon's directory root's alone, and never moves a daemon whose sha256 is not the one uploaded`, () => {
-			const { bytes, sha } = daemon();
+			const { packed, sha } = daemon();
 			// /opt writable by every user: a non-root computer user could swap the binary every connect runs as root.
 			const open = sandbox(image);
 			docker("exec", open.name, "sh", "-c", "mkdir -p /opt && chmod 0777 /opt");
-			const refused = install(open.name, bytes, sha);
+			const refused = install(open.name, packed,sha);
 			assert.equal(refused.status, 6, "the install refuses /opt at mode 0777");
 			assert.match(refused.stdout, /the daemon at \/opt\/agentrun\/computerd is not root's alone: \/opt is drwxrwxrwx/);
 			assert.equal(docker("exec", open.name, "sh", "-c", "test -e /opt/agentrun/computerd && echo there || echo absent").trim(), "absent", "nothing installed");
 			// A daemon directory the image left to another user is taken back: root's, 0755, before the daemon is moved in.
 			const owned = sandbox(image);
 			docker("exec", owned.name, "sh", "-c", "mkdir -p /opt/agentrun && chown 1000:1000 /opt/agentrun && chmod 0777 /opt/agentrun");
-			const installed = install(owned.name, bytes, sha);
+			const installed = install(owned.name, packed,sha);
 			assert.equal(installed.status, 0, installed.stdout);
 			assert.equal(docker("exec", owned.name, "stat", "-c", "%u:%g %a", "/opt/agentrun").trim(), "0:0 755", "the daemon's directory is root's alone");
 			// A daemon whose sha256 is not the one named is never moved where the entrypoint looks.
 			const mismatch = sandbox(image);
-			const bad = install(mismatch.name, bytes, "f".repeat(64));
+			const bad = install(mismatch.name, packed,"f".repeat(64));
 			assert.equal(bad.status, 7, bad.stdout);
 			assert.match(bad.stdout, new RegExp(`^sha256 ${sha}\\n.*not moved into place`, "s"));
 			assert.equal(docker("exec", mismatch.name, "sh", "-c", "test -e /opt/agentrun/computerd || test -e /opt/agentrun/computerd.part && echo there || echo absent").trim(), "absent");
@@ -162,11 +165,11 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 
 		it(`${image}: the entrypoint waits, the daemon goes in and is moved into place once its sha256 reads back, init runs as 1000 with no capabilities, and hello answers`, async () => {
 			const { name, deadline } = sandbox(image);
-			const { arch, bytes, sha } = daemon();
+			const { arch, packed, sha } = daemon();
 			assert.equal(docker("inspect", "--format", "{{.State.Running}}", name).trim(), "true", "the entrypoint waits for the daemon");
 			assert.equal(docker("exec", name, "sh", "-c", "test -e /opt/agentrun/computerd && echo there || echo absent").trim(), "absent");
 
-			const installed = install(name, bytes, sha);
+			const installed = install(name, packed,sha);
 			assert.equal(installed.status, 0, installed.stdout + installed.stderr);
 			assert.match(installed.stdout, new RegExp(`^installer 0 root\nsha256 ${sha}\n$`, "m"), "the install prints who installed it and the sha256 of what it put in place");
 			assert.equal(docker("exec", name, "stat", "-c", "%u:%g %a", "/opt/agentrun/computerd").trim(), "0:0 755");
@@ -197,7 +200,7 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 
 		it(`${image}: the provider's probe through the daemon with no network: every target, TCP and UDP, refused outright, none reached and none accepted`, async () => {
 			const { name } = sandbox(image);
-			upload(name);
+			uploadInto(name);
 			const client = await connected(name);
 			// The adapter's default targets: TCP to 443, and DNS over UDP to 53 (UDP has no accept: no reply is refused).
 			const targets = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443", "1.1.1.1:53/udp", "[2606:4700:4700::1111]:53/udp"];
@@ -223,7 +226,7 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 		]) {
 			it(`${image}: init --user ${user} in a root container with ${words} and no --cap-drop: every thread of init, and a program exec.run starts, hold no capability and set no_new_privs`, async () => {
 				const { name } = sandbox(image, { user, caps });
-				upload(name);
+				uploadInto(name);
 				const client = await connected(name);
 				const script = "id -u; grep -E '^(Uid|Gid|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/1/task/*/status /proc/self/status";
 				const ran = await client.call("exec.run", { argv: ["sh", "-c", script], timeoutMs: 10_000 });
@@ -253,7 +256,7 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 		it(`${image}: after the install, uid 1000 cannot write the daemon or any directory above it; init refuses uid 0 for its programs, in words`, async () => {
 			const as = async (user) => {
 				const { name } = sandbox(image, { user });
-				upload(name);
+				uploadInto(name);
 				return { name, client: await connected(name) };
 			};
 			const run = async (client, script) => {
@@ -270,14 +273,14 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 				assert.notEqual((await run(user.client, script)).code, 0, `uid 1000: ${script}`);
 			}
 			user.client.close();
-			assert.equal(docker("exec", user.name, "stat", "-c", "%u:%g %a %s", "/opt/agentrun/computerd").trim(), `0:0 755 ${daemon().bytes.length}`, "the daemon is as uploaded");
+			assert.equal(docker("exec", user.name, "stat", "-c", "%u:%g %a %s", "/opt/agentrun/computerd").trim(), `0:0 755 ${daemon().bytes.length}`, "the daemon is as uploaded, unpacked");
 
 			const { name } = sandbox(image, { user: "0:0" });
 			// Init refuses as soon as the daemon is moved into place, and ends the container while the install still reads it
 			// back: the install's own exit is not this case's (as with the bounding set's, below). It checked the daemon's
 			// sha256 before the rename.
-			const { bytes, sha } = daemon();
-			install(name, bytes, sha);
+			const { packed, sha } = daemon();
+			install(name, packed,sha);
 			const code = exitCodeOf(name);
 			assert.equal(code, "1", "init refused to start, and the container ended");
 			assert.match(spawnSync("docker", ["logs", name], { encoding: "utf8" }).stderr, /init refuses to start: --own-network refuses uid 0 for init's programs/);
@@ -290,8 +293,8 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 			docker("exec", name, "sh", "-c", 'printf \'#!/bin/sh\\n[ -e /opt/agentrun/computerd ] && sleep 2\\nexec /bin/ls "$@"\\n\' > /usr/local/bin/ls && chmod 0755 /usr/local/bin/ls');
 			// So the install's own exit is not this case's to require: the container's end cuts it. It checked the daemon's
 			// sha256 before the rename, and the daemon it moved into place is the one that refused.
-			const { bytes, sha } = daemon();
-			install(name, bytes, sha);
+			const { packed, sha } = daemon();
+			install(name, packed,sha);
 			const code = exitCodeOf(name);
 			assert.equal(code, "1");
 			const logs = spawnSync("docker", ["logs", name], { encoding: "utf8" });
@@ -305,14 +308,14 @@ describe("the adapter's pid1 commands in a root container with no network", { sk
 			const neither = sandbox(image, { root: [] });
 			// Init refuses as soon as the daemon is moved into place and ends the container, which can cut the install's
 			// read-back (137): its exit is not this case's, as with uid 0's and the bounding set's above.
-			const { bytes, sha } = daemon();
-			install(neither.name, bytes, sha);
+			const { packed, sha } = daemon();
+			install(neither.name, packed,sha);
 			assert.equal(exitCodeOf(neither.name), "1", "init refused to start, and the container ended");
 			assert.match(spawnSync("docker", ["logs", neither.name], { encoding: "utf8" }).stderr, /init refuses to start: cannot make a network namespace of its own .*CAP_SYS_ADMIN.*, nor can it start itself again in a user and a network namespace of its own/);
 
 			// As on gVisor: the same flag, and init makes the namespace inside a user namespace.
 			const { name, deadline } = sandbox(image, { root: GVISOR_LIKE });
-			upload(name);
+			uploadInto(name);
 			const client = await connected(name);
 			const hello = await client.call("hello", { client: "pid1-commands test" });
 			assert.equal(hello.ok && hello.value.fence, "userns-netns", JSON.stringify(hello));

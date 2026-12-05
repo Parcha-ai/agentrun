@@ -15,8 +15,8 @@ import { until } from "./runner-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const { otelEnv, otlpOfDsn, sentryEnvironment } = await import("../dist/otel/sentry-env.js");
-const { otelOn } = await import("../dist/otel/tracer.js");
-const { logsOn } = await import("../dist/otel/logs.js");
+const { exporterConfig, otelOn } = await import("../dist/otel/tracer.js");
+const { logsExporterConfig, logsOn } = await import("../dist/otel/logs.js");
 const { openStore } = await import("../dist/store/open.js");
 const { outLine } = await import("../dist/line-out.js");
 const { StoreDeadline } = await import("../dist/store/store.js");
@@ -313,6 +313,22 @@ test("an issue's route is the request's path less its query, with a share's id (
   assert.equal(routeTag(`/r/v2/shares/${share}?x=1`), "/r/v2/shares/<share>");
   assert.equal(routeTag("/v2/runs/run-boom?wait=1"), "/v2/runs/run-boom");
   assert.equal(routeTag("/v2/agents/agent-1/runs"), "/v2/agents/agent-1/runs");
+});
+
+test("a second logs endpoint (AGENTRUN_OTLP_LOGS_ENDPOINT) leaves the DSN's endpoint in place: traces and logs still go to Sentry", () => {
+  const dsn = `https://${KEY}@o1.ingest.us.sentry.invalid/42`;
+  const view = otelEnv({ SENTRY_DSN: dsn, SENTRY_ENVIRONMENT: "staging", AGENTRUN_OTLP_LOGS_ENDPOINT: "http://collector.example:4318" });
+  assert.equal(view.OTEL_EXPORTER_OTLP_ENDPOINT, "https://o1.ingest.us.sentry.invalid/api/42/integration/otlp");
+  assert.equal(view.OTEL_EXPORTER_OTLP_HEADERS, `x-sentry-auth=sentry sentry_key=${KEY}`);
+  assert.equal(view.OTEL_RESOURCE_ATTRIBUTES, "deployment.environment.name=staging");
+  assert.equal(otelOn(view), true, "tracing stays on");
+  assert.equal(exporterConfig(view).url, "https://o1.ingest.us.sentry.invalid/api/42/integration/otlp/v1/traces", "spans still go to Sentry");
+  assert.equal(logsExporterConfig(view).url, "https://o1.ingest.us.sentry.invalid/api/42/integration/otlp/v1/logs", "and so do logs");
+});
+
+test("a run's environment holds no AGENTRUN_OTLP_LOGS_ENDPOINT: a run never learns the operator's collector", () => {
+  const env = runEnv({ PATH: "/bin", AGENTRUN_OTLP_LOGS_ENDPOINT: "http://collector.example:4318" });
+  assert.deepEqual(Object.keys(env), ["PATH"]);
 });
 
 test("a run's environment holds no SENTRY_ and no OTEL_ variable: a Sentry SDK in a run never reports to the operator's project", () => {

@@ -1,0 +1,782 @@
+// EXPERIMENTAL (a run started with `pane: "codex"` or `pane: "pi"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a
+// person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
+// they are (Codex's own; `agentrun pi`'s for pi).
+//
+// The claim runs one session (codex-attach.ts, pi-attach.ts: the one thing that differs by CLI) until a person stops the run, or until nothing has used it for
+// PANE_IDLE_MS: no TUI attached, no model request, no command in the sandbox. Then the run parks, and an attach wakes it
+// (the server's attach route). A closed laptop is a TUI gone: the session and a turn it was in go on.
+//
+// What outlives the claim is the journal's: the session's files (Codex's threads in its home's sessions/, pi's session
+// files in its agent folder's sessions/: both only ever appended to) are mirrored into the run's
+// journal as they grow (MIRROR_MS) and written back into a fresh home at the next claim, so a runner's restart, a park
+// and a TUI's `resume` find every thread as it was. Each model request is booked on the run (runner.request and
+// runner.turn, as the native loop books them) and refused past its cap. Commands run in a sandbox made when the session
+// first needs one, the agent's workspace mounted (workspace/paths.ts agentWorkspaceKey: one folder for every pane of the
+// agent, never a run's own), and let go when idle (codex-attach.ts sharedBox): no sandbox is held. A pi pane's own tools
+// (read, write, edit, bash) run there too, as programs in that sandbox (pi-box.ts).
+//
+// The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
+// (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
+// the server's own git and GitHub calls, since the agent never holds a GitHub token.
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
+import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
+import { CUT_AT_HOLD, type InFlight, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { beforeRequestOf, checkRaise, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
+import { putAgentAttach } from "../agent-attach.js";
+import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { CODEX_CLI, CODEX_WIRE, paneMessageRefusal, PI_CLI } from "../attach-clis.js";
+import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import type { ModelRef } from "../model.js";
+import { modelOn, providerFor } from "../provider.js";
+import type { RunLaunch } from "../run-launch.js";
+import type { RunPatch } from "../store/store.js";
+import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { scratchFolder } from "../workspace/paths.js";
+import { openRunWorkspace } from "../workspace/run-workspace.js";
+import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
+import { mcpNameOf } from "../tool-names.js";
+import { askRouteOf, type AskRoute } from "./sdk-ask.js";
+import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
+import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { activityClock, type ActivityClock } from "./activity-clock.js";
+import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
+import { githubAppAccess } from "./github-app.js";
+import { journalEntries } from "./journal-reader.js";
+import { KINDS, toolCalls } from "./journal-kinds.js";
+import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
+import type { ModelRoute } from "./model-route.js";
+import { bookedSpend } from "./metrics.js";
+import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { deniedText } from "../refusal-words.js";
+import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
+import { RUN_ENDED, SESSION_GONE, type SessionEnd } from "./codex-front.js";
+import { CHECKOUT_MS } from "./pr-checkout.js";
+import { holdClaimed, mustHold } from "./redact.js";
+import { SpecHolds } from "./spec-holds.js";
+
+const ROOT = ROOT_CONVERSATION_ID;
+const MARK = "agentrun.pane";
+/** A piece of one of the session's files (a Codex thread, a pi session), as it grew: its path under sessions/, and the
+ *  text appended. */
+export const ROLLOUT = `${MARK}.rollout`;
+/** The pi session a pane was switched to (its path under sessions/), as pi said it at the switch: a woken claim goes on
+ *  with it, the last one that grew when it has no file yet. */
+export const PI_SESSION = `${MARK}.pi_session`;
+/** The pane's model, sent as a Codex run's is (adapters.ts codexOf), since its session is Codex: on Codex's wire, the run's
+ *  pinned model (else the one that wire chooses for the revision's `ref`) where providerFor sends it there (OpenAI's or
+ *  OpenRouter's Responses API, serve's gateway, the ChatGPT plan, or the route's own translation for a model it translates
+ *  onto the wire), priced by the catalog entry of whoever bills it (the run's route, `routeOf`, of its `provider/model-id`,
+ *  as an SDK run's ask is priced: askRouteOf, so a vendor this host reaches only through OpenRouter is priced as the model
+ *  OpenRouter runs, and no key of the vendor's own is asked for); a plan's never. Throws, in providerFor's words, for a
+ *  model Codex does not run here. */
+export async function paneModel(pinned: ModelRef | undefined, ref: string | undefined, env: NodeJS.ProcessEnv, routeOf: (named: string | undefined) => Promise<AskRoute>): Promise<CodexAttachModel> {
+  const chosen = pinned ? { model: pinned } : await modelOn(CODEX_WIRE, env, ref, CODEX_CLI);
+  if ("why" in chosen) throw new Error(chosen.why);
+  const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
+  const plan = provider.billing === "plan";
+  const price = plan ? undefined : (await askRouteOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`, env, routeOf)).price;
+  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
+}
+
+/** A pane's end on a person's stop or a cancel: over for good either way (outcome 'cancelled'), since a pane takes no
+ *  message that could reopen it; its words still say which. */
+const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: endedBy(cancel) });
+
+/** How long a pane goes with nothing using it before it parks. */
+export const PANE_IDLE_MS = 30 * 60_000;
+/** How long a runner's shutdown waits for the threads' last mirror. */
+const LAST_MIRROR_MS = 10_000;
+/** How often the home's thread files are read for what they gained. */
+export const MIRROR_MS = 2_000;
+/** Where Codex keeps its threads in its home, and pi its session files in its agent folder. */
+const SESSIONS = "sessions";
+
+/** For tests: the pane's bounds. */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
+
+/** The pane's web tools, the server's own on the claim's `env` (pane-web.ts), loaded at the first search or page. */
+const serverWeb = (env: NodeJS.ProcessEnv): NonNullable<PaneMcpOptions["web"]> => ({
+  web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal),
+  web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal),
+});
+
+export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string>; readonly jail?: string }; readonly panePi?: { readonly binary?: string }; readonly paneWeb?: (env: NodeJS.ProcessEnv) => NonNullable<PaneMcpOptions["web"]> }): LoopFactory {
+  return (deps) => {
+    const redact = mustHold(deps.redact, "A pane");
+    let stopped: StopReason | undefined;
+    let wake: (() => void) | undefined;
+    let settled: Promise<unknown> | undefined;
+    const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
+    const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
+    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn); before that, left for it.
+    let raiseOn: ((command: Command) => Promise<CommandOutcome>) | undefined;
+    return {
+      command: async (command) => {
+        if (command.kind === "raise") return raiseOn ? raiseOn(command) : { later: "the pane is starting: its claim takes the raise once it has read the run" };
+        return { refused: paneMessageRefusal(launch.pane) };
+      },
+      stop: async (reason) => {
+        stopped = reason;
+        wake?.();
+        await settled?.catch(() => undefined);
+      },
+      start(claim) {
+        const work = async () => {
+          const journal = deps.journal(claim);
+          const ctx = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
+          // What the journal's writes go under: the claim's signal, but for a runner's shutdown's last mirror (lastMirror).
+          let writeCtx = ctx;
+          let rooted = false;
+          let sequence = Promise.resolve();
+          const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => {
+            const write = async () => {
+              const writes: StorageWrite[] = [];
+              if (!rooted && !(await journal.conversation(ROOT, writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
+              const id = await journal.mintId();
+              writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
+              if (patch || take !== undefined) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
+              const result = await journal.commit([writes], () => {}, writeCtx);
+              if (!result.stored) throw result.refused;
+              rooted = true;
+            };
+            const written = sequence.then(write);
+            sequence = written.catch(() => undefined);
+            return written;
+          };
+          const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
+          const previous = await journalEntries(journal, ctx);
+          if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
+          // A stop or a cancel that woke a parked pane ends it here, before a session (and the sandbox its eager connection
+          // makes) is started only to be stopped.
+          const asked = (await host.store.commands(claim.runId, 0)).find((one) => (one.kind === "stop" || one.kind === "cancel") && one.takenAt === null && one.refused === null);
+          if (asked) {
+            const end = paneEnd(asked.kind === "cancel");
+            await append(KINDS.end, end, { ...end, costUsd: bookedSpend(previous as never, "model").usd }, asked.id);
+            return { state: "stopped" as const };
+          }
+          const run = await host.store.runs.get(claim.runId);
+          if (!run) throw new Error("The pane's run no longer exists.");
+          const revision = await host.store.agents.revision(run.revisionId);
+          if (!revision) throw new Error("The pane's revision no longer exists.");
+          // What the run booked, this claim's requests added as they are: its spend for the cap and its end. Each added one
+          // carries the conversation it is written in (the run's), as bookedSpend pairs a request with its answer by
+          // conversation and turn: one without it never answers an earlier claim's request, leaving the spend unknown.
+          const booked: { kind: string; conversationId?: unknown; data?: unknown }[] = [...previous];
+          const bookedOne = (kind: string, data: unknown) => booked.push({ kind, conversationId: ROOT, data });
+          const spend = () => bookedSpend(booked as never, "model").usd;
+          const turnOf = (data: unknown) => (data as { turn?: unknown } | undefined)?.turn;
+          // A request an earlier claim sent and never booked (its claim lost while it streamed) is booked cut now, at the
+          // most it may have cost (its hold), or at an unknown price with none: never read as free.
+          const answered = new Set(previous.filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => turnOf(e.data)));
+          for (const cutOne of previous.filter((e) => e.kind === RUNNER_RECORDS.request && !answered.has(turnOf(e.data)))) {
+            const { turn: cutTurn, heldUsd } = cutOne.data as { turn?: unknown; heldUsd?: unknown };
+            const data = { turn: cutTurn, usd: null, cut: true, aggregate: true, ...(typeof heldUsd === "number" ? { bookedUsd: heldUsd, rule: CUT_AT_HOLD, atMost: true } : {}) };
+            await append(RUNNER_RECORDS.turn, data);
+            bookedOne(RUNNER_RECORDS.turn, data);
+          }
+          // The run's cap: its launch's, else the last raise taken (each claim's raise entries).
+          const lastRaise = previous.filter((e) => e.kind === KINDS.raise).map((e) => (e.data as { capUsd?: unknown }).capUsd).filter((usd): usd is number => typeof usd === "number" && usd > 0).at(-1);
+          let capUsd = lastRaise ?? launch.maxCostUsd;
+          let raisedTo = lastRaise;
+          // A raise, by the cap's one rule (checkRaise): taken by its entry's commit, and held from the next request on.
+          raiseOn = async (command) => {
+            const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
+            const answer = checkRaise({ capUsd, ...(raisedTo !== undefined ? { lastRaise: { to: raisedTo } } : {}) }, typeof usd === "number" ? usd : Number.NaN);
+            if (answer.refused !== undefined) return { refused: answer.refused };
+            if (answer.raised) {
+              await append(KINDS.raise, { capUsd: usd, takes: [command.id] }, undefined, command.id);
+              capUsd = raisedTo = usd as number;
+            } else await append(KINDS.raise, { capUsd, takes: [command.id] }, undefined, command.id);
+            return { taken: true };
+          };
+
+          // What the claim holds for the sandbox (the run's Archil keys, the sandbox's own requests) outlives it: a runner's
+          // stop lets the sandbox go first (recording the folder's modes and links with those keys), then drops them. A lost
+          // claim drops them at once, since another runner may hold the run now.
+          const held = new AbortController();
+          const drop = () => held.abort(deps.signal.reason);
+          const cut = () => void (stopped?.kind !== "shutdown" && drop());
+          deps.signal.addEventListener("abort", cut, { once: true });
+          if (deps.signal.aborted) cut();
+          const holds = new SpecHolds();
+          holds.logTo((line) => host.log?.(`pane ${claim.runId}: ${line}`));
+          const cli = launch.pane === PI_CLI ? PI_CLI : CODEX_CLI;
+          const name = cli === PI_CLI ? "pi" : "Codex";
+          let session: { stop(end?: SessionEnd): Promise<void>; readonly ended: Promise<string> } | undefined;
+          const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+          let mirror: ((drain?: boolean) => Promise<void>) | undefined;
+          // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
+          // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
+          // next claim restores the thread whole. A lost claim writes nothing more.
+          const lastMirror = async (drained: boolean) => {
+            if (stopped?.kind !== "shutdown" || !mirror) return;
+            writeCtx = withAbortSignal(AbortSignal.timeout(LAST_MIRROR_MS), BACKGROUND_CONTEXT);
+            await mirror(drained).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
+          };
+          let paneMcp: PaneMcp | undefined;
+          try {
+            // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
+            await rm(home, { recursive: true, force: true });
+            const sessionHome = join(home, cli === PI_CLI ? "pi-agent" : "codex-home");
+            const sizes = await restoreThreads(sessionHome, previous);
+            // Its real path, taken now, before the CLI starts: the mirror reads beneath it alone (mirrorThreads).
+            const sessionHomeReal = await realpath(sessionHome);
+            // A Codex pane's runner Codex, fetched now, while the workspace is mounted and the repository cloned (it needs
+            // neither), into the server's data directory, which outlives the machine's home (a hosted server's is new at each
+            // deploy). A pi pane's pi is the one serve ships with (pi-attach.ts PI_BINARY).
+            const runnerBinary = cli !== CODEX_CLI
+              ? Promise.resolve(undefined)
+              : host.paneCodex?.binary !== undefined
+                ? Promise.resolve(host.paneCodex.binary)
+                : (host.paneCodex?.fetch ?? (async (cache: string) => (await import("./codex-attach.js")).runnerCodex(cache)))(join(host.data, "cache", "codex"));
+            runnerBinary.catch(() => undefined);
+
+            // The run's model route, as any claim of the run reads it (adapter-run-spec.ts).
+            // A pane offers the server's web_search and web_fetch whatever its agent grants (runs-over-store.ts resolves them
+            // on its plane), so its keys and its gate are read as of a revision that grants both: the web keys saved in
+            // Settings are scoped to the tools that use them (run-secrets.ts keysFor).
+            const grants = (revision.body as { tools?: readonly string[] }).tools ?? [];
+            const webRevision = { ...revision, body: { ...(revision.body as object), tools: [...new Set([...grants, "web_search", "web_fetch"])] } };
+            const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
+            const runKey = await claimModelKey({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId);
+            if (keyedAtClaim(runKey)) withoutModelKeys(toolEnv);
+            if (runKey) holdRunKey(deps.redact, runKey);
+            holdClaimed(deps.redact, toolEnv);
+            const modelEnv = claimModelEnv(host.env, [toolEnv], runKey, claim);
+            // The run's resolved tool plane (its web tools' providers, kept in its launch), as a headless claim hands it
+            // (cli-run-spec.ts cliRunEnv), never the runner's own: the pane's web_search and web_fetch read it there.
+            delete modelEnv[TOOL_PLANE_ENV];
+            if (launch.plane && Object.keys(launch.plane).length) Object.defineProperty(modelEnv, TOOL_PLANE_ENV, { value: JSON.stringify(launch.plane), enumerable: true, writable: true, configurable: true });
+            const body = revision.body as { model?: string; instructions?: unknown };
+            let route: ModelRoute | undefined;
+            // Codex's model on Codex's wire (paneModel); pi's the run's route, as a native pi run reaches it.
+            const model = cli === PI_CLI
+              ? { pi: true as const, route: (route = await host.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, redact)) }
+              : { pi: false as const, codex: await paneModel(launch.model, body.model, modelEnv, async (named) => (route = await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact))) };
+            const modelName = model.pi ? model.route.model : model.codex.model;
+            // The session's one model as the cap prices it: every request of the session goes on it (the session's policy).
+            const capModel = route ? capModelOf(route) : planCapModel(modelName, "openai-responses", null);
+            await planBeforeRun(modelEnv, (model.pi ? model.route.provider.plan : model.codex.plan) ? { provider: PLAN_PROVIDER } : undefined);
+
+            // The agent's disk: its Archil disk where the server keeps one (Mode 2), else this machine.
+            const archilSettings = await loadArchilSettings(host.store, host.env);
+            const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
+            const noExec = noExecRegionOf(archilSettings);
+            const archil = archilSettings === undefined
+              ? undefined
+              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
+            holds.hold({ archil, keys: archil });
+            // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
+            // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
+            const ws = archil === undefined
+              ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
+              : await openRunWorkspace({ mode: 2, folder: "agent", agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+            holds.hold({ ws });
+
+            // A sandbox each time the session needs one: the claim's computer, made anew (its own create request), the
+            // agent's workspace mounted. Its mount credential is the claim's, revoked at the claim's end, not at each release.
+            // Started now (startNow): a sandbox left for later is made at the run's first tool call of it, and a pane's
+            // commands come from its Codex session, never from a tool call of the run's.
+            let made = 0;
+            const claimBox = async (lost?: (words: string) => void) => {
+              const again = made++;
+              const computer = await host.computerForClaim(
+                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
+                host.store,
+                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+              );
+              const box = computer.computer;
+              if (!box || box.kind !== "sandbox") {
+                await computer.release("ended").catch(() => undefined);
+                throw new Error(`A ${name} pane's commands run in a sandbox, and this agent's computer is none.`);
+              }
+              return { box, fresh: computer.fresh === true, release: () => computer.release("ended") };
+            };
+            // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom). The last one's
+            // release while it runs: its mount holds the disk till it ends.
+            let liveBox: Awaited<ReturnType<typeof claimBox>>["box"] | undefined;
+            let boxGoing: Promise<unknown> | undefined;
+            // A sandbox its provider lost is let go (the session's sharedBox), and the next need makes a new one: its commands
+            // come from outside the run's tool calls, where the claim starts none in place of a lost one (lostAware).
+            const makeBox = async (lost: (words: string) => void): Promise<CodexBox> => {
+              const { box, release } = await claimBox(lost);
+              liveBox = box;
+              return {
+                client: box.computer.client,
+                release: () => {
+                  if (liveBox === box) liveBox = undefined;
+                  const going = release();
+                  boxGoing = going.catch(() => undefined);
+                  return going;
+                },
+              };
+            };
+
+            // The agent's repository (agent-repo.ts): cloned into the workspace once, when it has no .git, with a token
+            // for that one repository the agent never sees; every thread is told what was found or made, or why not.
+            // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
+            // mounted (a computer only this claim has run anything in), let go once the clone is done.
+            const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
+            const repoAccess = {
+              workspace: ws.workspace,
+              repo: launch.repo,
+              ...(github?.mint ? { mint: github.mint } : {}),
+              ...(github?.revoke ? { revoke: github.revoke } : {}),
+              hold: (secrets: readonly string[]) => deps.redact.hold(secrets),
+              ...(host.githubWeb ? { web: host.githubWeb } : {}),
+            };
+            const repoNote = await cloneAgentRepo({
+              ...repoAccess,
+              signal: held.signal,
+              ...(mode === 2 && noExec
+                ? {
+                    execIn: async () => {
+                      const { box, fresh, release } = await claimBox();
+                      if (!fresh) {
+                        await release().catch(() => undefined);
+                        throw new Error("the agent's sandbox is not one this claim started, so the server hands it no GitHub token");
+                      }
+                      return { workspace: await ws.workspace.attach(box.computer, box.check), release };
+                    },
+                  }
+                : {}),
+            });
+            host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
+            // The agent's own MCP servers (its revision's `mcp:` grants), opened for the claim as a headless run's are
+            // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
+            // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's
+            // one gate first, the web tools' (paneGated below). A per_run server the run was handed no credential for is
+            // left out, said in the run's log.
+            const body0 = revision.body as { tools?: readonly string[]; toolSettings?: unknown };
+            const claimMcp = grants.some((grant) => grant.startsWith("mcp:"))
+              ? await mcpWhereHeld({
+                  claim,
+                  store: host.store,
+                  sealKey: host.sealKey,
+                  grants,
+                  // The gateway's one record on the run's root (an unpriced call's "not metered") goes in the pane's journal.
+                  harness: { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never },
+                  toolSettings: body0.toolSettings,
+                  work: async () => ws.workspace,
+                  launchInput: launch.input,
+                  hold: (values) => deps.redact.hold(values),
+                  redact,
+                  githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
+                  ...mcpOriginsOf(host),
+                  ...(await mcpReachOf(host)),
+                  say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
+                  ...claimMetering(host, undefined, launch),
+                })
+              : undefined;
+            holds.hold({ passed: claimMcp });
+            // Each served tool by the name the pane's journal records it under (<server>.<tool>), to its catalog name.
+            const servedCatalog = new Map<string, string>();
+            const agentServers = new Map<string, PaneServerTool[]>();
+            for (const tool of claimMcp?.tools ?? []) {
+              const catalog = claimMcp!.catalogOf(tool.name);
+              const named = catalog === undefined ? undefined : mcpNameOf(catalog);
+              if (!catalog || !named) continue;
+              const served: PaneServerTool = {
+                name: named.tool,
+                description: tool.description,
+                input: tool.inputSchema,
+                replaySafe: tool.replay === "safe",
+                catalog,
+                call: async (args, signal, callId) => {
+                  const answer = await tool.call(args, { callId, signal } as never);
+                  return { ok: answer.isError !== true, text: answer.text };
+                },
+              };
+              servedCatalog.set(`${named.server}.${named.tool}`, catalog);
+              agentServers.set(named.server, [...(agentServers.get(named.server) ?? []), served]);
+            }
+            const servers: PaneServer[] = [...agentServers].map(([name, tools]) => ({ name, tools }));
+
+            // The agentrun MCP server: web_search and web_fetch, the server's own reach of the web past the sandbox's egress, on
+            // the claim's keys (the tools' env, Settings-saved web keys among them, as a headless run's web tools read it, with
+            // the model's env over it and the run's plane); and, with a repository, push_branch and open_pull_request, the
+            // server's git and GitHub on the agent's behalf. modelEnv's own properties are copied whole (a key read later is
+            // a getter), and modelEnv itself stays the model's alone.
+            const webEnv: NodeJS.ProcessEnv = { ...toolEnv };
+            Object.defineProperties(webEnv, Object.getOwnPropertyDescriptors(modelEnv));
+            // Each web call and each call of an agent's server asked of the run's one gate first, as a headless run's is
+            // (adapter-run-spec.ts adapterRunGate): the tool settings read at each call (a deny saved since stops it; an MCP
+            // tool's pin effect and arguments as the claim's MCP reads them), then the run's tool quotas, counted over the
+            // calls the run's journal shows (the pane's are journaled as agentrun.<tool>, a server's as <server>.<tool>),
+            // asked as of webRevision. A call the gate would put to a person is refused: a pane's call has no card to wait on.
+            const catalogOf = (wire: string) => (wire.startsWith(`${PANE_MCP_NAME}.`) ? wire.slice(PANE_MCP_NAME.length + 1) : servedCatalog.get(wire));
+            const paneGate = await adapterRunGate(host.store, claim, webRevision as never, ws.workspace, undefined, {
+              facts: undefined,
+              ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}),
+              ...(claimMcp ? { effectOf: (name: string) => claimMcp.effectOf(name), argumentsOf: (name: string) => claimMcp.argumentsOf(name) } : {}),
+              catalogOf,
+            });
+            const paneCalls = async (tool: string | ((name: string, args: unknown) => boolean)) => toolCalls(await journalEntries(journal, writeCtx), typeof tool === "string" ? (name: string) => name === tool || catalogOf(name) === tool : tool);
+            const paneGated: PaneMcpOptions["gate"] = async (tool, input, callId) => {
+              const answer = await paneGate({ tool, args: input, callId } as never, { ran: paneCalls });
+              if (answer === "allow") return undefined;
+              if (answer === "deny") return deniedText(tool, undefined, paneGate.permissions.denyFrom(tool));
+              if (typeof answer === "object" && "deny" in answer) return answer.deny;
+              const because = typeof answer === "object" && answer.because ? ` (${answer.because})` : "";
+              return `${paneGate.askedAs?.(tool, input) ?? tool} is set to ask a person first${because}, and a pane's call has no one to ask: it was not run.`;
+            };
+            paneMcp = await startPaneMcp({
+              ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
+              // In Mode 2 the session's sandbox mounts the agent's disk exclusively while it lives: a command on the disk waits
+              // behind that mount (archil-exec.ts, past a push's time), and the disk's file API may not have what the sandbox
+              // wrote. So a push while it lives copies the git folder out through the sandbox itself, and pushes from the copy
+              // here; with none live, the disk is free and the push runs as before.
+              ...(launch.repo !== undefined && mode === 2
+                ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, live.check), where: "copy" as const })) }
+                : {}),
+              ...(host.githubApi ? { api: host.githubApi } : {}),
+              web: (host.paneWeb ?? serverWeb)(webEnv),
+              gate: paneGated,
+              ...(servers.length ? { servers } : {}),
+              journal: (kind, data) => append(kind, data),
+              redact,
+              hold: (secrets) => deps.redact.hold(secrets),
+              log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
+            });
+
+            // The session's one activity clock: its work (a model request, a request in the sandbox, a person's command) and
+            // its TUIs attached. The sandbox goes once nothing has worked for its idle time; the pane parks once, besides, no
+            // TUI has been attached for idleMs.
+            const clock = activityClock();
+
+            // Each model request judged by the cap's one rule (the kernel's beforeRequestOf, as every run's): its input bound
+            // and the output it asks priced at the session's model, beside what the run spent and what its requests in flight
+            // hold, its output limited to what the cap has left. Admitted one at a time, so two requests at once never both
+            // take room only one fits; a refusal is the request's, in the rule's words, and a raise sends the next.
+            let turn = previous.filter((e) => e.kind === RUNNER_RECORDS.request).length;
+            const book = async (kind: string, data: Record<string, unknown>) => {
+              bookedOne(kind, data);
+              await append(kind, data);
+            };
+            const rule = beforeRequestOf({ capUsd: () => capUsd, modelOf: () => capModel });
+            const flying = new Map<number, InFlight>();
+            // What the run spent: every booked request but this claim's in flight, which the rule counts at their holds.
+            const spentNow = () => bookedSpend(booked.filter((e) => !(e.kind === RUNNER_RECORDS.request && flying.has(turnOf(e.data) as number))) as never, "model").usd;
+            let admitting: Promise<unknown> = Promise.resolve();
+            const hooks: ModelProxyHooks = {
+              beforeRequest: async (request) => {
+                const admit = admitting.then(async () => {
+                  const next = turn + 1;
+                  const answer = await rule({ ...request, key: "pane", label: "pane", turn: next, maxTurns: null, spentUsd: spentNow(), inFlight: [...flying.values()] });
+                  if (answer && "refuse" in answer) throw new Error(answer.refuse);
+                  const holdUsd = answer?.holdUsd;
+                  const outputTokensMax = answer?.outputTokensMax;
+                  turn = next;
+                  flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
+                  clock.work.start();
+                  try {
+                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}) });
+                  } catch (error) {
+                    flying.delete(next);
+                    clock.work.end(Date.now());
+                    throw error;
+                  }
+                  return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}) };
+                });
+                admitting = admit.catch(() => undefined);
+                return admit;
+              },
+              afterRequest: async (usage, ticket) => {
+                const at = (ticket as { turn?: number } | undefined)?.turn ?? turn;
+                try {
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true });
+                } finally {
+                  flying.delete(at);
+                  clock.work.end(Date.now());
+                }
+              },
+            };
+
+            const live = await claimLiveAt(host, claim.runId);
+            const hand = {
+              put: (handover: Parameters<typeof putAgentAttach>[3]) => {
+                deps.redact.hold([handover.token]);
+                if (!host.sealKey) throw new Error("A pane runs in its runner's process, which holds the seal key.");
+                return putAgentAttach(host.store, host.sealKey, claim, handover);
+              },
+              drop: () => host.store.agentAttaches.drop(claim, cli),
+            };
+            const paneLog = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
+            const common = {
+              runId: claim.runId,
+              makeBox,
+              dir: join(home, "private"),
+              hooks,
+              ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
+              ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
+              hand,
+              clock,
+              ...(host.paneTimes?.boxIdleMs !== undefined ? { boxIdleMs: host.paneTimes.boxIdleMs } : {}),
+              ...(process.env.PATH ? { path: process.env.PATH } : {}),
+              redact,
+              log: paneLog,
+              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository.
+              instructions: [typeof body.instructions === "string" ? body.instructions.trim() : "", repoNote.note].filter(Boolean).join("\n\n"),
+            };
+            // A pane MCP tool call may push or check out a branch (CHECKOUT_MS each way), so it gets their time and some.
+            const mcpTimeoutSec = Math.ceil(CHECKOUT_MS / 1000) * 2 + 30;
+            if (model.pi) {
+              const { startPiAttach } = await import("./pi-attach.js");
+              // The session pi goes on with: the one it was switched to last (a /resume to an older one with no turn since
+              // leaves another file the last that grew), else the last one that grew, as the journal holds them.
+              const pathOf = (kind: string) => (previous.filter((e) => e.kind === kind).at(-1)?.data as { path?: unknown } | undefined)?.path;
+              const on = [pathOf(PI_SESSION), pathOf(ROLLOUT)].find((path): path is string => typeof path === "string" && sizes.has(path));
+              const resume = on !== undefined ? join(sessionHome, SESSIONS, on) : undefined;
+              const sessions = join(sessionHome, SESSIONS);
+              const onSession = (file: string) => {
+                const path = relative(sessions, file);
+                if (!path || path.startsWith("..") || isAbsolute(path)) return;
+                void append(PI_SESSION, { path }).catch((error: unknown) => paneLog(`the session pi switched to could not be journaled: ${(error as Error)?.message ?? error}`));
+              };
+              session = await startPiAttach({
+                ...common,
+                agentDir: sessionHome,
+                ...(resume ? { session: resume } : {}),
+                onSession,
+                route: model.route,
+                ...(host.panePi?.binary ? { binary: host.panePi.binary } : {}),
+                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec, servers: paneMcp.servers } } : {}),
+              });
+            } else {
+              const { startCodexAttach } = await import("./codex-attach.js");
+              const binary = await runnerBinary;
+              session = await startCodexAttach({
+                ...common,
+                home: sessionHome,
+                model: model.codex,
+                ...(binary !== undefined ? { binary } : {}),
+                ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
+                ...(host.paneCodex?.jail ? { jail: host.paneCodex.jail } : {}),
+                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: paneMcp.token, toolTimeoutSec: mcpTimeoutSec, servers: paneMcp.servers } } : {}),
+              });
+            }
+            clock.touched(Date.now());
+
+            // The threads mirrored as they grow; one read at a time. A mirror that failed (its caller said why) holds up none
+            // after it: `sizes` moves only past what was written, so the next one writes what it did not.
+            let mirroring = Promise.resolve();
+            // `drain` once the session has stopped and nothing writes the files (mirrorThreads): a tick reads each once.
+            mirror = (drain = false) => {
+              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), { drain }));
+              mirroring = attempt;
+              return attempt;
+            };
+
+            // Until a stop, the session's own end, or idleMs with nothing using it.
+            const ended = session.ended.then((why) => `${name}'s session ended: ${why}`);
+            let sessionEnd: string | undefined;
+            void ended.then((why) => {
+              sessionEnd = why;
+              wake?.();
+            });
+            while (!stopped && !deps.signal.aborted && sessionEnd === undefined) {
+              // One wait per tick: its abort listener goes with it, whether the timer, a wake or the abort ends it, so a
+              // long-lived pane holds one at a time.
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  clearTimeout(timer);
+                  deps.signal.removeEventListener("abort", done);
+                  resolve();
+                };
+                const timer = setTimeout(done, mirrorMs);
+                wake = done;
+                deps.signal.addEventListener("abort", done, { once: true });
+              });
+              await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its session files could not be mirrored: ${(error as Error)?.message ?? error}`));
+              if (clock.unusedFor(Date.now()) >= idleMs) break;
+            }
+
+            // The session stopped first, so its files are whole; then their last growth mirrored. Its attached clients are
+            // told why: a person's stop ends the run, anything else leaves it to attach to again.
+            await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
+            session = undefined;
+            if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
+            await mirror(true);
+            const patch = { costUsd: spend() };
+            if (stopped?.kind === "command") {
+              const end = paneEnd(stopped.cancel);
+              await append(KINDS.end, end, { ...end, ...patch }, stopped.commandId);
+              return { state: "stopped" as const };
+            }
+            if (sessionEnd !== undefined) {
+              const message = redact(sessionEnd);
+              await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, ...patch });
+              return { state: "failed" as const, error: { code: "pane_ended", message } };
+            }
+            const summary = `Nothing used the session for ${Math.round(idleMs / 60_000)} min: attach to wake it.`;
+            await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
+            return { state: "parked" as const };
+          } catch (error) {
+            // Drained only behind a stop that held: a session whose stop failed may still be writing.
+            const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
+            if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
+            await mirror?.(drained).catch(() => undefined);
+            const message = redact(error instanceof Error ? error.message : String(error));
+            if (stopped?.kind === "command") {
+              const end = paneEnd(stopped.cancel);
+              await append(KINDS.end, end, { ...end, costUsd: spend() }, stopped.commandId);
+              return { state: "stopped" as const };
+            }
+            await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
+            return { state: "failed" as const, error: { code: "pane_failed", message } };
+          } finally {
+            // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
+            // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            deps.signal.removeEventListener("abort", cut);
+            await paneMcp?.close().catch(() => undefined);
+            // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App
+            // token revoked and its refresh stopped, on a park, a stop, a failure and a start that threw alike.
+            holds.releasePassed();
+            await holds.release();
+            drop();
+            await rm(home, { recursive: true, force: true }).catch(() => undefined);
+          }
+        };
+        const running = work();
+        settled = running;
+        return running;
+      },
+    };
+  };
+}
+
+/** Codex's thread files written into `home`'s sessions/ from the journal's rollout pieces, in order; answers each file's
+ *  size, where its mirror starts. */
+/** pane-mcp's `pushFrom` for a session whose sandbox mounts the agent's disk (Mode 2). The push is work on the session's
+ *  clock from before it picks where to read until it ends, so the sandbox's idle time never lets it go under the copy
+ *  (codex-attach.ts sharedBox). A release already under way is waited out first: its mount holds the disk till it ends,
+ *  and a push on the disk would wait behind it. Then a live sandbox is read through (`read`); with none, the disk. */
+export function pushThroughBox<B>(clock: () => ActivityClock, live: () => B | undefined, going: () => Promise<unknown> | undefined, read: (box: B) => Promise<Pick<PushOptions, "workspace" | "where">>): NonNullable<PaneMcpOptions["pushFrom"]> {
+  return async (push) => {
+    const work = clock().work;
+    work.start();
+    try {
+      await going();
+      const box = live();
+      return await push(box === undefined ? undefined : await read(box));
+    } finally {
+      work.end(Date.now());
+    }
+  };
+}
+
+export async function restoreThreads(home: string, entries: readonly { kind: string; data?: unknown }[]): Promise<Map<string, number>> {
+  const files = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.kind !== ROLLOUT) continue;
+    const { path, text } = (entry.data ?? {}) as { path?: unknown; text?: unknown };
+    if (typeof path !== "string" || typeof text !== "string" || !safePath(path)) continue;
+    files.set(path, (files.get(path) ?? "") + text);
+  }
+  const sizes = new Map<string, number>();
+  await mkdir(join(home, SESSIONS), { recursive: true, mode: 0o700 });
+  for (const [path, text] of files) {
+    const at = join(home, SESSIONS, path);
+    await mkdir(dirname(at), { recursive: true, mode: 0o700 });
+    await writeFile(at, text, { mode: 0o600 });
+    sizes.set(path, Buffer.byteLength(text));
+  }
+  return sizes;
+}
+
+/** Each thread file under `home`'s sessions/ read past what was mirrored (`sizes`, by path), up to its last whole line,
+ *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again.
+ *
+ *  The runner reads here what the pane's CLI writes: everything beneath `home` is the CLI's to change, links and renames
+ *  included, while this reads. So `home` is the real path the runner made, taken before the CLI started (its parent is
+ *  not the CLI's to write, so it stays put); sessions/ must be a folder there, not a link; and each file is read from a
+ *  handle opened without following a link, that is a regular file with one name, at the very path it was looked up at
+ *  (no folder on the way swapped for a link). Anything else is skipped: nothing it names reaches the journal. */
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, opts: { drain?: boolean } = {}): Promise<void> {
+  const root = join(home, SESSIONS);
+  if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
+  for (const at of await filesUnder(root)) {
+    const path = relative(root, at).split(sep).join("/");
+    if (!safePath(path)) continue;
+    // One read a file, at most MIRROR_READ_MAX, at a tick: the CLI is live and may write a file in place for as long as
+    // it likes, so a tick that read on until a file was whole could last as long, its loop's checks (a stop, the idle
+    // limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
+    // read by read, to the last whole line, so the last mirror before the home goes leaves nothing behind.
+    for (;;) {
+      const from = sizes.get(path) ?? 0;
+      const grown = await ownGrowth(at, from);
+      if (!grown) break;
+      // Up to its last whole line; a read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
+      // read) up to its last character's start instead, so the line goes in pieces, joined again by restoreThreads.
+      const end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_READ_MAX ? charStart(grown) : 0);
+      if (end === 0) break;
+      await put(path, grown.subarray(0, end).toString("utf8"));
+      sizes.set(path, from + end);
+      if (!opts.drain || grown.length < MIRROR_READ_MAX) break;
+    }
+  }
+}
+
+/** The most one read of a thread file holds: a larger growth is read over the next ticks, or read by read by a mirror
+ *  that drains (after the CLI's session stopped). */
+const MIRROR_READ_MAX = 16 * 1024 * 1024;
+
+/** Where the last UTF-8 character in `bytes` starts (the index of its last byte that continues none). */
+const charStart = (bytes: Buffer): number => {
+  let at = bytes.length - 1;
+  while (at > 0 && (bytes[at]! & 0xc0) === 0x80) at--;
+  return at;
+};
+
+/** Whether a handle's path is checked through /proc/self/fd: everywhere but macOS, which has none. A Linux host without
+ *  /proc keeps this check, which then reads nothing. */
+const PROC_FD = process.platform !== "darwin";
+
+/** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
+ *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. Where the
+ *  host names a handle's path (`procFd`), that path must be `at`; elsewhere (macOS), `at` must be its own real path (no
+ *  link above it) and the file there the handle's own, by device and inode: with no other name, a file a link led the
+ *  open to elsewhere is never the one at `at`. The macOS check doesn't hold against a folder above `at` swapped for a
+ *  link while it reads (the open can go through the link while the checks after it see the real folder); it runs only on macOS,
+ *  where a pane has no jail. */
+export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Promise<Buffer | undefined> {
+  const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
+  if (!file) return undefined;
+  try {
+    const held = await file.stat();
+    if (!held.isFile() || held.nlink !== 1 || held.size <= from) return undefined;
+    if (procFd) {
+      if ((await readlink(`/proc/self/fd/${file.fd}`).catch(() => undefined)) !== at) return undefined;
+    } else {
+      if ((await realpath(at).catch(() => undefined)) !== at) return undefined;
+      const there = await lstat(at).catch(() => undefined);
+      if (!there || there.dev !== held.dev || there.ino !== held.ino) return undefined;
+    }
+    const grown = Buffer.alloc(Math.min(held.size - from, MIRROR_READ_MAX));
+    const { bytesRead } = await file.read(grown, 0, grown.length, from);
+    return grown.subarray(0, bytesRead);
+  } finally {
+    await file.close();
+  }
+}
+
+/** A path under sessions/ that stays there: relative, no `..`, no empty part. */
+const safePath = (path: string) => path.length > 0 && !path.startsWith("/") && path.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+
+async function filesUnder(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const at = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await filesUnder(at)));
+    else if (entry.isFile()) out.push(at);
+  }
+  return out.sort();
+}
+
+export type { Claim };

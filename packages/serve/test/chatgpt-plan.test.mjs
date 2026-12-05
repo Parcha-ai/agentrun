@@ -1490,7 +1490,7 @@ test("a change of state the server reads whose change callback fails is owed, sa
   await plan.refresh();
   assert.equal(calls, 1);
   assert.equal(plan.state, "signed_in");
-  assert.deepEqual(logged, [{ chatgpt: "changed_failed", reason: "SQLITE_BUSY" }]);
+  assert.deepEqual(logged, [{ chatgpt: "changed_failed", reason: "SQLITE_BUSY", level: "error" }]);
   fail = false;
   await plan.refresh();
   assert.equal(calls, 2, "the failed change of state is taken at the next read");
@@ -2050,7 +2050,7 @@ test("a stop whose drain bound runs out with a renewal still out says so, and a 
   const renewing = plan.token().catch((error) => error);
   await until(() => openai.refreshes === 1, "the renewal is out at OpenAI");
   await stopRenewals(store, 50, log);
-  assert.deepEqual(lines, [{ chatgpt: "renewal_drain_cut", out: "1", heard: 0 }], "the cut drain says how many renewals were still out");
+  assert.deepEqual(lines, [{ chatgpt: "renewal_drain_cut", out: "1", level: "warn", heard: 0 }], "the cut drain says how many renewals were still out, at warn");
   // The store closes; OpenAI answers the refresh after it.
   closed = true;
   release();
@@ -2058,7 +2058,7 @@ test("a stop whose drain bound runs out with a renewal still out says so, and a 
   assert.match(String(error?.message), /try again in a moment/);
   const issued = openai.issued.at(-1);
   const unsaved = lines.find((line) => line.chatgpt === "renewed_pair_unsaved");
-  assert.deepEqual(unsaved, { chatgpt: "renewed_pair_unsaved", write: "refused", heard: 0 }, `said before the revocation: ${JSON.stringify(lines)}`);
+  assert.deepEqual(unsaved, { chatgpt: "renewed_pair_unsaved", write: "refused", level: "error", heard: 0 }, `said before the revocation, at error: ${JSON.stringify(lines)}`);
   assert.equal(openai.revocationsOf(issued.refresh), 1, "and the pair saved nowhere is revoked at OpenAI");
   const said = JSON.stringify(lines);
   assert.ok(!said.includes(issued.refresh) && !said.includes(issued.access), "no token in the log");

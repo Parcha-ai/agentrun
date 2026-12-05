@@ -7,8 +7,9 @@
 // so the model never sees what it names). A local `$ref` into `$defs` is fine. Each adapter's `check()` calls this
 // first, then adds only its own harness's measured refusals.
 import { Ajv2020 } from "ajv/dist/2020.js";
-
-let metaschema: Ajv2020 | undefined;
+// The 2020-12 meta-schema, compiled at build time (scripts/build-metaschema.mjs): a live Ajv compiles it on its first
+// check, about 100 ms of a run's start.
+import validateMetaschema from "./metaschema-2020.js";
 
 const isPlain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const pointer = (path: string) => path || "/";
@@ -44,10 +45,9 @@ export function toolSchemaProblems(tool: string, schema: unknown): string[] {
   if (dialect !== undefined && !(typeof dialect === "string" && DIALECTS.has(dialect.replace(/#$/, "")))) {
     problems.push(`${tool}: /$schema: ${String(JSON.stringify(dialect)).slice(0, 80)} names no JSON Schema dialect (2020-12, 2019-09, draft-07, -06 or -04)`);
   }
-  metaschema ??= new Ajv2020({ strict: false, allErrors: true });
   let valid: boolean;
   try {
-    valid = metaschema.validateSchema(body) as boolean;
+    valid = validateMetaschema(body);
   } catch (error) {
     problems.push(`${tool}: /: ${String((error as Error)?.message ?? error).slice(0, 120)} (not valid JSON Schema 2020-12)`);
     valid = true;
@@ -55,7 +55,7 @@ export function toolSchemaProblems(tool: string, schema: unknown): string[] {
   if (!valid) {
     // One problem per place: the metaschema's own anyOf wrappers repeat a place's failure.
     const seen = new Set<string>();
-    for (const error of metaschema.errors ?? []) {
+    for (const error of validateMetaschema.errors ?? []) {
       if (error.keyword === "anyOf" || seen.has(error.instancePath)) continue;
       seen.add(error.instancePath);
       problems.push(`${tool}: ${pointer(error.instancePath)}: ${error.message ?? "invalid"} (not valid JSON Schema 2020-12)`);

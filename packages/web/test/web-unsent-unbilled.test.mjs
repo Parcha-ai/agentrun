@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { keyedClient } from "../dist/providers/keyed.js";
 import { searchBreaker, searchInTurn } from "../dist/search.js";
 import { network } from "./fixtures/fake-network.mjs";
@@ -20,23 +20,23 @@ const fetchFailed = (code, said = `connect ${code}`) => new TypeError("fetch fai
 const DNS = () => fetchFailed("ENOTFOUND", "getaddrinfo ENOTFOUND api.example");
 const RESET = () => fetchFailed("ECONNRESET", "read ECONNRESET");
 
-/** A Pay that books as serve's paidRequest does: admitted, sent, then settled at the fee on a 2xx, a 408, a 5xx or a
- *  throw, and at $0 on any other 4xx. `settles` holds each settle; `admitted` counts the requests it was asked to pay. */
+/** A Pay that books as serve's paidRequest does: admitted, sent, then settled at what it said (settledUsd: the fee on a
+ *  2xx, a 408 or a 5xx, $0 on any other 4xx or one never sent), or at the fee on a throw. `settles` holds each settle;
+ *  `admitted` counts the requests it was asked to pay. */
 function capLike() {
   const settles = [];
   let admitted = 0;
-  const billed = (status) => (status >= 200 && status < 300) || status === 408 || status >= 500;
   const pay = async (fee, send) => {
     admitted += 1;
-    let response;
+    let sent;
     try {
-      response = await send();
+      sent = await send(fee.usd);
     } catch (error) {
       settles.push([fee.name, fee.usd]);
       throw error;
     }
-    settles.push([fee.name, billed(response.status) ? fee.usd : 0]);
-    return response;
+    settles.push([fee.name, web.settledUsd(sent, fee.usd)]);
+    return web.settledCharge(sent, fee.usd);
   };
   return { pay, settles, admitted: () => admitted };
 }
@@ -56,7 +56,7 @@ const PROVIDERS = [
   ["firecrawl", { search: "Firecrawl's search", fetch: "Firecrawl's scrape" }],
   ["parallel", { search: "Parallel's search", fetch: "Parallel's extract" }],
 ];
-const call = (w, op, options = {}) => (op === "search" ? w.search("widgets", options) : w.fetch(PUBLIC, options));
+const call = (w, op, options = {}) => (op === "search" ? w.search({ objective: "widgets" }, options) : w.fetch(PUBLIC, options));
 
 for (const [provider, names] of PROVIDERS) {
   for (const op of ["search", "fetch"]) {
@@ -178,12 +178,11 @@ test("a stop that lands while the cap admits the request (before its send) settl
 test("an unsent request whose settle failed: its receipt line keeps the hold, as the cap keeps it, and says why", async () => {
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const pay = async (_fee, send, _charged, settled) => {
-    const response = await send();
-    settled?.(false);
-    return response;
+  const pay = async (fee, send) => {
+    await send(fee.usd);
+    return { kind: "held", usd: fee.usd };
   };
   const w = web.createWeb({ order: { search: ["exa"], fetch: ["exa"] }, keys: { exa: KEY }, send: { exa: async () => { throw DNS(); } }, guard, pay, now: () => START });
-  const { receipt } = await w.search("widgets");
+  const { receipt } = await w.search({ objective: "widgets" });
   assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0.007, "Exa's list price for a auto search of 10 results; its settle failed, so the hold stands, not $0 (not sent: ENOTFOUND)"]]);
 });

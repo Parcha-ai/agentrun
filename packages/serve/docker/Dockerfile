@@ -83,8 +83,8 @@ RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
  && chmod -R a+rX,go-w dist
 
 # agentrun-runas (packages/serve/runas), the helper that starts each run's process as a uid of its own, and agentrun-jail
-# (its jail/ folder), which starts a codemode script's host confined, each built for this image's architecture alone,
-# from their own folder; the final stage copies them.
+# (its jail/ folder), which starts a codemode script's host, or a pane's CLI, confined, each built for this image's
+# architecture alone, from their own folder; the final stage copies them.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runas
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
@@ -141,6 +141,7 @@ RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-d
  && rm -rf /tmp/pnpm-store
 COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
+COPY packages/dsl/schema packages/dsl/schema
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/web/src/text-urls.ts packages/web/src/
@@ -194,6 +195,16 @@ RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
     install -d -m 0755 /opt/harnesses \
  && if [ -n "$AGENTRUN_BAKE_HARNESSES" ]; then node packages/serve/scripts/bake-harnesses.mjs /opt/harnesses "$AGENTRUN_BAKE_HARNESSES"; fi \
  && chmod -R go-w /opt/harnesses
+# The pinned Codex a Codex pane runs (runner/codex-attach.ts ATTACH_CODEX_VERSION: its agent loop on the server), laid at
+# /opt/agentrun-codex (BAKED_CODEX, outside the tree image-check.sh reads) by the pane's own script, its platform package
+# checked against the pinned integrity before it is unpacked (scripts/bake-pane-codex.mjs). A pane's start then fetches
+# no Codex on the server: the script finds this copy first. AGENTRUN_BAKE_PANE_CODEX=0 leaves it out, and a pane fetches it
+# on first use, as before.
+ARG AGENTRUN_BAKE_PANE_CODEX=1
+RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
+    install -d -m 0755 /opt/agentrun-codex \
+ && if [ "$AGENTRUN_BAKE_PANE_CODEX" = 1 ]; then node packages/serve/scripts/bake-pane-codex.mjs /opt/agentrun-codex; fi \
+ && chmod -R a+rX,go-w /opt/agentrun-codex
 
 # Every package the release packs (scripts/pack-packages.mjs, the list verify-packages packs and checks), packed from this
 # build as npm packs it, the computer package with the daemon its own stage built for both architectures. The image is laid
@@ -214,12 +225,12 @@ FROM deps AS runtime-deps
 RUN rm -rf node_modules/@anthropic-ai/claude-agent-sdk node_modules/@anthropic-ai/claude-agent-sdk-* \
       node_modules/@anthropic-ai/claude-code node_modules/.bin/claude \
       node_modules/@openai/codex node_modules/@openai/codex-* node_modules/.bin/codex \
-      node_modules/@parcha/agentrun-computer-bench \
+      node_modules/@parcha/agentrun-computer-bench node_modules/@parcha/agentrun-slack \
  && find /src/node_modules ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
 
 # The packages the image runs, each laid from its archive (lay-packages.mjs) beside its own node_modules from the install,
 # so the image runs the files npm ships and none of the checkout's: no source, no test, no build script. The workspace's
-# other packages (computer-bench, which the release does not pack) go, and their links went above. Then what the image
+# other packages (computer-bench and slack, which the release does not pack) go, and their links went above. Then what the image
 # adds that no package ships, each named: serve's docker/ (the entrypoint's start.sh, the checks the build runs), the two
 # operator scripts an image runs (dial-conformance.mjs, and bake-harnesses.mjs, which an image built from this one bakes
 # its harnesses with), phoned and the computerd fixture (their own stages). Every file ends readable by all and writable
@@ -390,6 +401,7 @@ COPY --from=runtime-deps --chown=root:root /src/node_modules /opt/agentrun/node_
 COPY --from=layout --chown=root:root /src/packages /opt/agentrun/packages
 COPY --from=layout --chown=root:root /src/scripts /opt/agentrun/scripts
 COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
+COPY --from=build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex
 # The build fails if any of it is left anywhere in the tree, a nested copy included, or if the Codex CLI the tree holds
 # is not the build its adapter is pinned to.
 RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
