@@ -54,7 +54,7 @@ export const PDF_PAGES_INPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.
   type: "object",
   required: ["path"],
   properties: {
-    path: { type: "string", description: "The document: a path in the run's work directory (an attached file is inputs/<name>) or the server's documents." },
+    path: { type: "string", pattern: "\\S", description: "The document: a path in the run's work directory (an attached file is inputs/<name>) or the server's documents." },
     maxPages: MAX_PAGES_ARG,
     dpi: DPI_ARG,
   },

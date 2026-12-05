@@ -46,6 +46,11 @@ test("pdf_pages's input_schema refuses the args pdf_pages refuses, and takes the
     assert.equal((await pdfPages(args, { work })).pageCount, 1, JSON.stringify(args));
   }
   assert.notDeepEqual(compiled.misses({ maxPages: 1 }), [], "path is required");
+  // A blank path is refused by both: the tool names no file by it.
+  for (const path of ["", "  "]) {
+    assert.notDeepEqual(compiled.misses({ path }), [], JSON.stringify(path));
+    await assert.rejects(pdfPages({ path }, { work }), /pdf_pages: path is a file name/);
+  }
 });
 
 test("llm's input_schema takes what llm takes and refuses what it refuses, at each bound", async () => {
@@ -58,7 +63,7 @@ test("llm's input_schema takes what llm takes and refuses what it refuses, at ea
     assert.deepEqual(compiled.misses(args), [], JSON.stringify(args));
     assert.equal((await complete(args, signal)).text, "yes", JSON.stringify(args));
   }
-  for (const args of [{ prompt: "" }, { prompt: "x", tier: "huge" }, { prompt: "x", maxTokens: 0 }, { prompt: "x", maxTokens: 64001 }, { prompt: "x", maxTokens: 1.5 }, {}]) {
+  for (const args of [{ prompt: "" }, { prompt: " \n " }, { prompt: "x", tier: "huge" }, { prompt: "x", maxTokens: 0 }, { prompt: "x", maxTokens: 64001 }, { prompt: "x", maxTokens: 1.5 }, {}]) {
     assert.notDeepEqual(compiled.misses(args), [], JSON.stringify(args));
     await assert.rejects(complete(args, signal), /^Error: llm: /, JSON.stringify(args));
   }

@@ -29,7 +29,7 @@ export const LLM_INPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze
   type: "object",
   required: ["prompt"],
   properties: {
-    prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT, description: "What the model is asked." },
+    prompt: { type: "string", pattern: "\\S", maxLength: MAX_PROMPT, description: "What the model is asked." },
     system: { type: "string", description: "The system prompt." },
     maxTokens: { type: "integer", minimum: 1, maximum: MAX_TOKENS, description: "The most tokens the answer may take." },
     tier: { type: "string", enum: [...TIERS], description: "The model tier to answer on; the default tier where none is named." },
