@@ -3,8 +3,9 @@
 // not so). Small sizes: this is the kit's smoke test, not a timing.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -14,6 +15,16 @@ import { tempHome } from "./fixtures.mjs";
 const run = promisify(execFile);
 const pkg = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(pkg, "dist", "index.js");
+/** Every file under `dir`, by its path relative to it, with its bytes' sha256. */
+async function tree(dir) {
+  const files = await readdir(dir, { recursive: true, withFileTypes: true });
+  const out = {};
+  for (const f of files.filter((f) => f.isFile()).sort((a, b) => join(a.parentPath, a.name).localeCompare(join(b.parentPath, b.name)))) {
+    const file = join(f.parentPath, f.name);
+    out[relative(dir, file)] = createHash("sha256").update(await readFile(file)).digest("hex");
+  }
+  return out;
+}
 const SMALL = { sessions: 40, median: 6 * 1024, longLines: 0.02, resumed: 0.5, subagents: 0.4, compressed: 0.5 };
 
 test("the same seed makes the same home and the same known answers; another seed another", async (t) => {
@@ -22,6 +33,10 @@ test("the same seed makes the same home and the same known answers; another seed
   const b = await makeHome(join(dir, "b"), { ...SMALL, seed: 7 });
   const c = await makeHome(join(dir, "c"), { ...SMALL, seed: 8 });
   assert.deepEqual(a, b);
+  const [ta, tb, tc] = await Promise.all(["a", "b", "c"].map((name) => tree(join(dir, name))));
+  assert.deepEqual(ta, tb, "the same files, byte for byte");
+  assert.ok(Object.keys(ta).some((file) => file.endsWith(".jsonl.zst")), "a compressed rollout");
+  assert.notDeepEqual(ta, tc);
   assert.notDeepEqual(a.answers, c.answers);
   assert.equal(a.answers.length, SMALL.sessions);
   assert.ok(a.answers.some((s) => s.source === "claude-code" && s.subagents > 0), "a session with subagents");

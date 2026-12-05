@@ -8,10 +8,11 @@ import { pathToFileURL } from "node:url";
 const [entry, home, threadsArg, answersFile] = process.argv.slice(2);
 const { parseHome } = await import(pathToFileURL(entry).href);
 const threads = threadsArg === "default" ? undefined : Number(threadsArg);
+if (threads !== undefined && !(Number.isSafeInteger(threads) && threads >= 1)) throw new RangeError(`threads: "default" or a whole number, 1 or more, not ${threadsArg}`);
 
 const cpu0 = process.cpuUsage();
 const t0 = process.hrtime.bigint();
-const rows = await parseHome(home, { ...(threads ? { threads } : {}) });
+const rows = await parseHome(home, threads === undefined ? {} : { threads });
 const wallMs = Number(process.hrtime.bigint() - t0) / 1e6;
 const cpu = process.cpuUsage(cpu0);
 const usage = process.resourceUsage();

@@ -52,6 +52,9 @@ for (let i = 0; i < argv.length; i++) {
     if (!name || !rest) bad("--arm takes NAME=ENTRY[,threads=N]");
     const [entry, ...settings] = rest.split(",");
     const threads = settings.find((s) => s.startsWith("threads="))?.slice("threads=".length) ?? "default";
+    if (threads !== "default" && !(/^\d+$/.test(threads) && Number(threads) >= 1)) bad(`--arm ${name}: threads is a whole number, 1 or more, not ${threads}`);
+    if (settings.some((s) => !s.startsWith("threads="))) bad(`--arm ${name}: the only setting is threads=N`);
+    if (args.arms.some((arm) => arm.name === name)) bad(`--arm ${name}: each arm needs its own name`);
     args.arms.push({ name, entry: resolve(entry), threads });
   } else if (flag === "--help" || flag === "-h") {
     process.stdout.write(`${usage()}\n`);
@@ -60,7 +63,8 @@ for (let i = 0; i < argv.length; i++) {
 }
 if (args.options.compressed !== undefined && !(args.options.compressed >= 0 && args.options.compressed <= 1)) bad("--compressed is a share from 0 to 1");
 for (const [name, value] of Object.entries(args.options)) if (name !== "compressed" && (!Number.isSafeInteger(value) || value < (name === "seed" ? 0 : 1))) bad(`--${name} is a whole number, not ${value}`);
-if (!args.dir || args.arms.length === 0 || !(args.pairs >= 1)) bad("--dir and at least one --arm are needed; --pairs is 1 or more");
+if (!Number.isSafeInteger(args.pairs) || args.pairs < 1) bad(`--pairs is a whole number, 1 or more, not ${args.pairs}`);
+if (!args.dir || args.arms.length === 0) bad("--dir and at least one --arm are needed");
 
 const home = join(args.dir, "home");
 const answersFile = join(args.dir, "answers.json");

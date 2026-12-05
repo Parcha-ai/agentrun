@@ -8,20 +8,29 @@ Nothing here is published: the package's `files` list leaves `bench/` out.
 
 ## Make a home and compare two builds
 
+Each arm is a built package entry that can load its own dependencies (it prices with `@earendil-works/pi-ai`). A
+copy of `dist` alone, outside a checkout, can't: Node resolves its imports from where the copy sits. Build the base in a
+checkout of its own, with its dependencies installed:
+
 ```sh
+git worktree add ../agentrun-base <base commit>
+(cd ../agentrun-base && pnpm install --frozen-lockfile && cd packages/import && npm run build)
+
 cd packages/import
 npm run build
-cp -r dist /tmp/import-base          # or a build of another commit
-
 node bench/run.mjs --dir /tmp/bench --make --seed 1 --sessions 2000 --median 160k \
-  --arm base=/tmp/import-base/index.js \
+  --arm base=../../../agentrun-base/packages/import/dist/index.js \
   --arm next=dist/index.js \
   --pairs 5
 ```
 
+A copy kept inside this package (`cp -r dist dist-base` before checking out the change) also works, since its imports
+then resolve from this checkout's `node_modules`. It is untracked; delete it when done.
+
 `--make` writes `<dir>/home` (the sessions), `<dir>/answers.json` (each session's known totals) and `<dir>/made.json`
 (the options and bytes). Leave `--make` out to reuse a home. Each `--arm NAME=ENTRY[,threads=N]` is a package entry and,
-optionally, a thread count; with no `threads` the package picks its own default. Comparing one build at two thread counts
+optionally, a thread count (a whole number, 1 or more); with no `threads` the package picks its own default. Each arm
+needs its own name. Comparing one build at two thread counts
 works the same way:
 
 ```sh
