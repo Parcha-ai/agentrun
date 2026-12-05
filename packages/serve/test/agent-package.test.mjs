@@ -99,6 +99,10 @@ async function agentOn(api, id) {
   return { definition, skills: agent.skills.map((skill) => [skill.path, skill.sha256]), triggers };
 }
 
+/** Every key a bundled template names in its `secrets`, each a random stand-in, held in the environment: a server started
+ *  after this holds them, so it applies the template (an apply refuses one whose key it lacks). Never sent anywhere. */
+const holdSecrets = (t) => withEnv(t, Object.fromEntries(readPackages().flatMap((p) => p.secrets).map((name) => [name, randomBytes(24).toString("base64url")])));
+
 /** Each bundled template applied on `api` with its parameters and every tool granted: its agent's id, by template. */
 async function applyEvery(api) {
   const made = {};
@@ -112,6 +116,7 @@ async function applyEvery(api) {
 
 test("every bundled template, applied and exported, is the template's own package: its skills and rules byte for byte, its schemas, and the manifest the apply compiled", { timeout: 300_000 }, async (t) => {
   const fakes = await standIns(t);
+  holdSecrets(t);
   const { api, baseUrl } = await serve(t, { mcpStandIns: true });
   await saveStandIns(api, fakes);
   const check = await documented(baseUrl);
@@ -185,6 +190,7 @@ test("every bundled template, applied and exported, is the template's own packag
 
 test("round trip: each export applied on another server and exported there is the same package, the same sha256, and the same agent", { timeout: 300_000 }, async (t) => {
   const fakes = await standIns(t);
+  holdSecrets(t);
   const a = await serve(t, { mcpStandIns: true });
   await saveStandIns(a.api, fakes);
   const made = await applyEvery(a.api);
