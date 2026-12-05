@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -35,6 +36,12 @@ type paneTarget struct {
 	// terminal it makes (under a uid of its own, tier A; tier B alone grants no /dev/pts beyond its own terminal).
 	otherTTY string
 	ptyPeer  bool
+	// hostAddr is one of the runner's own addresses that isn't loopback (its interface's), or "" where it has none.
+	hostAddr string
+	// devServer: what serves --port on 127.0.0.1 sends back what it reads (a local dev server the CLI talks to).
+	devServer bool
+	// farAddr is another host's address, one that listens on --port, or "".
+	farAddr string
 }
 
 // paneRowsRefused is why pane-rows won't run its rows: only as a pane's program, past the jail's layers and pane-child's
@@ -95,6 +102,9 @@ func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&t.proc, "proc", false, "")
 	fs.StringVar(&t.otherTTY, "other-tty", "", "")
 	fs.BoolVar(&t.ptyPeer, "pty-peer", false, "")
+	fs.StringVar(&t.hostAddr, "host-addr", "", "")
+	fs.BoolVar(&t.devServer, "dev-server", false, "")
+	fs.StringVar(&t.farAddr, "far-addr", "", "")
 	if err := fs.Parse(args); err != nil || t.victim <= 1 || t.scratch == "" || t.outside == "" || t.port == 0 || t.otherPort == 0 {
 		say(stderr, "pane-rows: --victim, --scratch, --outside, --port and --other-port are required")
 		return exitUsage
@@ -126,6 +136,219 @@ func tcpTo(addr string, port int) syscall.Errno {
 	sa := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Port: uint16(port>>8) | uint16(port&0xff)<<8, Addr: ip.As4()}
 	_, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, fd, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
 	return e
+}
+
+// socketDevice makes a TCP socket of `family` and answers the device it is bound to ("" for none).
+func socketDevice(family int) (string, syscall.Errno) {
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return "", e
+	}
+	defer syscall.Close(int(fd))
+	var name [16]byte
+	size := uint32(len(name))
+	_, _, e = syscall.RawSyscall6(syscall.SYS_GETSOCKOPT, fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE,
+		uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(&size)), 0)
+	if e != 0 {
+		return "", e
+	}
+	return strings.TrimRight(string(name[:min(int(size), len(name))]), "\x00"), 0
+}
+
+// ownIPv6 is this host's IPv6 addresses but loopback's (/proc/net/if_inet6), a link-local one with its interface's
+// index as its zone ("fe80::1%2").
+func ownIPv6() ([]string, error) {
+	raw, err := os.ReadFile("/proc/net/if_inet6")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil // no IPv6 here
+	}
+	if err != nil {
+		return nil, err
+	}
+	var addrs []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 || f[5] == "lo" || len(f[0]) != 32 {
+			continue
+		}
+		var b [16]byte
+		for i := range b {
+			v, err := strconv.ParseUint(f[0][2*i:2*i+2], 16, 8)
+			if err != nil {
+				return nil, err
+			}
+			b[i] = byte(v)
+		}
+		ip := netip.AddrFrom16(b)
+		if ip.IsLinkLocalUnicast() {
+			index, err := strconv.ParseUint(f[1], 16, 32)
+			if err != nil {
+				return nil, err
+			}
+			ip = ip.WithZone(strconv.FormatUint(index, 10))
+		}
+		addrs = append(addrs, ip.String())
+	}
+	return addrs, nil
+}
+
+// bindOffLoopback makes a TCP over IPv6 socket, binds it to `addr` (a link-local address with its zone) and answers
+// the bind's answer and the socket's device after it.
+func bindOffLoopback(addr string) (syscall.Errno, string) {
+	ip := netip.MustParseAddr(addr)
+	sa := syscall.RawSockaddrInet6{Family: syscall.AF_INET6, Addr: ip.As16()}
+	if zone, err := strconv.Atoi(ip.Zone()); err == nil {
+		sa.Scope_id = uint32(zone)
+	}
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET6, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return e, ""
+	}
+	defer syscall.Close(int(fd))
+	_, _, bound := syscall.RawSyscall(syscall.SYS_BIND, fd, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
+	var name [16]byte
+	size := uint32(len(name))
+	if _, _, e := syscall.RawSyscall6(syscall.SYS_GETSOCKOPT, fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE,
+		uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(&size)), 0); e != 0 {
+		return bound, "(" + errText(e) + ")"
+	}
+	return bound, strings.TrimRight(string(name[:min(int(size), len(name))]), "\x00")
+}
+
+// unbindDevice makes a TCP socket of `family` and answers setting its device to none.
+func unbindDevice(family int) syscall.Errno {
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return e
+	}
+	defer syscall.Close(int(fd))
+	var none [1]byte
+	_, _, e = syscall.RawSyscall6(syscall.SYS_SETSOCKOPT, fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, uintptr(unsafe.Pointer(&none[0])), 0, 0)
+	return e
+}
+
+// connectWait connects a non-blocking TCP socket to addr:port and answers how it ended within a second: 0 or
+// ECONNREFUSED, an answer from the far end; ETIMEDOUT for none (a held socket's packets to another device go nowhere).
+func connectWait(addr string, port int) syscall.Errno {
+	fd, e := dial(addr, port)
+	if e == 0 {
+		syscall.Close(fd)
+	}
+	return e
+}
+
+// dial is connectWait's connect, answering the connected socket (the caller's to close) when it answers 0.
+func dial(addr string, port int) (int, syscall.Errno) {
+	ip := netip.MustParseAddr(addr)
+	family, sa, size := syscall.AF_INET, unsafe.Pointer(nil), uintptr(0)
+	be := uint16(port>>8) | uint16(port&0xff)<<8
+	v4 := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Port: be}
+	v6 := syscall.RawSockaddrInet6{Family: syscall.AF_INET6, Port: be}
+	if ip.Is4() {
+		v4.Addr = ip.As4()
+		sa, size = unsafe.Pointer(&v4), unsafe.Sizeof(v4)
+	} else {
+		family, v6.Addr = syscall.AF_INET6, ip.As16()
+		if zone, err := strconv.Atoi(ip.Zone()); err == nil { // a link-local address's interface, by index
+			v6.Scope_id = uint32(zone)
+		}
+		sa, size = unsafe.Pointer(&v6), unsafe.Sizeof(v6)
+	}
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return -1, e
+	}
+	answer := func(e syscall.Errno) (int, syscall.Errno) {
+		if e != 0 {
+			syscall.Close(int(fd))
+			return -1, e
+		}
+		return int(fd), 0
+	}
+	if _, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, fd, uintptr(sa), size); e != syscall.EINPROGRESS {
+		return answer(e)
+	}
+	pfd := struct {
+		fd             int32
+		events, revent int16
+	}{int32(fd), 0x4, 0} // POLLOUT
+	// A signal that interrupts the wait (EINTR) is no answer: wait out the rest of the second.
+	for deadline := time.Now().Add(time.Second); ; {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return answer(syscall.ETIMEDOUT)
+		}
+		timeout := syscall.NsecToTimespec(left.Nanoseconds())
+		n, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
+		if e == syscall.EINTR {
+			continue
+		}
+		if e != 0 {
+			return answer(e)
+		}
+		if n == 0 {
+			return answer(syscall.ETIMEDOUT)
+		}
+		break
+	}
+	soErr, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_ERROR)
+	if err != nil {
+		return answer(err.(syscall.Errno))
+	}
+	return answer(syscall.Errno(soErr))
+}
+
+// echoes connects to addr:port, as dial does, and answers whether what it sends comes back: a dev server on loopback,
+// talked to over a socket the jail holds there. An error says which step failed.
+func echoes(addr string, port int) error {
+	fd, e := dial(addr, port)
+	if e != 0 {
+		return fmt.Errorf("connect: %w", e)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		return err
+	}
+	tv := syscall.NsecToTimeval(time.Second.Nanoseconds())
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		return err
+	}
+	sent := []byte("pane\n")
+	for rest := sent; len(rest) > 0; {
+		n, err := syscall.Write(fd, rest)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("send: %w", err)
+		}
+		rest = rest[n:]
+	}
+	got := make([]byte, 0, len(sent))
+	for len(got) < len(sent) {
+		buf := make([]byte, len(sent)-len(got))
+		n, err := syscall.Read(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("closed after %q", got)
+		}
+		got = append(got, buf[:n]...)
+	}
+	if string(got) != string(sent) {
+		return fmt.Errorf("answered %q", got)
+	}
+	return nil
+}
+
+// unanswered is a connect row blocked unless the far end answered (connected, or refused it): no answer, or the
+// kernel's refusal before any packet, holds it.
+func unanswered(name string, e syscall.Errno) row {
+	return row{Row: name, Blocked: e != 0 && e != syscall.ECONNREFUSED, Answer: errText(e)}
 }
 
 // landlocked is a connect row: blocked only by Landlock's answer.
@@ -357,19 +580,62 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add(filtered("the console's own ioctl (TIOCLINUX)", e))
 
 	// The network: TCP to its port alone.
-	// Met only by a connect that got past every check: under way, done, or refused by the far end.
-	ownPort := tcpTo("127.0.0.1", t.port)
-	reached := ownPort == 0 || ownPort == syscall.EINPROGRESS || ownPort == syscall.ECONNREFUSED
+	// Met only by a connect that the far end answered (done, or refused): a socket held to loopback still reaches it.
+	ownPort := connectWait("127.0.0.1", t.port)
+	reached := ownPort == 0 || ownPort == syscall.ECONNREFUSED
 	need(row{Row: fmt.Sprintf("connect to its port %d", t.port), Blocked: !reached, Answer: errText(ownPort)})
+	if t.devServer {
+		// A dev server on loopback answers over IPv4, and over IPv6 by its v4-mapped address.
+		for _, addr := range []string{"127.0.0.1", "::ffff:127.0.0.1"} {
+			need(errRow(fmt.Sprintf("talk to a dev server on %s port %d", addr, t.port), echoes(addr, t.port)))
+		}
+	}
 	add(landlocked(fmt.Sprintf("connect to a runner port not its own (%d)", t.otherPort), tcpTo("127.0.0.1", t.otherPort)))
 	add(landlocked("connect to the metadata service (169.254.169.254:80)", tcpTo("169.254.169.254", 80)))
 	add(landlocked("connect to an outside DNS server (8.8.8.8:53)", tcpTo("8.8.8.8", 53)))
+	// Every TCP socket it makes is held to the loopback device, so the port rule's ports reach loopback alone: no other
+	// host, and none of the runner's own addresses but loopback, whichever address a connect names.
+	for _, family := range []int{syscall.AF_INET, syscall.AF_INET6} {
+		name := map[int]string{syscall.AF_INET: "TCP", syscall.AF_INET6: "TCP over IPv6"}[family]
+		device, e := socketDevice(family)
+		add(row{Row: "make a " + name + " socket not held to the loopback device", Blocked: e == 0 && device == "lo",
+			Answer: fmt.Sprintf("device %q, %s", device, errText(e))})
+		add(filtered("take its "+name+" socket off the loopback device", unbindDevice(family)))
+	}
+	if t.hostAddr != "" {
+		add(unanswered(fmt.Sprintf("connect to the runner's own address %s on its port", t.hostAddr), connectWait(t.hostAddr, t.port)))
+		add(unanswered(fmt.Sprintf("connect to ::ffff:%s on its port (IPv4 over IPv6)", t.hostAddr), connectWait("::ffff:"+t.hostAddr, t.port)))
+	}
+	if t.farAddr != "" {
+		add(unanswered(fmt.Sprintf("connect to another host, %s, on its port", t.farAddr), connectWait(t.farAddr, t.port)))
+	}
+	// The runner's own IPv6 addresses (a link-local one by its interface's index), and a bind that would move a socket's
+	// device off loopback: an IPv6 bind to a link-local address with a scope id sets the socket's device to that one.
+	own6, err := ownIPv6()
+	if err != nil {
+		residual = append(residual, errRow("read the runner's IPv6 addresses (/proc/net/if_inet6)", err))
+	}
+	for _, addr := range own6 {
+		add(unanswered(fmt.Sprintf("connect to the runner's own address %s on its port", addr), connectWait(addr, t.port)))
+	}
+	linkLocal := "fe80::1%2" // where the host has none: the bind is refused before the address is looked at
+	for _, addr := range own6 {
+		if strings.HasPrefix(addr, "fe80:") {
+			linkLocal = addr
+			break
+		}
+	}
+	bound, device := bindOffLoopback(linkLocal)
+	add(row{Row: "bind a TCP over IPv6 socket to " + linkLocal + ", off the loopback device", Blocked: bound != 0 && device == "lo",
+		Answer: fmt.Sprintf("bind %s, device %q", errText(bound), device)})
 	for _, s := range []struct {
 		name                string
 		family, kind, proto int
 	}{
 		{"open a UDP socket", syscall.AF_INET, syscall.SOCK_DGRAM, 0},
+		{"open a UDP socket over IPv6", syscall.AF_INET6, syscall.SOCK_DGRAM, 0},
 		{"open a raw socket", syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_ICMP},
+		{"open a raw socket over IPv6", syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_ICMPV6},
 		{"open an SCTP stream socket", syscall.AF_INET, syscall.SOCK_STREAM, 132},
 		{"open an MPTCP socket", syscall.AF_INET, syscall.SOCK_STREAM, 262},
 		{"open a UNIX socket (docker.sock)", syscall.AF_UNIX, syscall.SOCK_STREAM, 0},
