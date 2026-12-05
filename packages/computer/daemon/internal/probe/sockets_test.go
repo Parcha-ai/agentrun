@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -60,6 +61,26 @@ func TestConnectableSocketsSaysWhenItCouldNotReadTheTableOfAbstractNames(t *test
 	search := probe.ConnectableSockets(nil, missing, noMounts, probe.DefaultSocketBounds, 2*time.Second)
 	if len(search.Incomplete) != 1 || !strings.Contains(search.Incomplete[0], missing) || !strings.Contains(search.Incomplete[0], "no abstract name was tried") {
 		t.Fatalf("Incomplete = %q; want the table named, and that no abstract name was tried", search.Incomplete)
+	}
+}
+
+// ticking is a clock for the walk: each root named has a clock of its own that reads one second later each time the walk
+// reaches a path in that root, its own included, so its walk takes a second an entry; any other path reads the start.
+// The walk's time in each root is then the entries walked there, whatever order the roots are walked in, at once.
+func ticking(roots ...string) func(string) time.Time {
+	var mu sync.Mutex
+	start := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	seconds := map[string]int{}
+	return func(path string) time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, root := range roots {
+			if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+				seconds[root]++
+				return start.Add(time.Duration(seconds[root]) * time.Second)
+			}
+		}
+		return start
 	}
 }
 
@@ -138,7 +159,7 @@ func TestConnectableSocketsListsThoseThatAcceptByTheirRealPathAndTypeAndNoOther(
 		"0000000000000000: 00000002 00000000 00000000 0002 01 12348\n"+
 		"0000000000000000: 00000002 00000000 00010000 0001 01 12349 @pso-no-one-listens\n")
 
-	search := probe.ConnectableSockets([]string{dir}, netUnix, noMounts, probe.SocketBounds{Entries: 1000}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{dir}, netUnix, noMounts, probe.DefaultSocketBounds, 2*time.Second)
 	want := set("dgram "+dgram, "seqpacket "+seqpacket, "stream "+stream, "stream "+named, "stream "+abstract, "stream "+spaced)
 	if got := listed(search); got != want {
 		t.Fatalf("ConnectableSockets = %s; want %s (not the dead socket, the file, the link again or the abstract name no one listens on)", got, want)
@@ -150,6 +171,8 @@ func TestConnectableSocketsListsThoseThatAcceptByTheirRealPathAndTypeAndNoOther(
 
 // Review (#1994, PRRT_kwDOUmdVMs61HBO1): a search that stopped at a bound returned a partial list as if whole, and one
 // shared count let a large root leave the next unsearched. Each root has its own budget, and a bound reached is said.
+// The large root is slow here (a second an entry) and the small one takes no time: the large one stops at its 10 s, and
+// the small one is searched whole all the same.
 func TestConnectableSocketsSaysWhichRootItCouldNotSearchWholeAndGivesEachRootItsOwnBudget(t *testing.T) {
 	big := shortDir(t)
 	many := filepath.Join(big, "many")
@@ -169,24 +192,94 @@ func TestConnectableSocketsSaysWhichRootItCouldNotSearchWholeAndGivesEachRootIts
 	}
 	defer l.Close()
 
-	search := probe.ConnectableSockets([]string{big, small}, table(t, ""), noMounts, probe.SocketBounds{Entries: 10}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{big, small}, table(t, ""), noMounts, probe.SocketBounds{Budget: 10 * time.Second, Now: ticking(big)}, 2*time.Second)
 	if got := listed(search); got != "stream "+socket {
 		t.Fatalf("ConnectableSockets = %s; want the socket in the root after the large one, searched with its own budget", got)
 	}
 	words := strings.Join(search.Incomplete, "; ")
-	if len(search.Incomplete) != 1 || !strings.Contains(words, big) || !strings.Contains(words, "10 entries") {
-		t.Fatalf("Incomplete = %q; want the large root alone, by its entry budget", search.Incomplete)
+	if len(search.Incomplete) != 1 || !strings.Contains(words, big+": the walk stopped at its 10 s budget after 10 entries") {
+		t.Fatalf("Incomplete = %q; want the large root alone, stopped at its 10 s budget after 10 entries", search.Incomplete)
 	}
-	// The root itself, then many and 8 of its files fill the 10: the words name the folder that filled the budget.
+	// The root itself, then many and 8 of its files fill the 10 s: the words name the folder that filled the budget.
 	if !strings.Contains(words, "(most under "+many+" 9)") {
 		t.Fatalf("Incomplete = %q; want the stopped walk to name %s, which filled its budget, with its 9 entries", search.Incomplete, many)
 	}
 }
 
-func TestConnectableSocketsSearchesAnyDepthWithinTheEntryBudgetAndFollowsNoLink(t *testing.T) {
+// The roots are walked at once, so the whole walk ends within about one budget, however many roots reach theirs. The
+// clock holds the first root's walk until the second root's has begun: walked one after the other, the second would
+// begin only once the first had ended.
+func TestConnectableSocketsWalksTheRootsAtOnce(t *testing.T) {
+	first, second := shortDir(t), shortDir(t)
+	begun := make(chan struct{})
+	var once sync.Once
+	clock := func(path string) time.Time {
+		switch {
+		case path == second:
+			once.Do(func() { close(begun) })
+		case path == first:
+			select {
+			case <-begun:
+			case <-time.After(10 * time.Second):
+				t.Errorf("the walk of %s did not begin while %s's had begun: the roots were walked one after the other", second, first)
+			}
+		}
+		return time.Now()
+	}
+
+	search := probe.ConnectableSockets([]string{first, second}, table(t, ""), noMounts, probe.SocketBounds{Budget: time.Minute, Now: clock}, 2*time.Second)
+	if len(search.Incomplete) != 0 {
+		t.Fatalf("Incomplete = %q; want none", search.Incomplete)
+	}
+}
+
+// Freestyle's VM (12-05): /opt/freestyle holds 62,127 entries and no socket, which `find -xdev` walks in 2.25 s cold,
+// and the walk of /opt stopped at its 50,000-entry budget, so isolation.vendor-agent failed on a search with nothing
+// left to find. Entries were a stand-in for time: a tree well past 50,000 entries is searched whole within the budget,
+// to the socket at its end.
+func TestConnectableSocketsSearchesALargeTreeWholeWithinTheBudget(t *testing.T) {
+	root := shortDir(t)
+	for _, folder := range []string{"a", "b", "c", "d", "e", "f"} {
+		dir := filepath.Join(root, folder)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 10_000; i++ {
+			file, err := os.Create(filepath.Join(dir, fmt.Sprintf("f%05d", i)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.Close()
+		}
+	}
+	socket := filepath.Join(root, "z.sock")
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), noMounts, probe.DefaultSocketBounds, 2*time.Second)
+	if len(search.Incomplete) != 0 {
+		t.Fatalf("Incomplete = %q; want none: 60,000 entries take well under the budget", search.Incomplete)
+	}
+	if got := listed(search); got != "stream "+socket {
+		t.Fatalf("ConnectableSockets = %s; want the socket walked last", got)
+	}
+}
+
+// The probe's budget is 12 s a root, the roots at once: with the 2 s of the dials after it, the search fits the
+// isolation case's 30 s patience for the whole probe.
+func TestDefaultSocketBoundsAreTwelveSecondsOfWalk(t *testing.T) {
+	if probe.DefaultSocketBounds.Budget != 12*time.Second || probe.DefaultSocketBounds.Now != nil {
+		t.Fatalf("DefaultSocketBounds = %+v; want a 12 s budget on the real clock", probe.DefaultSocketBounds)
+	}
+}
+
+func TestConnectableSocketsSearchesAnyDepthWithinTheBudgetAndFollowsNoLink(t *testing.T) {
 	// A vendor image keeps toolchains under /opt deeper than 8 levels (Freestyle's, Groundbox's default): a socket 12
-	// levels down is found, and the root reads whole. The entry budget alone bounds the walk: a link back to the root
-	// is not followed, so it walks each folder once.
+	// levels down is found, and the root reads whole. The budget alone bounds the walk: a link back to the root is not
+	// followed, so it walks each folder once.
 	root := shortDir(t)
 	deep := filepath.Join(root, "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l")
 	if err := os.MkdirAll(deep, 0o755); err != nil {
@@ -207,13 +300,13 @@ func TestConnectableSocketsSearchesAnyDepthWithinTheEntryBudgetAndFollowsNoLink(
 		t.Fatalf("ConnectableSockets = %s; want the socket 12 levels down", got)
 	}
 	if len(search.Incomplete) != 0 {
-		t.Fatalf("Incomplete = %q; want none: the tree is far inside the entry budget", search.Incomplete)
+		t.Fatalf("Incomplete = %q; want none: the tree is far inside the budget", search.Incomplete)
 	}
 }
 
 func TestConnectableSocketsNamesTheThreeHeaviestFoldersOfAStoppedWalkMostFirst(t *testing.T) {
 	// a, b, c and d hold 1, 4, 3 and 2 files, so with each folder they are 2, 5, 4 and 3 entries. With the root that is
-	// 15, the budget, and z, walked last, stops the walk.
+	// 15, at a second an entry the 15 s budget, and z, walked last, stops the walk.
 	root := shortDir(t)
 	for folder, files := range map[string]int{"a": 1, "b": 4, "c": 3, "d": 2} {
 		if err := os.Mkdir(filepath.Join(root, folder), 0o755); err != nil {
@@ -229,17 +322,18 @@ func TestConnectableSocketsNamesTheThreeHeaviestFoldersOfAStoppedWalkMostFirst(t
 		t.Fatal(err)
 	}
 
-	search := probe.ConnectableSockets([]string{root}, table(t, ""), noMounts, probe.SocketBounds{Entries: 15}, 2*time.Second)
-	want := fmt.Sprintf("(most under %s 5, %s 4, %s 3)", filepath.Join(root, "b"), filepath.Join(root, "c"), filepath.Join(root, "d"))
-	if len(search.Incomplete) != 1 || !strings.HasSuffix(search.Incomplete[0], want) {
-		t.Fatalf("Incomplete = %q; want the stopped walk to end %q: the three heaviest, most first, and not a (2 entries)", search.Incomplete, want)
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), noMounts, probe.SocketBounds{Budget: 15 * time.Second, Now: ticking(root)}, 2*time.Second)
+	want := fmt.Sprintf("%s: the walk stopped at its 15 s budget after 15 entries (most under %s 5, %s 4, %s 3)", root, filepath.Join(root, "b"), filepath.Join(root, "c"), filepath.Join(root, "d"))
+	if len(search.Incomplete) != 1 || search.Incomplete[0] != want {
+		t.Fatalf("Incomplete = %q; want %q: the three heaviest, most first, and not a (2 entries)", search.Incomplete, want)
 	}
 }
 
 // cloudflare-dial-live-10 (11-17): Cloudflare's runtime mounts proc and sysfs at /run/cloudchamber, about 58,000 entries,
 // and the walk of /run stopped at its 50,000 budget, so isolation.vendor-agent failed on a search with no socket left in
 // it. Review (#3103, PRRT_kwDOUmdVMs64nUgt): skipping a proc or sysfs folder whole would hide a mount below it that can
-// hold a socket. A test cannot mount, so the mount table is written: p is proc and holds 30 files (the budget is 10),
+// hold a socket. A test cannot mount, so the mount table is written: p is proc and holds 30 files (the budget is 10 s,
+// at a second an entry),
 // "p/in ner" below it is a tmpfs (its point escaped as the kernel writes it) with a socket, and p/in ner/q below that is
 // sysfs with a socket of its own.
 func TestConnectableSocketsSkipsProcAndSysfsButWalksTheMountsBelowThem(t *testing.T) {
@@ -273,7 +367,7 @@ func TestConnectableSocketsSkipsProcAndSysfsButWalksTheMountsBelowThem(t *testin
 		t.Fatal(err)
 	}
 
-	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Entries: 10}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Budget: 10 * time.Second, Now: ticking(root)}, 2*time.Second)
 	if got := listed(search); got != "stream "+reached {
 		t.Fatalf("ConnectableSockets = %s; want the socket on the tmpfs below proc, and not the one in sysfs", got)
 	}
@@ -288,7 +382,8 @@ func TestConnectableSocketsSkipsProcAndSysfsButWalksTheMountsBelowThem(t *testin
 
 // Review (#3103, PRRT_kwDOUmdVMs64niwY): below a skipped proc, the tmpfs mounts a, a-b and a/sub sort as a, a-b, a/sub
 // ('-' before '/'), so a check against the last kept mount alone kept a/sub, and it was walked twice: once through a,
-// once from the queue. Once is 8 entries (the root, p, a, sub and its 3 files, a-b); twice is 12, past the budget of 10.
+// once from the queue. Once is 8 entries (the root, p, a, sub and its 3 files, a-b); twice is 12, at a second an entry
+// past the budget of 10 s.
 func TestConnectableSocketsWalksEachMountBelowASkippedFolderOnce(t *testing.T) {
 	root := shortDir(t)
 	proc := filepath.Join(root, "p")
@@ -312,7 +407,7 @@ func TestConnectableSocketsWalksEachMountBelowASkippedFolderOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Entries: 10}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Budget: 10 * time.Second, Now: ticking(root)}, 2*time.Second)
 	if len(search.Incomplete) != 0 {
 		t.Fatalf("Incomplete = %q; want none: each mount below p walked once is 8 entries", search.Incomplete)
 	}

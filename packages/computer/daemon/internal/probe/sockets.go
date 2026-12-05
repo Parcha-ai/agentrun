@@ -22,10 +22,12 @@ var SocketRoots = []string{"/run", "/tmp", "/var/run", "/var/tmp", "/dev/shm", "
 // /opt) is searched whole.
 type SocketBounds struct {
 	Entries int
+	Budget  time.Duration
+	Now     func(path string) time.Time
 }
 
 // DefaultSocketBounds are the probe's.
-var DefaultSocketBounds = SocketBounds{Entries: 50_000}
+var DefaultSocketBounds = SocketBounds{Entries: 50_000, Budget: 12 * time.Second}
 
 // Socket is one socket a program could connect to: its real path, or its abstract name as /proc/net/unix gives it
 // (@...), and the type that connected (stream, dgram or seqpacket).
