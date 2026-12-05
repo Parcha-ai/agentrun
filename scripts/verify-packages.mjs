@@ -249,6 +249,8 @@ const usedEndpoints = new Set();
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
 const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
 const requiredFiles = {
+  // The workflow views a host app installs: the bundled entry, its declarations, and the files every package carries.
+  'workflow-ui': ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts'],
   // The session readers behind serve's import, and the CLI that prints a home's per-session totals.
   import: ['package/LICENSE', 'package/NOTICE', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/cli.js'],
   // serve's web_search and web_fetch machinery: a caller's entry, the server's pieces (./server), and the link finder
@@ -321,6 +323,9 @@ async function packAndInspect() {
       const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;
       assert.deepEqual(blocked.map(finding => `${finding.rule} at line ${finding.line}`), [], `published-text rule found in ${manifest.name}/${name} (scripts/published-text.denylist); content omitted`);
       if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.d.ts')) {
+        // The workflow views import the DSL as @dsl/<subpath> in source; the build writes each specifier (an import, an export
+        // from, or a declaration's import() type) as @parcha/agentrun-dsl/<subpath>. A comment may still say @dsl/.
+        if (directory === 'workflow-ui') assert.ok(!/(?:\bfrom|\bimport)\s*\(?\s*["']@dsl\//.test(content), `${manifest.name}/${name} imports a @dsl/ specifier, which no consumer resolves: build it again`);
         const imports = importsOf(content);
         for (const dependency of imports) {
           if (dependency.startsWith('.')) {

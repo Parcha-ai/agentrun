@@ -87,6 +87,7 @@ const bare = new Map([
   ['packages/agentrun/lib/tailscale.mjs', "the installer's tailnet step, also imported by service.mjs and tests: install.sh runs it on the Node it installed, inside the package's engines floor (>=24.22.3), which sets import.meta.main, and the installed launcher cannot import repository scripts/"],
   ['packages/dsl/test/fixtures/graph/generate.mjs', ownPackage],
   ['packages/dsl/test/fixtures/graph/record.mjs', ownPackage],
+  ['packages/workflow-ui/scripts/build.mjs', "the package's build, also imported by its tests: it keeps to its own package, so it imports nothing from scripts/, and runs on the workspace's Node (>=24.22.3, which sets import.meta.main), never from the published archive"],
 ]);
 const readsMain = (source) => source.includes('import.meta.main');
 const unasked = (sources) => sources.filter(([file, source]) => readsMain(source) && !bare.has(file)).map(([file]) => file);
