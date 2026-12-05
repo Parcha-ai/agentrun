@@ -12,7 +12,8 @@ import type { NodeMeta } from "./workflowDoc";
 export type GraphInput = { nodes: { path: string; kind: string; label?: string; via?: string }[] };
 /** A map item's cell: its state, its name, and, once decided, its outcome (a route's branch), the probability behind it and
  *  the outcome's tone (good, warn, bad). */
-export type ItemMark = { index: number; status: string; label?: string; outcome?: string; p?: number; pNote?: string; tone?: "good" | "warn" | "bad" };
+/** `pAnswer`: the answer `p` is the probability of, for an item with no outcome (a judge's "no"), drawn before it. */
+export type ItemMark = { index: number; status: string; label?: string; outcome?: string; p?: number; pNote?: string; pAnswer?: string; tone?: "good" | "warn" | "bad" };
 export type GraphMarks = {
   diff?: { added?: string[]; edited?: string[]; moved?: string[]; removed?: { label: string; kind: string }[] };
   /** A state per path: done, working, failed, escalated, stopped, not-run, review, pending. */
@@ -298,7 +299,7 @@ function richCell(g: SVGElement, node: Node, it: ItemMark, x: number, y: number,
   const state = STATES.has(it.status) ? it.status : "pending";
   const name = it.label ? shortName(it.label) : `#${it.index + 1}`;
   const word = it.outcome ?? (state === "review" ? "needs review" : state === "not-run" ? "not run" : state);
-  const p = it.p !== undefined ? it.p.toFixed(2) : "";
+  const p = it.p !== undefined ? `${it.pAnswer ? `${clip(it.pAnswer, 8)} ` : ""}${it.p.toFixed(2)}` : "";
   const tip = `#${it.index + 1}${it.label ? ` ${it.label}` : ""}: ${state === "review" ? "needs review" : state.replace("-", " ")}${it.outcome ? `, ${it.outcome}` : ""}${it.pNote ? ` (${it.pNote})` : ""}`;
   const cell = el("g", { class: `rcell ${state}${it.tone ? ` tone-${it.tone}` : ""}${picked ? " picked" : ""}`, "data-path": node.path, "data-item": it.index },
     el("title", null, tip),

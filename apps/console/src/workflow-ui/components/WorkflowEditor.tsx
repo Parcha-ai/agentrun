@@ -216,7 +216,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     t.setSelectionRange(s.start, s.end);
     t.scrollTop = Math.max(0, (located(s.start).line - 4) * LINE_PX);
   }, [chosen, text]); // eslint-disable-line react-hooks/exhaustive-deps
-  const marksOnNodes = useMemo(() => issueMarks([...issues, ...(serverIssues ?? []).map((e) => ({ path: e.path, message: e.message, severity: "error" as const }))], paths), [issues, serverIssues, paths]);
+  const marksOnNodes = useMemo(() => issueMarks([...issues, ...(serverIssues ?? []).map((e) => ({ path: e.path, message: e.message, severity: "error" as const }))], paths, doc), [issues, serverIssues, paths, doc]);
   // The nodes are what an editor opens on: the text starts scrolled to the root, past the schemas.
   useEffect(() => {
     const s = parsed.ok ? parsed.spans.get("/root") : undefined;

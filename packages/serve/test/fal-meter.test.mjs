@@ -64,10 +64,10 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, upload, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, upload, put, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
-  const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [] };
+  const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
   // get_pricing takes exactly { endpoint_id }: the fake refuses any other argument, as an eval's fake matches by equality.
   fake.tools.get_pricing = {
     description: "fal's price for an endpoint.", input: { type: "object", properties: { endpoint_id: { type: "string" } }, required: ["endpoint_id"], additionalProperties: false },
@@ -142,6 +142,12 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
       // A function serves each read anew: a host that answers a second fetch with other bytes.
       return typeof media[at] === "function" ? media[at]() : media[at];
     },
+    // The PUT of a copy's bytes to the signed URL upload_file prepared: recorded, then `put` answers (it throws for a
+    // PUT that failed). `put: null`: the gateway has no way to PUT.
+    ...(put === null ? {} : { upload: async (at, bytes, signal) => {
+      asked.puts.push({ url: at, bytes: [...bytes] });
+      if (put) await put(at, bytes, signal);
+    } }),
   });
   let calls = 0;
   const call = (tool, args) => {
@@ -474,6 +480,65 @@ test("media on another host whose copy to fal's storage fails is refused unsent 
   await open.call("run_model", job);
   assert.deepEqual(open.asked.jobs.map((sent) => sent.args.input), [job.input], "sent as the agent made it");
   assert.deepEqual(await open.turns(), [null], "an unknown charge");
+});
+
+/** A PCM WAV of `seconds` of silence, 4 kHz mono 8-bit: 4,000 bytes a second after its 44-byte header. */
+function silentWav(seconds) {
+  const samples = seconds * 4000;
+  const b = Buffer.alloc(44 + samples, 128);
+  b.write("RIFF", 0, "latin1");
+  b.writeUInt32LE(36 + samples, 4);
+  b.write("WAVEfmt ", 8, "latin1");
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20);
+  b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(4000, 24);
+  b.writeUInt32LE(4000, 28);
+  b.writeUInt16LE(1, 32);
+  b.writeUInt16LE(8, 34);
+  b.write("data", 36, "latin1");
+  b.writeUInt32LE(samples, 40);
+  return new Uint8Array(b);
+}
+/** fal's prepare_upload answer: the signed URL its bytes are PUT to, and the URL the file has on fal's media once they are. */
+const prepared = (fileUrl = "https://v3.fal.media/files/up/big-input.wav", uploadUrl = "https://storage.fal.example/put/big-input.wav?sig=1") => ({ content: [{ type: "text", text: JSON.stringify({ upload_url: uploadUrl, file_url: fileUrl }) }] });
+
+test("media on another host over 64 KB is copied through a signed PUT: upload_file prepares it, its bytes as read go to the upload_url, and the job leaves naming the file_url", async (t) => {
+  // 20 s of WAV: 80,044 bytes, over the 64 KB upload_file takes as base64 data.
+  const big = silentWav(20);
+  const run = await setup(t, { media: { "https://media.example/long.wav": big }, upload: (args) => (args.prepare_upload ? prepared() : { isError: true, content: [{ type: "text", text: "over 64KB: use prepare_upload" }] }), run: (args) => reply(args, { status: "processing" }) });
+  const result = await run.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/long.wav", language_code: "en" } });
+  assert.equal(result.isError, undefined, textOf(result));
+  assert.deepEqual(run.asked.uploads, [{ prepare_upload: true, file_name: "input.wav", file_size: big.byteLength }], "upload_file was asked to prepare a PUT of the file's size, its bytes not sent as data");
+  assert.deepEqual(run.asked.puts, [{ url: "https://storage.fal.example/put/big-input.wav?sig=1", bytes: [...big] }], "the bytes read were the bytes PUT, to the URL fal signed");
+  assert.deepEqual(run.asked.jobs.map((job) => job.args.input), [{ audio_url: "https://v3.fal.media/files/up/big-input.wav", language_code: "en" }], "fal was sent its own copy, never the host's URL");
+  near(run.admits[0].holdUsd, (20 / 60) * 0.03, "held at the 20 s that were read and copied");
+
+  // A file at the base64 limit still goes as data, no PUT.
+  const small = await setup(t, { media: { "https://media.example/short.wav": SAMPLES.wav.bytes }, run: (args) => reply(args, { status: "processing" }) });
+  await small.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/short.wav" } });
+  assert.deepEqual(small.asked.uploads.map((args) => Object.keys(args).sort()), [["data", "file_name"]]);
+  assert.deepEqual(small.asked.puts, []);
+});
+
+test("a copy over 64 KB whose signed PUT can't be made or fails is refused unsent under a cap, in words, and the bytes go nowhere fal did not sign", async (t) => {
+  const big = silentWav(20);
+  const media = { "https://media.example/long.wav": big };
+  const job = { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/long.wav" } };
+  const said = (why) => `mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/speech-to-text per minute of its input media, and https://media.example/long.wav is not on fal's own media and could not be copied there (${why}): fal would fetch it again from a host that can serve other bytes than the ones measured, so a run with a spend cap can't send it. Nothing was sent.`;
+  for (const [options, why, puts] of [
+    [{ put: null }, `the file is ${big.byteLength} bytes, over the 64000 upload_file takes as data, and this server can't PUT it to fal's storage`, 0],
+    [{ upload: () => ({ isError: true, content: [{ type: "text", text: "no" }] }) }, "upload_file answered an error", 0],
+    [{ upload: () => ({ content: [{ type: "text", text: JSON.stringify({ file_url: "https://v3.fal.media/files/up/x.wav" }) }] }) }, "upload_file answered no upload_url to PUT the file to", 0],
+    [{ upload: () => prepared("https://media.example/copy.wav") }, "upload_file answered https://media.example/copy.wav, not an https URL on fal.media", 0],
+    [{ upload: () => ({ content: [{ type: "text", text: JSON.stringify({ upload_url: "https://storage.fal.example/put/x?sig=1" }) }] }) }, "upload_file answered no URL", 0],
+    [{ upload: () => prepared(), put: async () => { throw new Error("the host answered 403"); } }, "the PUT to upload_file's upload_url failed: the host answered 403", 1],
+  ]) {
+    const run = await setup(t, { media, ...options });
+    assert.equal(textOf(await run.call("run_model", job)), said(why));
+    assert.equal(run.received("run_model"), 0, "never sent");
+    assert.equal(run.asked.puts.length, puts, why);
+  }
 });
 
 test("calls that copy the same bytes at once share one copy, and a copy that failed is tried again", async (t) => {
@@ -965,4 +1030,23 @@ test("a job's second answer that it ended books nothing more; an answer naming n
   assert.deepEqual(await run.turns(), [0.15], "booked at its first answer, once");
   assert.deepEqual(run.settles, [run.admits[0].id], "its step settled once: a later answer asks no second settle");
   near(run.spent(), 0.15, "the run's spend");
+});
+
+test("publicMediaUpload PUTs a copy's bytes through the public-host guard: https only, no redirect, and a status that is not 2xx throws", async () => {
+  const { publicMediaUpload } = await import("../dist/fal-price.js");
+  const sent = [];
+  /** The guard's resolver and fetch: every name a public address, each URL answered by `answers` (else 200). */
+  const guard = (answers = {}) => async () => ({
+    lookup: async () => ["93.184.216.34"],
+    fetchImpl: async (url, init) => (sent.push({ url: url.href, method: init.method, bytes: [...new Uint8Array(init.body)] }), answers[url.href]?.() ?? new Response(null, { status: 200 })),
+  });
+  const bytes = Uint8Array.of(1, 2, 3);
+  const signal = new AbortController().signal;
+  await publicMediaUpload(guard())("https://storage.fal.example/put?sig=1", bytes, signal);
+  assert.deepEqual(sent, [{ url: "https://storage.fal.example/put?sig=1", method: "PUT", bytes: [1, 2, 3] }]);
+  await assert.rejects(publicMediaUpload(guard({ "https://storage.fal.example/expired": () => new Response("expired", { status: 403 }) }))("https://storage.fal.example/expired", bytes, signal), /^Error: the host answered 403$/);
+  sent.length = 0;
+  await assert.rejects(publicMediaUpload(guard())("http://storage.fal.example/put", bytes, signal), /refused: http: is not https/);
+  await assert.rejects(publicMediaUpload(guard({ "https://storage.fal.example/moved": () => new Response(null, { status: 307, headers: { location: "https://elsewhere.example/put" } }) }))("https://storage.fal.example/moved", bytes, signal), /refused: a redirect, and this upload follows none/);
+  assert.deepEqual(sent.map((one) => one.url), ["https://storage.fal.example/moved"], "http never dialled, the redirect's target never dialled");
 });

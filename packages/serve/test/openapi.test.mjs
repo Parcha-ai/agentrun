@@ -305,10 +305,11 @@ test("the contract's operations are as vendored; this server's own are added and
     }
     if (op.operationId === "createRun") {
       // How long a run create's key replays (its description, after the contract's), replayonly/1: the create read as
-      // what its key holds, a header parameter after the contract's own, and pane/2 (EXPERIMENTAL): a pane start that
-      // finds the agent's live pane answers it, 200 with the Run (Run.existing), a response the contract does not have.
-      assert.deepEqual(Object.keys(changes).sort(), ["description", "parameters", "responses"]);
-      assert.deepEqual([changes.description, changes.parameters, changes.responses], ["runorigin/1", "replayonly/1", "pane/2"]);
+      // what its key holds, a header parameter after the contract's own, fetchgroup/1: the run's fetch group, after it, and
+      // pane/2 (EXPERIMENTAL): a pane start that finds the agent's live pane answers it, 200 with the Run (Run.existing), a
+      // response the contract does not have.
+      assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Fetch-Group", "description", "parameters", "responses"]);
+      assert.deepEqual([changes.description, changes.parameters, changes.responses, changes["AgentRun-Fetch-Group"]], ["runorigin/1", "replayonly/1", "pane/2", "fetchgroup/1"]);
       assert.equal(original.responses["200"], undefined, "the contract has no 200 here");
       const { "200": existing, ...vendoredAnswers } = op.responses;
       assert.deepEqual(vendoredAnswers, original.responses, "every answer the contract has is as vendored");
@@ -317,7 +318,7 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(!(doc.components.schemas.Run.required ?? []).includes("existing"), "absent on every other answer");
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
-      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"]]);
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"]]);
       const { description: _a, parameters: _p, responses: _r, ...same } = rest;
       const { description: _b, parameters: _q, responses: _s, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description, its added header and its added 200");

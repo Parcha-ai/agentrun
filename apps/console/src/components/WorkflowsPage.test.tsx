@@ -295,6 +295,21 @@ describe("Workflows, a new one", () => {
     expect(writes().map((c) => c.path)).toEqual(["/v2/workflows/validate"]);
     expect(go).not.toHaveBeenCalled();
   });
+  it("lists an issue whose words already name its node once, without its pointer before them; any other with its pointer", async () => {
+    const { v2 } = server((c) => (c.method === "POST" && c.path === "/v2/workflows/validate"
+      ? json({ ok: false, issues: [
+        { path: "/root/steps/0", code: "SCHEMA_UNKNOWN", message: "root.steps[0] (j): out schema required (one of workflow.schemas)" },
+        { path: "/root/steps/1", code: "STATE_PATH_UNPRODUCED", message: "check: requires \"vendor\" but no upstream node produces it" },
+      ], warnings: [] })
+      : undefined));
+    const page = await mount({ v2, go: vi.fn(), workflow: null });
+    await page.type(page.field<HTMLInputElement>("#workflow-name")!, "Vendor check");
+    await act(async () => { page.field<HTMLInputElement>('input[type="radio"][value="paste"]')!.click(); });
+    await page.type(page.field<HTMLTextAreaElement>("#workflow-json")!, JSON.stringify(WF));
+    await page.click(/^Create workflow$/);
+    const listed = [...page.host.querySelectorAll('[aria-label="Issues"] li')].map((li) => li.textContent);
+    expect(listed).toEqual(["root.steps[0] (j): out schema required (one of workflow.schemas)", "/root/steps/1 check: requires \"vendor\" but no upstream node produces it"]);
+  });
 });
 
 describe("Workflows, the editor", () => {

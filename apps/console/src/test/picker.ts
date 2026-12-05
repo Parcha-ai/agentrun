@@ -47,7 +47,7 @@ export async function optionsOf(field: HTMLButtonElement): Promise<{ text: strin
 /** Picks `value` in a picker: opens its list and clicks that option. */
 export async function pick(field: HTMLButtonElement, value: string) {
   const list = await opened(field);
-  const option = list.querySelector<HTMLElement>(`[role="option"][data-value="${value}"]`);
+  const option = [...list.querySelectorAll<HTMLElement>('[role="option"]')].find((o) => o.getAttribute("data-value") === value);
   if (!option) throw new Error(`the picker ${field.getAttribute("aria-label")} has no option ${value}`);
   await act(async () => { option.click(); });
   await settle();

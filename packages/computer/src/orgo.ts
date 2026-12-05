@@ -1029,14 +1029,19 @@ export class OrgoProvider implements ComputerProvider {
 		});
 	}
 
-	/** DELETE, tried again while Orgo answers 409 (waking), then the wait until Orgo no longer has the computer. */
+	/**
+	 * DELETE, tried again while Orgo answers 409 (waking) or 5xx, then the wait until Orgo no longer has the computer. A
+	 * delete is idempotent (one Orgo no longer has is done), and Orgo answers 500 "Failed to delete computer" to deletes
+	 * of several computers at once with the computer left running, which a later DELETE deletes.
+	 */
 	async #delete(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
 		const { requestMs, pollMs, goneMs } = this.#timeouts;
 		for (let tries = 1; ; tries++) {
 			const deleted = await this.#rest.request("DELETE", `/computers/${encodeURIComponent(ref.id)}`, { timeoutMs: requestMs });
 			if (deleted.ok || deleted.error.code === "not_found") break;
 			const status = (deleted as { status?: number }).status;
-			if (status !== 409 || tries >= DELETE_TRIES) return deleted;
+			const again = status === 409 || (status !== undefined && status >= 500);
+			if (!again || tries >= DELETE_TRIES) return deleted;
 			await pause(pollMs);
 		}
 		await this.#forget(ref.id);

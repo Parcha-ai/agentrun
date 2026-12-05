@@ -239,6 +239,7 @@ export interface components {
       nodes: boolean;
       calls: boolean;
       output_schema?: Record<string, unknown>;
+      input_schema?: Record<string, unknown>;
       call_only?: boolean;
       meta?: boolean;
       sandbox_only?: boolean;
@@ -718,6 +719,10 @@ export interface components {
       required_for_tokens: boolean;
       echoed: boolean;
       routes: string[];
+    };
+    fetch_budget?: {
+      header: "AgentRun-Fetch-Group";
+      groups: true;
     };
     api_keys?: {
       routes: boolean;
@@ -4409,6 +4414,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
@@ -5051,6 +5065,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
@@ -6047,6 +6070,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       }[];
     };
   };
