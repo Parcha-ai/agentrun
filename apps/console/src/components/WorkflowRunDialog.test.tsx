@@ -125,4 +125,29 @@ describe("WorkflowRunDialog", () => {
     await page.click(/^Start run$/);
     expect(page.startRun).toHaveBeenCalledWith("wf", { input: { company: "Acme", documents: ["inputs/forged.pdf"] }, revision: "wf-r1", file_ids: ["file_3"] }, expect.any(String));
   });
+
+  it("holds Start while a sample's files are on their way, lets None drop them unattached, and a replacing sample's files fit where the ones being removed were", async () => {
+    const samples: Sample[] = [
+      { name: "two", title: "Two files", files: [{ path: "samples/a.pdf", size: 4 }, { path: "samples/b.pdf", size: 4 }], input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] } },
+      { name: "one", title: "One file", files: [{ path: "samples/c.pdf", size: 4 }], input: { documents: ["inputs/c.pdf"] } },
+    ];
+    const held: (() => void)[] = [];
+    const fetchSample = (_t: string, path: string) => new Promise<File>((resolve) => { held.push(() => resolve(new File(["%PDF"], path.slice(8)))); });
+    const page = open(workflowWith({ documents: strings }, { documents: [] }), { samples: { template: "t", list: samples }, fetchSample, limits: { max_files_per_run: 2, max_upload_bytes: 1 << 20 } });
+    page.deleteUpload.mockImplementation(() => new Promise(() => {}));
+    const startButton = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Start run")!;
+    await pick(picker(document, "Sample")!, "two");
+    expect(startButton().disabled).toBe(true);
+    await pick(picker(document, "Sample")!, "");
+    await act(async () => { held.splice(0).forEach((go) => go()); });
+    expect(page.pending).toEqual([]);
+    await pick(picker(document, "Sample")!, "two");
+    await act(async () => { held.splice(0).forEach((go) => go()); });
+    await page.sent(0);
+    await page.sent(1);
+    await pick(picker(document, "Sample")!, "one");
+    await act(async () => { held.splice(0).forEach((go) => go()); });
+    expect(page.pending.map((x) => x.name)).toEqual(["a.pdf", "b.pdf", "c.pdf"]);
+    expect(page.text()).not.toContain("is not added");
+  });
 });

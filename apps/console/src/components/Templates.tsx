@@ -12,6 +12,7 @@ import { CopyButton } from "@/components/ui/copy-button";
 import { formColumnsClass, Input } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
+import type { UploadLimits } from "@/components/FilePicker";
 import { WorkflowRunDialog } from "@/components/WorkflowRunDialog";
 import type { Agent } from "@/lib/agentForm";
 import { sampleLine } from "@/lib/templateSamples";
@@ -464,9 +465,14 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
   // `onto`: the agent an Update applies onto (agent_id); none, a new agent.
   // A workflow package with samples: the applied screen offers Run with samples, the run dialog on the agent made.
   const runsSamples = !!t.workflow && !!t.samples?.length;
-  const [running, setRunning] = useState<Agent | null>(null);
+  const [running, setRunning] = useState<{ agent: Agent; limits?: UploadLimits } | null>(null);
   const [runProblem, setRunProblem] = useState<string | null>(null);
-  const runSamples = (id: string) => { setRunProblem(null); v2.getAgent(id).then(({ agent }) => setRunning(agent), (e) => setRunProblem(refusalText(e))); };
+  // The agent made, and this server's upload limits (none when they can't be read: the server still refuses past them).
+  const runSamples = (id: string) => {
+    setRunProblem(null);
+    const limits = Promise.resolve().then(() => v2.capabilities()).then((c) => c.limits, () => undefined);
+    Promise.all([v2.getAgent(id), limits]).then(([{ agent }, l]) => setRunning({ agent, ...(l ? { limits: l } : {}) }), (e) => setRunProblem(refusalText(e)));
+  };
   const apply = async (onto?: string) => {
     if (!applies || blocked || waiting.length) return;
     setApplying(true); setIssues([]); setSaid(null);
@@ -586,7 +592,7 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
           <a href={agentHash(made.agent_id)} className="inline-flex border px-3 py-2 font-mono text-body font-semibold hover:bg-accent">Open the agent</a>
         </div>
         {runProblem && <p className="mt-2 text-body text-destructive-text" role="alert">The agent could not be read: {runProblem}</p>}
-        {running && t.samples && <WorkflowRunDialog agent={running} v2={v2} go={go} onClose={() => setRunning(null)} samples={{ template: t.id, list: t.samples }} />}
+        {running && t.samples && <WorkflowRunDialog agent={running.agent} v2={v2} go={go} onClose={() => setRunning(null)} limits={running.limits} samples={{ template: t.id, list: t.samples }} />}
       </section>
     );
   }

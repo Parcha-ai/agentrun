@@ -47,6 +47,28 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
     placed.current = { field, paths };
     if (next !== typed.current) setText(next);
   }, [field, paths, waiting ? text : ""]);
+  const [sample, setSample] = useState("");
+  const [sampleProblem, setSampleProblem] = useState<string | null>(null);
+  // A sample's files on their way here: Start waits for them, and for a sample whose files could not be read.
+  const [fetching, setFetching] = useState(false);
+  const picks = useRef(0);
+  const pickSample = (name: string) => {
+    if (sending) return;
+    const s = samples?.list.find((x) => x.name === name);
+    // Each pick, None included, makes any earlier pick's files arriving late go unattached.
+    const pick = ++picks.current;
+    setSample(name); setSampleProblem(null); setFetching(false);
+    if (!s || !samples) return;
+    for (const x of attachments.items) attachments.drop(x.key);
+    const begun = sampleStart(s, fields);
+    placed.current = { field: begun.field, paths: [] };
+    setField(begun.field); setText(begun.text); setFetching(true);
+    const mine = () => shown.current && pick === picks.current;
+    Promise.all(s.files.map((f) => fetchSample(samples.template, f.path))).then(
+      (files) => { if (mine()) { setFetching(false); attachments.add(files); } },
+      (e) => { if (mine()) { setFetching(false); setSampleProblem(e instanceof Error ? e.message : String(e)); } },
+    );
+  };
   // The revision the page shows, so a save another tab made since never changes what this run starts.
   const built = startBody("workflow", { text, revision: agent.revision, fileIds: attachments.fileIds });
   const shown = useRef(true);
@@ -60,8 +82,9 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
       return { status: 0, problem: { message: e instanceof Error ? e.message : String(e) } };
     }
   };
+  const waitingSample = fetching || !!sampleProblem;
   const start = async () => {
-    if (!built.ok || sending || attachments.busy) return;
+    if (!built.ok || sending || attachments.busy || waitingSample) return;
     setSending(true); setProblem(null);
     const r = await submitStart(keys, agent.agent_id, built.body, send);
     // A start that answers after the dialog closed still runs, and moves nobody's page.
@@ -71,31 +94,14 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
     if (r.runId) { attachments.clear(); onClose(); go(`#/runs/${encodeURIComponent(r.runId)}`); }
     else setProblem(r.problem ?? { message: `The server answered ${r.status}.` });
   };
-  const [sample, setSample] = useState("");
-  const [sampleProblem, setSampleProblem] = useState<string | null>(null);
-  const picks = useRef(0);
-  const pickSample = (name: string) => {
-    const s = samples?.list.find((x) => x.name === name);
-    setSample(name); setSampleProblem(null);
-    if (!s || !samples || sending) return;
-    const pick = ++picks.current;
-    for (const x of attachments.items) attachments.drop(x.key);
-    const begun = sampleStart(s, fields);
-    placed.current = { field: begun.field, paths: [] };
-    setField(begun.field); setText(begun.text);
-    Promise.all(s.files.map((f) => fetchSample(samples.template, f.path))).then(
-      (files) => { if (shown.current && pick === picks.current) attachments.add(files); },
-      (e) => { if (shown.current && pick === picks.current) setSampleProblem(e instanceof Error ? e.message : String(e)); },
-    );
-  };
   const more = (problem?.fields ?? []).filter((f) => f.message !== problem?.message);
   return (
     <Dialog open onClose={sending ? () => {} : onClose} size="lg" title={`Run ${agent.definition.name}`}
       description="Starts the saved revision of this workflow. The run opens on its own page."
       footer={<>
         <Button size="sm" onClick={onClose} disabled={sending}>Cancel</Button>
-        <Button size="sm" variant="primary" onClick={() => void start()} disabled={!built.ok || sending || attachments.busy} aria-busy={sending || undefined}
-          title={attachments.busy ? "Waiting for the files to be sent" : undefined}><Play aria-hidden />Start run</Button>
+        <Button size="sm" variant="primary" onClick={() => void start()} disabled={!built.ok || sending || attachments.busy || waitingSample} aria-busy={sending || undefined}
+          title={attachments.busy || fetching ? "Waiting for the files to be sent" : sampleProblem ? "The sample's files could not be read: pick it again, or another" : undefined}><Play aria-hidden />Start run</Button>
       </>}>
       <div className="space-y-4">
         {samples && (
