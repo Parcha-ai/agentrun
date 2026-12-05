@@ -56,7 +56,9 @@ const workflowsSection = {
     const id = (await created.json()).agent_id;
     await page.waitForURL((url) => url.hash === `#/workflows/${encodeURIComponent(id)}/edit`);
 
-    // The editor: the saved workflow's JSON, Save off until it changes.
+    // The editor: the graph first at this width, the saved workflow's JSON one click away, Save off until it changes.
+    await page.getByRole("img", { name: "The workflow's graph" }).waitFor();
+    await page.getByRole("button", { name: /^JSON/ }).click();
     const json = page.getByRole("textbox", { name: "Workflow JSON", exact: true });
     await json.waitFor();
     const save = page.getByRole("button", { name: "Save revision", exact: true });
@@ -145,28 +147,41 @@ const workflowsEditorLayout = {
     await page.getByRole("button", { name: "Create workflow", exact: true }).click();
     const id = (await (await creating).json()).agent_id;
     await page.waitForURL((url) => url.hash === `#/workflows/${encodeURIComponent(id)}/edit`);
-    const json = page.getByRole("textbox", { name: "Workflow JSON", exact: true });
     const graph = page.getByRole("img", { name: "The workflow's graph" });
-    await json.waitFor();
     await graph.waitFor();
     await page.evaluate(() => document.fonts.ready);
-    const m = await page.evaluate(() => {
-      const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const measure = () => page.evaluate(() => {
+      const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
       const main = document.querySelector("main");
       const body = main.querySelector("[data-page-body]");
       const sideways = (el) => el.scrollWidth - el.clientWidth;
       return {
         json: box(document.querySelector('textarea[aria-label="Workflow JSON"]')),
         graph: box(document.querySelector('[aria-label="The workflow\'s graph"]')),
+        properties: box(document.querySelector('[aria-label="Node properties"]')),
         window: { width: innerWidth, height: innerHeight },
         sideways: { page: document.documentElement.scrollWidth - innerWidth, main: sideways(main), body: sideways(body) },
       };
     });
-    const inView = (b) => b.width > 0 && b.height > 0 && b.left >= 0 && b.right <= m.window.width + 0.5 && b.top >= 0 && b.top < m.window.height;
-    check(inView(m.json), `the JSON is not in view at 1280x900: ${JSON.stringify(m.json)}`);
-    check(inView(m.graph), `the graph is not in view at 1280x900: ${JSON.stringify(m.graph)}`);
-    check(m.graph.left >= m.json.right, `the graph is not beside the JSON: JSON ${JSON.stringify(m.json)}, graph ${JSON.stringify(m.graph)}`);
+    const inView = (b, m) => !!b && b.width > 0 && b.height > 0 && b.left >= 0 && b.right <= m.window.width + 0.5 && b.top >= 0 && b.top < m.window.height;
+    // At 1280x900: the graph, and the node's properties beside it, both in view; the JSON one click away.
+    let m = await measure();
+    check(inView(m.graph, m), `the graph is not in view at 1280x900: ${JSON.stringify(m.graph)}`);
+    check(inView(m.properties, m), `Node properties are not in view at 1280x900: ${JSON.stringify(m.properties)}`);
+    check(m.properties.left >= m.graph.right, `Node properties are not beside the graph: graph ${JSON.stringify(m.graph)}, properties ${JSON.stringify(m.properties)}`);
+    check(!m.json || m.json.width === 0, `the JSON shows beside the graph at 1280x900: ${JSON.stringify(m.json)}`);
     check(Object.values(m.sideways).every((px) => px <= 0), `something scrolls sideways at 1280x900: ${JSON.stringify(m.sideways)}`);
+    await page.getByRole("button", { name: /^JSON/ }).click();
+    await page.getByRole("textbox", { name: "Workflow JSON", exact: true }).waitFor();
+    m = await measure();
+    check(inView(m.json, m), `the JSON is not in view at 1280x900 once picked: ${JSON.stringify(m.json)}`);
+    // At 2xl (1536): the JSON, the graph and the properties side by side, and no switch.
+    await page.setViewportSize({ width: 1536, height: 900 });
+    m = await measure();
+    check(inView(m.json, m) && inView(m.graph, m) && inView(m.properties, m), `not all three in view at 1536x900: ${JSON.stringify(m)}`);
+    check(m.graph.left >= m.json.right && m.properties.left >= m.graph.right, `the three are not side by side at 1536x900: ${JSON.stringify(m)}`);
+    check(!(await page.getByRole("button", { name: /^JSON/ }).isVisible()), "the JSON and graph switch shows at 2xl");
+    check(Object.values(m.sideways).every((px) => px <= 0), `something scrolls sideways at 1536x900: ${JSON.stringify(m.sideways)}`);
   },
 };
 

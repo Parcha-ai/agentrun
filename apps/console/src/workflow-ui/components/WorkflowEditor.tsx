@@ -135,6 +135,9 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   // text is the one that edit wrote.
   const [unrewritten, setUnrewritten] = useState<{ text: string; paths: string[] } | null>(null);
   const [rootPalette, setRootPalette] = useState(false);
+  // Below 2xl the JSON and the graph take turns in one pane, the graph first, so the graph and the node's properties sit
+  // side by side; at 2xl and up all three show at once and this is not offered.
+  const [pane, setPane] = useState<"graph" | "json">("graph");
   const [moving, setMoving] = useState<string | null>(null);
   const paths = useMemo(() => graph.nodes.map((n) => n.path), [graph]);
   // A node picked on the canvas (or left selected by an edit) is the selection until the text's cursor is used again.
@@ -203,6 +206,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const jump = (start: number, end = start) => {
     const t = area.current;
     if (!t || start < 0) return;
+    setPane("json");
     t.focus();
     t.setSelectionRange(start, end);
     t.scrollTop = Math.max(0, (located(start).line - 4) * LINE_PX);
@@ -232,15 +236,26 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
   const checkWords = server.mode === "pending" ? "checking..." : "checked by the server";
   const movingWords = moving ? `Moving ${graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.` : "";
+  // The switch between the JSON and the graph below 2xl, in whichever header shows: the JSON's carries its problem and
+  // warning counts, so they stay in view from the graph.
+  const paneSwitch = (
+    <span className="flex shrink-0 gap-1 2xl:hidden" role="group" aria-label="Show">
+      <Button type="button" variant={pane === "graph" ? "outline" : "ghost"} size="xs" aria-pressed={pane === "graph"} onClick={() => setPane("graph")}>Graph</Button>
+      <Button type="button" variant={pane === "json" ? "outline" : "ghost"} size="xs" aria-pressed={pane === "json"} onClick={() => setPane("json")}>
+        JSON{errors > 0 && <span className="text-destructive-text">{` · ${errors}`}</span>}{warnings > 0 && <span className="text-warning-text">{` · ${warnings}`}</span>}
+      </Button>
+    </span>
+  );
 
   return (
     // Each column may be narrower than its content: the headers' words do not wrap, and a bare fr track (or a column's
     // automatic least width) would grow to them and push the page past the view. They are cut short instead.
-    <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]">
-      <div className="flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r">
+    <div className="grid min-h-0 grid-cols-1 border 2xl:grid-cols-[minmax(360px,4fr)_minmax(0,8fr)]">
+      <div data-pane="json" className={cn("flex min-h-0 min-w-0 flex-col 2xl:border-r", pane !== "json" && "max-2xl:hidden")}>
         {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
             cut short with the whole in their title, and the counts keep their place on a phone's width. */}
         <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+          {paneSwitch}
           <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
           <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
           <span className="flex-1" />
@@ -294,10 +309,11 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           ))}
         </ul>}
       </div>
-      <div className="flex min-h-0 min-w-0 flex-col">
+      <div data-pane="graph" className={cn("flex min-h-0 min-w-0 flex-col", pane !== "graph" && "max-2xl:hidden")}>
         {/* One row, so undo and redo stay on it: the words give way, cut short with the whole in their title. */}
         <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
-          <span className="caps shrink-0 text-label font-semibold">Graph</span>
+          {paneSwitch}
+          <span className="caps shrink-0 text-label font-semibold max-2xl:sr-only">Graph</span>
           <span className="shrink-0 font-mono text-label text-muted-foreground">{nodesWord(drawnNodeCount(graph))}</span>
           {diff && (summary
             ? <span className="min-w-0 truncate font-mono text-label" title={`${summary} against ${against}`}>{summary} <span className="text-muted-foreground">against {against}</span></span>
@@ -322,9 +338,10 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             return <Fragment key={path}>{i > 0 && ", "}<Button type="button" variant="ghost" size="xs" data-mention={path} title={path} onClick={() => pick(path)}>{label ?? path}</Button></Fragment>;
           })}
         </p>}
-        <div className="flex min-h-0 flex-1 flex-col 2xl:h-[calc(100vh-330px)] 2xl:min-h-[480px] 2xl:flex-none 2xl:flex-row">
+        {/* The canvas and the node's properties side by side from xl (the graph has the editor's whole width below 2xl). */}
+        <div className="flex min-h-0 flex-1 flex-col xl:h-[calc(100vh-330px)] xl:min-h-[480px] xl:flex-none xl:flex-row">
         <div ref={canvas} data-canvas tabIndex={editable ? -1 : undefined} aria-label={editable ? "The workflow's canvas" : undefined}
-          className={cn("min-h-[360px] min-w-0 flex-1 overflow-auto bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-5 xl:h-[calc(100vh-330px)] xl:min-h-[480px] 2xl:h-auto", !parsed.ok && "opacity-60")}
+          className={cn("min-h-[360px] min-w-0 flex-1 overflow-auto bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-5 xl:h-auto", !parsed.ok && "opacity-60")}
           onKeyDown={(e) => {
             // The canvas's own undo: only for keys pressed on it, never the text's.
             if (!editable || !(e.metaKey || e.ctrlKey) || e.altKey) return;
@@ -332,7 +349,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             if (key === "z" || key === "y") { e.preventDefault(); step(key === "z" && !e.shiftKey ? history.undo : history.redo); }
           }}>
           {graph.nodes.length ? (
-            <WorkflowGraph graph={graph} marks={marks} label="The workflow's graph" minScale={0.55} roomy={!readOnly} onSelect={(hit) => {
+            <WorkflowGraph graph={graph} marks={marks} label="The workflow's graph" minScale={0.8} roomy={!readOnly} onSelect={(hit) => {
               if (editable) { pick(hit.path); return; }
               // A node's label is what selects it in the text: a container's whole span would select its body too.
               const s = parsed.ok ? parsed.spans.get(`${hit.path}/label`) ?? parsed.spans.get(hit.path) : undefined;
@@ -348,7 +365,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
               place={(node) => (d) => insert(d, "", "root", 0, node)} onPick={(run) => { setRootPalette(false); apply(run, { adds: true }); }} onClose={() => setRootPalette(false)} />}
           </div>}
         </div>
-        {!readOnly && nodeForm && <aside aria-label="Node properties" className="max-h-[70vh] min-w-0 overflow-auto border-t p-4 2xl:max-h-none 2xl:w-96 2xl:shrink-0 2xl:border-l 2xl:border-t-0">
+        {!readOnly && nodeForm && <aside aria-label="Node properties" className="max-h-[70vh] min-w-0 overflow-auto border-t p-4 xl:max-h-none xl:w-96 xl:shrink-0 xl:border-l xl:border-t-0">
           {!parsed.ok ? <p role="status" className="font-mono text-small text-muted-foreground">Fix the JSON to edit a node's properties.</p>
             : selectedPath && !io ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
               : <div className="space-y-5">

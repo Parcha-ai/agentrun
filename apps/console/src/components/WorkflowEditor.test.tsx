@@ -45,11 +45,30 @@ describe("WorkflowEditor", () => {
     await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, base: wf(["a"]), baseLabel: "revision 1, the saved one" });
     const grid = box.firstElementChild as HTMLElement;
     // A bare fr track is at least as wide as its content's min-content; the header's words do not wrap, so they would set it.
-    expect(grid.className).toMatch(/xl:grid-cols-\[minmax\(420px,5fr\)_minmax\(0,7fr\)\]/);
+    expect(grid.className).toMatch(/2xl:grid-cols-\[minmax\(360px,4fr\)_minmax\(0,8fr\)\]/);
     for (const column of grid.children) expect((column as HTMLElement).className).toMatch(/\bmin-w-0\b/);
     const summary = box.querySelector<HTMLElement>("[title^='1 new']")!;
     expect(summary.className).toMatch(/\bmin-w-0\b/);
     expect(summary.className).toMatch(/\btruncate\b/);
+  });
+  it("below 2xl shows the graph with the node's properties beside it, and the JSON one click away with its problem count", async () => {
+    vi.useFakeTimers();
+    const answer: WorkflowCheck = { ok: false, issues: [{ path: "/root/steps/0", code: "NODE_FIELD_INVALID", message: "Step a is wrong." }], warnings: [] };
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, validate: vi.fn(async () => answer) });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    const pane = (name: string) => box.querySelector<HTMLElement>(`[data-pane="${name}"]`)!;
+    const hidden = (el: HTMLElement) => /(^|\s)max-2xl:hidden(\s|$)/.test(el.className);
+    expect([hidden(pane("graph")), hidden(pane("json"))]).toEqual([false, true]);
+    // The canvas and the properties sit side by side from xl, the properties a fixed column.
+    const properties = box.querySelector<HTMLElement>("[aria-label='Node properties']")!;
+    expect(properties.className).toMatch(/\bxl:w-96\b/);
+    expect(properties.parentElement!.className).toMatch(/\bxl:flex-row\b/);
+    const json = [...box.querySelectorAll<HTMLButtonElement>("[data-pane='graph'] button")].find((b) => b.textContent?.startsWith("JSON"))!;
+    expect(json.textContent).toBe("JSON · 1");
+    await act(async () => { json.click(); });
+    expect([hidden(pane("graph")), hidden(pane("json"))]).toEqual([true, false]);
+    // At 2xl all three show: the switch is hidden there.
+    expect(json.parentElement!.className).toMatch(/\b2xl:hidden\b/);
   });
   it("counts the warnings in its header beside the problems, as the canvas and the problems list tell them apart", async () => {
     vi.useFakeTimers();
