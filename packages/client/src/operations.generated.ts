@@ -1494,6 +1494,7 @@ export type Features = {
     read: boolean;
     range: boolean;
     during_run: boolean;
+    content?: boolean;
   };
   quotes: boolean;
   usage: {

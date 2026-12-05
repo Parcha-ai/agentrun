@@ -22,6 +22,7 @@ import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
 import { preRouteOf } from './pre-routes.js';
+import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, type LearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
@@ -1277,7 +1278,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       runs: { stop: true, cancel: true, kill: false, list: true, kinds: ["agentic", "workflow"], pause_workflow_runs: true, graph: true },
       messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true },
       timeline: { long_poll: true, sse: true, live_rows: true, live_workflow_rows: false },
-      files: { upload: true, read: true, range: true, during_run: true },
+      /** `content`: a ready upload's bytes are read at GET /v2/files/{file_id}/content with a server token (file-content.ts). */
+      files: { upload: true, read: true, range: true, during_run: true, content: true },
       /** Whether a request's workspace keeps it to its own agents, runs, imported packages and files (workspace-scope.ts):
        *  the header that names it, `enforced` on an API-only server alone and `required_for_tokens` when a token must send
        *  it (both set at the answer, as api_keys.routes is), `echoed` where every answer served in a workspace names it in
@@ -3091,6 +3093,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const key = apiKeys.used(header);
     if (key !== undefined && req) keyUsed.set(req, key);
     return started || key !== undefined;
+  };
+  /** A ready upload's bytes (file-content.ts), for the host's server token alone (byHost): a key made in the console, the
+   *  console's page session (whose cookie answerPage made the token's Bearer) and a server token sent for a person
+   *  (AgentRun-Caller) are refused there, and a credential that opens nothing is logged as any route's is. */
+  const fileContent = (req: IncomingMessage, res: ServerResponse, raw: string): Promise<void> => {
+    const header = req.headers.authorization;
+    const opener: ContentOpener = byOwnerSession(req) || byConsoleSession(req) ? "session" : startToken(header, req) ? (byHost(req) ? "token" : "person") : header === undefined ? "none" : bearer(header, req) ? "key" : "wrong";
+    if (opener === "none" || opener === "wrong") authFailed(raw, opener === "none" ? "no_credential" : "wrong_token");
+    return answerFileContent(req, res, raw, opener, uploadsHere);
   };
   /** Who a run this request starts is started for (run-caller.ts), read once its credential was checked: the console's
    *  sessions stand for the server's first token; then a key made in the console; then a server token, with the person
@@ -8223,6 +8234,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // body (JSON, an event stream, a file's bytes): set before the route writes a byte, so a proxy in front can check
       // that the server it reached kept the request in the workspace it sent, not one that ignores the header.
       res.setHeader(WORKSPACE_NAME, named);
+      if (preRouteOf(raw) === "fileContent") return void inWorkspace(named, () => fileContent(req, res, raw)).catch(fail);
       return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
     }
     if (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "")) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));
@@ -8251,6 +8263,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (answerPage(req, res, raw, { token, authFailed, console: options.console, takesBytes, ...(owner ? { owner } : {}), ...(consoleSessions ? { sessions: consoleSessions } : {}), ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}) })) return;
     if (pre === "observations") return void observationHttp(req, res, url, new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")), (header) => bearer(header, req)).catch(fail);
     if (!raw.startsWith("/v2/")) return fail(new ApiError("not_found", `no route ${raw}; the API is under /v2`));
+    if (pre === "fileContent") return void fileContent(req, res, raw).catch(fail);
     // A run's id needs no decoding: one that is not an id as sent (a stray or malformed escape) is no run's, and is never
     // decoded here, where a throw would leave the request listener.
     const viewing = pre === "live" ? LIVE_PATH.exec(raw) : null;

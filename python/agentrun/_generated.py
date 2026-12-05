@@ -9500,11 +9500,15 @@ class FeaturesTimeline(_FeaturesTimelineRequired, total=False):
     live_workflow_rows: bool
 
 
-class FeaturesFiles(TypedDict):
+class _FeaturesFilesRequired(TypedDict):
     upload: bool
     read: bool
     range: bool
     during_run: bool
+
+
+class FeaturesFiles(_FeaturesFilesRequired, total=False):
+    content: bool
 
 
 class FeaturesUsage(TypedDict):
