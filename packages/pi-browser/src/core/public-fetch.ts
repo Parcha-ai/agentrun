@@ -253,7 +253,7 @@ export async function publicCheck(url: string, options: { lookup?: Lookup; signa
  * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
  * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
  */
-async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>): Promise<T> {
+async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
   const request = options.fetchImpl ?? ((target, init) => undiciFetch(target, init as never) as unknown as Promise<Response>);
   const scheme = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
@@ -268,9 +268,9 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
     let res: Response | undefined;
     try {
-      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": options.userAgent ?? "pi-browser" } });
+      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, ...(send ? { method: send.method, body: send.body } : {}), headers: { accept, "user-agent": options.userAgent ?? "pi-browser", ...send?.headers } });
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
-        if (hop >= most) throw refusedError(most === 0 ? "refused: a redirect, and this download follows none" : "refused: too many redirects");
+        if (hop >= most) throw refusedError(most === 0 ? `refused: a redirect, and this ${send ? "upload" : "download"} follows none` : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);
         continue;
       }
@@ -407,4 +407,19 @@ export async function publicDownload(url: string, options: PublicFetchOptions = 
     const body = await readCapped(res.body, maxBytes, over, options.signal);
     return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(body.buffer, body.byteOffset, body.byteLength) };
   });
+}
+
+/** What publicUpload answers: the URL the bytes were sent to and the status its host answered. */
+export type PublicUpload = { url: string; status: number };
+
+/**
+ * Uploads `bytes` to `url` on a public host, as one PUT: publicFetch's checks of its one hop (a user name or password,
+ * a local or private host, a port, the signal), https only, and no redirect followed, so the bytes go to the URL given
+ * or nowhere (a redirect is refused before its target is dialled). `contentType`, when given, is sent as the body's
+ * type; else none is. The answer's body is not read; its status comes back for the caller to judge, an error status
+ * included.
+ */
+export async function publicUpload(url: string, bytes: Uint8Array, options: Omit<PublicFetchOptions, "maxBytes" | "httpsOnly" | "maxRedirects" | "beforeRedirect"> & { contentType?: string } = {}): Promise<PublicUpload> {
+  const { contentType, ...rest } = options;
+  return publicHops(url, { ...rest, httpsOnly: true, maxRedirects: 0 }, "*/*", async (res, target) => ({ url: target.href, status: res.status }), { method: "PUT", body: bytes, headers: contentType ? { "content-type": contentType } : {} });
 }
