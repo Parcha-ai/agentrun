@@ -352,6 +352,16 @@ test("a found machine refused before its timer is set gets its timer by its id f
 		return true;
 	});
 	assert.deepEqual(cleanup(refused.rec), ["setDeleteAfter", "delete"]);
+	// The timer refused but the delete answered: gone, so nothing is swept and the step's code stands.
+	const deleted = found({ setDeleteAfter: () => Promise.reject(named("RateLimitError")), delete: () => undefined });
+	await assert.rejects(deleted.host.create(request(), { timeoutMs: 5_000 }), (error) => {
+		assert.equal(deleted.host.errorCode(error), "limit", `${error.name}: ${error.message}`);
+		assert.match(error.message, /its delete timer was refused by its id \(RateLimitError\); the machine m-1 it made was deleted$/);
+		return true;
+	});
+	// The timer refused and the delete reads not found: boxd's word on a new machine proves nothing, so the sweep.
+	const unsure = found({ setDeleteAfter: () => Promise.reject(named("RateLimitError")), delete: () => Promise.reject(named("NotFoundError")) });
+	await assert.rejects(unsure.host.create(request(), { timeoutMs: 5_000 }), (error) => unsure.host.errorCode(error) === "vendor" && /no delete timer/.test(error.message));
 	// The timer set by the create's own step: a later refused step keeps its code, and asks no timer again.
 	const later = found({ waitUntilReady: () => undefined, setEgressAllow: () => Promise.reject(named("RateLimitError")) });
 	await assert.rejects(later.host.create(request(), { timeoutMs: 5_000 }), (error) => later.host.errorCode(error) === "limit" && /could not be deleted \(APIConnectionError\)$/.test(error.message));

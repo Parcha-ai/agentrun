@@ -267,18 +267,19 @@ class BoxdHost implements MachineHost {
 			await this.machines.setAutoHibernateTimeout(made.id, 0);
 		} catch (error) {
 			if (mayHaveMade(codeOfError(this, error))) throw error;
-			if (timer) throw await this.#unmade(made.id, error);
+			if (timer) throw (await this.#unmade(made.id, error)).error;
 			// A found machine with no delete timer yet: its timer first, by its id, so it ends whatever the delete answers. A
 			// delete whose reply was lost, or that reads not found, proves nothing about a machine boxd reads not found for a
 			// moment, and a sweep by name could delete another create's replacement of the request: the sweep is the last
-			// resort, for a machine whose timer boxd refuses.
+			// resort, for a machine whose timer boxd refuses and whose delete boxd didn't answer.
 			const timed = await this.#timerById(made.id, deleteAfter, Math.max(end, Date.now() + TIMER_MIN_MS), ctx.signal);
-			if (timed === "set") withWords(error, "; its delete timer was set at the backstop by its id");
-			if (timed === "gone") withWords(error, "; boxd read it not found by its id until the wait ended");
-			const unmade = await this.#unmade(made.id, error);
-			if (timed === "set" || timed === "gone") throw unmade;
 			const words = (value: unknown) => (value instanceof Error ? value.message : String(value));
-			throw new HostError("vendor", `${words(unmade)}, and it has no delete timer: boxd refused it by its id (${words(timed.refused)}), so it is left to the sweep by its name`);
+			if (timed === "set") withWords(error, "; its delete timer was set at the backstop by its id");
+			else if (timed === "gone") withWords(error, "; boxd read it not found by its id until the wait ended");
+			else withWords(error, `; its delete timer was refused by its id (${words(timed.refused)})`);
+			const unmade = await this.#unmade(made.id, error);
+			if (timed === "set" || timed === "gone" || unmade.deleted) throw unmade.error;
+			throw new HostError("vendor", `${words(unmade.error)}, but boxd didn't answer that delete and it has no delete timer, so it is left to the sweep by its name`);
 		}
 		return { id: made.id };
 	}
@@ -363,16 +364,22 @@ class BoxdHost implements MachineHost {
 		}
 	}
 
-	/** The machine a failed create made, deleted by its id; the step's own error comes back, the delete's outcome in its message. */
-	async #unmade(id: string, error: unknown): Promise<unknown> {
+	/**
+	 * The machine a failed create made, deleted by its id; the step's own error comes back, the delete's outcome in its
+	 * message. deleted is a delete boxd answered: one that read not found is no proof about a machine this new.
+	 */
+	async #unmade(id: string, error: unknown): Promise<{ error: unknown; deleted: boolean }> {
 		let outcome: string;
+		let deleted = false;
 		try {
-			await this.delete(id);
+			await this.machines.delete(id);
+			deleted = true;
 			outcome = `the machine ${id} it made was deleted`;
 		} catch (failed) {
-			outcome = `the machine ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)})`;
+			if (codeOf(failed) !== "not_found") outcome = `the machine ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)})`;
+			else outcome = `the machine ${id} it made was deleted`;
 		}
-		return withWords(error, `; ${outcome}`);
+		return { error: withWords(error, `; ${outcome}`), deleted };
 	}
 
 	/** machines.get takes an id alone, so a machine of another org is none of this provider's. Not found is none (adapter). */
