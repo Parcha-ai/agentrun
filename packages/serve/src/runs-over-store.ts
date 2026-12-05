@@ -209,10 +209,11 @@ async function pauseOrResume(store: RunsStore, moment: RunMoment, paused: boolea
 }
 
 /** The refusal of a pause or resume whose run ended after its moment was read: the store refuses the command (RunFinal), and
- *  the run is told as ended (409, `finished`), in the words of the end its row holds now. */
+ *  the run is told as ended (409, `finished`), in the words of the end its row holds now. A stopped row reads cancelled, as
+ *  the run's view reads it (store-view STATUS_OF). */
 async function endedSince(store: RunsStore, moment: RunMoment): Promise<ApiError> {
   const row = await store.runs.get(moment.id);
-  const cancelled = row?.outcome === "cancelled";
+  const cancelled = row?.state === "stopped";
   return finished({ ...moment, terminal: true, cancelled, terminalKind: cancelled ? "cancelled" : row?.state === "failed" ? "failed" : "completed" });
 }
 

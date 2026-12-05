@@ -1062,6 +1062,7 @@ test("a pause or resume of a run that ended after its moment was read (the store
     ["run-done", { state: "ended" }, "This run is finished. Start a new run of the agent."],
     ["run-failed", { state: "failed" }, "This run failed. Start a new run of the agent."],
     ["run-cancelled", { state: "stopped", outcome: "cancelled" }, "This run was cancelled. Start a new run of the agent."],
+    ["run-stopped", { state: "stopped", outcome: "stopped" }, "This run was cancelled. Start a new run of the agent."],
   ]) {
     await queuedRun(store, id);
     // The moment was read while the run went on; the run ends before the command is written.
