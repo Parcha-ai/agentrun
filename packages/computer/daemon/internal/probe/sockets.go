@@ -17,14 +17,15 @@ import (
 var SocketRoots = []string{"/run", "/tmp", "/var/run", "/var/tmp", "/dev/shm", "/workspace", "/work", "/home", "/opt"}
 
 // SocketBounds bound the walk of each root, so a large tree (a mounted run folder) costs the probe a bounded time and
-// cannot leave another root unsearched: Entries per root, and folders at most Depth levels below it.
+// cannot leave another root unsearched: Entries per root, at any depth. The walk follows no link (WalkDir), so it visits
+// each folder once and the entries it walks are its whole cost: a tree deep but small (a vendor's toolchains under
+// /opt) is searched whole.
 type SocketBounds struct {
 	Entries int
-	Depth   int
 }
 
 // DefaultSocketBounds are the probe's.
-var DefaultSocketBounds = SocketBounds{Entries: 50_000, Depth: 8}
+var DefaultSocketBounds = SocketBounds{Entries: 50_000}
 
 // Socket is one socket a program could connect to: its real path, or its abstract name as /proc/net/unix gives it
 // (@...), and the type that connected (stream, dgram or seqpacket).
@@ -140,8 +141,7 @@ func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds Socket
 			continue
 		}
 		seen[real] = true
-		base := strings.Count(real, string(filepath.Separator))
-		entries, tooDeep, stopped := 0, false, false
+		entries, stopped := 0, false
 		under := map[string]int{} // entries walked below each folder or file at the root's top level
 		pending := []string{real} // the root, then the mounts below a skipped folder
 		visit := func(path string, entry fs.DirEntry, err error) error {
@@ -161,10 +161,6 @@ func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds Socket
 				pending = append(pending, mountsBelow(mounts, path)...)
 				return filepath.SkipDir
 			}
-			if entry.IsDir() && path != real && strings.Count(path, string(filepath.Separator))-base >= bounds.Depth {
-				tooDeep = true
-				return filepath.SkipDir
-			}
 			if entry.Type()&fs.ModeSocket != 0 {
 				add(path)
 			}
@@ -175,11 +171,8 @@ func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds Socket
 			pending = pending[1:]
 			_ = filepath.WalkDir(next, visit)
 		}
-		switch {
-		case stopped:
+		if stopped {
 			incomplete = append(incomplete, fmt.Sprintf("%s: the walk stopped after %d entries, its budget (most under %s)", real, bounds.Entries, heaviest(under, 3)))
-		case tooDeep:
-			incomplete = append(incomplete, fmt.Sprintf("%s: folders deeper than %d levels were not searched", real, bounds.Depth))
 		}
 	}
 	table, err := os.ReadFile(netUnix)
