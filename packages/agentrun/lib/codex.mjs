@@ -12,9 +12,11 @@
 //
 // The agent is the project: run in a checkout whose origin is on GitHub, it runs the agent bound to that repo (its
 // `repo`, owner/name), and makes one when there is none. The server answers a pane start of an agent with a live pane
-// with that pane (`existing: true`), so `agentrun codex` in the same checkout joins the same session. As `codex` on this
-// machine, each TUI opens a new conversation of its own, several at once, in the agent's one workspace and sandbox;
-// `agentrun codex resume` opens an earlier one.
+// with that pane (`existing: true`), so `agentrun codex` in the same checkout joins the same session. Coming back is the
+// conversation left: joining the live pane, or `--run`, with no arguments for Codex opens its latest conversation (Codex's
+// `resume --last`, which starts a new one when the session has none). A pane this starts opens a new one, as `codex` on
+// this machine does; `--new` opens one beside the others, several at once, in the agent's one workspace and sandbox;
+// `agentrun codex resume` picks an earlier one.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -99,6 +101,12 @@ function ownConfig(env) {
   } catch {
     return undefined;
   }
+}
+
+/** What Codex is given after --remote, before tuiArgs: `args` as given; none, on a pane joined or attached again
+ *  (`joined`) and with no --new, its latest conversation (`resume --last`): the conversation left. */
+export function comeBack(args, joined, fresh) {
+  return args.length === 0 && joined && !fresh ? ["resume", "--last"] : args;
 }
 
 /** The TUI's arguments: `args`, with the box's folder (/workspace) for the working folder each thread starts in, unless
@@ -311,18 +319,20 @@ export const CODEX = {
   route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex",
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)"],
-    ["--run RUN_ID", "attach to a pane already started, waking it if it parked"],
+    ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
+    ["--new", "a new conversation, beside the others the session has (the default only for a pane this starts)"],
     ["--task TEXT", "the run's input, as its record names it (default: \"Codex session\")"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
     ["--codex PATH", `the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, ${CODEX_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)`],
-    ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given). None: a new conversation, beside any other open in the session; `resume` picks an earlier one, `-- resume --last` opens the latest"],
+    ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given). None: on a pane this starts a new conversation; joining the agent's live pane, or with --run, its latest (`resume --last`). `resume` picks an earlier one"],
   ],
-  options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
+  options: { agent: { type: "string" }, run: { type: "string" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
   restArgs: true,
   async run({ values, args, env, io, cli }) {
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+    if (values.new === true && args[0] === "resume") throw cli.fail(REFUSED, "agentrun codex takes --new or resume, not both.");
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
     const effort = values.run === undefined ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
@@ -337,6 +347,8 @@ export const CODEX = {
       throw error;
     }
     let runId = values.run;
+    // Attached again (--run) or joined (the agent's pane live): coming back, to the conversation left.
+    let joined = runId !== undefined;
     if (runId === undefined) {
       // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent.
       const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
@@ -348,8 +360,9 @@ export const CODEX = {
       const missing = values.agent === undefined && !repo ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
       const started = await startPane({ cli, target, io, agent, body, missing });
       runId = started.runId;
+      joined = started.existing;
       // The agent's pane already live (one pane per agent): this TUI joins its session, as --run does.
-      io.stderr.write(started.existing ? `agentrun codex: joining run ${runId}, the agent's live session (\`agentrun codex resume\` opens an earlier conversation)\n` : `agentrun codex: run ${runId}\n`);
+      io.stderr.write(started.existing ? `agentrun codex: joining run ${runId}, the agent's live session, at its latest conversation (--new opens a new one, \`agentrun codex resume\` an earlier one)\n` : `agentrun codex: run ${runId}\n`);
     }
     const base = new URL(target.base);
     const path = attachPath(target, runId, "codex");
@@ -378,7 +391,7 @@ export const CODEX = {
     const work = join(dir, "workspace");
     mkdirSync(work, { mode: 0o700 });
     const room = leaveRoom(io.stdout, args, sock, env.AGENTRUN_CODEX_HOME !== undefined);
-    const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(args)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
+    const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(args, joined, values.new === true))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const ignore = () => {};
     process.on("SIGINT", ignore);
     // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why.
@@ -406,7 +419,7 @@ export const CODEX = {
     if (code === 0) room?.wipe();
     // The conversation left, by its thread, when the relay read one; else attaching again opens a new one.
     const thread = tap.thread();
-    const again = thread ? `To reopen this conversation: agentrun codex --run ${runId} resume ${thread}\n  A new one: agentrun codex --run ${runId}` : `To attach again: agentrun codex --run ${runId}`;
+    const again = thread ? `To reopen this conversation: agentrun codex --run ${runId} resume ${thread}\n  A new one: agentrun codex --run ${runId} --new` : `To attach again: agentrun codex --run ${runId}`;
     io.stderr.write(`agentrun codex: run ${runId}'s session goes on. ${again}\n  To end it: agentrun runs stop ${runId}\n`);
     return code === 0 ? 0 : 1;
   },
