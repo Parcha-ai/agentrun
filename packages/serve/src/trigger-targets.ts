@@ -181,7 +181,7 @@ function carriedEntryBytes(entry: unknown): number {
  *  max_cost_usd: handedCap), the cap the hook told it for the firing (`told`: HandedStart's), and the launch secrets it
  *  carries (`sealed`: its model_key, keys and mcp_auth, sealed for the run; `keys`: the keys' names). Its effort is
  *  taken only when the target sets none. */
-export type HostStart = { readonly body: Json; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"] };
+export type HostStart = { readonly body: Json; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"]; readonly fetchGroup?: StartOptions["fetchGroup"] };
 
 /** A handed run's cap: its bound (the target's cap, else the agent's default on the revision the run starts on), which a
  *  host's own may lower and never raise; with no bound, the host's. A host's value that is no number is passed on, for
@@ -322,7 +322,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
-        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
       );
       return { run_id: run.id };
     },

@@ -1956,8 +1956,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             if (typeof fn !== "function") throw new ClaimRefused(`the runner holds no ${method} for a run`);
             return fn(...args);
           });
-          // web_fetch's budget for this claim's run and its workspace, as the store says it, never as the process does.
-          const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.workspace(claim.runId));
+          // web_fetch's budget for this claim's run and its workspace, else its fetch group, as the store says it, never as
+          // the process does.
+          const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
           channel.expose("runner", async (method, args) => {
             switch (method) {
               case "flush":

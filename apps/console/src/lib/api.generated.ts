@@ -720,6 +720,10 @@ export interface components {
       echoed: boolean;
       routes: string[];
     };
+    fetch_budget?: {
+      header: "AgentRun-Fetch-Group";
+      groups: true;
+    };
     api_keys?: {
       routes: boolean;
       limit: number;
