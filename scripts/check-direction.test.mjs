@@ -66,6 +66,28 @@ test('a host extension uses the API client and workflow library without reaching
   }
 });
 
+test('a UI library draws what the workflow library computes, and reaches no server, surface or server data', async () => {
+  const uiLayers = { ...layers, 'ui-library': ['packages/u'] };
+  const uiMay = { ...may, 'ui-library': MAY['ui-library'] };
+  const valid = {
+    'packages/u/package.json': JSON.stringify({ name: '@x/u', dependencies: { '@x/s': '1.0.0' } }),
+    'packages/u/src/Graph.tsx': "import { graph } from '@x/s';\n",
+  };
+  const inspect = async (files = {}) => directionProblems(await workspace({ ...valid, ...files }, uiLayers), { layers: uiLayers, may: uiMay, exceptions: [] });
+  assert.deepEqual(await inspect(), []);
+  for (const [file, text, target] of [
+    ['packages/u/src/forbidden.ts', "import '@x/v';", 'packages/v'],
+    ['packages/u/src/forbidden.ts', "import '@x/k';", 'packages/k'],
+    ['packages/u/src/forbidden.ts', "import '@x/c';", 'apps/c'],
+    ['packages/u/src/forbidden.ts', 'readFileSync(".token");', 'packages/v'],
+  ]) {
+    const problems = await inspect({ [file]: text });
+    assert.equal(problems.length, 1, problems.join('; '));
+    assert.ok(problems[0].startsWith(`${file}:1:`), problems[0]);
+    assert.ok(problems[0].includes(`reaches ${target} (`), problems[0]);
+  }
+});
+
 test('a wrong edge fails with its file:line and both layers', async () => {
   const problems = await check({ 'packages/k/src/a.ts': "// the kernel\n\nimport { serve } from '@x/v';\n" });
   assert.deepEqual(problems, ["packages/k/src/a.ts:3: packages/k (kernel) reaches packages/v (server) by '@x/v'; a kernel may reach only protocol"]);
