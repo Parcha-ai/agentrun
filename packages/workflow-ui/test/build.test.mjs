@@ -1,0 +1,50 @@
+// The build as a consumer meets it: one bundled module that imports only the packages the manifest declares (the DSL
+// by its published browser subpaths), and declarations whose every specifier resolves as Node resolves it (NodeNext).
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { DSL_SUBPATHS, dslSpecifier, rewriteDeclaration } from '../scripts/build.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const declared = [...Object.keys(manifest.dependencies), ...Object.keys(manifest.peerDependencies)];
+const SPECIFIER = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"']+)["']/g;
+const specifiers = text => [...text.matchAll(SPECIFIER)].map(([, specifier]) => specifier);
+const packageOf = specifier => specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
+const declarations = dir => readdirSync(dir).flatMap(name => {
+  const path = join(dir, name);
+  return statSync(path).isDirectory() ? declarations(path) : path.endsWith('.d.ts') ? [path] : [];
+});
+
+test('the entry is one module that imports only declared packages, the DSL by a published browser subpath', () => {
+  const imports = specifiers(readFileSync(join(root, 'dist/index.js'), 'utf8'));
+  assert.ok(imports.length > 0);
+  for (const specifier of imports) {
+    assert.ok(!specifier.startsWith('.') && !specifier.startsWith('@dsl/'), `dist/index.js imports ${specifier}`);
+    assert.ok(declared.includes(packageOf(specifier)), `dist/index.js imports ${specifier}, which the manifest does not declare`);
+    if (packageOf(specifier) === '@parcha/agentrun-dsl') assert.ok(DSL_SUBPATHS.includes(specifier.slice('@parcha/agentrun-dsl/'.length)), specifier);
+  }
+  assert.doesNotMatch(readFileSync(join(root, 'dist/index.js'), 'utf8'), /\bprocess\.env\b|\brequire\(/, 'nothing of Node in a browser module');
+});
+
+test('every declaration names its files with .js and the DSL by its published name, so NodeNext resolves each', () => {
+  const files = declarations(join(root, 'dist'));
+  assert.ok(files.some(file => file.endsWith('/dist/index.d.ts')));
+  for (const file of files) {
+    for (const specifier of specifiers(readFileSync(file, 'utf8'))) {
+      assert.ok(!specifier.startsWith('@dsl/'), `${file} names ${specifier}`);
+      if (specifier.startsWith('.')) assert.ok(specifier.endsWith('.js') && existsSync(resolve(dirname(file), specifier.replace(/\.js$/, '.d.ts'))), `${file} names ${specifier}`);
+      else assert.ok(declared.includes(packageOf(specifier)) || packageOf(specifier) === 'react', `${file} names ${specifier}`);
+    }
+  }
+});
+
+test('a DSL subpath that is not published for a browser fails the build, naming the file', () => {
+  assert.equal(dslSpecifier('@dsl/edit', 'src/a.ts'), '@parcha/agentrun-dsl/edit');
+  assert.throws(() => dslSpecifier('@dsl/workflow', 'src/a.ts'), /src\/a\.ts imports @dsl\/workflow: @parcha\/agentrun-dsl publishes/);
+  assert.throws(() => rewriteDeclaration('import type { A } from "@dsl/author";\n', join(root, 'dist/x.d.ts')), /imports @dsl\/author/);
+  assert.equal(rewriteDeclaration('export * from "./client";\nexport type G = import("./lib/wfGraph").GraphMarks;\n', join(root, 'dist/index.d.ts')), 'export * from "./client.js";\nexport type G = import("./lib/wfGraph.js").GraphMarks;\n');
+  assert.throws(() => rewriteDeclaration('export { a } from "./nowhere";\n', join(root, 'dist/x.d.ts')), /dist\/x\.d\.ts imports \.\/nowhere, which names no declaration file/);
+});
