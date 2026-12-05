@@ -515,8 +515,8 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     // Only the Responses requests count: something else on the machine may probe a new loopback port.
     if (req.method !== "POST" || !req.url.endsWith("/responses")) return void res.writeHead(404).end();
     requests.push(`${req.method} ${req.url} ${body.length}`);
-    // `answer(res)`: the test's own answer instead of the whole one below.
-    if (answer) return void answer(res);
+    // `answer(res, n)`: the test's own answer to the n-th request instead of the whole one below (false: the whole one).
+    if (answer && answer(res, requests.length) !== false) return;
     const events = [
       { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
       { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
@@ -1188,6 +1188,25 @@ test("a pane's model request its client stopped part way (the CLI gone mid-answe
   assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= asked.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
   const row = await server.runs.get(RUN);
   assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
+});
+
+test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {
+  // The first request's gateway times out; every later one is answered whole.
+  const answer = (res, n) => (n === 1 ? void res.writeHead(504, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "upstream timed out" } })) : false);
+  const { server, requests, logged, entries } = await paneRun(t, { answer, idleMs: 1_500, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(async () => (await entries()).some((e) => e.kind === "runner.turn"), `the timed-out request is booked: ${said()}`);
+  const lost = (await entries()).find((e) => e.kind === "runner.turn");
+  assert.equal(lost.data.usd, null, `its cost is unknown: ${JSON.stringify(lost.data)}`);
+  assert.equal(typeof lost.data.bookedUsd, "number", `booked for the cap at a figure: ${JSON.stringify(lost.data)}`);
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  // A wake sends the next request, under the cap: admitted, never refused for an unknown spend.
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke the pane: ${said()}`);
+  await until(() => requests.length === 2, `the capped pane's next request reached the model: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spent is unknown/, "no request was refused for an unknown spend");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
 test("a pane whose earlier claim was lost mid-request books that request cut at its hold, in the run's conversation, and a capped pane goes on sending: the cut answers the request it books", { timeout: 120_000 }, async (t) => {

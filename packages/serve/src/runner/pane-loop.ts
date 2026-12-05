@@ -46,7 +46,7 @@ import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, toolCalls } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
-import { bookedSpend } from "./metrics.js";
+import { bookedCapSpend, bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
@@ -441,8 +441,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             };
             const rule = beforeRequestOf({ capUsd: () => capUsd, modelOf: () => capModel });
             const flying = new Map<number, InFlight>();
-            // What the run spent: every booked request but this claim's in flight, which the rule counts at their holds.
-            const spentNow = () => bookedSpend(booked.filter((e) => !(e.kind === RUNNER_RECORDS.request && flying.has(turnOf(e.data) as number))) as never, "model").usd;
+            // What the run spent as its cap reads it (bookedCapSpend, the kernel's sessionSpendOf: each request at the figure it
+            // was booked at, a lost or unpriced answer's among them, whose cost alone is unknown), every booked request but
+            // this claim's in flight, which the rule counts at their holds.
+            const spentNow = () => bookedCapSpend(booked.filter((e) => !(e.kind === RUNNER_RECORDS.request && String(e.conversationId) === String(ROOT) && flying.has(turnOf(e.data) as number))) as never);
             let admitting: Promise<unknown> = Promise.resolve();
             const hooks: ModelProxyHooks = {
               beforeRequest: async (request) => {
