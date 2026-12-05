@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { wireName } from "../dist/catalog.js";
-import { WIRE_NAME } from "../dist/tool-names.js";
+import { droppedWords, WIRE_NAME } from "../dist/tool-names.js";
 import { TOOLS } from "../dist/tools.js";
 
 // A test-only catalog that exercises the mapping past the identity: a dotted name, a path name, a name of each other
@@ -54,4 +54,10 @@ test("a name over 52 characters takes the hash suffix and fits, whatever charact
   const wireDotted = wireName(dotted);
   assert.ok(wireDotted.length <= 52, `the wire name is ${wireDotted.length} characters`);
   assert.match(wireDotted, /-[0-9a-f]{8}$/);
+});
+
+test("droppedWords names every dropped shape of a tool up to five, counts the rest, and drops each problem's wire-name prefix", () => {
+  const problems = Array.from({ length: 7 }, (_, i) => `mcp__s__t: /p${i}: not is not supported`);
+  assert.equal(droppedWords("mcp:s/t", "codex", problems.slice(0, 1)), "The tool mcp:s/t cannot be offered on codex: /p0: not is not supported.");
+  assert.equal(droppedWords("mcp:s/t", "codex", problems), `The tool mcp:s/t cannot be offered on codex: ${[0, 1, 2, 3, 4].map((i) => `/p${i}: not is not supported`).join("; ")}; and 2 more.`);
 });

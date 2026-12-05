@@ -5,7 +5,7 @@ backend-path = ["build_support"]
 
 [project]
 name = "parcha-agentrun-connector"
-version = "0.1.11.dev0"
+version = "0.1.11"
 description = "AgentRun connector: explicit coding-agent observation and opt-in remote native execution"
 readme = "README.md"
 requires-python = ">=3.12"

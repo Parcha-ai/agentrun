@@ -386,7 +386,7 @@ test("a grader with no fast tier routes the run's own model and reads no saved k
   const { store } = await storeOn(t);
   await savedThree(store);
   const reads = [];
-  const counted = { ...store, sealedKeys: { get: (name) => (reads.push(name), store.sealedKeys.get(name)) } };
+  const counted = { ...store, sealedKeys: { get: (name) => (reads.push(name), store.sealedKeys.get(name)), getMany: (names) => (reads.push(...names), store.sealedKeys.getMany(names)) } };
   const routed = [];
   const graderOf = (env, keyed) => spec.graderRouteOf({}, keyed, undefined, {}, heldRedactor((text) => text), () => {}, { store: counted, sealKey: KEY, env, routeOf: async (ref, _env, tier) => (routed.push([tier, ref]), { model: { id: "grader" } }) }, undefined, undefined, env.AGENT_MODEL);
   // A host with a strong tier and no fast one: the grader is the run's own model, on the claim's keys: no saved key read.

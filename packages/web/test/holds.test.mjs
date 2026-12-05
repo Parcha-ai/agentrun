@@ -26,7 +26,7 @@ test("a fetch hold known at the start: keyless Firecrawl is not asked for a page
   assert.deepEqual([page.answer.via, page.answer["firecrawl-keyless"]], ["direct", "not tried: rate-limited until 12:01 UTC"]);
   assert.deepEqual(turns(page.receipt), [["firecrawl-keyless", "held"], ["direct", "ok"]]);
   assert.equal(fc.calls("firecrawl_scrape"), 0);
-  const found = await w.search("widgets");
+  const found = await w.search({ objective: "widgets" });
   assert.equal(found.answer.provider, "firecrawl-keyless");
 });
 
@@ -38,7 +38,7 @@ test("a key hold known at the start holds both tools, on the Web's breakers and 
   const page = await w.fetch(PUBLIC);
   assert.equal(page.answer["firecrawl-keyless"], "not tried: out of quota until 00:00 UTC");
   for (const options of [{}, { breakers: web.breakers(() => START) }, { breakers: web.breakers(() => START), keyLimits: "web" }]) {
-    const found = await w.search("widgets", options);
+    const found = await w.search({ objective: "widgets" }, options);
     assert.deepEqual(turns(found.receipt), [["firecrawl-keyless", "held"]], JSON.stringify(Object.keys(options)));
   }
   assert.equal(fc.calls("firecrawl_search") + fc.calls("firecrawl_scrape"), 0);
@@ -62,7 +62,7 @@ test("onHold: a fetch's rate limit holds the fetch; a daily limit met on a searc
   await w.fetch(PUBLIC);
   assert.deepEqual(held, [{ provider: "firecrawl-keyless", tool: "fetch", kind: "rate", until: START + 30_000 }]);
   held.length = 0;
-  await w.search("widgets", { breakers: web.breakers(() => START), keyLimits: "web" });
+  await w.search({ objective: "widgets" }, { breakers: web.breakers(() => START), keyLimits: "web" });
   const until = w.destinations().search[0].held?.until;
   assert.equal(until, MIDNIGHT);
   assert.deepEqual(held, [{ provider: "firecrawl-keyless", tool: "key", kind: "quota", until }, { provider: "firecrawl-keyless", tool: "search", kind: "quota", until }]);
@@ -72,7 +72,7 @@ test("a success or a failure that meets no limit hands nothing to onHold", async
   const fc = await firecrawlServer(t, (name) => (name === "firecrawl_scrape" ? refusal("UPSTREAM_ERROR") : answers(name)));
   const held = [];
   const w = web.createWeb(keyless(fc, { onHold: (hold) => held.push(hold) }));
-  await w.search("widgets");
+  await w.search({ objective: "widgets" });
   await w.fetch(PUBLIC);
   assert.deepEqual(held, []);
 });

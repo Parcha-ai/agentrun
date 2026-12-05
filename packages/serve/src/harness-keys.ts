@@ -25,6 +25,7 @@ import { registerSecretPage, registerSecretWrite, secretMeta, secretName, type S
 // isObject from the store, never validate.ts: this module loads while model.ts does (harness-table.ts →
 // harness-recipe-entry.ts), and validate.ts reaches key-words.ts, which reads model.ts's MODEL_KEYS before it is set.
 import { isObject, type SealedKeys, sealColumn, sealedAt, type Settings } from "./store/index.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 // Every value saved here is a secret: saving one or removing it takes the owner's session (secret-writes.ts), never the
 // token, and the token's refusal names the console's page.
@@ -382,7 +383,7 @@ function known(recipe: Pick<PlanRecipe, "label" | "keys">, key: string, remove =
 function admit(recipe: PlanRecipe, key: string, body: unknown): string {
   known(recipe, key);
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw invalid([{ field: "value", reason: "wrong_type", message: "The body is { value }." }]);
-  const extra = Object.keys(body).filter((name) => name !== "value");
+  const extra = Object.keys(body).filter((name) => !(BODY_FIELDS.saveHarnessKey as readonly string[]).includes(name));
   if (extra.length) throw invalid(extra.map((name) => ({ field: name, reason: "unknown", message: "The body is { value }." })));
   const value = (body as { value?: unknown }).value;
   if (typeof value !== "string" || value === "") throw invalid([{ field: "value", reason: value === undefined ? "missing" : "wrong_type", message: `${key} is text, not empty` }]);

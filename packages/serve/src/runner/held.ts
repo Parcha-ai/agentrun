@@ -18,6 +18,7 @@ import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
 import type { HarnessInstallEntry, HarnessPins } from "../harness-install.js";
+import type { HarnessLook } from "./harness-look.js";
 import type { AlsoRow } from "../store/store.js";
 import type { RunModelKey } from "../store/seal.js";
 import type { EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
@@ -84,6 +85,10 @@ export interface HeldComputerAsk {
   readonly onStarting?: (said: string) => void;
   readonly onConnected?: (said: string) => void;
   readonly onComputerNote?: (words: string) => void;
+  /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
+  readonly onMade?: (kind: string) => Promise<void>;
+  /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
+  readonly startNow?: true;
 }
 
 export interface Held {
@@ -174,6 +179,9 @@ export interface Held {
   calendar(): Promise<SavedCalendar | undefined>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
   install(name: string, signal?: AbortSignal): Promise<void>;
+  /** The runner's look at the image's install of the claim's own harness, taken for this claim (harness-look.ts
+   *  runnerHarnessLook): checked against its seal by the runner, which the process holds it to by stat alone. */
+  harnessLook(): Promise<HarnessLook>;
   /** The claim's computer (workspace/computer-for-claim.ts), made and held by the runner. */
   computer(ask: HeldComputerAsk): Promise<unknown>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:

@@ -14,6 +14,7 @@ import { Plug } from "lucide-react";
 import { type Agent, createBody, editBody, saveError } from "@/lib/agentForm";
 import { allPages, type Client, ClientError } from "@/lib/client";
 import { useMcpServers } from "@/lib/useMcpServers";
+import { releaseHold } from "@/lib/useUnsavedChangesGuard";
 import type { ToolChoice, ToolGate } from "@/lib/toolSettings";
 import type { ComputerKindView, ToolSettings } from "@/lib/v2";
 
@@ -76,7 +77,7 @@ export function AgentsPage({ v2, archived, go, learning }: { v2: Client; archive
 
 /** One agent's editor on the live server. Each save is made on the revision the editor loaded (its ETag as If-Match):
  *  when another save landed first, the server refuses it and the editor shows the conflict. */
-export function AgentEditPage({ v2, caps, choices = [], gates = [], focusTool, initialStep, agentId, go, embedded, onAgent, onEditPromptChange, initialInstructions }: { v2: Client; caps: EditorCaps; choices?: ToolChoice[]; gates?: ToolGate[]; focusTool?: string; initialStep?: EditorProps["step"]; embedded?: boolean; onAgent?: (agent: Agent) => void; onEditPromptChange?: EditorProps["onEditPromptChange"]; initialInstructions?: string; agentId: string | null; go: (hash: string) => void }) {
+export function AgentEditPage({ v2, caps, choices = [], gates = [], focusTool, initialStep, agentId, go, embedded, onAgent, onEditPromptChange, initialInstructions, nodeFormCapabilities }: { v2: Client; caps: EditorCaps; choices?: ToolChoice[]; gates?: ToolGate[]; focusTool?: string; initialStep?: EditorProps["step"]; embedded?: boolean; onAgent?: (agent: Agent) => void; onEditPromptChange?: EditorProps["onEditPromptChange"]; initialInstructions?: string; agentId: string | null; go: (hash: string) => void; nodeFormCapabilities?: EditorProps["nodeFormCapabilities"] }) {
   const [agent, setAgent] = useState<Agent | null>(null);
   const [etag, setEtag] = useState<string | null>(null);
   const [revisions, setRevisions] = useState<Revision[]>([]);
@@ -166,7 +167,7 @@ export function AgentEditPage({ v2, caps, choices = [], gates = [], focusTool, i
       <Banner>{cliLearningOf(agent.definition) ? "This agent runs in your CLI. Edit its original project configuration; manage self-improving in its Learning tab." : "This agent runs in your backend. Edit its application code with your coding agent; manage self-improving in its Learning tab."}</Banner>
       <CodingAgentAction label="Edit agent" prompt={editAgentPrompt(location.origin, agent.agent_id, false, backendSdkOf(agent.definition), cliLearningOf(agent.definition)?.runtime)} />
       <a href={agentHash(agent.agent_id)} className="block text-body underline underline-offset-2">Back to agent</a>
-    </section> : <AgentEditor skillFiles={skillFiles} skillFilesError={skillFilesError} onRetrySkills={() => setSkillsRetry(n => n + 1)} embedded={embedded} onEditPromptChange={onEditPromptChange} initialInstructions={initialInstructions} key={`${agent?.agent_id ?? "new"}:${version}`} agent={agent} revisions={revisions} caps={{ ...caps, computers }} providerChoices={choices} permissionGates={gates} mcpServers={mcpServers} serverToolSettings={serverTools} onRetryMcp={loadMcp} focusTool={focusTool} step={focusTool ? "tools" : initialStep} notice={notice} validate={v2.validateWorkflow} onBack={() => goBack(agentId ? agentHash(agentId) : "#/agents")} onReload={() => { void load(); loadMcp(); }}
+    </section> : <AgentEditor skillFiles={skillFiles} skillFilesError={skillFilesError} onRetrySkills={() => setSkillsRetry(n => n + 1)} embedded={embedded} onEditPromptChange={onEditPromptChange} initialInstructions={initialInstructions} key={`${agent?.agent_id ?? "new"}:${version}`} agent={agent} revisions={revisions} caps={{ ...caps, computers }} providerChoices={choices} permissionGates={gates} mcpServers={mcpServers} serverToolSettings={serverTools} onRetryMcp={loadMcp} focusTool={focusTool} nodeFormCapabilities={nodeFormCapabilities} step={focusTool ? "tools" : initialStep} notice={notice} validate={v2.validateWorkflow} onBack={() => goBack(agentId ? agentHash(agentId) : "#/agents")} onReload={() => { void load(); loadMcp(); }}
       onSave={async (fields, note) => {
         let saved;
         try {
@@ -175,6 +176,8 @@ export function AgentEditPage({ v2, caps, choices = [], gates = [], focusTool, i
             // A new agent lands on its own page; a workflow agent (Decision, Workflow) on its Workflow tab.
             // Only while this page is still the one shown: a Create that answers after the person left moves nowhere.
             if (!shown.current) return null;
+            // Created, the form's words are saved: the editor's hold lets go, so this move is not asked about.
+            releaseHold();
             go(agentHash(made.agent_id, made.kind === "workflow" ? "workflow" : undefined));
             return null;
           }

@@ -157,6 +157,22 @@ export function forgetFetchBudgets(options?: Parameters<typeof fetchBudgets>[0])
 /** Where a run's Web asks: this process's budgets, counting the run its Web names; in a run's own process, its runner. */
 let asker: (host: string, run: string) => Promise<string | undefined> = async (host, run) => budgets.admit({ run }, host);
 
+/** Where a claim's environment names its run (withFetchRun): a symbol, so no spawn, no JSON and no list of the
+ *  environment's variables carries it, and enumerable, so a copy of the environment (a call node's) keeps it, as
+ *  decisions.ts JEV_RUN_KEY does. */
+const FETCH_RUN = Symbol.for("agentrun.fetch-budget.run");
+/** `env`, the environment a claim of run `runId` hands its tools (claim-secrets.ts claimSecrets), naming that run: a Web
+ *  made for it (web-run.ts webOf) counts its reads for the run, and a refusal's log line names it. */
+export function withFetchRun<E extends NodeJS.ProcessEnv>(env: E, runId: string): E {
+  Object.defineProperty(env, FETCH_RUN, { value: runId, enumerable: true, configurable: true, writable: true });
+  return env;
+}
+/** The run `env` was claimed for (withFetchRun); undefined for an environment no claim made. */
+export const fetchRunOf = (env: NodeJS.ProcessEnv): string | undefined => {
+  const run = (env as Record<symbol, unknown>)[FETCH_RUN];
+  return typeof run === "string" ? run : undefined;
+};
+
 /** A run's own process asks its runner (run-child.ts), whose answer (runnerAdmit) is the refusal's words or none;
  *  anything else is a failure, and web refuses the read for it. */
 export function askBudgetsVia(ask: (host: string) => Promise<unknown>): void {
@@ -168,7 +184,8 @@ export function askBudgetsVia(ask: (host: string) => Promise<unknown>): void {
   };
 }
 
-/** A run's Web's admission (web's Admit), counting for `run` (webOf: its Web's own id) where this process counts. */
+/** A run's Web's admission (web's Admit), counting for `run` (webOf: the run its claim names, else its Web's own id)
+ *  where this process counts. */
 export const admitFetchOf = (run: string) => (host: string): Promise<string | undefined> => asker(host, run);
 
 /** A runner's answer to its run's process asking for `host` (run-child-host.ts "fetchBudget"): counted for the claim's

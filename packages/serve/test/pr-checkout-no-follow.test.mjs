@@ -6,12 +6,12 @@
 // running gets its checkout whole; and the copy is the repository git made: executable files stay so, a link of the tree
 // is a plain file, git status is clean.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
+import { boxLoop } from "./fixtures/box-loop.mjs";
 import { git, pullRepo } from "./fixtures/git-http.mjs";
 
 const { prCheckout, CHECKOUT_DIR } = await import("../dist/runner/pr-checkout.js");
@@ -38,11 +38,11 @@ const firing = (repo, { head, base }) => ({
 /** A box loop in `work` that swaps `name` between a folder and a link to `target` as fast as it can. Stopped by its
  *  process group, which only this test started. */
 function swapper(work, name, target) {
-  return spawn("/bin/sh", ["-c", 'cd "$0" || exit 1; while :; do rm -rf "$1"; ln -s "$2" "$1" 2>/dev/null; rm -f "$1"; mkdir "$1" 2>/dev/null; done', work, name, target], { stdio: "ignore", detached: true });
+  return boxLoop('cd "$0" || exit 1; while :; do rm -rf "$1"; ln -s "$2" "$1" 2>/dev/null; rm -f "$1"; mkdir "$1" 2>/dev/null; done', [work, name, target]).box;
 }
 /** A box loop in `work` that puts a link to `target` at `name` whenever nothing is there. */
 function linkWhenMissing(work, name, target) {
-  return spawn("/bin/sh", ["-c", 'cd "$0" || exit 1; while :; do [ -e "$1" ] || [ -L "$1" ] || ln -s "$2" "$1" 2>/dev/null; done', work, name, target], { stdio: "ignore", detached: true });
+  return boxLoop('cd "$0" || exit 1; while :; do [ -e "$1" ] || [ -L "$1" ] || ln -s "$2" "$1" 2>/dev/null; done', [work, name, target]).box;
 }
 const stop = (box) => {
   try {
@@ -146,7 +146,7 @@ test("a resume with the kept box still running in work/ and an earlier claim's r
   const earlier = await prCheckout({ workspace: r.workspace, fromGitHub: true, input, web: `file://${gh}` });
   const earlierClaim = readFileSync(join(repo, ".git", "agentrun-claim"), "utf8");
   // The kept box, still at work: a process writing in the run's folder while the next claim checks out.
-  const box = spawn("/bin/sh", ["-c", 'cd "$0" || exit 1; mkdir -p notes; n=0; while :; do n=$((n + 1)); echo "$n" > notes/n; done', r.work], { stdio: "ignore", detached: true });
+  const box = boxLoop('cd "$0" || exit 1; mkdir -p notes; n=0; while :; do n=$((n + 1)); echo "$n" > notes/n; done', [r.work]).box;
   t.after(() => stop(box));
   const next = await prCheckout({ workspace: r.workspace, fromGitHub: true, input, web: `file://${gh}` });
   assert.match(next.note, / is checked out in repo\//, next.note);

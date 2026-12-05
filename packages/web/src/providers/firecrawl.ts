@@ -2,11 +2,11 @@
 // each one paid request (fees.ts firecrawlFeeOf) through the run's Pay, on a bearer token. Its settings are typed, each
 // with a default (FIRECRAWL_DEFAULTS); a setting it does not take is refused when the Web is made. A 401 refuses the key
 // for the run; a 403 refuses one request only (Firecrawl answers it for a page, as for a prompt injection it found).
-import { firecrawlChargeOf, firecrawlFeeOf, firecrawlFitOf, type Pay } from "../fees.js";
+import { firecrawlChargeOf, firecrawlFeeOf, firecrawlFitOf, firecrawlOwnerChargeOf, firecrawlOwnerFeeOf, type Pay } from "../fees.js";
 import { clip, markdownRead, type Read, TITLE_CAP } from "../page.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
 import { type Failed, failed, failure, type Hit, type Limit, retryAfterMs, type SearchAsk, type Searched, searchArgs, snippetOf, waitOf } from "../search.js";
-import { type Check, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, matching, settingsProblems, wholeIn, yesNo } from "./keyed.js";
+import { type Check, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, keyedOn, matching, settingsProblems, wholeIn, yesNo } from "./keyed.js";
 
 export const FIRECRAWL_API_URL = "https://api.firecrawl.dev";
 /** This client's bound on one request: past it, it hangs up. A scrape tells Firecrawl to stop well before it
@@ -66,8 +66,18 @@ export function firecrawlSettingsProblems(settings: unknown): string[] {
   return problems;
 }
 
-/** Firecrawl on `apiKey`, each request paid through `pay`. */
-export const firecrawlClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = FIRECRAWL_API_URL): Keyed => keyedClient({ who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, fitOf: firecrawlFitOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] }, send, pay);
+/** Firecrawl on `apiKey` at `base` (`<base>/v2/search`, `<base>/v2/scrape`, a bearer token), each request paid through
+ *  `pay`. `ownerPaid`: the key is the run owner's own, and Firecrawl bills that account: each request is booked at $0
+ *  (fees.ts firecrawlOwnerFeeOf, firecrawlOwnerChargeOf), its receipt naming the credits Firecrawl reported, and no cap
+ *  fits a scrape smaller (its fee has no least). Otherwise each is priced at the key's plan and charged what it reports. */
+export const firecrawlClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = FIRECRAWL_API_URL, { ownerPaid = false }: { ownerPaid?: boolean } = {}): Keyed =>
+  keyedClient(
+    ownerPaid
+      ? { who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlOwnerFeeOf, chargeOf: firecrawlOwnerChargeOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] }
+      : { who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, fitOf: firecrawlFitOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] },
+    send,
+    pay,
+  );
 
 /** How many of a search's queries Firecrawl is sent: one request each, at once. */
 export const FIRECRAWL_QUERIES_MAX = 3;
@@ -193,12 +203,12 @@ export async function firecrawlRead(url: string, client: Keyed | null, settings:
 /** Firecrawl on the run's key, both tools on one client, as keyed Exa is. */
 export const firecrawl = defineProvider(
   { id: "firecrawl", label: "Firecrawl", key: { env: "FIRECRAWL_API_KEY" }, ops: ["search", "fetch"], fetch: { miss: { log: "web_fetch_provider_failed", when: "failed" } }, settings: settingsOf<FirecrawlSettings>(firecrawlSettingsProblems) },
-  ({ key, send, pay, endpoint, settings }): ProviderRun => {
+  ({ key, send, pay, endpoint, settings, ownerPaid }): ProviderRun => {
     const asked = (settings ?? {}) as FirecrawlSettings;
-    const client = key === undefined ? null : firecrawlClient(key, send ?? fetch, pay, endpoint ?? FIRECRAWL_API_URL);
+    const client = key === undefined ? null : firecrawlClient(key, send ?? fetch, pay, endpoint ?? FIRECRAWL_API_URL, { ownerPaid: ownerPaid === true });
     return {
-      search: (ask, _deadline, signal) => firecrawlSearched(ask, client, asked, signal),
-      read: (url, { signal }) => firecrawlRead(url as string, client, asked, signal),
+      search: ({ ask, deadline, fees }) => firecrawlSearched(ask, keyedOn(client, fees), asked, deadline),
+      read: (url, { signal, fees }) => firecrawlRead(url as string, keyedOn(client, fees), asked, signal),
       unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Firecrawl key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
     };
   },

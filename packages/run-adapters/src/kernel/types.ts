@@ -107,6 +107,8 @@ export interface DriveContext {
   readonly attempt: number;
   /** When this drive must have let go, on Date.now()'s clock, if it has a deadline. */
   readonly deadline?: number;
+  /** The session writer's cut of a record's data (SessionWriter.cut), for a native journal on this drive. */
+  cut?(data: unknown): unknown;
 }
 
 /** A tool the host runs for the harness, as the copied tool bridge calls it. */

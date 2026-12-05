@@ -13,8 +13,77 @@
 // claim) records each call made inside one. The scope is the process's that runs the loop: a run in a process of its own
 // records its calls there (run-child-deps.ts computerHere), since the runner's client sees each arrive over the channel.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ComputerClient } from "@parcha/agentrun-computer";
+import type { ComputerClient, ComputerError, Result } from "@parcha/agentrun-computer";
 import { stepOf, type ComputerCallRow, type ComputerStepRow } from "./timeline/computer.js";
+
+/** Network none's tripwire on a computer its provider just made (CreatedComputer.tripwire: the provider proved network
+ *  none from inside before create answered, and tries the outside addresses beside the run's first calls), watched from
+ *  the create's answer on, before the claim connects to it: a tripwire that fails fast deletes the computer under a
+ *  connect still out. Once it failed, `stop` is told its words once, whether or not the computer was connected or called:
+ *  the run's end. A tripwire that throws is a failure, never a pass. `settled`: undefined once it passed, else its
+ *  failure (code refused, never gone or deleted, so the claim never makes the sandbox again in its place: lostAware), set
+ *  in `failed()` before `stop` answers. */
+export type TripwireWatch = { readonly settled: Promise<ComputerError | undefined>; failed(): ComputerError | undefined };
+
+export function tripwireWatch(tripwire: Promise<Result<void>>, stop: (words: string) => Promise<void>): TripwireWatch {
+  let refused: ComputerError | undefined;
+  const settled = tripwire
+    .then(
+      (read): ComputerError | undefined => (read.ok ? undefined : { code: "refused", message: read.error.message }),
+      (error: unknown): ComputerError => ({ code: "refused", message: `network none's tripwire did not settle in a result: ${error instanceof Error ? error.message : String(error)}` }),
+    )
+    .then(async (failed) => {
+      refused = failed;
+      if (failed) await stop(failed.message).catch(() => undefined);
+      return failed;
+    });
+  return { settled, failed: () => refused };
+}
+
+/** A start that failed because its computer's tripwire failed (tripwireWatch): its words are the tripwire's, said as they
+ *  are (code computer_unavailable, serve's own words, never reworded as the provider's), and the run was stopped in them
+ *  already, so whoever catches it stops nothing again and makes nothing in its place. */
+export class TripwireRefused extends Error {
+  readonly code = "computer_unavailable";
+}
+
+/** `client` held by its computer's tripwire (tripwireWatch). Each call goes out at once and its answer is held until the
+ *  tripwire settles: once it passed, each answers as the computer gave it; once it failed, each answers its refusal. A
+ *  call whose signal aborts while its answer is held answers aborted at once, so a cancel or a stop never waits on the
+ *  tripwire. Once it failed, a call made after is refused in its words before it is sent, so it never reaches the
+ *  computer: the provider's delete may have failed and left the sandbox up. A release awaits `watch.settled`, so the
+ *  computer is let go after its tripwire ends, never under it. */
+export function tripwireHeld(client: ComputerClient, watch: TripwireWatch): ComputerClient {
+  const { settled } = watch;
+  // Bound: a provider's DaemonClient reads its own fields through `this`.
+  const send = client.call.bind(client) as (method: string, params: unknown, options?: { signal?: AbortSignal }) => Promise<unknown>;
+  return {
+    call: (async (method: string, params: unknown, options?: { signal?: AbortSignal }) => {
+      const refused = watch.failed();
+      if (refused) return { ok: false, error: refused };
+      const signal = options?.signal;
+      const answer = send(method, params, options);
+      // An answer left unread (the tripwire failed, or the call was cancelled) never rejects unhandled.
+      answer.catch(() => undefined);
+      const aborted = { code: "aborted", message: "the call was cancelled while network none's tripwire was still out" } as const;
+      let quit: (() => void) | undefined;
+      const cancelled = new Promise<"aborted">((resolve) => {
+        if (signal?.aborted) return resolve("aborted");
+        quit = () => resolve("aborted");
+        signal?.addEventListener("abort", quit, { once: true });
+      });
+      try {
+        const failed = await Promise.race([settled, cancelled]);
+        if (failed === "aborted") return { ok: false, error: aborted };
+        if (failed) return { ok: false, error: failed };
+        return await answer;
+      } finally {
+        if (quit) signal?.removeEventListener("abort", quit);
+      }
+    }) as ComputerClient["call"],
+    close: () => client.close(),
+  };
+}
 
 /** The element a step acted on, as the run's ui.observe answers named it: its role, and its name when it has one. */
 export type ComputerTarget = NonNullable<ComputerStepRow["on"]>;

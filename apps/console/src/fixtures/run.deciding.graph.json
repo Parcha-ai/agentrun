@@ -1,0 +1,228 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/runs/01a23f70-6eea-7000-848f-a581adc1ffc6/graph"
+  },
+  "status": 200,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": {
+    "read_at": "2026-12-04T05:04:24.239Z",
+    "run": {
+      "id": "01a23f70-6eea-7000-848f-a581adc1ffc6",
+      "agent": "judged",
+      "revision": "01a23f70-6dc1-7000-86a4-3ba67a0f3ded",
+      "status": "working",
+      "paused": false,
+      "startedAt": "2026-12-04T05:04:22.782Z",
+      "endedAt": null
+    },
+    "workflow": {
+      "v": 2,
+      "name": "judged",
+      "schemas": {
+        "In": {
+          "type": "object",
+          "required": [
+            "items"
+          ],
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "Verdict": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "valid"
+          ],
+          "properties": {
+            "valid": {
+              "type": "boolean",
+              "description": "Does `text` name a real thing?"
+            }
+          }
+        },
+        "Out": {
+          "type": "object",
+          "required": [
+            "count"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "input": {
+        "schemaId": "In"
+      },
+      "output": {
+        "schemaId": "Out",
+        "path": "result"
+      },
+      "root": {
+        "node": "chain",
+        "steps": [
+          {
+            "node": "map",
+            "label": "each",
+            "itemsPath": "items",
+            "as": "verdicts",
+            "resultPath": "verdict",
+            "maxConcurrency": 1,
+            "body": {
+              "node": "judge",
+              "label": "check",
+              "state": {
+                "text": "{item}"
+              },
+              "out": "Verdict",
+              "as": "verdict"
+            }
+          },
+          {
+            "node": "code",
+            "label": "result",
+            "code": "(s) => ({ result: { count: s.verdicts.length } })"
+          }
+        ]
+      }
+    },
+    "graph": {
+      "nodes": [
+        {
+          "path": "/root",
+          "kind": "chain",
+          "label": "chain",
+          "changeCheck": "b465cda2"
+        },
+        {
+          "path": "/root/steps/0",
+          "kind": "map",
+          "label": "each",
+          "changeCheck": "899a9ae4"
+        },
+        {
+          "path": "/root/steps/0/body",
+          "kind": "judge",
+          "label": "check",
+          "changeCheck": "6d469461",
+          "questions": [
+            {
+              "id": "valid",
+              "type": "noul",
+              "instructions": "Does `text` name a real thing?"
+            }
+          ]
+        },
+        {
+          "path": "/root/steps/1",
+          "kind": "code",
+          "label": "result",
+          "changeCheck": "c838803b"
+        }
+      ],
+      "edges": [
+        {
+          "from": "/root",
+          "to": "/root/steps/0",
+          "kind": "next"
+        },
+        {
+          "from": "/root/steps/0",
+          "to": "/root/steps/0/body",
+          "kind": "item"
+        },
+        {
+          "from": "/root/steps/0",
+          "to": "/root/steps/1",
+          "kind": "next"
+        }
+      ]
+    },
+    "totals": {
+      "cost_usd": 2.4e-06,
+      "decisions": 1,
+      "effects": 0,
+      "elapsed_ms": 1480
+    },
+    "nodes": {
+      "/root": {
+        "status": "working"
+      },
+      "/root/steps/0": {
+        "status": "working",
+        "items": [
+          {
+            "index": 0,
+            "status": "done",
+            "executionPath": "/root/steps/0/items/0",
+            "label": "alpha"
+          },
+          {
+            "index": 1,
+            "status": "working",
+            "executionPath": "/root/steps/0/items/1",
+            "label": "bravo FAUX_HOLD"
+          }
+        ]
+      },
+      "/root/steps/0/body": {
+        "status": "working",
+        "model": "jev-latest (faux)"
+      },
+      "/root/steps/1": {
+        "status": "pending"
+      }
+    },
+    "decisions": [
+      {
+        "id": "2c59e295e756648f390342ab843ddf96a75f1e924b90af31f874002ac7fdad2a",
+        "node": "/root/steps/0/body",
+        "executionPath": "/root/steps/0/items/0/body",
+        "item": 0,
+        "kind": "judge",
+        "provider": "jev",
+        "model": "jev-latest (faux)",
+        "status": "answered",
+        "questions": {
+          "valid": {
+            "type": "noul",
+            "instructions": "Does `text` name a real thing?"
+          }
+        },
+        "answers": {
+          "valid": {
+            "type": "noul",
+            "noul": 0.546
+          }
+        },
+        "evidence": [],
+        "rule": {
+          "kind": "judge"
+        },
+        "action": {
+          "valid": true
+        },
+        "cost_usd": 2.4e-06,
+        "cost_basis": "reported",
+        "latency_ms": 267,
+        "state": {
+          "text": "alpha"
+        },
+        "state_truncated": false,
+        "error": null,
+        "images": []
+      }
+    ],
+    "effects": []
+  }
+}

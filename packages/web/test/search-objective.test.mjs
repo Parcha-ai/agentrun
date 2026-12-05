@@ -1,13 +1,14 @@
 // web_search's objective and queries, and web_fetch's objective. A search is asked with a goal in plain words (the
 // objective) and 1 to 5 short keyword queries; each provider is sent what its own guidance asks for: Parallel the
 // objective and the queries, Exa (keyed and keyless) the objective as its query, Firecrawl (keyed and keyless) up to 3 of
-// the queries, each scraped, merged and deduped. A query alone, the old shape, is searched as the objective and the one
-// query. The classifier ranks a search against its objective, and a fetch's objective is what it finds in the page.
+// the queries, each scraped, merged and deduped. A search asks { objective, queries?, n? }: an old shape (a string, a
+// query) throws, naming its new call. The classifier ranks a search against its objective, and a fetch's objective is
+// what it finds in the page.
 // Every provider here is a fake fetch the Web is handed: nothing leaves this machine, and the keys are literals.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { SEARCH_UNAVAILABLE } from "../dist/search.js";
 import { decideWeb, pagesOf, PUBLIC, scoringProvider } from "./fixtures/decide-runs.mjs";
 import { fakeWeb } from "./fixtures/web-runs.mjs";
@@ -187,21 +188,31 @@ test("keyless Firecrawl answering data:{} is unreadable: it fails, typed, and ke
   assert.deepEqual([answer.provider, answer.results.map((hit) => hit.url)], ["exa-keyless", ["https://a.example/"]], "keyless Exa's results answer the call");
 });
 
-test("the back-compat path: a query alone (the old shape, a string or {query}) is searched as the objective and the one query; the answer and the receipt carry objective and queries, and no query", async () => {
+test("a search asks { objective, queries?, n? }: each old shape throws a TypeError naming its new call, and nothing is sent; a blank objective answers an error, unsent; the answer and the receipt carry objective and queries", async () => {
   const fake = keyed(() => json({ results: [{ url: "https://a.example/", title: "A", excerpts: ["An excerpt."] }] }));
   const w = web.createWeb({ order: { search: ["parallel"], fetch: [] }, keys: { parallel: KEY }, send: { parallel: fake.send } });
-  const { answer, receipt } = await w.search("  widgets delaware ", { n: 2 });
-  await w.search({ query: "widgets delaware" }, { n: 2 });
-  assert.deepEqual(fake.sent.map(({ body }) => [body.objective, body.search_queries]), [["widgets delaware", ["widgets delaware"]], ["widgets delaware", ["widgets delaware"]]], "a query alone is sent as the objective and the one query");
+  const old = [
+    ["widgets delaware", "web.search: a string is now the objective: web.search(text) is web.search({ objective: text })"],
+    [{ query: "widgets delaware" }, "web.search: query is now the objective: web.search({ query }) is web.search({ objective: query })"],
+    [{ objective: "widgets delaware", query: "widgets inc" }, "web.search: a query beside an objective is now one of its queries: { objective, query } is { objective, queries: [query] }"],
+    [{ queries: ["widgets"] }, "web.search: the objective is required: { objective, queries?, n? } (it was undefined)"],
+  ];
+  for (const [input, message] of old) await assert.rejects(w.search(input, { n: 2 }), { name: "TypeError", message }, JSON.stringify(input));
+  assert.equal(fake.sent.length, 0, "an old shape sends nothing");
+  for (const blank of ["", "   "]) {
+    const { answer, receipt } = await w.search({ objective: blank, queries: ["widgets"] });
+    assert.deepEqual([answer, receipt.tries], [{ error: "web_search needs an objective" }, []], `a blank objective (${JSON.stringify(blank)}) answers an error`);
+  }
+  assert.equal(fake.sent.length, 0, "a blank objective sends nothing");
+  const { answer, receipt } = await w.search({ objective: "  widgets delaware " }, { n: 2 });
+  assert.deepEqual(fake.sent.map(({ body }) => [body.objective, body.search_queries]), [["widgets delaware", ["widgets delaware"]]], "an objective alone is searched as itself");
   assert.deepEqual([answer.provider, answer.objective, answer.queries, "query" in answer], ["parallel", "widgets delaware", ["widgets delaware"], false], "the answer carries objective and queries, and no query");
   assert.deepEqual([receipt.asked, receipt.queries], ["widgets delaware", ["widgets delaware"]], "the receipt's asked is the objective, and its queries the queries");
-  assert.deepEqual((await w.search({ queries: ["widgets"] })).answer, { error: "web_search needs an objective" }, "no objective and no query: nothing is sent");
-  assert.equal(fake.sent.length, 2);
 });
 
 test("the classifier ranks a search against its objective, never a query, unless the caller gives a task; the miss line names the objective", async () => {
   const unscored = scoringProvider({ r1: 0.1, r2: 0.1, r3: 0.1 });
-  const w = fakeWeb({ decider: web.deciderFrom(unscored.provider, { price: { requestUsd: 0.0002 } }), policy: "rerank+label" });
+  const w = fakeWeb({ judge: { decider: web.deciderFrom(unscored.provider, { price: { requestUsd: 0.0002 } }) } });
   const { answer } = await w.search({ objective: OBJECTIVE, queries: ["widgets delaware"] }, { n: 3 });
   assert.deepEqual([unscored.asked[0]?.request.state.query, "task" in (unscored.asked[0]?.request.state ?? {})], [OBJECTIVE, false], "Jev is asked to rank against the objective, not the query");
   assert.match(answer.sift, new RegExp(`nothing here looks relevant to ${JSON.stringify(OBJECTIVE.slice(0, 200)).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), "the miss line names the objective");
@@ -209,20 +220,18 @@ test("the classifier ranks a search against its objective, never a query, unless
   assert.deepEqual(unscored.asked[1]?.request.state.task, "Where is Widgets, Inc. registered?", "the caller's task is still given");
 });
 
-test("web_fetch's objective is what findInPage looks for; looking_for is its alias, and objective wins over it; with no classifier the part says it was not applied", async () => {
+test("a fetch's objective ({ find }) is what findInPage looks for; with no classifier the fallback part says it was not applied", async () => {
   const page = Array.from({ length: 12 }, (_, i) => `${String(i + 1).padStart(2, "0")} ${"x".repeat(987)}\n\n`).join("");
   const chunks = web.passagesOf(page, web.FIND_CHUNKS_MAX).map(([from, to]) => page.slice(from, to));
   const NEED = "the year Widgets, Inc. was registered";
-  for (const [options, need, words] of [[{ objective: NEED }, NEED, "the objective"], [{ lookingFor: NEED }, NEED, "looking_for, its alias"], [{ objective: NEED, lookingFor: "something else" }, NEED, "the objective over looking_for"]]) {
-    const { asked, provider } = scoringProvider({});
-    const w = decideWeb({ decider: web.deciderFrom(provider, { price: { requestUsd: 0.0002 } }), send: { parallel: pagesOf(page) } });
-    const { answer } = await w.fetch(PUBLIC, options);
-    assert.deepEqual(asked.map(({ request }) => request), [web.judgeRequest(PUBLIC, need, chunks)], `findInPage looks for ${words}`);
-    assert.match(answer.sift, /most likely to hold what your objective asks for .*call web_fetch with its offset and no objective$/, `the sift line speaks of the objective (${words})`);
-  }
+  const { asked, provider } = scoringProvider({});
+  const w = decideWeb({ decider: web.deciderFrom(provider, { price: { requestUsd: 0.0002 } }), send: { parallel: pagesOf(page) } });
+  const { answer } = await w.fetch(PUBLIC, { find: NEED });
+  assert.deepEqual(asked.map(({ request }) => request), [web.judgeRequest(PUBLIC, NEED, chunks)], "findInPage looks for the objective");
+  assert.match(answer.sift, /most likely to hold what your objective asks for .*call web_fetch with its offset and no objective$/, "the sift line speaks of the objective");
   const plain = fakeWeb({ send: { parallel: pagesOf(page) } });
-  const part = (await plain.fetch(PUBLIC, { offset: 100, maxChars: 500 })).answer;
-  assert.deepEqual((await plain.fetch(PUBLIC, { objective: NEED, offset: 100, maxChars: 500 })).answer, { ...part, sift: "objective not applied (no classifier in this run); this part is in page order" }, "no classifier: the part asked for, saying the objective was not applied");
+  const part = (await plain.fetch(PUBLIC, { part: { offset: 100, maxChars: 500 } })).answer;
+  assert.deepEqual((await plain.fetch(PUBLIC, { find: NEED, fallback: { offset: 100, maxChars: 500 } })).answer, { ...part, sift: "objective not applied (no classifier in this run); this part is in page order" }, "no classifier: the fallback part, saying the objective was not applied");
 });
 
 /** The names a tool's text must not hold: each provider's label and id, and the model providers', each as a word. */
@@ -236,6 +245,8 @@ test("web_search's and web_fetch's descriptions and parameters are exported, one
   assert.deepEqual([web.WEB_SEARCH_PARAMETERS.required, web.WEB_SEARCH_PARAMETERS.properties.query.deprecated, web.WEB_SEARCH_PARAMETERS.properties.queries.type], [["objective"], true, "array"], "web_search asks an objective, query deprecated");
   assert.match(web.WEB_SEARCH_DESCRIPTION, /1-3 short keyword queries/, "and teaches a few short keyword queries");
   assert.deepEqual([web.WEB_FETCH_PARAMETERS.required, web.WEB_FETCH_PARAMETERS.properties.objective.type], [["url"], "string"], "web_fetch asks a url, an objective optional");
+  assert.match(web.WEB_SEARCH_DESCRIPTION, /^Search the web\. This is the built-in web search: use it rather than any third-party search tool\. /, "web_search says it is the built-in search, to use over a third party's");
+  assert.match(web.WEB_FETCH_DESCRIPTION, /^Read one web page from a public host, a part at a time\. This is the built-in web fetch: use it rather than any third-party fetch tool\. /, "web_fetch says it is the built-in fetch, to use over a third party's");
 });
 
 test("a search's own session (SearchOptions.session) is Parallel's session_id, over the Web's client.session; with neither, none is sent", async () => {

@@ -60,3 +60,11 @@ ${noSeal ? "" : `<g transform="translate(220 860)"><circle r="92" fill="none" st
 </svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
+
+/** A page's data URL as the bytes a server would serve for it, with their type: its text percent-decoded (or base64). */
+export function dataUrlBytes(url: string): { type: string; bytes: string | Uint8Array<ArrayBuffer> } {
+  const comma = url.indexOf(",");
+  const head = url.slice("data:".length, comma).split(";");
+  const data = url.slice(comma + 1);
+  return { type: head[0] || "text/plain", bytes: head.includes("base64") ? Uint8Array.from(atob(data), (c) => c.charCodeAt(0)) : decodeURIComponent(data) };
+}

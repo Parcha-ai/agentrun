@@ -13,6 +13,7 @@
 // cap, one that does not deserialize, or one that is not a message is the end of the channel (onClose), and the runner
 // fails the run. A call to a target nobody exposed, or to a method a handle's object does not have, is refused. What a
 // target lets a call do is the target's own business (run-child-host.ts binds each to the claim).
+import { AsyncLocalStorage } from "node:async_hooks";
 import { deserialize, serialize } from "node:v8";
 import type { Duplex } from "node:stream";
 
@@ -30,8 +31,8 @@ export class ChannelRefused extends Error {
 }
 
 /** A call or an answer past the channel's cap: it fails alone, and the channel goes on. It crosses as itself (registered
- *  on both sides), so a runner can tell a run whose records no longer fit from one that may go on; its message names the
- *  bytes and the cap. */
+ *  on both sides), so a runner can tell a run with a record that cannot cross from one that may go on; its message names
+ *  the bytes and the cap. A paged read is kept within the cap page by page (run-child-host.ts pagedWithin). */
 export class FrameTooLarge extends RangeError {
   override name = "FrameTooLarge";
 }
@@ -58,7 +59,7 @@ type Tagged =
   | { [TAG]: "error"; name: string; message: string; stack?: string; fields: Record<string, unknown> };
 
 type Message =
-  | { t: "call"; id: number; to: string | number; m: string; a: unknown[]; c?: unknown }
+  | { t: "call"; id: number; to: string | number; m: string; a: unknown[]; c?: unknown; r?: number }
   | { t: "ok"; id: number; v: unknown }
   | { t: "err"; id: number; e: unknown }
   | { t: "post"; to: string | number; m: string; a: unknown[] };
@@ -103,6 +104,12 @@ export interface ChannelOptions {
   readonly context?: () => unknown;
   /** Runs each call the other side makes inside what it carried (a runner: paid-calls.ts bookedIn on that ledger). */
   readonly within?: (carried: unknown, run: () => unknown) => unknown;
+  /** Runs a call the other side makes while it serves one of this side's calls (the call names it: `r`) inside the async
+   *  context this side made that call in, kept until its answer: a run's process, whose handed objects (a computer client
+   *  given to a Workspace) the runner calls back while serving the call that handed them, so their calls are still the
+   *  tool call's (its ledger carried, its computer calls recorded). Never a runner's: a call the run's process names
+   *  must not pick the context a runner's own call runs in. */
+  readonly reenters?: true;
 }
 
 /** One side of the channel over `socket`. */
@@ -112,8 +119,13 @@ export class Channel {
   readonly #onClose: ((why: Error) => void) | undefined;
   readonly #context: (() => unknown) | undefined;
   readonly #within: ((carried: unknown, run: () => unknown) => unknown) | undefined;
+  readonly #reenters: boolean;
+  /** The id of the other side's call this side is serving, in the work that serves it: a call made from that work names
+   *  it (`r`), so the other side can run it in its own context of that call (reenters). */
+  readonly #serving = new AsyncLocalStorage<number>();
   #next = 1;
-  readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>();
+  /** Each call in flight; with reenters, the async context it was made in (AsyncLocalStorage.snapshot). */
+  readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void; context?: <R>(fn: () => R) => R }>();
   /** What this side handed the other by reference: functions and objects with methods, each kept until the other side
    *  lets go of its stand-in (RELEASE) or the channel ends. */
   readonly #handles = new Map<number, unknown>();
@@ -140,6 +152,7 @@ export class Channel {
     this.#onClose = options.onClose;
     this.#context = options.context;
     this.#within = options.within;
+    this.#reenters = options.reenters === true;
     socket.on("data", (chunk: Buffer) => this.#read(chunk));
     socket.on("error", (error) => this.close(new ChannelClosed(`the channel's socket failed: ${error.message}`)));
     socket.on("close", () => this.close(new ChannelClosed("the channel's socket closed")));
@@ -147,6 +160,11 @@ export class Channel {
 
   get closed(): boolean {
     return this.#closed !== undefined;
+  }
+
+  /** The most a frame of this channel may hold, in bytes: what a target bounds its answers by (run-child-host.ts pageCapOf). */
+  get maxFrame(): number {
+    return this.#maxFrame;
   }
 
   /** How many functions, objects and signals this side has handed the other and still keeps for it. */
@@ -164,9 +182,10 @@ export class Channel {
     if (this.#closed) return Promise.reject(this.#closed);
     const id = this.#next++;
     return new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
+      this.#pending.set(id, { resolve, reject, ...(this.#reenters ? { context: AsyncLocalStorage.snapshot() } : {}) });
       const carried = this.#context?.();
-      this.#send({ t: "call", id, to, m: method, a: args.map((arg) => this.#encode(arg)), ...(carried !== undefined ? { c: this.#encode(carried) } : {}) });
+      const serving = this.#serving.getStore();
+      this.#send({ t: "call", id, to, m: method, a: args.map((arg) => this.#encode(arg)), ...(carried !== undefined ? { c: this.#encode(carried) } : {}), ...(serving !== undefined ? { r: serving } : {}) });
     });
   }
 
@@ -269,7 +288,7 @@ export class Channel {
     const message = value as Record<string, unknown>;
     const id = () => Number.isSafeInteger(message.id);
     const target = () => (typeof message.to === "string" || Number.isSafeInteger(message.to)) && typeof message.m === "string" && Array.isArray(message.a);
-    if (message.t === "call") return id() && target();
+    if (message.t === "call") return id() && target() && (message.r === undefined || Number.isSafeInteger(message.r));
     if (message.t === "post") return target();
     if (message.t === "ok" || message.t === "err") return id();
     return false;
@@ -311,7 +330,9 @@ export class Channel {
       if (carried === undefined || !this.#within) return this.#dispatch(message.to, message.m, args);
       return this.#within(carried, () => this.#dispatch(message.to, message.m, args));
     };
-    const answered = run();
+    const served = message.t === "call" ? () => this.#serving.run(message.id, run) : run;
+    const back = this.#reenters && message.t === "call" && message.r !== undefined ? this.#pending.get(message.r)?.context : undefined;
+    const answered = back ? back(served) : served();
     if (message.t === "call") {
       answered.then(
         (value) => this.#closed || this.#send({ t: "ok", id: message.id, v: this.#encode(value) }),

@@ -140,7 +140,7 @@ test("a burst of saves on one key that monid limits by rate pins every grant: th
   const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
   assert.ok(calls.some((call) => call.limited), "monid refused some of the burst for its rate");
   const answered = calls.filter((call) => !call.limited);
-  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 9, "the listing's nine pages, read once for all eight saves");
+  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 11, "the listing's eleven pages, read once for all eight saves");
   assert.deepEqual(answered.filter((call) => call.path === "/v1/inspect").map((call) => call.endpoint).sort(), ["/news_articles/search", "/organizations/enrich", "/people/match", "/person/enrich"], "each endpoint inspected once for all eight saves");
 });
 
@@ -165,6 +165,19 @@ test("monid's error that echoes the key it was sent is refused at the save with 
   }
 });
 
+test("a save's 422 gives each monid grant it could not pin a reason: `unread` when monid could not be read then, `refused` when monid refused it", async (t) => {
+  for (const [env, reason, words] of [[{ AGENTRUN_TEST_FAUX_MONID_DOWN: "1" }, "unread", "monid's listing of it could not be read (monid could not be reached: fetch failed)."], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "403" }, "refused", "monid refused to read it (monid answered 403: This key may not use this endpoint.)."], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "402" }, "refused", "monid refused to read it (the monid wallet's balance is too low for this call (402): This key may not use this endpoint.)."], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "401" }, "refused", "monid refused to read it (monid refused the key (401): This key may not use this endpoint.)."]]) {
+    await t.test(JSON.stringify(env), async (t) => {
+      withEnv(t, { MONID_API_KEY: KEY, ...env });
+      const { api } = await serve(t, { fauxMonid: FAUX_MONID });
+      const saved = await api("POST", "/agents", agent("reasons", { tools: ["read", "monid:faux/person/enrich"] }));
+      assert.equal(saved.status, 422, JSON.stringify(saved.body));
+      assert.deepEqual(saved.body.error.fields.map(({ field, reason }) => [field, reason]), [["definition.tools[1]", reason]]);
+      assert.equal(saved.body.error.fields[0].message, `monid:faux/person/enrich could not be pinned: ${words}`);
+    });
+  }
+});
+
 test("an endpoint whose input the agent's harness refuses is refused at the save, at the grant that names it, in words; another harness takes it", async (t) => {
   withEnv(t, { MONID_API_KEY: KEY });
   const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
@@ -180,6 +193,41 @@ test("an endpoint whose input the agent's harness refuses is refused at the save
   const pi = await api("POST", "/agents", agent("tagger-pi", { tools: ["monid:tagger/*"] }));
   assert.equal(pi.status, 201, JSON.stringify(pi.body));
   assert.deepEqual(Object.keys(await pinOf(store, "tagger-pi")), ["monid:tagger/tag"]);
+});
+
+test("an endpoint whose input holds propertyNames (monid's exa/answer, its body's outputSchema) is saved on codex: Codex only drops it, and the adapter describes it and checks each call", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("exa-codex", { harness: "codex", tools: ["monid:exa/answer"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "exa-codex");
+  assert.deepEqual(Object.keys(pin), ["monid:exa/answer"]);
+  assert.deepEqual(pin["monid:exa/answer"].input.properties.body.properties.outputSchema.propertyNames, { type: "string" }, "the pin keeps the schema whole");
+});
+
+test("an endpoint whose propertyNames binds the keys (monid's exa/search here) is saved on codex, with the rule kept whole in its pin for the adapter to describe and check", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("exa-search-codex", { harness: "codex", tools: ["monid:exa/search"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "exa-search-codex");
+  assert.deepEqual(pin["monid:exa/search"].input.properties.body.properties.outputSchema.propertyNames, { pattern: "^[a-z_]+$" });
+});
+
+test("monid:exa/* on codex saves all four exa endpoints prod refused (12-03), each at the pointer prod named, each pin whole", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("exa-all-codex", { harness: "codex", tools: ["monid:exa/*"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "exa-all-codex");
+  assert.deepEqual(Object.keys(pin).sort(), ["monid:exa/agent/runs", "monid:exa/answer", "monid:exa/contents", "monid:exa/search"]);
+  const at = (tool, pointer) => pointer.split("/").slice(1).reduce((node, key) => node?.[key], pin[tool].input);
+  for (const [tool, pointer] of [
+    ["monid:exa/answer", "/properties/body/properties/outputSchema/propertyNames"],
+    ["monid:exa/search", "/properties/body/properties/outputSchema/propertyNames"],
+    ["monid:exa/contents", "/properties/body/properties/summary/properties/schema/propertyNames"],
+    ["monid:exa/agent/runs", "/properties/body/properties/outputSchema/propertyNames"],
+  ]) assert.ok(at(tool, pointer), `${tool}: the pin keeps propertyNames at ${pointer}`);
 });
 
 test("a carried pin is still held to the harness when the monid key is gone: a move to a harness that refuses its input is refused, never only the key's warning", async (t) => {

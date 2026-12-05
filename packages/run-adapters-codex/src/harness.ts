@@ -35,7 +35,7 @@ import {
   type TranscriptEntry,
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
-import { AppServer, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { AppServer, type AppServerOptions, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { codeMode } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -346,7 +346,50 @@ interface Invocation {
   notesAcknowledged: boolean;
 }
 
-export function codexHarness(options: CodexHarnessOptions = {}): Harness {
+type SandboxMode = NonNullable<CodexHarnessOptions['sandboxMode']>;
+
+/** The async context a drive's model credential is asked in: the drive's own. */
+interface CredentialContext {
+  run: ReturnType<typeof AsyncLocalStorage.snapshot>;
+}
+
+/** A drive's start made before its first message (CodexHarness.warm), until the drive takes it or lets it go. */
+interface EarlyStart {
+  steps: ModelSteps;
+  machine: SessionMachine;
+  proc: SessionProcess;
+  /** What `initialize` answered. */
+  init: { userAgent?: string; codexHome?: string };
+  /** Its credential's context: the drive that takes it puts its own here. */
+  context: CredentialContext;
+  /** Whether its process still runs, its client's link to it is open and its sandbox's link holds. */
+  alive(): boolean;
+  /** The drive's from here on, unless it was let go: false then. */
+  claim(): boolean;
+  /** The app-server's client, its lines handed to the drive's handlers from here on, the ones that came before first. */
+  take(handlers: AppServerOptions): AppServer;
+  /** Not taken: the process killed, the machine (its model proxy) closed, its model steps closed. Taken: nothing. */
+  close(): Promise<void>;
+}
+
+/** The Codex harness, with the start of a new session's first drive at its open. */
+export interface CodexHarness extends Harness {
+  /**
+   * Start `ctx`'s machine and Codex's app-server now, before its first message, and initialize it: the drive that comes
+   * next takes them, so its turn starts on a process that is up. For a new session (the adapter calls it on no other): a
+   * drive that finds a thread lets the start go and starts its own, and a session with the built-ins on starts nothing
+   * here. Nothing of the run's input reaches the process before the drive. The start is let
+   * go (the process killed, the machine closed) when `ctx` stops, or by the function returned, unless the drive took it.
+   * A start that fails is logged, and the drive starts its own as before.
+   */
+  warm(ctx: DriveContext): () => Promise<void>;
+}
+
+/** Marks the abort listener a session's start at open puts on its drive's signal, so a test can tell it from others
+ *  without reading stacks (which a bundle renames): it goes once the drive takes the start, or once the session lets it go. */
+const EARLY_START_LISTENER: unique symbol = Symbol.for('agentrun.codex.early-start-listener');
+
+export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   const builtinsOn = options.builtins ?? false;
   if (options.sandboxMode !== undefined) {
     if (!SANDBOX_MODES.has(options.sandboxMode)) throw new TypeError(`agentrun-harness-codex: sandboxMode must be 'read-only', 'workspace-write' or 'danger-full-access'`);
@@ -362,6 +405,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
   const network = spec?.network === undefined || spec.network === 'allow-all' ? 'allow-all' : spec.network === 'deny-all' ? 'deny-all' : 'custom';
   /** Nothing left to do: no turn a crash cut off, nothing in the inbox. */
   const idle = (ctx: DriveContext) => !recoveryNote(ctx.state()) && ctx.pending().length === 0;
+  /** Each drive's early start (warm), until its drive takes it. */
+  const earlyStarts = new WeakMap<DriveContext, { started: Promise<EarlyStart | undefined>; unlisten: () => void }>();
 
   return {
     name: options.name ?? 'codex',
@@ -393,35 +438,37 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         }
       }
     },
+    warm(ctx: DriveContext) {
+      // Only with the built-ins off (their sandbox verdict is written in the log), once per drive.
+      if (!spec || builtinsOn || ctx.signal.aborted || earlyStarts.has(ctx)) return async () => {};
+      const started = earlyStart(ctx, spec).catch((err) => {
+        if (!ctx.signal.aborted) log('codex: the app-server could not start before the first message: the drive starts it', { error: String((err as Error)?.message ?? err).slice(0, 200) });
+        return undefined;
+      });
+      // A drive stopped before it took its start (the session closed, its host's signal) leaves nothing running. The
+      // listener goes once the drive takes the start or the session lets it go: the host's signal outlives both.
+      const onAbort = Object.assign(() => void letGo(), { [EARLY_START_LISTENER]: true });
+      const unlisten = () => ctx.signal.removeEventListener('abort', onAbort);
+      const letGo = async () => {
+        unlisten();
+        await (await started)?.close();
+      };
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+      earlyStarts.set(ctx, { started, unlisten });
+      return letGo;
+    },
   };
 
-  /** One drive on one attach of the session's VM. */
-  async function driveOn(ctx: DriveContext, spec: CodexMachine, deadline: number, invocation: Invocation, held: { lost?: boolean }): Promise<void> {
-    const journal = new NativeJournal(ctx);
-    // The turn's budget kept on this drive's journal: a resume answers the calls it left on its answer's facts.
-    journalTurn(options.resultBudget?.turn, journal);
-    // A rollout that keeps being tampered with (only possible under
-    // danger-full-access): the turn ends, instead of a redelivery that boots
-    // the VM and spends model calls again.
-    const turnAt = turnIndex(ctx.state());
-    const tailFailures = journal.records<{ turn?: number }>(TAIL_STREAM).filter((r) => r.data?.turn === turnAt).length;
-    if (tailFailures >= MAX_TAIL_FAILURES) {
-      throw new Unavailable(`The turn stopped: Codex's rollout in the session's sandbox was replaced or shrunk ${tailFailures} times, so the log can no longer mirror it.`, {
-        code: 'unavailable',
-        hint: 'Something in the VM rewrites $CODEX_HOME (possible only with sandboxMode danger-full-access): run the session with workspace-write.',
-      });
-    }
-    // The handler asks for the credential per request, in this drive's async
-    // context.
+  /** The machine a drive runs on, attached through the sandbox tier, with its model steps; the credential asked in `context`. */
+  async function attach(ctx: DriveContext, spec: CodexMachine, deadline: number, context: CredentialContext): Promise<{ steps: ModelSteps; machine: SessionMachine }> {
     const credential = options.credential ?? gatewayCredential;
-    const inDrive = AsyncLocalStorage.snapshot();
     // Every model request, through the handler: the drive's model steps, written around a "Crash during: model" drill.
     const steps = new ModelSteps(ctx, { log });
     const handler = gatewayHandler({
       routes: CODEX_ROUTES,
       models: { model },
       network,
-      credential: () => inDrive(credential),
+      credential: () => context.run(credential),
       target: options.gatewayUrl ?? gatewayUrl(),
       track: steps.request,
       // Without the app's own log, the handler's default: a refused model call is a warning in the Function's logs, not silence.
@@ -439,40 +486,249 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       await steps.close();
       throw sandboxRequired("the machine it was given is not one the sandbox tier's session factory made.");
     }
+    return { steps, machine };
+  }
+
+  /**
+   * Codex's app-server on `machine`: its cache dirs wiped (the log wins: CODEX_HOME is rebuilt from it), its config
+   * (`mode`, the sandbox its commands run in) and a resumed thread's rollout uploaded, then the process, with the
+   * attach's model key.
+   */
+  async function startAppServer(ctx: DriveContext, spec: CodexMachine, machine: SessionMachine, mode: () => Promise<SandboxMode>, rollout?: { path: string; bytes: () => Uint8Array }): Promise<{ proc: SessionProcess; sandboxMode: SandboxMode }> {
     const { dirs, root: cwd } = machine;
     const home = dirs.home;
+    // A stopped drive or open wipes nothing: a late start on a session folder another drive is using would take its
+    // CODEX_HOME from under it.
+    ctx.signal.throwIfAborted();
+    await machine.files.wipe();
+    const sandboxMode = await mode();
+    const config = codexConfig({
+      model,
+      baseUrl: `${machine.modelUrl}/v1`,
+      envKey: KEY_ENV,
+      contextWindow: options.contextWindow ?? 272_000,
+      ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}),
+      cwd,
+      ...(spec.env ? { commandEnv: spec.env } : {}),
+      extra: {
+        sandbox_mode: sandboxMode,
+        ...(sandboxMode === 'workspace-write' ? { sandbox_workspace_write: { network_access: true, writable_roots: [cwd, home] } } : {}),
+        ...(builtinsOn ? { features: { ...BUILTINS_ON } } : {}),
+        ...(options.config ?? {}),
+      },
+    });
+    machine.configure?.(config);
+    await machine.files.upload('codex-home', [
+      { path: 'config.toml', bytes: new TextEncoder().encode(toToml(config)) },
+      ...(rollout ? [{ path: rollout.path, bytes: rollout.bytes() }] : []),
+    ]);
+    const proc = await machine.spawn({
+      command: codex.command,
+      args: [...codex.args, 'app-server', '--stdio'],
+      cwd,
+      signal: ctx.signal,
+      env: {
+        ...(spec.env ?? {}),
+        HOME: home,
+        CODEX_HOME: dirs['codex-home'],
+        TMPDIR: dirs.tmp,
+        XDG_CONFIG_HOME: `${home}/.config`,
+        XDG_DATA_HOME: `${home}/.local/share`,
+        XDG_STATE_HOME: `${home}/.local/state`,
+        XDG_CACHE_HOME: dirs.cache,
+        NO_COLOR: '1',
+        // app-server runs git itself, outside bwrap, with the key in its env:
+        // no repository (the Drive's `.git/config` is the model's to write,
+        // `core.fsmonitor` among it) and no global or system config (the
+        // global one is under HOME, a writable root of the model's commands).
+        // The commands' own env is the policy's, without these.
+        GIT_DIR: NO_GIT_DIR,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        // Last: the provider key. Codex's key: the attach's model key, which the relay checks (its hash armed the relay; only
+        // the attach's processes may use it). Never a credential: the handler adds that.
+        [KEY_ENV]: machine.modelKey,
+      },
+      // With the built-ins off it runs no command. With them on, the model port's peer check rests on app-server not being
+      // dumpable (its binary is execute-only in the base), never on a claim.
+      ...(builtinsOn ? {} : { isolatedCommands: true }),
+    });
+    return { proc, sandboxMode };
+  }
+
+  /**
+   * A new session's first drive, started before its first message (`warm`): the machine, Codex's app-server and its
+   * `initialize`, and nothing of the run's (no thread, no turn, no instructions: those wait for the drive). The process's
+   * lines wait for the drive's handlers (`take`), the ones before them kept in order.
+   */
+  async function earlyStart(ctx: DriveContext, spec: CodexMachine): Promise<EarlyStart> {
+    const context: CredentialContext = { run: AsyncLocalStorage.snapshot() };
+    const { steps, machine } = await attach(ctx, spec, await invocationDeadline(ctx), context);
+    let proc: SessionProcess | undefined;
+    try {
+      ({ proc } = await startAppServer(ctx, spec, machine, async () => 'read-only'));
+      const child = proc;
+      let handlers: AppServerOptions | undefined;
+      const before: (() => void)[] = [];
+      let handed!: () => void;
+      const taken = new Promise<void>((resolve) => (handed = resolve));
+      const rpc = new AppServer(child, {
+        onNotification: (n) => (handlers ? handlers.onNotification?.(n) : void before.push(() => handlers!.onNotification?.(n))),
+        onRequest: async (r) => {
+          await taken;
+          if (!handlers!.onRequest) throw Object.assign(new Error(`unhandled ${r.method}`), { code: -32601 });
+          return handlers!.onRequest(r);
+        },
+        onNoise: (line) => (handlers ? handlers.onNoise?.(line) : void before.push(() => handlers!.onNoise?.(line))),
+      });
+      // Its start, until the drive stops, the link is lost or the process dies.
+      const unlisten: (() => void)[] = [];
+      const endOf = (signal: AbortSignal, why: () => unknown) =>
+        new Promise<never>((_, reject) => {
+          const fail = () => reject(why());
+          if (signal.aborted) return fail();
+          signal.addEventListener('abort', fail, { once: true });
+          unlisten.push(() => signal.removeEventListener('abort', fail));
+        });
+      let init: { userAgent?: string; codexHome?: string };
+      try {
+        init = await Promise.race([
+          rpc.initialize(),
+          endOf(ctx.signal, () => ctx.signal.reason ?? new Error('agentrun-harness-codex: the drive stopped')),
+          endOf(machine.signal, () => new Error("agentrun-harness-codex: the link to the session's sandbox was lost")),
+          rpc.closed.then((err) => Promise.reject(err)),
+        ]);
+      } finally {
+        for (const off of unlisten) off();
+      }
+      let state: 'open' | 'taken' | 'closed' = 'open';
+      let closing: Promise<void> | undefined;
+      let ended = false;
+      void rpc.closed.then(() => void (ended = true), () => void (ended = true));
+      return {
+        steps,
+        machine,
+        proc: child,
+        init,
+        context,
+        alive: () => !ended && child.alive() && !machine.signal.aborted,
+        claim: () => (state === 'open' ? ((state = 'taken'), true) : false),
+        take: (own) => {
+          handlers = own;
+          for (const said of before.splice(0)) said();
+          handed();
+          return rpc;
+        },
+        // One close, which every caller waits for (the drive's stop and the session's close both let go): it returns with
+        // the process gone, not only told to go.
+        close: () => {
+          if (state === 'open') {
+            state = 'closed';
+            closing = (async () => {
+              if (child.alive()) {
+                child.kill('SIGKILL');
+                await child.exited;
+              }
+              await machine.close().catch(() => {});
+              await steps.close();
+            })();
+          }
+          return closing ?? Promise.resolve();
+        },
+      };
+    } catch (err) {
+      if (proc?.alive()) proc.kill('SIGKILL');
+      await machine.close().catch(() => {});
+      await steps.close();
+      throw err;
+    }
+  }
+
+  /** The drive's early start, if `warm` made one and it started: the drive's own (`usable`), or closed. One whose process
+   *  or link ended before the drive came is closed too, and the drive starts its own as it does with none. */
+  async function takeEarly(ctx: DriveContext, usable: boolean): Promise<EarlyStart | undefined> {
+    const entry = earlyStarts.get(ctx);
+    if (!entry) return undefined;
+    earlyStarts.delete(ctx);
+    // The drive holds the start from here (its own stop and finally end it): the session's signal needs no hold on it.
+    entry.unlisten();
+    const early = await entry.started;
+    if (!early) return undefined;
+    const alive = early.alive();
+    if (usable && alive && early.claim()) return early;
+    if (usable && !alive) log('codex: the app-server started before the first message ended before it: the drive starts its own');
+    await early.close();
+    return undefined;
+  }
+
+  /** One drive on one attach of the session's VM. */
+  async function driveOn(ctx: DriveContext, spec: CodexMachine, deadline: number, invocation: Invocation, held: { lost?: boolean }): Promise<void> {
+    const journal = new NativeJournal(ctx);
+    // The turn's budget kept on this drive's journal: a resume answers the calls it left on its answer's facts.
+    journalTurn(options.resultBudget?.turn, journal);
+    // A rollout that keeps being tampered with (only possible under
+    // danger-full-access): the turn ends, instead of a redelivery that boots
+    // the VM and spends model calls again.
+    const turnAt = turnIndex(ctx.state());
+    const tailFailures = journal.records<{ turn?: number }>(TAIL_STREAM).filter((r) => r.data?.turn === turnAt).length;
+    if (tailFailures >= MAX_TAIL_FAILURES) {
+      throw new Unavailable(`The turn stopped: Codex's rollout in the session's sandbox was replaced or shrunk ${tailFailures} times, so the log can no longer mirror it.`, {
+        code: 'unavailable',
+        hint: 'Something in the VM rewrites $CODEX_HOME (possible only with sandboxMode danger-full-access): run the session with workspace-write.',
+      });
+    }
+    // The app-server started before the drive's first message (warm), taken whole: its machine, its model steps, its
+    // process, initialized. Only for a session with no thread: one that has one resumes it, on a start of its own.
+    const early = await takeEarly(ctx, journal.records(THREAD_STREAM).length === 0);
+    // The handler asks for the credential per request, in this drive's async context (an early start's too, from here on).
+    const inDrive: CredentialContext = { run: AsyncLocalStorage.snapshot() };
+    if (early) early.context.run = inDrive.run;
+    const { steps, machine } = early ?? (await attach(ctx, spec, deadline, inDrive));
+    const { dirs, root: cwd } = machine;
     const codexHome = dirs['codex-home'];
-    // The Drive's manifest (`hw.sandbox-files`): what the Files panel shows, kept in the log so it reads with no VM.
-    const driveId = ctx.docs?.read(SANDBOX_DOC).value.driveId;
-    const driveFiles = new DriveFiles(ctx, machine, { ...(typeof driveId === 'string' ? { driveId } : {}), log });
-
-    // The session's thread and its rollout, as the log has them. A thread
-    // whose first line (session_meta) never reached the log cannot be
-    // resumed: the drive starts a new one. A path the log holds is checked
-    // again: only a canonical one is ever uploaded or tailed.
-    const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
-    const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
-    const resume = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
-    // Settled before Codex starts (below): a host call the rollout left with no output gets one.
-    let lines = resume ? restored : [];
-    let rolloutBytes = new TextEncoder().encode(rolloutText(lines));
-
-    // Codex's key: the attach's model key, which the relay checks (its hash armed the relay; only the attach's processes may use it). Never a credential: the handler adds that.
-    const key = machine.modelKey;
-    // A `never` tool waits for the journal: its call is in the log before its intent (the barrier ran first, below).
-    // The host's gate first, inside the bridge: after the call's line is in the log (the barrier) and before its intent, so
-    // a refused or parked call leaves no intent, and a parked one's line is there for the resume to settle it.
-    // A code-mode script's calls (Codex's own `exec-<uuid>` ids) answer the script, not the model: outside the turn's split.
-    const bridge = toolBridge(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
-    /** What the model must hear about this attach (a lost Drive), once per invocation, with its first message; acknowledged after that turn. */
-    let notes = machine.notes.length && !invocation.notesShown ? machine.notes.map((n) => `[Sandbox] ${n}`).join('\n') : undefined;
     let proc: SessionProcess | undefined;
     let tail: MachineTail | undefined;
     let tailBroken = false;
     let poll: ReturnType<typeof setInterval> | undefined;
     let builtins: BuiltinCalls | undefined;
     const clamps = new Map<string, ReturnType<typeof setTimeout>>();
+    // What the drive hung on the session's signal, taken off when it ends: that signal outlives every drive, and a listener
+    // left on it would keep the drive's whole frame (its model proxy and the request it last sent, the rollout's lines)
+    // alive for the rest of the session, one more for each turn.
+    const unlisten: (() => void)[] = [];
     try {
+      // From here every path out goes through the finally: a throw in the setup below (the Files manifest, the log's
+      // thread, the tool bridge) still closes the machine, its model steps and an early start's process.
+      if (early) proc = early.proc;
+      // The Drive's manifest (`hw.sandbox-files`): what the Files panel shows, kept in the log so it reads with no VM.
+      const driveId = ctx.docs?.read(SANDBOX_DOC).value.driveId;
+      const driveFiles = new DriveFiles(ctx, machine, { ...(typeof driveId === 'string' ? { driveId } : {}), log });
+
+      // The session's thread and its rollout, as the log has them. A thread
+      // whose first line (session_meta) never reached the log cannot be
+      // resumed: the drive starts a new one. A path the log holds is checked
+      // again: only a canonical one is ever uploaded or tailed.
+      const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
+      const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
+      const resume = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
+      // Settled before Codex starts (below): a host call the rollout left with no output gets one.
+      let lines = resume ? restored : [];
+      // The restored rollout's length in bytes, where the tail starts. Its bytes are made only for the upload (rolloutFile), never
+      // kept: the drive's frame lives as long as the drive, and a long run's rollout would be held there a second time.
+      let rolloutLength = 0;
+      const rolloutFile = (): Uint8Array => {
+        const bytes = new TextEncoder().encode(rolloutText(lines));
+        rolloutLength = bytes.length;
+        return bytes;
+      };
+
+      // A `never` tool waits for the journal: its call is in the log before its intent (the barrier ran first, below).
+      // The host's gate first, inside the bridge: after the call's line is in the log (the barrier) and before its intent, so
+      // a refused or parked call leaves no intent, and a parked one's line is there for the resume to settle it.
+      // A code-mode script's calls (Codex's own `exec-<uuid>` ids) answer the script, not the model: outside the turn's split.
+      const bridge = toolBridge(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
+      /** What the model must hear about this attach (a lost Drive), once per invocation, with its first message; acknowledged after that turn. */
+      let notes = machine.notes.length && !invocation.notesShown ? machine.notes.map((n) => `[Sandbox] ${n}`).join('\n') : undefined;
       if (resume) {
         // Validate before the bridge can approve or dispatch another effect. Earlier versions could retain a synthetic
         // result without a native ordinal; preserve that history and refuse rather than repair it or replay its effect.
@@ -488,69 +744,25 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
           await journal.flush();
           lines = settled;
         });
-        rolloutBytes = new TextEncoder().encode(rolloutText(lines));
       }
-      // The log wins: the VM's cache dirs are wiped, and CODEX_HOME rebuilt from the log.
-      await machine.files.wipe();
-      let sandboxMode: NonNullable<CodexHarnessOptions['sandboxMode']> = 'read-only';
-      if (builtinsOn) sandboxMode = options.sandboxMode ?? (await sandboxVerdict(ctx, spec, machine, journal));
-      const config = codexConfig({
-        model,
-        baseUrl: `${machine.modelUrl}/v1`,
-        envKey: KEY_ENV,
-        contextWindow: options.contextWindow ?? 272_000,
-        ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}),
-        cwd,
-        ...(spec.env ? { commandEnv: spec.env } : {}),
-        extra: {
-          sandbox_mode: sandboxMode,
-          ...(sandboxMode === 'workspace-write' ? { sandbox_workspace_write: { network_access: true, writable_roots: [cwd, home] } } : {}),
-          ...(builtinsOn ? { features: { ...BUILTINS_ON } } : {}),
-          ...(options.config ?? {}),
-        },
-      });
-      machine.configure?.(config);
-      await machine.files.upload('codex-home', [
-        { path: 'config.toml', bytes: new TextEncoder().encode(toToml(config)) },
-        ...(resume ? [{ path: resume.path, bytes: rolloutBytes }] : []),
-      ]);
-      proc = await machine.spawn({
-        command: codex.command,
-        args: [...codex.args, 'app-server', '--stdio'],
-        cwd,
-        signal: ctx.signal,
-        env: {
-          ...(spec.env ?? {}),
-          HOME: home,
-          CODEX_HOME: codexHome,
-          TMPDIR: dirs.tmp,
-          XDG_CONFIG_HOME: `${home}/.config`,
-          XDG_DATA_HOME: `${home}/.local/share`,
-          XDG_STATE_HOME: `${home}/.local/state`,
-          XDG_CACHE_HOME: dirs.cache,
-          NO_COLOR: '1',
-          // app-server runs git itself, outside bwrap, with the key in its env:
-          // no repository (the Drive's `.git/config` is the model's to write,
-          // `core.fsmonitor` among it) and no global or system config (the
-          // global one is under HOME, a writable root of the model's commands).
-          // The commands' own env is the policy's, without these.
-          GIT_DIR: NO_GIT_DIR,
-          GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_CONFIG_NOSYSTEM: '1',
-          // Last: the provider key.
-          [KEY_ENV]: key,
-        },
-        // With the built-ins off it runs no command. With them on, the model port's peer check rests on app-server not being
-        // dumpable (its binary is execute-only in the base), never on a claim.
-        ...(builtinsOn ? {} : { isolatedCommands: true }),
-      });
-      const child = proc;
+      let sandboxMode: SandboxMode = 'read-only';
+      // An early start's process is `proc` already (above, for the finally); a start of the drive's own becomes it here.
+      let child: SessionProcess;
+      if (early) child = early.proc;
+      else {
+        const verdict = async (): Promise<SandboxMode> => (builtinsOn ? (options.sandboxMode ?? (await sandboxVerdict(ctx, spec, machine, journal))) : 'read-only');
+        ({ proc: child, sandboxMode } = await startAppServer(ctx, spec, machine, verdict, resume ? { path: resume.path, bytes: rolloutFile } : undefined));
+        proc = child;
+      }
 
       // Everything the drive waits on also ends when the child dies, the link is lost or the drive stops.
       const stopped = new Promise<never>((_, reject) => {
         const fail = () => reject(ctx.signal.reason ?? new Error('agentrun-harness-codex: the drive stopped'));
         if (ctx.signal.aborted) fail();
-        else ctx.signal.addEventListener('abort', fail, { once: true });
+        else {
+          ctx.signal.addEventListener('abort', fail, { once: true });
+          unlisten.push(() => ctx.signal.removeEventListener('abort', fail));
+        }
       });
       const lost = new Promise<never>((_, reject) => {
         const fail = () => reject(new Error("agentrun-harness-codex: the link to the session's sandbox was lost"));
@@ -616,7 +828,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
@@ -830,9 +1042,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
             const tool = bridge.get(String(p.tool));
             // A `never` tool's call: its own line in the log first (the barrier), else it is declined, never run. With the
             // host's gate, every fresh call's line goes in first too: a park seals the run's log, and a resume settles a
-            // parked call only from its line (a replay-safe call whose line lags is still asked, as before).
+            // parked call only from its line (a replay-safe call whose line lags is still asked, as before). A script's nested
+            // call has no line of its own: code mode tied it to its script's line before this, or declined it (code-mode.ts admit).
             const fresh = Boolean(callId) && !ctx.isMemoized(toolKey(callId));
-            const inLog = fresh && (tool?.replay === 'never' || options.gate) ? await barrier(callId) : true;
+            const inLog = fresh && !NESTED_CALL.test(callId) && (tool?.replay === 'never' || options.gate) ? await barrier(callId) : true;
             if (tool?.replay === 'never' && !inLog) {
               return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
             }
@@ -911,11 +1124,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         }
       };
 
-      rpc = new AppServer(child, {
+      const handlers: AppServerOptions = {
         onNotification,
         onRequest: code.request(onRequest),
         onNoise: (line) => log('codex: stdout noise', { line: line.slice(0, 200) }),
-      });
+      };
+      // An early start's app-server is handed this drive's handlers: what it said before them (its start's notes) comes first.
+      rpc = early ? early.take(handlers) : new AppServer(child, handlers);
       const died = rpc.closed.then((err) => {
         throw err;
       });
@@ -924,7 +1139,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       died.catch(() => {});
       const guard = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost, died]);
 
-      const init = await guard(rpc.initialize());
+      const init = early ? early.init : await guard(rpc.initialize());
       const homes = [codexHome, ...(typeof init?.codexHome === 'string' ? [init.codexHome] : [])];
       const threadParams = {
         model,
@@ -938,7 +1153,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       if (resume) {
         await guard(rpc.request('thread/resume', { threadId: resume.threadId, ...threadParams, excludeTurns: true }));
         threadId = resume.threadId;
-        tail = await machine.tail('codex-home', resume.path, { offset: rolloutBytes.length });
+        tail = await machine.tail('codex-home', resume.path, { offset: rolloutLength });
       } else {
         const started = await guard(
           rpc.request('thread/start', {
@@ -1152,6 +1367,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         await live(journal.flush());
       }
     } finally {
+      for (const off of unlisten) off();
       if (poll) clearInterval(poll);
       for (const t of clamps.values()) clearTimeout(t);
       tail?.close();

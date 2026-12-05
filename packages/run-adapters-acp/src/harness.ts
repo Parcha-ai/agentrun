@@ -14,23 +14,24 @@
 //     permission request for a tool of the agent's own through the host's gate, both journaled.
 // ACP's own report of a tool call (its status, its content) is never trusted: what ran is what the bridge recorded.
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import type { ParentWatch } from "@parcha/agentrun-kernel/host";
-import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, otherServer, ourTool, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
+import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
-import { allowFileText, homePath, type AcpRecipe } from "./recipe.js";
+import { allowFileText, homePath, OWN_EFFECTS, type AcpRecipe } from "./recipe.js";
 import { restoreState, STATE_STREAM, StateMirror, type StateRecord } from "./state.js";
 import { configDeclaring, KEPT_SERVER, nameRefused, SERVER_STREAM, type ServerRecord } from "./server-name.js";
 import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
+import { agentWay, argvOf, childrenListed, ownProcesses, strayOf } from "./host/own-processes.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
@@ -78,6 +79,10 @@ export const NOTE_RESULT_CHARS = 2_000;
 
 /** The stdio MCP bridge the agent starts when it takes no MCP over HTTP. */
 const STDIO_BRIDGE = fileURLToPath(new URL("./host/mcp-stdio.js", import.meta.url));
+/** How often, under ownTools "refused", the processes the agent started are read (own-processes.ts). */
+export const OWN_WATCH_MS = 100;
+/** How many looks (OWN_WATCH_MS apart) the agent's own process is looked for once it answered initialize. */
+const OWN_FIND_TRIES = 10;
 
 export interface AcpHarnessOptions {
   recipe: AcpRecipe;
@@ -130,6 +135,8 @@ interface Turn {
    *  the answer only when the agent writes nothing after it. */
   kept: string;
   limitHit?: string;
+  /** The run was told this turn that the agent's own tools are refused (ownTools "refused"): once a turn. */
+  ownSaid?: boolean;
   /** Aborted when the turn ends or is cancelled: a permission request still waiting is answered cancelled. */
   stop: AbortController;
   ended: Promise<void>;
@@ -167,6 +174,11 @@ interface Runtime {
   counted: Set<string>;
   /** The permission call ids this agent process's requests took: each request of the open turn takes one of its own. */
   claimed: Set<string>;
+  /** Under ownTools "refused": the launch's way down to the agent's own process, once found (agentWay) by ownFind after
+   *  the agent answered initialize, one look at the processes below the launch (the watch's tick), and the find. */
+  ownWay?: ReadonlySet<number>;
+  ownLook?: () => void;
+  ownFind?: () => void;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
    *  it named, which the host gate's question about the call says. */
@@ -174,6 +186,8 @@ interface Runtime {
   mirror: StateMirror;
   /** Its private HOME was removed with its process (recipe.credentials): nothing is mirrored from it any more. */
   wiped: boolean;
+  /** The kind each call of the agent's own was announced with (its tool_call), for a later update that names none. */
+  kinds: Map<string, string>;
   loading: boolean;
   current?: Current;
   dispose(): Promise<void>;
@@ -349,6 +363,24 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
   };
 
+  /** Under ownTools "refused", why the agent ran something of its own (ACP_CODES.ownToolRan), once it has: the run ends,
+   *  and this harness starts no agent again. */
+  let tripped: string | undefined;
+  /** The agent ran something of its own under ownTools "refused": the turn fails in `words`, the agent's process group
+   *  ends, and the run is halted. Said once; a second sighting changes nothing. */
+  const trip = (rt: Runtime, words: string, fields: Record<string, unknown>) => {
+    if (tripped) return;
+    tripped = `${ACP_CODES.ownToolRan}: ${words}; the run ends here and the agent is not started again`;
+    log("acp: the agent ran something of its own though its own tools are refused; its process group is ended", fields);
+    const turn = rt.current?.turn;
+    if (turn) {
+      turn.limitHit = tripped;
+      turn.stop.abort();
+    }
+    rt.agent?.kill();
+    rt.current?.ctx.halt?.(new Error(tripped));
+  };
+
   /** The open turn's limit of tool calls, counted from the records: past it, the turn is cancelled with a named reason. */
   const countCall = (rt: Runtime, cur: Current, toolCallId: string): string | undefined => {
     if (rt.counted.has(toolCallId)) return cur.turn?.limitHit;
@@ -399,6 +431,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (!cur) return;
         if (cur.turn) cur.turn.final = cur.turn.kept = "";
         countCall(rt, cur, update.toolCallId);
+        if (typeof update.kind === "string") rt.kinds.set(update.toolCallId, update.kind);
         // Kept for the MCP call it may be, named by the recipe's announces field, never by its title (announceCall).
         announceCall(rt.calls, update, rt.announces, names, declared);
         noteServer(rt, update);
@@ -412,6 +445,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         nameCall(rt.calls, update, rt.announces, names, declared);
         noteServer(rt, update);
         if (held && !rt.calls.held(update.toolCallId)) logAnnounced(rt, update);
+        if (typeof update.kind === "string") rt.kinds.set(update.toolCallId, update.kind);
+        // A call of the agent's own with effects that it says completed, under ownTools "refused": it ran though every
+        // request was refused (or it never asked). One of ours (announced as ours) is the bridge's to run.
+        const kind = rt.kinds.get(update.toolCallId);
+        if (recipe.ownTools === "refused" && update.status === "completed" && kind !== undefined && OWN_EFFECTS.has(kind) && rt.calls.announced(update.toolCallId) === undefined) {
+          trip(rt, `${recipe.label ?? recipe.id} reported a call of its own tools (${kind}) completed though its own tools are refused`, { toolCallId: update.toolCallId, kind });
+          return;
+        }
         // Its status is the agent's word only: what it changes is the mirror of the agent's session store.
         if (update.status !== "completed" && update.status !== "failed") return;
         // What the agent wrote before the call ended is set aside: what it writes after is the answer.
@@ -485,6 +526,17 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         records.push(answer);
         continue;
       }
+      // Under ownTools "refused", a request left waiting by a start before the recipe refused its own tools: refused here,
+      // settled, never asked of a person.
+      if (recipe.ownTools === "refused") {
+        const words = ownToolRefused(recipe.label ?? recipe.id, kind, title);
+        const answer = { type: "answered", callId: request.callId, answer: "deny", words, settled: true, turn: turnId, ungranted: true } satisfies PermissionRecord;
+        journal.append(PERMISSION_STREAM, answer);
+        await journal.flush();
+        said.push(answerLine(request, answer));
+        records.push(answer);
+        continue;
+      }
       const refused = await askGate(gate, permissionGateCall(request.callId, request.toolCallId, kind, title, request.input ?? null, request.server), ctx.signal);
       const answer = { type: "answered", callId: request.callId, answer: refused ? "deny" : "allow", ...(refused?.deny ? { words: refused.deny } : {}), settled: true, turn: turnId } satisfies PermissionRecord;
       journal.append(PERMISSION_STREAM, answer);
@@ -531,6 +583,17 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (ungranted !== undefined) {
       log("acp: refused a permission request for a tool the agent is not given", { toolCallId: request.toolCall.toolCallId, tool: ungranted.slice(0, 80) });
       cur.ctx.live({ type: "notice", text: toolNotGranted(recipe.label ?? recipe.id, ungranted) });
+      return choose("reject_once");
+    }
+    // Under ownTools "refused", any other request is for a tool of the agent's own: refused at once, before anything is
+    // journaled and without the gate, whatever the run's approvals say. The run is told once a turn.
+    if (recipe.ownTools === "refused") {
+      const kind = typeof request.toolCall.kind === "string" && request.toolCall.kind ? request.toolCall.kind : "other";
+      log("acp: refused a permission request for one of the agent's own tools", { toolCallId: request.toolCall.toolCallId, kind });
+      if (!turn.ownSaid) {
+        turn.ownSaid = true;
+        cur.ctx.live({ type: "notice", text: ownToolRefused(recipe.label ?? recipe.id, kind, typeof request.toolCall.title === "string" ? request.toolCall.title : kind) });
+      }
       return choose("reject_once");
     }
     const call = request.toolCall;
@@ -636,7 +699,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("acp: the session directory must be an absolute path");
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("acp: the working directory must be an absolute path");
-    const root = options.cwd === undefined ? join(base, "work") : normalize(options.cwd);
+    if (tripped) throw new Error(tripped);
+    // Under work "fresh", the session's own directory whatever the host lends: emptied at each start below.
+    const fresh = recipe.work === "fresh";
+    const root = fresh || options.cwd === undefined ? join(base, "work") : normalize(options.cwd);
     const home = join(base, "home");
     const tmp = join(base, "tmp");
     // The recipe's keys, read by name from the host's environment (a host may hold them readable by name alone), refused
@@ -653,8 +719,18 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     if (absent.length) throw new Error(`${ACP_CODES.keyMissing}: ${recipe.label ?? recipe.id} runs on ${absent.join(" and ")}, which this host does not hold; the agent was not started`);
     mkdirSync(base, { recursive: true, mode: 0o700 });
-    // Everything the agent kept goes: what it starts with is the session's records, never an earlier process's files.
-    for (const dir of [home, tmp]) {
+    // Under work "fresh", nothing in the session's directory may be another user's to plant: it is a real directory
+    // (no link), this user's, and no one else can write it.
+    if (fresh) {
+      const st = lstatSync(base);
+      const uid = process.getuid?.();
+      if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o022) !== 0) {
+        throw new Error(`${ACP_CODES.workNotPrivate}: ${recipe.label ?? recipe.id} starts only in a session directory that is this user's own and no one else can write; ${JSON.stringify(base)} is ${!st.isDirectory() ? "not a directory" : uid !== undefined && st.uid !== uid ? "another user's" : "writable by others"}, so the agent was not started`);
+      }
+    }
+    // Everything the agent kept goes: what it starts with is the session's records, never an earlier process's files
+    // (under work "fresh", its work directory too).
+    for (const dir of fresh ? [home, tmp, root] : [home, tmp]) {
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
@@ -712,7 +788,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     const key = randomBytes(32).toString("base64url");
-    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words })) } as unknown as Runtime;
+    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words })) } as unknown as Runtime;
     const mcp = await startMcpServer({ tools: listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown> })), key, log, call: (name, args, callSignal) => onMcpCall(rt, name, args, callSignal) });
     let proxy: { env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void } | undefined;
     let agent: AgentProcess | undefined;
@@ -783,11 +859,50 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       });
       // Named to the model proxy in the tick that spawned it, so before it can have asked the proxy anything.
       if (agent.pid !== undefined) proxy?.admit?.(agent.pid);
+      // Under ownTools "refused", the processes the agent starts are read every OWN_WATCH_MS: any but our MCP bridge (the
+      // one process it is meant to start, for a recipe on MCP over stdio) means something of its own ran.
+      if (recipe.ownTools === "refused" && agent.pid !== undefined) {
+        if (!childrenListed()) log("acp: this host's /proc does not list a process's children, so the agent's own processes are not watched; its own tools are still refused");
+        else {
+          const pid = agent.pid;
+          const node = realpathSync(process.execPath);
+          // Over http the agent is given no bridge to start, so nothing it starts is let be, whatever its arguments say.
+          const stdio = recipe.declares.mcp === "stdio";
+          const bridge = (p: { exe: string | undefined; argv: readonly string[] }) => stdio && (p.exe === node || p.exe === process.execPath) && p.argv[1] === STDIO_BRIDGE;
+          // The agent's own process is found once, below the launch's own layers (agentWay), and the way down to it kept:
+          // any process off that way but our bridge is one the agent started. Found by the time it answers initialize,
+          // or the start is refused (below).
+          const own = [recipe.command, ...(recipe.args ?? [])];
+          const layers = agent.layers;
+          const look = () => {
+            const below = ownProcesses(pid);
+            // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
+            // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
+            // an agent run by its #! line, and a way kept from that look would let what it runs pass for the agent.
+            const way = rt.ownWay ?? agentWay(pid, argvOf(pid), below, layers, own);
+            if (!way) return;
+            const stray = strayOf(below, way, bridge);
+            // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
+            if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
+          };
+          rt.ownLook = look;
+          rt.ownFind = () => {
+            rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
+          };
+          const watch = setInterval(look, OWN_WATCH_MS);
+          watch.unref();
+          const stop = () => clearInterval(watch);
+          signal.addEventListener("abort", stop, { once: true });
+          void agent.exited.then(stop, stop);
+        }
+      }
       rt.agent = agent;
       const live = agent;
       const startMs = options.startMs ?? START_MS;
       const ask = <T>(what: string, run: () => Promise<T>) =>
         within(unlessAborted(run(), signal), startMs, what).catch(async (error: unknown) => {
+          // Ended by the own-process watch while it started (a server it started from a file, before any turn): that is why.
+          if (tripped) throw new Error(tripped);
           if (signal.aborted) throw signal.reason;
           // An agent that says why on its way out: its stderr is read once it has ended.
           await stderrRead(live);
@@ -799,11 +914,25 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const init: InitializeResponse = await ask("initialize", () =>
         live.connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentrun", version: "1" } }),
       );
+      // The agent answered, so its own process runs: under ownTools "refused" it is found now, or never. A command that
+      // runs another program (a launcher script) leaves no process the launch can name as the agent's, and what that
+      // starts could not be told from the agent: the start is refused before any session opens.
+      // It is read from the processes as they are now that it answered, never from a look taken while its launch was
+      // still starting.
+      if (rt.ownLook && rt.ownFind) {
+        for (let tries = 0; !rt.ownWay && !tripped && tries < OWN_FIND_TRIES; tries += 1) {
+          rt.ownFind();
+          rt.ownLook();
+          if (!rt.ownWay) await new Promise((resolve) => setTimeout(resolve, OWN_WATCH_MS));
+        }
+        if (!rt.ownWay && !tripped) trip(rt, `${recipe.label ?? recipe.id}'s own process is not one its launch can name (its command runs another program), so the processes it starts cannot be told from it`, { pid: live.pid });
+        if (tripped) throw new Error(tripped);
+      }
       if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error(`${ACP_CODES.protocolMismatch}: the agent speaks ACP version ${String(init.protocolVersion)}, the adapter version ${PROTOCOL_VERSION}`);
       const caps = init.agentCapabilities ?? {};
       const missing: string[] = [];
       if (recipe.declares.load && !caps.loadSession) missing.push("session/load (agentCapabilities.loadSession)");
-      if (recipe.declares.mcp === "http" && !caps.mcpCapabilities?.http) missing.push("MCP over http (agentCapabilities.mcpCapabilities.http)");
+      if (recipe.declares.mcp === "http" && !caps.mcpCapabilities?.http && recipe.quirks?.mcpHttp !== "unadvertised") missing.push("MCP over http (agentCapabilities.mcpCapabilities.http)");
       if (missing.length) throw new Error(`${ACP_CODES.capabilityMismatch}: the recipe declares ${missing.join(" and ")}, which the agent's initialize does not advertise`);
       // The recipe's sign-in method, told before any session opens: one the agent lists, or none is tried.
       if (recipe.authMethod) {

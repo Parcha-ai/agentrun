@@ -65,24 +65,36 @@ export function ciVerdict(sha, runs, required, { onMain = false } = {}) {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
- * GETs `url` as JSON, three attempts 10 s apart; a request that never got an answer counts as a failed attempt. With `absent`,
- * a 404 is that value instead of a failure. Anything else that is not a 2xx throws, naming the status.
+ * The waits between attempts of a read in a burst of failures, for the cut's and the gate's reads: 5, 10, 20, 40, 60 and 60 s,
+ * so 7 attempts and at most 195 s of waiting (each attempt is also cut off at 30 s, so a read gives up within 405 s). A cut
+ * failed when GitHub answered 502 to three attempts 10 s apart.
  */
-export async function getJson(url, { token, fetchImpl = fetch, wait = sleep, absent, accept = 'application/vnd.github+json' } = {}) {
+export const BURST = Object.freeze([5_000, 10_000, 20_000, 40_000, 60_000, 60_000]);
+
+// A failure a later attempt can outlast: no answer, too many requests, or a server error.
+const transient = status => typeof status !== 'number' || status === 429 || status >= 500;
+
+/**
+ * GETs `url` as JSON. A failure that can pass (no answer, a 429 or a 5xx) is tried again after each of `waits` in turn, 10 s
+ * and 10 s by default (3 attempts); any other failure gets 3 attempts 10 s apart. With `absent`, a 404 is that value instead
+ * of a failure. When the attempts run out, it throws naming the last status.
+ */
+export async function getJson(url, { token, fetchImpl = fetch, wait = sleep, absent, accept = 'application/vnd.github+json', waits = [10_000, 10_000] } = {}) {
   const headers = { accept, ...(token ? { authorization: `Bearer ${token}` } : {}) };
   for (let attempt = 1; ; attempt += 1) {
     const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(30_000) }).catch(error => ({ ok: false, status: error.name }));
     if (response.ok) return response.json();
     if (response.status === 404 && absent !== undefined) return absent;
-    if (attempt === 3) {
+    const next = transient(response.status) ? waits[attempt - 1] : attempt < 3 ? 10_000 : undefined;
+    if (next === undefined) {
       const { host, pathname, search } = new URL(url);
       throw new Error(`${host === 'api.github.com' ? 'GitHub' : host} answered ${response.status} for ${pathname.slice(1)}${search}`);
     }
-    await wait(10_000);
+    await wait(next);
   }
 }
 
-const api = (path, token, fetchImpl, wait) => getJson(`https://api.github.com/${path}`, { token, fetchImpl, wait });
+const api = (path, token, fetchImpl, wait) => getJson(`https://api.github.com/${path}`, { token, fetchImpl, wait, waits: BURST });
 
 /**
  * Whether main holds `sha`, from GET /repos/{repo}/compare/{sha}...main: main is that commit (`identical`) or a descendant of it (`ahead`, which GitHub
@@ -101,9 +113,19 @@ export async function onMain({ repository, sha, token, fetchImpl = fetch, wait =
  */
 export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch, wait = sleep }) {
   const required = requiredChecks(await api(`repos/${repository}/rules/branches/main`, token, fetchImpl, wait));
-  const runsOf = async (query) => {
-    const { workflow_runs: runs } = await api(`repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&${query}&per_page=20`, token, fetchImpl, wait);
+  const listing = async (query) => {
+    const { workflow_runs: runs } = await api(`repos/${repository}/actions/workflows/ci.yml/runs?${query}`, token, fetchImpl, wait);
     return Array.isArray(runs) ? runs : undefined;
+  };
+  // GitHub's filtered run listings lag behind the runs: at 16:42Z on 2026-12-02 every filter (head_sha, event, branch, created)
+  // still ended at a run of 16:12Z, while the unfiltered listing held one of 16:40Z, and a cut started on its push was refused for a
+  // commit whose queue run had passed. A filtered listing without the run is therefore followed by the newest 100 runs (about five
+  // hours of them), newest first, kept to the runs the filter asked for: the queue's fallback holds the commit's push run too, and
+  // a second copy of it, one whose jobs were never read, would come first in ciVerdict's search and refuse a passing push run.
+  const runsOf = async (query, matches) => {
+    const runs = await listing(`head_sha=${sha}&${query}&per_page=20`);
+    if (runs === undefined || runs.some(run => matches(run, sha))) return runs;
+    return (await listing('per_page=100'))?.filter(run => matches(run, sha)) ?? runs;
   };
   const withJobs = async (run) => {
     if (run) run.jobs = (await api(`repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, token, fetchImpl, wait)).jobs;
@@ -114,7 +136,7 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
   let held = false;
   let unread = '';
   try {
-    queueRuns = (await runsOf('event=merge_group')) ?? [];
+    queueRuns = (await runsOf('event=merge_group', isQueueRun)) ?? [];
     const queued = queueRuns.find(run => isQueueRun(run, sha));
     if (queued) {
       await withJobs(queued);
@@ -126,15 +148,31 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
     queueRuns = [];
     unread = `the merge-queue run of ${sha} could not be read (${error instanceof Error ? error.message : 'unknown error'}); `;
   }
-  const pushRuns = await runsOf('event=push&branch=main');
+  const pushRuns = await runsOf('event=push&branch=main', isPushRun);
   await withJobs(pushRuns?.find(run => isPushRun(run, sha)));
   const verdict = ciVerdict(sha, pushRuns === undefined ? undefined : [...queueRuns, ...pushRuns], required, { onMain: held });
   return verdict.pass || !unread ? verdict : { pass: false, reason: `${unread}${verdict.reason}` };
 }
 
+/**
+ * The commit whose CI vouches for the tagged commit `sha`: `{ sha, cut: false }` when main is `sha` or ahead of it; `{ sha: <parent>,
+ * cut: true }` when `sha` is not on main, has exactly one parent, and main holds that parent: a release cut off main
+ * (release-cut.yml), the version bump and the changelog fold as one commit on the main commit CI passed. The cut adds nothing
+ * else: release-gated-cut.mjs holds it to the release's own files against that parent. Anything else throws.
+ */
+export async function gateSubject({ repository, sha, token, fetchImpl = fetch, wait = sleep }) {
+  if (await onMain({ repository, sha, token, fetchImpl, wait })) return { sha, cut: false };
+  const commit = await api(`repos/${repository}/commits/${sha}`, token, fetchImpl, wait);
+  const parents = Array.isArray(commit?.parents) ? commit.parents.map(parent => parent?.sha) : [];
+  if (parents.length === 1 && /^[0-9a-f]{40}$/.test(String(parents[0])) && await onMain({ repository, sha: parents[0], token, fetchImpl, wait })) return { sha: parents[0], cut: true };
+  throw new Error(`${sha} is not on main, and it is not a release cut of a main commit (one parent, which main holds)`);
+}
+
 if (isMain(import.meta)) {
-  const { GITHUB_REPOSITORY: repository, GITHUB_SHA: sha, GH_TOKEN: token } = process.env;
+  const { GITHUB_REPOSITORY: repository, GITHUB_SHA: tagged, GH_TOKEN: token } = process.env;
   try {
+    const { sha, cut } = await gateSubject({ repository, sha: tagged, token });
+    if (cut) console.log(`${tagged} is a release cut off main; its parent ${sha} is the commit CI must have passed`);
     const verdict = await readCiVerdict({ repository, sha, token });
     const which = verdict.event === 'merge_group' ? `the merge-queue run that put ${sha} on main` : `the push run on main of ${sha}`;
     if (verdict.pass) console.log(`ci.yml run ${verdict.run}, ${which}, passed every required check (${verdict.checks.join(', ')})`);

@@ -7,13 +7,17 @@ Check again before a paid run: providers change both.
 The **Exposed** column has four values:
 - **setting**: a typed option in `WebConfig.settings`, with a default.
 - **fixed**: the library always sends one value.
-- **call**: the tool call gives it (the query, `n`, the page part).
+- **call**: the call gives it (its objective, queries, `n`, or the URL).
 - **no**: not sent.
 
 The library exposes what changes the agent's context (how many characters reach it, and from where) and its quality
-(search depth, freshness, sources). Everything else stays at the provider's default.
+(search depth, freshness, sources). Everything else is fixed or left at the provider's default.
 
-## Parallel (`"parallel"`, key `PARALLEL_API_KEY`)
+This page covers the three keyed providers. Each key is passed in `WebConfig.keys` under the provider's id: the
+package reads no environment variables, and each heading names the variable AgentRun's server reads it from. The
+keyless providers, `firecrawl-keyless` and `exa-keyless`, take no settings and book no fee.
+
+## Parallel (`"parallel"`, `keys.parallel`, from `PARALLEL_API_KEY`)
 
 Docs:
 - Search API: https://docs.parallel.ai/api-reference/search/search
@@ -27,40 +31,40 @@ Both endpoints authenticate with the `x-api-key` header.
 
 | Parameter | Values (provider's default) | Exposed | Library default | Price effect |
 |---|---|---|---|---|
-| `search_queries` | 1 or more keyword queries, 3 to 6 words each; the docs advise 2 or 3 | call: the query, as the one entry | the query | none |
-| `objective` | natural-language goal | call: the query | the query | none |
+| `search_queries` | 1 or more keyword queries, 3 to 6 words each; the docs advise 2 or 3 | call: `queries` (up to 5, each cut at 200 characters) | the objective's first 200 characters, when the call gives no queries | none |
+| `objective` | natural-language goal | call: `objective` (cut at 1,000 characters) | — | none |
 | `mode` | `turbo` (~200 ms, English and Japanese only), `fast` (~700 ms), `basic` (~1 s, extended snippets), `advanced` (~3 s, the provider's default) | setting `mode` | `fast` | turbo and fast $0.001; basic and advanced $0.005 |
 | `advanced_settings.max_results` | integer (10) | call: `n` (1 to 25) | 10 | $0.001 for each result past 10 |
 | `max_chars_total` | total excerpt characters across all results (no default stated) | setting `maxCharsTotal` | unset | none ("Excerpt length doesn't affect the price") |
-| `advanced_settings.excerpt_settings.max_chars_per_result` | **deprecated and ignored**: the live API warns "Use max_chars_total" | fixed: 3,000 | 3,000 | none |
+| `advanced_settings.excerpt_settings.max_chars_per_result` | **deprecated and ignored**: the live API warns "Use max_chars_total" | no | — | none |
 | `advanced_settings.source_policy.include_domains` and `exclude_domains` | domains, domain/path prefixes, or extensions such as `.gov`; at most 200 together | settings `includeDomains`, `excludeDomains` | unset | none |
 | `advanced_settings.source_policy.after_date` | `YYYY-MM-DD` | setting `afterDate` | unset | none |
 | `advanced_settings.fetch_policy.max_age_seconds` | at least 600 (default: cached content, no live fetch) | setting `maxAgeSeconds` | unset | none listed |
 | `advanced_settings.fetch_policy.timeout_seconds`, `disable_cache_fallback` | live-fetch timeout; error rather than stale cache (false) | no | — | none listed |
 | `advanced_settings.fetch_policy.as_of` | page versions as of a time (contact sales) | no | — | — |
 | `advanced_settings.location` | ISO country code | no | — | none |
-| `session_id`, `client_model` | for linking calls; the consuming model | no | — | none |
+| `session_id`, `client_model` | for linking calls; the consuming model | `WebConfig.client` (`session`, `model`), or a call's `session` | unset | none |
 
-**Excerpts are not capped by default.** The library still sends the per-result cap (`excerpt_settings`) it always has,
-so that a request with no settings is the same request as before. The live API ignores that cap and warns about it.
-Each result's snippet is still clipped at 3,000 characters in the library (`SNIPPET_MAX`). In the smoke, an `advanced`
+**Excerpts are not capped by default.** The library sends no per-result cap (`excerpt_settings`): the live API ignores
+it and warns about it. Each result's snippet is clipped at 3,000 characters in the library (`SNIPPET_MAX`). In the smoke, an `advanced`
 search returned 2,998-character snippets. `maxCharsTotal` is the setting that caps excerpts at the source.
 
-**The query is sent as both the objective and the only keyword query.** Parallel's modes page calls this the most
-common mistake. Splitting a question into keyword queries is the agent's job (the tool's `query`), so it is not a
-setting.
+**The objective and the keyword queries are sent apart**, as Parallel's guidance for agents asks: the call's
+`objective` as `objective`, its `queries` as `search_queries`. Writing the keyword queries is the agent's job (the
+tool's `queries`), so they are not a setting.
 
 ### Extract, `POST /v1/extract` (web_fetch)
 
 | Parameter | Values (provider's default) | Exposed | Library default | Price effect |
 |---|---|---|---|---|
-| `urls` | up to 20 | call: one URL | — | $0.001 per URL |
+| `urls` | up to 20 | call: one URL | — | $0.001 per URL Parallel bills; none for a URL it lists in `errors` |
 | `advanced_settings.full_content` | boolean or `{max_chars_per_result}` (false) | fixed: `{max_chars_per_result: 1,000,001}` | the page's text, to 1,000,000 characters plus one | none |
 | `advanced_settings.excerpt_settings`, `objective`, `search_queries`, `max_chars_total` | query-relevant excerpts instead of the whole page | no: web_fetch reads the whole page in parts | — | none |
 | `advanced_settings.links` | up to 512 links per page (off) | no: links are read from the text | — | none |
 | `advanced_settings.fetch_policy.max_age_seconds` | at least 600 | setting `maxAgeSeconds` (shared with search) | unset | none listed |
+| `session_id`, `client_model` | as in a search | `WebConfig.client` (`session`, `model`), or a fetch's `session` | unset | none |
 
-## Exa (`"exa"`, key `EXA_API_KEY`)
+## Exa (`"exa"`, `keys.exa`, from `EXA_API_KEY`)
 
 Docs:
 - Search: https://docs.exa.ai/reference/search
@@ -74,7 +78,7 @@ Both endpoints authenticate with the `x-api-key` header. Each answer carries `co
 
 | Parameter | Values (provider's default) | Exposed | Library default | Price effect |
 |---|---|---|---|---|
-| `query` | string | call | — | — |
+| `query` | string | call: `objective` (the queries are not sent) | — | — |
 | `type` | `auto` (balanced, the default); `lite` (the index only, no page fetched at query time); `deep-lite` (~4 s); `deep` (multi-step); legacy `instant`, `fast`, `deep-reasoning` | setting `type` | `auto` | lite and instant $0.004; auto and fast $0.007; deep-lite and deep $0.012; deep-reasoning $0.015 |
 | `numResults` | 1 to 100 (10) | call: `n` (1 to 25) | 10 | $0.001 for each result past 10 |
 | `contents.highlights` | `true` (bare: Exa sizes them to the query); `{maxCharacters}`, the total per result; or `{query}`; beta `verbosity` and `dynamic` | setting `snippet: "highlights"`; `snippetChars` sets `maxCharacters` | highlights, bare (Exa's guidance: a limit only where one is required); our snippet cut, 3,000, after | **none in a search** (Exa's own cost report) |
@@ -99,8 +103,9 @@ bills a search's text and highlights at nothing. These were measured live on 202
 | auto, 12 results, highlights | $0.009 |
 | instant, 12 results, text | $0.006 |
 
-`exaFeeOf` books a search at what Exa bills for it. The per-page contents price applies to `/contents`, and to a
-search's summaries.
+`exaFeeOf` (from `@parcha/agentrun-web/server`) books a search at its type's price, $0.001 for each result past 10 and
+$0.001 for each summary: what Exa's cost report billed for each search above. It does not read `costDollars`. The
+per-page contents price applies to `/contents`, and to a search's summaries.
 
 **Highlights run short of the cap.** With `maxCharacters` at 3,000 (the default before highlights went bare), Exa's
 highlights came back 245 to 592 characters per result. Text from the page's start fills the cap. So `snippet: "text"` gives the agent more characters, and
@@ -124,10 +129,10 @@ How Exa answers a refusal, and how the library reads it:
 |---|---|
 | 401 or 403 (`INVALID_API_KEY`, `TEAM_BLOCKED`, `FEATURE_DISABLED`) | the key is refused for the run, for both tools |
 | 402 (out of credits) | a quota: Exa is off for the run |
-| 429 | a rate limit for its Retry-After |
+| 429 | a rate limit on that tool for its Retry-After (60 s when it names none; a wait past 15 minutes turns Exa off for that tool until it ends) |
 | per-URL `statuses[].error.tag` | a failed turn naming the tag |
 
-## Firecrawl (`"firecrawl"`, key `FIRECRAWL_API_KEY`)
+## Firecrawl (`"firecrawl"`, `keys.firecrawl`, from `FIRECRAWL_API_KEY`)
 
 Docs:
 - Search: https://docs.firecrawl.dev/api-reference/endpoint/search
@@ -145,8 +150,8 @@ Prices are in credits. The key is on the Standard plan: `planCredits` was 100,00
 
 | Parameter | Values (provider's default) | Exposed | Library default | Price effect |
 |---|---|---|---|---|
-| `query` | up to 500 characters | call | — | — |
-| `limit` | 1 to 100 (10) | call: `n` (1 to 25) | 10 | 2 credits per 10 results ($0.00198) |
+| `query` | up to 500 characters | call: each of the first 3 `queries`, one request each, sent at once | the objective's first 200 characters, when the call gives no queries | each request is priced on its own |
+| `limit` | 1 to 100 (10) | call: `n` (1 to 25) shared among the queries sent, rounded up | 10 | 2 credits per 10 results, rounded up, per request ($0.00198) |
 | `highlights` | query-relevant highlights as each result's description (true) | setting `highlights` | unset (Firecrawl's true) | none |
 | `tbs` | `qdr:h`, `qdr:d`, `qdr:w`, `qdr:m`, `qdr:y`, `cdr:1,cd_min:…,cd_max:…`, `sbd:1` | setting `tbs` | unset | none |
 | `includeDomains`, `excludeDomains` | hostnames; one or the other, not both | settings | unset | none |
@@ -156,9 +161,10 @@ Prices are in credits. The key is on the Standard plan: `planCredits` was 100,00
 
 The smoke's description snippets were 142 to 839 characters, with highlights on. `creditsUsed` was 2 for 3 results.
 
-A search's hold is 2 credits per 10 of its limit, rounded up: 2 credits for a limit of 4 or 10. It is charged the
-`creditsUsed` Firecrawl's answer reports, never above the hold. Measured on 2026-11-28: with each result scraped, a
-limit-4 search whose results were PDFs reported up to 162 credits, and one Seal-0 search 2,038 (a 1,024-page PDF among
+The requests' results are merged, deduped by URL and cut at `n`. Each request's hold is 2 credits per 10 of its limit,
+rounded up: 2 credits for a limit of 4 or 10, so a 10-result search of three queries (limit 4 each) holds 6 credits,
+$0.00594. Each is charged the `creditsUsed` its answer reports, never above its hold. Measured on 2026-11-28: with each result scraped, a
+limit-4 search whose results were PDFs reported up to 162 credits, and one search 2,038 (a 1,024-page PDF among
 its results); the same searches without a scrape reported 2.
 
 ### Scrape, `POST /v2/scrape` (web_fetch)
@@ -180,7 +186,7 @@ How Firecrawl answers a refusal, and how the library reads it:
 |---|---|
 | 401 | the key is refused for the run, for both tools |
 | 402 (insufficient credits) | a quota: Firecrawl is off for the run |
-| 429 | a rate limit for its Retry-After |
+| 429 | a rate limit on that tool for its Retry-After (60 s when it names none; a wait past 15 minutes turns Firecrawl off for that tool until it ends) |
 | 403 (`SCRAPE_PROMPT_INJECTION_DETECTED`, `THIRD_PARTY_DATA_TERMS_REQUIRED`) | one page's failure only; Firecrawl stays in |
 | 500 `SCRAPE_PDF_INSUFFICIENT_TIME_ERROR`, 408 `SCRAPE_TIMEOUT` | one page's failure, charged 0 credits (below) |
 | a non-2xx `metadata.statusCode` | no page |
@@ -194,7 +200,7 @@ at once a PDF whose pages it reckons it cannot parse in the time left once it ha
 A PDF costs a credit a page, and the library cannot know a URL's page count before it asks, so a scrape asks a PDF's
 first 200 pages, what Firecrawl reads within its timeout (measured on 2026-11-29: that 841-page PDF took 46 s to
 fetch, then 0.22 s a page), and is held at them: 200 credits, **$0.198**, or `pdfMaxPages` credits when that setting
-sets the pages (4 more for JSON). A run whose cap has less left holds what it has and asks only the pages that buys. It is charged the `data.metadata.creditsUsed` Firecrawl's answer reports: 1 credit for an HTML page, a
+sets the pages. A run whose cap has less left holds what it has and asks only the pages that buys. It is charged the `data.metadata.creditsUsed` Firecrawl's answer reports: 1 credit for an HTML page, a
 PDF's parsed pages for a PDF. Reported credits above the hold are charged at the hold, and the receipt line says
 Firecrawl reported more. A 2xx answer with no whole, non-negative `creditsUsed` (missing, fractional, negative, not a
 number, or not JSON) is charged the hold, never $0. The receipt line names the reported credits and the hold.
@@ -207,12 +213,12 @@ is charged the hold, since what Firecrawl billed is not known. Any other 4xx is 
 A PDF longer than the pages asked reaches the agent starting `[PDF: pages 1-200 of 841 were read; pages 201-841 are
 not in this text]`. A `pdfMaxPages` set past 200 is sent as set: a PDF Firecrawl cannot parse within its timeout is
 then a failed fetch, charged nothing. A run whose cap has less than one page's credit left cannot `web_fetch`
-through keyed Firecrawl: nothing is sent. Parallel, the default, is unaffected.
+through keyed Firecrawl: nothing is sent, and the next provider in the fetch order is asked.
 
 ## Best and cheapest configurations
 
-These are the configurations used in the benchmark hand-off (B0 and C1). Where an option does not change the price, it
-is the same in both.
+Each provider's best configuration, and its cheapest, as priced here. Where an option does not change the price, it is
+the same in both.
 
 | Provider | Tool | Best | Cheapest | Price, best vs cheapest |
 |---|---|---|---|---|
@@ -220,5 +226,5 @@ is the same in both.
 | Parallel | fetch | no settings | no settings | $0.001 |
 | Exa | search | `{type: "deep", snippet: "highlights"}` | `{type: "lite", snippet: "highlights"}` | $0.012 vs $0.004 |
 | Exa | fetch | no settings (compact, links kept) | no settings | $0.001 |
-| Firecrawl | search | no settings (highlights on) | no settings | $0.00198 (2 credits per 10 results) |
+| Firecrawl | search | no settings (highlights on) | no settings, one query | 2 credits per query of up to 10 results: one query $0.00198, three $0.00594 |
 | Firecrawl | fetch | no settings (`onlyMainContent: true`) | `pdfMaxPages` low | the credits reported: 1 ($0.00099) for a page, a PDF its pages; held at 200 ($0.198), or `pdfMaxPages` |

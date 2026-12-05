@@ -519,8 +519,8 @@ test("a template's tool_policy: apply writes bash's policy in the agent's tool s
   assert.deepEqual(made.agent.definition.tool_settings, { bash: { policy: "read-only" } });
   for (const [lines, pattern] of [
     ["tools: [read]\ntool_policy: { bash: read-only }", /tool_policy\.bash: the package's tools grant no bash/],
-    ["tools: [read, bash]\ntool_policy: { bash: readonly }", /tool_policy is \{bash: read-only\}/],
-    ["tools: [read, bash]\ntool_policy: { read: read-only }", /tool_policy is \{bash: read-only\}/],
+    ["tools: [read, bash]\ntool_policy: { bash: readonly }", /tool_policy\.bash is read-only: read-only refuses/],
+    ["tools: [read, bash]\ntool_policy: { read: read-only }", /tool_policy is \{bash\?: read-only, fal\?: \{models: /],
   ]) {
     const { problems } = await packageWith(t, lines);
     assert.ok(problems.some((problem) => pattern.test(problem)), `${lines}: ${JSON.stringify(problems)}`);

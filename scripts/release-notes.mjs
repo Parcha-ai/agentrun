@@ -1,5 +1,5 @@
 // The GitHub release's notes: the Breaking entries of the version's package changelogs, then the version's section of CHANGELOG.md
-// as the release workflow's fold left it (the publish job keeps CHANGELOG.md and packages/*/CHANGELOG.md as the release-changelog
+// as the release workflow's fold left it (the verify job keeps CHANGELOG.md and packages/*/CHANGELOG.md as the release-changelog
 // artifact, so the notes say what the published archives' changelogs say), then the dependency advisories the release's audit reported (report only: they did not stop it), then how to install the release: the npm version, the
 // launcher's, the Python client's, and the server image with its platforms.
 //   node scripts/release-notes.mjs --tag v0.1.0-beta.44 --changelog <folded CHANGELOG.md> [--changelog-root <folder holding packages/*/CHANGELOG.md>]
@@ -88,7 +88,7 @@ export function breakingEntries(text, version) {
 /**
  * The notes' opening block: every package changelog's Breaking entries for `version` (`breakingEntries`), each led by the packages it
  * is breaking in, linked to their CHANGELOG.md at the tag, where the entry's details are. An entry whose fragment is in `late` (still in
- * changes/ at the tag: it merged after the release pull request's fold, and the publish job folded it uncommitted) links that fragment
+ * changes/ at the tag: it merged after the release pull request's fold, and the verify job folded it uncommitted) links that fragment
  * at the tag instead, since the tag's CHANGELOG.md does not hold it. An entry the root section holds already (a marker of its, or its
  * words) is left to the root section, which keeps its own Breaking list as written. Entries that share a marker or their words (one
  * fragment naming two packages) are one entry, and an entry that tells two fragments joins the entries of both. `packages` is
@@ -204,7 +204,7 @@ if (isMain(import.meta)) {
     const changelogRoot = option('--changelog-root');
     const breaking = changelogRoot ? packageBreaking({ packages: packageChangelogs(changelogRoot), root, version: versions.version, tag, repository, late: lateFragments() }) : '';
     const install = installLines({ ...versions, image: option('--image'), platforms: (option('--platforms') ?? '').split(',').filter(Boolean), chart: option('--chart') });
-    // --advisories: the gate's report (verify-packages' .release/audit-advisories.md, the publish job's release-audit artifact).
+    // --advisories: the gate's report (verify-packages' .release/audit-advisories.md, the verify job's release-audit artifact).
     const advisories = option('--advisories') ? readFileSync(option('--advisories'), 'utf8') : '';
     writeFileSync(option('--out'), releaseNotes({ breaking, section, install, advisories, advisoriesUrl: option('--advisories-url') ?? '', tag, repository }));
     console.log(`Wrote the notes of ${tag}: ${breaking ? `${breaking.split('\n').length - 2} package Breaking entries, ` : ''}its CHANGELOG.md section (${section.split('\n').length} lines) and the install lines.`);

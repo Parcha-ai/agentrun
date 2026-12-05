@@ -24,8 +24,9 @@
 // run with the turn it works and its attempt at it (run_attempts, RUN_ATTEMPTS) are added the same way, and so is the
 // learning ledger (learning_ledger, learning_spend: LEARNING_LEDGER, LEARNING_SPEND), and each agent's, run's and imported
 // package's workspace (WORKSPACE_ADDED), what the launch hook told a firing's host (trigger_firings.hooked,
-// TRIGGER_FIRINGS_HOOKED), and the fetch group a run's start named (runs.fetch_group, RUNS_FETCH_GROUP). Each imported
-// package is keyed by its workspace and id (IMPORTED_TEMPLATES_KEYS), so each workspace's package name is its own: the server makes the table again without the key on its id alone, at its open to
+// TRIGGER_FIRINGS_HOOKED), the firing opening a trigger's conversation (trigger_conversations.opener,
+// TRIGGER_CONVERSATIONS_OPENER), and the fetch group a run's start named (runs.fetch_group, RUNS_FETCH_GROUP). Each imported package is keyed by its workspace and id (IMPORTED_TEMPLATES_KEYS), so each
+// workspace's package name is its own: the server makes the table again without the key on its id alone, at its open to
 // a store an earlier build of this version made (uploadKeysUpgrade). No runner reads or writes the table.
 // Conventions: every time is INTEGER epoch milliseconds; JSON is TEXT checked by json_valid; money is REAL US dollars;
 // sealed columns hold ciphertext only (sealed with the server's key outside the store), so the store never sees a secret
@@ -119,6 +120,10 @@ export const TRIGGERS_TEMPLATE_ID = "ALTER TABLE triggers ADD COLUMN template_id
  *  store an earlier build of this version made, as TRIGGERS_TEMPLATE_ID is (a firing handed before reads as told nothing).
  *  No runner reads firings, so none waits for it. */
 export const TRIGGER_FIRINGS_HOOKED = `ALTER TABLE trigger_firings ADD COLUMN ${json("hooked", true)}`;
+/** The firing opening a trigger's conversation (ConversationRow.opener). In STORE_DDL, and added at a server open to a
+ *  store an earlier build of this version made, as TRIGGER_FIRINGS_HOOKED is (a conversation kept before reads as no
+ *  firing opening it). No runner reads conversations, so none waits for it. */
+export const TRIGGER_CONVERSATIONS_OPENER = "ALTER TABLE trigger_conversations ADD COLUMN opener TEXT";
 /** A run's census (RunLaunchRow.census, run-census.ts): in STORE_DDL, and added at a server open to a store an earlier
  *  build of this version made, as RUNS_LABELS is (a run ended before reads as never handed a secret). */
 export const RUN_LAUNCH_CENSUS = `ALTER TABLE run_launch ADD COLUMN ${json("census", true)}`;
@@ -368,6 +373,33 @@ export const LEARNING_ROWS: readonly string[] = [
   ) STRICT`,
   "CREATE INDEX IF NOT EXISTS learning_records_run ON learning_records (run_id)",
 ];
+
+/** A pane's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
+ *  run and CLI (`cli`: "codex"; the check admits every CLI a pane is built for, the API only the ones this build ships), where the session answers (`host`, a runner's live host, none for the server's own
+ *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
+ *  `epoch`. Gone with the run's end, a take or reclaim at a newer epoch, the session's stop, and the run. A table no
+ *  earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build of this version made, as
+ *  HAND_BACKS is; a runner that finds none hands over no session (the attach is refused, the run goes on). */
+export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
+    run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
+    cli TEXT NOT NULL CHECK (cli IN ('codex', 'pi', 'claude', 'agy')),
+    host TEXT,
+    port INTEGER NOT NULL,
+    sealed BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    runner TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    PRIMARY KEY (run_id, cli)
+  ) STRICT`;
+
+/** EXPERIMENTAL (runner/pane-loop.ts): an agent's pane, at most one live at once: the run that is its agent's pane
+ *  (Runs.create `pane`). A row whose run has ended is stale: the next pane start of the agent takes its place, in the
+ *  transaction that makes its run, so no end path keeps it. A table no earlier build reads: in STORE_DDL, and made at a
+ *  server open on a store an earlier build of this version made, as AGENT_ATTACHES is. */
+export const AGENT_PANES = `CREATE TABLE IF NOT EXISTS agent_panes (
+    agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE
+  ) STRICT`;
 
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
@@ -836,6 +868,9 @@ export const STORE_DDL: readonly string[] = [
     trigger_id TEXT NOT NULL REFERENCES triggers (id) ON DELETE CASCADE,
     key TEXT NOT NULL,
     run_id TEXT REFERENCES runs (id),
+    -- The key of the firing opening the conversation, whose run has not started (ConversationRow.opener). Added at a
+    -- server open to a store an earlier build of this version made (TRIGGER_CONVERSATIONS_OPENER).
+    opener TEXT,
     created_at INTEGER NOT NULL,
     last_at INTEGER NOT NULL,
     PRIMARY KEY (trigger_id, key)
@@ -967,6 +1002,8 @@ export const STORE_DDL: readonly string[] = [
   HAND_BACKS,
   HAND_BACKS_AT,
   HAND_BACKS_RUN,
+  AGENT_ATTACHES,
+  AGENT_PANES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   RUN_ATTEMPTS,

@@ -31,8 +31,9 @@ const fenced = (error: unknown): boolean => {
  *  the claim's; `store`: its flush makes every record appended so far survive a lost box (sync), and `claim` (its run and
  *  runner) scopes each writer beside its key (SessionWriter.scope): a request whose cost a lost claim of this runner could
  *  not write is booked at what it reported by this runner's next claim of the run, never cut. Another runner, in this
- *  process or not, takes nothing of it. A reader that books nothing needs no claim. */
-export function journalSessions(harness: Harness, context: Context, store: Pick<Store, "flush"> & { claim?: Pick<Claim, "runId" | "runner"> }): SessionStore & { keys(): Promise<string[]> } {
+ *  process or not, takes nothing of it. A reader that books nothing needs no claim. `cut`: each writer's cut of a
+ *  record's data for a native journal on it (SessionWriter.cut), the store's own cut of what it is handed. */
+export function journalSessions(harness: Harness, context: Context, store: Pick<Store, "flush"> & { claim?: Pick<Claim, "runId" | "runner">; cut?: (data: unknown) => unknown }): SessionStore & { keys(): Promise<string[]> } {
   const holders = new Map<string, number>();
   const known = new Map<string, ConversationId>();
   // One creation per key at a time: two first opens at once share it, so a key names one conversation.
@@ -142,6 +143,7 @@ export function journalSessions(harness: Harness, context: Context, store: Pick<
         // Every record appended so far is durable when this resolves: the kernel calls it after an effect's start record
         // and before the effect runs (drive.ts), so a lost box never runs it twice. One FULL commit of the store.
         sync: () => store.flush(),
+        ...(store.cut ? { cut: store.cut } : {}),
         async append(records) {
           await commit(key, async (tx) => {
             // Checked in the commit: an open that resolved before it fences this writer, whatever its own timing.

@@ -340,6 +340,8 @@ person's whole-file edit past it, are refused, nothing dropped.
 | `workflow` | a draft the workflow DSL refuses (a tool off the list among it), one not JSON, one whose dry run failed, one whose answering step (the model node writing the key `output.path` reads) names tier `fast`, one whose model step off the fast tier reads a page it fetched (compact state, below), one whose answer carries quotes of pages it fetched with no code quote check (below), or a README that does not name its folder or has no description (a draft is always both files: one answer gives them) |
 | `no_tool_list` | a draft that names a tool, checked with no tool list |
 | `executable_node` | a draft with a `code` node, or a call via shell or executor |
+| `host_refused` | on an API-only server, a draft that passed every other check, or `corrections.md` with a run's new line, that the launch hook's host refused (`learning-judge.ts`) |
+| `host_unjudged` | the same, where the host did not answer `keep` or `refuse` within 10 s, or the server has no launch hook: nothing unjudged is kept |
 
 - A character a reader does not see: format and default-ignorable characters (zero-width, bidi controls, tag
   characters), private use, line and paragraph separators and control characters other than tab and newline. An
@@ -518,6 +520,14 @@ diff goes with its save. The next save starts a new history.
 A run on a disk its launch named learns nothing (`learning-of.ts`): its start reads no seed (`other_disk`), the runner
 drops any seed and workflow from its launch, and with no seed it stops before its compile. So the agent's records are
 its own, and every learning read of its runs reads only runs on no named disk (`runs.disk` null).
+
+A run learns only from runs of its own caller (`run-caller.ts`: the credential that started it, the person a backend
+named in `AgentRun-Caller`, or its trigger), written into its launch at its start (`RunLaunch.caller`) and read with
+`runs.list({ caller })`. The compile turn's traces and the runs compile_after counts (`compileAskOf`, `lastOwnRuns`),
+the inputs a claim's check replays (`promotion.ts` checkInputs) and the check and audit disagreements a revise is told
+are that caller's alone; the agent's corrections and promoted workflows stay the agent's. A run with no caller is no
+run's history, and its own end compiles nothing and its claim starts no check. An owner's replay is no run's: it reads
+every caller's runs.
 
 Before anything goes, the reset sets the agent's watermark (`learning.reset-at.<agent>`, beside the ledger; the agent's
 delete removes both): when it began. Learning reads only the
