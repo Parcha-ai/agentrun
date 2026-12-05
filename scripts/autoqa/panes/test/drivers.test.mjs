@@ -4,7 +4,7 @@
 // against a scripted API and clock (and what it can't remove, a failed check each), the pane refusals, every kind's
 // capability table, Claude Code's and agy's live screens read by their markers (fixtures/*.screens.json), a pty turn
 // read from the session's events, a `!` line's output between its sentinels, the TUI launcher with a relative --cli,
-// and the agent MCP, web_fetch and tools scenarios against a scripted API and session. The pty tests need @xterm/headless (AUTOQA_XTERM,
+// and the agent MCP, web_fetch, web_search booking and tools scenarios against a scripted API and session. The pty tests need @xterm/headless (AUTOQA_XTERM,
 // a path or a specifier) and skip without it.   node --test test/
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -325,6 +325,45 @@ test("tools: an answer passes only with its token, and the edited file is read a
   const bad = fakeX({ api: fakeApi(() => undefined).api, kind: KINDS.pi, session: session({ writes: false }) });
   await SCENARIOS.tools(bad);
   assert.deepEqual(["read_answer", "edit_landed", "edited_file_content"].map((id) => checksOf(bad)[id]), [false, false, false]);
+});
+
+test("web_search booked: tools_usd is judged after the run ends (null while it works), $0 passes for a keyless provider only", async () => {
+  // The server answers tools_usd null while a run is at work, and the run's tool spend once it has ended.
+  const run = async ({ provider, endedUsd }) => {
+    let ended = false;
+    const rows = [];
+    const { api } = fakeApi((m, p) => {
+      if (m === "GET" && p.startsWith("/runs/run-1/timeline")) return { status: 200, json: { rows, has_more: false, next_after: rows.length } };
+      if (m === "GET" && p === "/runs/run-1") return { status: 200, json: { status: ended ? "cancelled" : "working", cost: { tools_usd: ended ? endedUsd : null } } };
+      if (m === "POST" && p === "/runs/run-1/stop") { ended = true; return { status: 202 }; }
+    });
+    const result = JSON.stringify({ provider, objective: "Find the Node.js release schedule page", queries: ["Node.js release schedule"], results: [{ url: "https://nodejs.org/en/about/previous-releases" }] });
+    const session = {
+      closed: false,
+      prompt: async () => {
+        rows.push({ id: "s1-use", kind: "tool_use", tool_name: "agentrun.web_search", tool_use_id: "s1" }, { id: "s1-res", kind: "tool_result", tool_use_id: "s1", tool_status: "success", tool_result_text: result });
+        return { tools: [{ name: "web_search", ms: 500, isError: false, text: result }], text: "done", errors: [], end: "idle" };
+      },
+    };
+    const x = fakeX({ api, kind: KINDS.pi, session, T: { stop: 2_000, clientClosed: 0 } });
+    x.c.probe = async () => 404;
+    x.S.toolNames = ["web_search"];
+    await SCENARIOS.webSearch(x);
+    session.closed = true;
+    await SCENARIOS.stop(x);
+    return x.R.report.checks.filter((c) => c.scenario === "web_search" && c.id === "booked");
+  };
+  const keyless = await run({ provider: "firecrawl-keyless", endedUsd: 0 });
+  assert.equal(keyless.length, 1, "one booked check, made once");
+  assert.equal(keyless[0].pass, true, keyless[0].detail);
+  assert.match(keyless[0].detail, /firecrawl-keyless/);
+  // A paid provider must show its price; $0 or null after the end is unbooked.
+  const paidZero = await run({ provider: "parallel", endedUsd: 0 });
+  assert.equal(paidZero[0].pass, false, paidZero[0].detail);
+  const paid = await run({ provider: "parallel", endedUsd: 0.005 });
+  assert.equal(paid[0].pass, true, paid[0].detail);
+  const unread = await run({ provider: "firecrawl-keyless", endedUsd: null });
+  assert.equal(unread[0].pass, false, "null after the end is no booking, keyless or not");
 });
 
 const fixture = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));
