@@ -396,9 +396,11 @@ test("the gate: checks of calls made at once are asked at once; a refused call f
   // A gate that asked one check at a time would never have two out, however long it ran; the bound only ends that run.
   await Promise.race([asked(2), delay(60_000, undefined, { ref: false })]);
   assert.equal(waiting.length, 2, "both checks out at once, neither waiting on the other's answer");
-  assert.deepEqual(waiting.map((one) => [one.tool, one.args.url]), [["web_fetch", "https://a.example/"], ["web_fetch", "https://b.example/"]]);
-  waiting[0].resolve({ keep: true });
-  waiting[1].resolve({ refused: true, message: "not that host" });
+  // The two checks are asked in whichever order the gate's store reads end: each is answered by its own URL.
+  assert.deepEqual(waiting.map((one) => [one.tool, one.args.url]).sort(), [["web_fetch", "https://a.example/"], ["web_fetch", "https://b.example/"]]);
+  const checkOf = (url) => waiting.find((one) => one.args.url === url);
+  checkOf("https://a.example/").resolve({ keep: true });
+  checkOf("https://b.example/").resolve({ refused: true, message: "not that host" });
   const [first, second] = await Promise.all(two);
   assert.equal(first, "allow");
   assert.match(refusal(second) ?? "", /was refused by the check this run's tool quota on web_fetch puts every call to, which says: not that host\./);

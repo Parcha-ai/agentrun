@@ -2,34 +2,52 @@
 // makes the tar of a tree as another user (setpriv) under a file-size limit, and the archive is read back with tar. What
 // it holds (a hard link as a file of its own, a symlink as a link, sockets and pipes left out, names of every shape), the
 // limit, a tree the user can't read, and a stage killed part way: after read-unstage, nothing of it is left. read-stage's
-// copy is a file's bytes, at most its byte cap of them, however large the file has grown. Linux alone, with GNU tar,
-// setpriv, a find with -printf, and root or passwordless sudo, as the box image has; elsewhere it is skipped.
+// copy is a file's bytes, at most its byte cap of them, however large the file has grown. A copy of either is the
+// calling user's alone (0400), in a directory root's alone that any user may pass through (0711): the daemon's user can
+// neither read nor write it, nor list or add to the directory, and a stage whose calling user is the daemon's fails.
+// Linux alone, with GNU tar, setpriv, a find with -printf, root or passwordless sudo, and a temp directory another user
+// may pass through, as the box image and CI have; elsewhere it is skipped.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 
 const { readStage, readUnstage, treeStage } = await import("../dist/hosted/scripts.js");
 
+// The trees and files the tests write are read by the daemon's user (nobody, below), whatever umask the tests run under.
+process.umask(0o022);
+
 const root = process.getuid?.() === 0;
 const works = (command, args) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
+/** Whether another user may pass through dir and every directory above it (each one's other-x bit). */
+const open = (dir) => {
+	for (let at = dir; ; at = dirname(at)) {
+		if ((statSync(at).mode & 0o001) === 0) return false;
+		if (at === dirname(at)) return true;
+	}
+};
 const SKIP = (() => {
 	if (process.platform !== "linux") return "tree-stage runs on Linux";
 	if (!/GNU tar/.test(spawnSync("tar", ["--version"], { encoding: "utf8" }).stdout ?? "")) return "no GNU tar";
 	if (!works("setpriv", ["--version"])) return "no setpriv";
 	if (!works("find", [".", "-maxdepth", "0", "-printf", "%P"])) return "no find with -printf";
 	if (!root && !works("sudo", ["-n", "true"])) return "neither root nor passwordless sudo";
+	if (!open(tmpdir())) return `the temp directory ${tmpdir()} is closed to other users`;
 	return false;
 })();
 
 /** argv run as root: directly where the tests are root, else through sudo -n. */
 const asRoot = (argv, options = {}) => execFileSync(root ? argv[0] : "sudo", root ? argv.slice(1) : ["-n", ...argv], options);
-// The user the stage runs as: the tests' own, or nobody where they run as root (root reads any directory, so a tree
-// it can't read needs a user who isn't root). The work directory is open to it.
-const uid = root ? "65534" : String(process.getuid?.());
-const gid = root ? "65534" : String(process.getgid?.());
+// The daemon's user the stage reads as: nobody, never the tests' own (the calling user, whom the copy is given to, and
+// a stage refuses a calling user who is the daemon's), and never root (root reads any directory, so a tree it can't read
+// needs a user who isn't root). The work directory is open to it.
+const uid = "65534";
+const gid = "65534";
+// The calling user: the tests' own, who runs each script, which takes root through sudo -n where it isn't root.
+const caller = String(process.getuid?.());
+const callerGid = String(process.getgid?.());
 
 const work = SKIP ? "" : mkdtempSync(join(tmpdir(), "tree-stage-"));
 if (work) chmodSync(work, 0o755);
@@ -38,11 +56,20 @@ after(() => {
 });
 
 let n = 0;
-/** A new directory for copies, the test's own so it can watch it (the script keeps it 0700). */
+/** A new directory for copies, made by the test (the script makes it root's, 0711, so it is listed as root). */
 const copies = () => {
 	const dir = join(work, `copies-${++n}`);
 	mkdirSync(dir);
 	return dir;
+};
+/** The names in dir, read as root. */
+const listed = (dir) => asRoot(["ls", "-A", "--", dir], { encoding: "utf8" }).split("\n").filter(Boolean);
+/** path's owner and mode, as `uid:gid mode` (stat's %a, octal, no leading zero), read as root. */
+const modeOf = (path) => asRoot(["stat", "-c", "%u:%g %a", "--", path], { encoding: "utf8" }).trim();
+/** argv's exit status, run as the daemon's user with no supplementary groups. */
+const asDaemonUser = (argv) => {
+	const as = ["setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--clear-groups", "--", ...argv];
+	return spawnSync(root ? as[0] : "sudo", root ? as.slice(1) : ["-n", ...as], { stdio: "ignore" }).status;
 };
 
 /** The script of argv run to its end: its exit code and stderr. */
@@ -103,7 +130,7 @@ test("tree-stage's tar of a directory holds each entry the user can read: a hard
 	assert.deepEqual([byName.get("l1").type, byName.get("l1").target], ["l", "a.txt"]);
 	assert.deepEqual([byName.get("l2").type, byName.get("l2").target], ["l", "/nonexistent/target"], "a link is never followed");
 	for (const name of NAMES) assert.equal(contentOf(copy, name), `${name}\n`, name);
-	assert.deepEqual(readdirSync(dir), ["copy"], "the copy alone is in its directory");
+	assert.deepEqual(listed(dir), ["copy"], "the copy alone is in its directory");
 });
 
 test("tree-stage's tar of a file is one entry named for it", { skip: SKIP }, async () => {
@@ -112,7 +139,7 @@ test("tree-stage's tar of a file is one entry named for it", { skip: SKIP }, asy
 	const { code, err } = await run(treeStage(uid, gid, join(tree, "a.txt"), join(dir, "copy"), 1024));
 	assert.equal(code, 0, err);
 	assert.deepEqual(entries(join(dir, "copy")), [["-", "a.txt", undefined]]);
-	assert.deepEqual(readdirSync(dir), ["copy"]);
+	assert.deepEqual(listed(dir), ["copy"]);
 });
 
 test("tree-stage fails, and leaves nothing, for a tar past its blocks and for a tree with a directory the user can't read", { skip: SKIP }, async () => {
@@ -122,7 +149,7 @@ test("tree-stage fails, and leaves nothing, for a tar past its blocks and for a 
 	const dir = copies();
 	const cut = await run(treeStage(uid, gid, big, join(dir, "copy"), 64));
 	assert.notEqual(cut.code, 0, "a tar past 64 blocks is cut off");
-	assert.deepEqual(readdirSync(dir), [], "nothing left");
+	assert.deepEqual(listed(dir), [], "nothing left");
 	const tree = treeOf();
 	mkdirSync(join(tree, "closed"));
 	writeFileSync(join(tree, "closed", "secret"), "s\n");
@@ -131,7 +158,7 @@ test("tree-stage fails, and leaves nothing, for a tar past its blocks and for a 
 	const refused = await run(treeStage(uid, gid, tree, join(shut, "copy"), 256 * 1024 * 2));
 	chmodSync(join(tree, "closed"), 0o755);
 	assert.notEqual(refused.code, 0, "a directory the user can't read fails the tar");
-	assert.deepEqual(readdirSync(shut), [], "nothing left");
+	assert.deepEqual(listed(shut), [], "nothing left");
 });
 
 test("tree-stage fails, and leaves nothing, where find fails part way though tar made a tar of the names it gave", { skip: SKIP }, async () => {
@@ -145,7 +172,7 @@ test("tree-stage fails, and leaves nothing, where find fails part way though tar
 	const env = ["env", `PATH=${bin}:/usr/sbin:/usr/bin:/sbin:/bin`];
 	const { code } = await run(root ? [...env, ...argv] : ["sudo", "-n", ...env, ...argv]);
 	assert.notEqual(code, 0, "find's failure fails the stage");
-	assert.deepEqual(readdirSync(dir), [], "nothing left");
+	assert.deepEqual(listed(dir), [], "nothing left");
 });
 
 /** The pids under pid (its children, theirs, and so on), from /proc. */
@@ -179,14 +206,14 @@ test("a tree-stage killed while its copy is still being written leaves nothing p
 	const child = spawn(argv[0], argv.slice(1), { stdio: "ignore" });
 	const ended = new Promise((done) => child.on("close", done));
 	// Until the stage writes anything beside its copy, or long enough for it to have.
-	for (const end = Date.now() + 3_000; readdirSync(dir).every((name) => name === "copy") && Date.now() < end; ) await new Promise((done) => setTimeout(done, 5));
+	for (const end = Date.now() + 3_000; listed(dir).every((name) => name === "copy") && Date.now() < end; ) await new Promise((done) => setTimeout(done, 5));
 	const pids = [...descendants(child.pid), child.pid];
 	// One that ended since the scan is no longer there to kill: kill's status is not read.
 	spawnSync(root ? "kill" : "sudo", [...(root ? [] : ["-n", "kill"]), "-KILL", ...pids.map(String)], { stdio: "ignore" });
 	await ended;
 	const removed = await run(readUnstage(copy));
 	assert.equal(removed.code, 0, removed.err);
-	assert.deepEqual(readdirSync(dir), [], "no copy and no other file of the stage is left");
+	assert.deepEqual(listed(dir), [], "no copy and no other file of the stage is left");
 });
 
 /** The bytes of a copy, root's alone. */
@@ -225,5 +252,56 @@ test("read-stage fails, and leaves nothing, for a file the user can't read", { s
 	const refused = await run(readStage(uid, gid, file, join(dir, "copy"), 1024));
 	chmodSync(file, 0o644);
 	assert.notEqual(refused.code, 0, "the user's open is refused");
-	assert.deepEqual(readdirSync(dir), [], "nothing left");
+	assert.deepEqual(listed(dir), [], "nothing left");
+});
+
+/**
+ * copy, as a stage left it: the calling user's (the tests' own, who ran the script, as the vendor's exec and its toolbox
+ * run as one user) and readable by it directly, 0400, in a directory root's alone that any user may pass through (0711).
+ * The daemon's user can't read the copy, write it, list the directory or add to it.
+ */
+function onlyTheCallers(dir, copy) {
+	assert.equal(modeOf(copy), `${caller}:${callerGid} 400`, "the copy is the calling user's, read-only to it, and no one else's");
+	assert.equal(modeOf(dir), "0:0 711", "the directory is root's, writable by root alone, and passable by any user");
+	const bytes = readFileSync(copy);
+	assert.ok(bytes.length > 0, "the calling user opens the copy by its name, as the vendor's download does");
+	assert.notEqual(asDaemonUser(["cat", "--", copy]), 0, "the daemon's user can't read the copy");
+	assert.notEqual(asDaemonUser(["sh", "-c", 'printf x >> "$1"', "sh", copy]), 0, "the daemon's user can't write the copy");
+	assert.notEqual(asDaemonUser(["ls", "--", dir]), 0, "the daemon's user can't list the directory");
+	assert.notEqual(asDaemonUser(["touch", "--", join(dir, "planted")]), 0, "the daemon's user can't add to the directory");
+	assert.deepEqual(listed(dir), ["copy"], "the copy alone is in its directory");
+	return bytes;
+}
+
+test("read-stage's copy is the calling user's alone, 0400, in a directory root's alone (0711): the daemon's user can neither read nor write it, nor list or add to the directory", { skip: SKIP }, async () => {
+	const file = join(work, `owned-${++n}.bin`);
+	writeFileSync(file, "the daemon's user reads this\n");
+	const dir = copies();
+	const copy = join(dir, "copy");
+	const { code, err } = await run(readStage(uid, gid, file, copy, 1024));
+	assert.equal(code, 0, err);
+	assert.equal(onlyTheCallers(dir, copy).toString(), "the daemon's user reads this\n");
+});
+
+test("tree-stage's tar is the calling user's alone, 0400, in a directory root's alone (0711): the daemon's user can neither read nor write it, nor list or add to the directory", { skip: SKIP }, async () => {
+	const tree = treeOf();
+	const dir = copies();
+	const copy = join(dir, "copy");
+	const { code, err } = await run(treeStage(uid, gid, tree, copy, 256 * 1024 * 2));
+	assert.equal(code, 0, err);
+	onlyTheCallers(dir, copy);
+	assert.equal(contentOf(copy, "a.txt"), "a\n");
+});
+
+test("a stage whose calling user is the daemon's user fails, and leaves nothing: no copy is ever the daemon's user's", { skip: SKIP }, async () => {
+	const file = join(work, `self-${++n}.bin`);
+	writeFileSync(file, "s\n");
+	const read = copies();
+	const staged = await run(readStage(caller, callerGid, file, join(read, "copy"), 1024));
+	assert.notEqual(staged.code, 0, "read-stage refuses");
+	assert.deepEqual(listed(read), [], "nothing left");
+	const tree = copies();
+	const tarred = await run(treeStage(caller, callerGid, treeOf(), join(tree, "copy"), 256 * 1024 * 2));
+	assert.notEqual(tarred.code, 0, "tree-stage refuses");
+	assert.deepEqual(listed(tree), [], "nothing left");
 });

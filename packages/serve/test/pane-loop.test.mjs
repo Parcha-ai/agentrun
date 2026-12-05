@@ -44,6 +44,7 @@ const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_AGY_ASKS = fileURLToPath(new URL("./fixtures/fake-agy-asks.mjs", import.meta.url));
 const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
@@ -792,6 +793,53 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+test("an agy pane on OpenRouter (no model gateway), its model named as the start names it: each answer is booked at its price, so the run's $2 cap keeps letting it ask", { timeout: 120_000 }, async (t) => {
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  // OpenRouter, in this process: the route's translation (gemini-chat-fetch.ts) asks its chat completions here.
+  const asked = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    asked.push(JSON.parse(String(init.body)).model);
+    const chunks = [
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100 } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  // agy starts when a terminal attaches: its screen says what each turn was answered.
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  let ended;
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 }).then((r) => (ended = r));
+  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written) || ended, "both turns asked").catch((error) => assert.fail(`${error.message}: ${JSON.stringify(screen.written)} ${said()}`));
+  assert.equal(ended, undefined, `the terminal ended: ${JSON.stringify(ended)} ${JSON.stringify(screen.written)} ${said()}`);
+  input(Buffer.from([0x1d]));
+  await done;
+  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+  assert.match(screen.written, /ASKED 200 one\r/, "the first turn answered");
+  assert.match(screen.written, /ASKED AGAIN 200 one\r/, `the second turn answered, not refused for the cap: ${JSON.stringify(screen.written)}`);
+  await until(async () => (await turns()).length >= 2, `two answers booked: ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request refused for the cap");
+  const booked = await turns();
+  assert.equal(booked.length, 2, JSON.stringify(booked));
+  // Gemini 4 Neon at Google's list price, which OpenRouter bills: $3 in, $15 out per million tokens.
+  for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
+  assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
+});
+
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
   const envs = [];
@@ -1232,6 +1280,84 @@ test("a pane's model request its client stopped part way (the CLI gone mid-answe
   const row = await server.runs.get(RUN);
   assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
 });
+
+test("a capped pane's request that finds the cap's room held by one in flight waits for it and is sent once it settles, never refused at once: a CLI's side request beside its answer", { timeout: 120_000 }, async (t) => {
+  // The first request's answer is held open until the test lets it go; the second is sent 50 ms after it, while the
+  // first holds the room.
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    void released.then(() => {
+      const events = [
+        { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+        { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+      ];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  };
+  // A cap the first request's hold takes all of (its output cut to fit), its answer costing a small part of it.
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions: "Code. [fake: 2 requests together]", launched: { max_cost_usd: 0.02 } });
+  t.after(() => release());
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length === 1, `the first request reached the model: ${said()}`);
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+  // The second waits while the first is out: not sent, not refused.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+  release();
+  await until(() => requests.length === 2, `the second request reached the model once the first settled: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request was refused for room");
+  await until(async () => (await entries()).filter((e) => e.kind === "runner.turn").length === 2, `both requests booked: ${said()}`);
+  const asked = (await entries()).filter((e) => e.kind === "runner.request");
+  assert.equal(asked.length, 2, "two requests admitted");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+for (const [how, instructions, ends, rule] of [
+  ["its CLI drops part way (an Esc, a side request it no longer needs)", "Code. [fake: 2 requests together] [fake: the first request dropped after 1000 ms]", false, "stopped"],
+  ["whose stream ends with no usage", "Code. [fake: 2 requests together]", true, "answered"],
+]) {
+  test(`a capped pane's request in flight ${how} lets its hold go at once: booked at most its hold, and the request that waited for its room is judged on what the run spent, never held for it`, { timeout: 120_000 }, async (t) => {
+    // The first request's answer starts and never completes: the gateway holds it open until the CLI drops it, or ends
+    // the stream a second in with no usage. The second, sent 50 ms after it, waits for the room the first holds.
+    const answer = (res, n) => {
+      if (n !== 1) return false;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+      if (ends) setTimeout(() => res.end(), 1_000);
+    };
+    const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 0.02 } });
+    const said = () => logged.join("\n");
+    const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+    await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+    await until(() => requests.length === 1, "the first request reached the model");
+    const first = (await entries()).find((e) => e.kind === "runner.request");
+    assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${await state()}`);
+    assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+    // The first ends a second in. Its hold is let go at once: it is booked, at a figure at most its hold, and the waiting
+    // request is judged again on what the run has spent, here refused for the cap it took (an answer cut part way may
+    // cost all it held), in words of spend, never of holds for steps still running, and long before a wait's stall bound.
+    const booked = await until(async () => (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn), "the first request booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    assert.equal(booked.data.rule, rule, `booked by the rule of a request that ${how}: ${JSON.stringify(booked.data)}`);
+    assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= first.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
+    await until(() => /spend_cap_reached/.test(said()), "the waiting request judged again once the first was booked", 10_000).catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    assert.match(said(), /this run has spent \$[0-9.]+ of its \$0\.02 cap/, "refused in words of what the run spent");
+    assert.doesNotMatch(said(), /for steps still running/, "never for a hold still counted");
+    const asked = (await entries()).filter((e) => e.kind === "runner.request");
+    const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+    assert.deepEqual(asked.map((e) => e.data.turn), turns.map((e) => e.data.turn), `every request admitted is booked, none left holding: ${await state()}`);
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
 
 test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {
   // The first request's gateway times out; every later one is answered whole.

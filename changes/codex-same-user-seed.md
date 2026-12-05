@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-harness-codex
+kind: feature
+---
+A runner whose runs run as its own user (`AGENTRUN_RUN_USER=same`) now gives its Codex runs the seed of Codex's state databases, which until now only runs of a user of their own got. Such a run could rewrite any seed on disk for the runs after it, so this runner never leaves one there. Before its first claim it makes the seed in a private temporary folder, reads it once, checks the bytes in memory and removes the folder. Each Codex run's process is then handed a copy of those bytes by its runner and writes them into its own `CODEX_HOME`. Nothing a run writes reaches the next run's copy. The runner waits for the make at most 5 s (`CODEX_SEED_WAIT_MS`); a make not done by then is stopped and logged once, and its runs start without a seed, as before. A runner with no Codex installed doesn't wait. Runs of a user of their own are unchanged.
+- `@parcha/agentrun-harness-codex`: `holdStateSeed` makes a seed and returns its bytes with nothing left on disk. `seedBytesWhy` checks such bytes. `codexAdapter`'s `stateSeed` also takes those held bytes (`{ codex, sha256, files }`), used only when `codex` and `sha256` match the checked binary's pins.

@@ -101,7 +101,7 @@ test("a runner counts its run's process's asks for the claim's run and the works
   t.after(() => forgetFetchBudgets());
   forgetFetchBudgets({ run: { minute: 2, hour: 100 }, workspace: { minute: 3, hour: 100 }, now: () => START, log: () => undefined });
   let reads = 0;
-  const workspace = async () => (reads++, "team:a");
+  const workspace = async () => (reads++, { name: "team:a", by: "workspace" });
   const first = runnerAdmit("r1", workspace);
   const second = runnerAdmit("r2", workspace);
   assert.equal(await first(HOST), undefined);

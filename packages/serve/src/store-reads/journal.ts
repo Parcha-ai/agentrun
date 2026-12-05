@@ -650,7 +650,7 @@ const rowsCost = (key: string, kept: { readonly at: string; readonly rows: reado
 
 /** The journal revision `entries` (a run's, in log order) are at: how many, the last id, and a hash of every id in order.
  *  A journal only grows, so a read with any entry more or other reads another revision. */
-function journalRevisionOf(entries: readonly EntryLike[]): string {
+export function journalRevisionOf(entries: readonly EntryLike[]): string {
   let hash = entries.length | 0;
   for (const entry of entries) hash = (Math.imul(hash, 31) + (Number(entry.id ?? 0) | 0)) | 0;
   return `${entries.length}:${String(entries.at(-1)?.id ?? "")}:${hash}`;

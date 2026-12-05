@@ -51,7 +51,7 @@ const pinned = (graph) => ({
   totals: { decisions: graph.totals.decisions, effects: graph.totals.effects },
 });
 
-test("a paused workflow run's graph, parked: paused, the decision answered before the pause and no other, the item it paused in begun and the rest pending", async (t) => {
+test("a paused workflow run's graph, parked: paused, the decision answered before the pause and no other, the items it never asked pending", async (t) => {
   const dir = await scratch(t);
   const hold = join(dir, "hold");
   await writeFile(hold, "");
@@ -73,12 +73,12 @@ test("a paused workflow run's graph, parked: paused, the decision answered befor
   await follow(api, id, ["paused"], { deadlineMs: 120_000 });
   await released(store, id);
   const graph = (await api("GET", `/runs/${id}/graph`)).body;
-  // The pause is taken at the run's next step, item 1's decision, before it is asked. Item 1 has begun, so it reads
-  // working (the DSL's nodeStatus over the pin the runner saved) while nothing of it is in flight; the run reads paused.
+  // The pause is taken at the run's next step, item 1's decision, before it is asked. Item 1 has only its input framed:
+  // nothing of it was asked or called, so it reads pending, as item 2 does; the run reads paused.
   const expected = {
     run: { status: "paused", paused: true, ended: false },
     nodes: { "/root": "working", "/root/steps/0": "working", "/root/steps/0/body": "working", "/root/steps/1": "pending" },
-    items: ["done", "working", "pending"],
+    items: ["done", "pending", "pending"],
     decisions: [{ node: "/root/steps/0/body", executionPath: "/root/steps/0/items/0/body", status: "answered" }],
     totals: { decisions: 1, effects: 0 },
   };

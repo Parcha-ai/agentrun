@@ -315,3 +315,24 @@ test("a booked request's record keeps the host its gateway says served it, so a 
     assert.equal('servedHost' in turns[0], served !== undefined, 'none named: no key');
   }
 });
+
+test("a price that is not a number (NaN, a usage it could not sum) books the request at an unknown cost, and says so, never NaN", async (t) => {
+  const reports = [];
+  const said = [];
+  let done;
+  const settled = new Promise((resolve) => (done = resolve));
+  const hooks = { beforeRequest: async () => ({}), afterRequest: async (usage) => { reports.push(usage); done(); } };
+  const answer = async () => new Response('{"usage":{"in":7,"out":2}}', { status: 200, headers: { 'content-type': 'application/json' } });
+  const p = await startModelProxy({ policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => Number.NaN, log: (message) => said.push(message), fetch: answer }, KEY);
+  t.after(() => p.close());
+  const { hostname, port } = new URL(p.url);
+  await new Promise((resolve) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => { res.resume(); res.on('end', resolve); });
+    req.end('{}');
+  });
+  await settled;
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].usd, null, `booked at an unknown cost: ${JSON.stringify(reports[0])}`);
+  assert.deepEqual([reports[0].input, reports[0].output], [7, 2], 'its usage kept');
+  assert.ok(said.some((line) => /the price is not a number; the request is booked at an unknown cost/.test(line)), said.join('\n'));
+});
