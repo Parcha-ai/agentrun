@@ -1056,6 +1056,24 @@ test("a keyed pause or resume retried after the run ended replays its earlier co
   assert.deepEqual((await commandsOf(store, id)).map((row) => [row.kind, row.body]), [["pause", { key: "idk_p" }], ["resume", { key: "idk_r" }]], "nothing written after the end");
 });
 
+test("a pause or resume of a run that ended after its moment was read (the store refuses the command, RunFinal) is refused 409 not_continuable in the end's words, never a 500", async () => {
+  const store = await freshStore();
+  for (const [id, end, words] of [
+    ["run-done", { state: "ended" }, "This run is finished. Start a new run of the agent."],
+    ["run-failed", { state: "failed" }, "This run failed. Start a new run of the agent."],
+    ["run-cancelled", { state: "stopped", outcome: "cancelled" }, "This run was cancelled. Start a new run of the agent."],
+  ]) {
+    await queuedRun(store, id);
+    // The moment was read while the run went on; the run ends before the command is written.
+    const read = moment({ id, kind: "workflow" });
+    await store.runs.update(await store.claim(id, "runner-a"), end);
+    for (const send of [() => pause(store, read), () => resume(store, read), () => pause(store, read, "idk_p"), () => resume(store, read, "idk_r")]) {
+      await assert.rejects(send, (e) => e.code === "not_continuable" && e.status === 409 && e.message === words, id);
+    }
+    assert.equal((await commandsOf(store, id)).length, 0, "nothing written");
+  }
+});
+
 test("pause of an agentic run is 501 unsupported here, nothing written", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
