@@ -131,8 +131,15 @@ channel.expose("loop", async (method, args) => {
       // A carried name it was not handed fails closed (carriedRecordCut refuses every native journal write of the run);
       // said here, by name only.
       if (own.unhanded.length) deps.log?.(`run ${init.claim.runId}: its process was not handed ${own.unhanded.join(", ")}, which the run carries: no native journal record of it is written`);
+      // The claim's launch as its runner read it for this start (ChildInit.read), once; any later read is the store's.
+      let handed = init.read;
+      const launchOf = async (runId: string) => {
+        const read = handed;
+        handed = undefined;
+        return read && runId === init.claim.runId ? { body: read.launchBody } : await store.runs.launch(runId);
+      };
       // Its runner counted the harness's key rows before it made this process (staysInRunner): never again here.
-      loop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
+      loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
       made(loop);
       // The loop's held state and whether a plain stop keeps its computer, posted when either moved.
       let last = "";
