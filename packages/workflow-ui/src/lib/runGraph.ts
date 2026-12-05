@@ -84,8 +84,10 @@ export const markOf = (s: string | undefined): string | undefined =>
 const seg = (k: string) => k.replace(/~/g, "~0").replace(/\//g, "~1");
 export const isFinal = (status: string) => ["completed", "failed", "cancelled", "stopped", "escalated"].includes(status);
 /** A run that stands still with work begun: paused, or parked at its cap waiting for more budget (input_required, which
- *  the server serves with `paused` false). Its begun nodes and items show the server's "working" with nothing in flight. */
-export const isHeld = (run: RunGraph["run"]) => run.paused || run.status === "paused" || run.status === "input_required";
+ *  the server serves with `paused` false). Its begun nodes and items show the server's "working" with nothing in flight.
+ *  Paused is the graph's `paused`, the last pause or resume as answered: a resumed run whose status still reads paused
+ *  (the runner has yet to take it again) is going on, not held. */
+export const isHeld = (run: RunGraph["run"]) => run.paused || run.status === "input_required";
 
 /** A workflow run's status as its header says it, so the header and the graph agree. The graph's `paused` is the pause's or
  *  the resume's answer as soon as it lands; the run's status changes only once the calls in flight have ended (a pause)

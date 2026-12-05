@@ -279,8 +279,13 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
   // servedPart, and every other field (its workflow, its structure, any added later) whole.
   const cut = await deps.cutValues(store, runId);
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // Paused as the last pause or resume asked (POST /runs/{id}/pause and /resume answer `paused` so): the runner takes it at
+  // its next step, so the run's status moves up to a step later, and a graph read in between agrees with the answer. A run
+  // asked neither reads paused by its status; an ended one never does.
+  const asked = ended ? undefined : (await store.commands(runId, 0)).filter((command) => command.kind === "pause" || command.kind === "resume").at(-1);
+  const paused = !ended && (asked ? asked.kind === "pause" : status === "paused");
   return servedGraphView(await runGraph({
-    run: { id: runId, agent: facts.agentId, revision: facts.revision, status, paused: status === "paused", startedAt: facts.createdAt, endedAt: facts.endedAt },
+    run: { id: runId, agent: facts.agentId, revision: facts.revision, status, paused, startedAt: facts.createdAt, endedAt: facts.endedAt },
     ended,
     workflow,
     input: launch?.input ?? {},

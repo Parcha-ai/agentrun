@@ -311,6 +311,10 @@ test("a pause while a map that runs one item at a time has a decision in flight:
     await sleep(100);
   }
   assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  // The pause waits for item 0's decision, held in flight, so the run still reads working; the graph says paused at once,
+  // as the pause answered, so a page that reads it right after the answer never shows the run going on.
+  const waiting = await graphOf();
+  assert.deepEqual({ status: waiting.run.status, paused: waiting.run.paused }, { status: "working", paused: true });
   await rm(hold);
   let graph;
   for (const end = Date.now() + 120_000; ; ) {
@@ -322,6 +326,8 @@ test("a pause while a map that runs one item at a time has a decision in flight:
   assert.equal(graph.run.status, "paused");
   assert.equal(await asked(), 1, "item 0's decision was asked, and item 1's was not");
   assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+  // Right after the resume answered, before the runner takes the run again, the graph no longer says paused.
+  assert.equal((await graphOf()).run.paused, false, "the graph says resumed as the resume answered");
   await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
   const run = (await api("GET", `/runs/${id}`)).body;
   graph = await graphOf();
