@@ -64,6 +64,13 @@ test('the stylesheet scopes every rule under the root class and resets nothing o
   assert.ok(!selectors.some(selector => /^\.agentrun-wf (?:html|body)\b/.test(selector)), 'no preflight');
   // A host with no reset: the views' buttons draw no browser background and take their text's colour, scoped.
   assert.ok(selectors.includes(`.${ROOT_CLASS} button`), 'button defaults under the root class');
+  // And its lists and text blocks: no bullets, indent or margins of the browser's, scoped, and below a utility class.
+  const declared = (selector, prop) => { let value; sheet.walkRules(rule => { if (rule.selectors.includes(selector)) rule.walkDecls(prop, decl => { value = decl.value; }); }); return value; };
+  for (const list of ['ul', 'ol']) {
+    assert.equal(declared(`.${ROOT_CLASS} ${list}`, 'list-style'), 'none', `${list}: no bullets`);
+    assert.equal(declared(`.${ROOT_CLASS} ${list}`, 'padding'), '0', `${list}: no indent`);
+  }
+  for (const block of ['dd', 'dl', 'p', 'h3']) assert.equal(declared(`.${ROOT_CLASS} ${block}`, 'margin'), '0', `${block}: no margin`);
   // Less motion when the user asks for it, as the console has it.
   const reduced = [];
   sheet.walkAtRules('media', rule => { if (/prefers-reduced-motion:\s*reduce/.test(rule.params)) rule.walkRules(inner => reduced.push(...inner.selectors)); });
