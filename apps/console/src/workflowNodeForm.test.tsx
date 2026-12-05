@@ -1396,6 +1396,21 @@ describe("NodeForm, a schema for an out that names none", () => {
     expect(onDoc.mock.calls[0]![0]).toEqual(setField(setSchema(doc, "Call", OPEN).doc, NEW, "out", "Call").doc);
     expect(JSON.parse(host.querySelector<HTMLTextAreaElement>('[data-schema="Call"] [aria-label="Schema Call"]')!.value)).toEqual(OPEN);
   });
+  it("gives a tool call its tool's own output schema where the server serves one, and an open one where it serves none", async () => {
+    const PAGES = { type: "object", required: ["pages", "text"], properties: { pages: { type: "array" }, text: { type: "string" } } };
+    const served: NodeFormOptions["capabilities"] = { tools: [{ name: "pdf_pages", available: true, calls: true, output_schema: PAGES }, { name: "web_fetch", available: true, calls: true }] };
+    const call = (tool: string) => setField(setField(placed("call"), NEW, "via", "tool").doc, NEW, "tool", tool).doc;
+    const made = async (doc: WorkflowDocument) => {
+      const onDoc = vi.fn<Edit>();
+      const host = mount(doc, NEW, { onDoc, options: { capabilities: served } });
+      await click(buttonOf(host, "Add a schema")!);
+      drop(host);
+      return (onDoc.mock.calls[0]![0].schemas as Record<string, unknown>).Call;
+    };
+    expect(await made(call("pdf_pages"))).toEqual(PAGES);
+    expect(PAGES.properties.text).toEqual({ type: "string" });
+    expect(await made(call("web_fetch"))).toEqual({ type: "object", additionalProperties: true, required: [], properties: {} });
+  });
   it("offers no new schema read only, where the out names one, or for a shell call, whose result has a fixed shape", () => {
     const shut = mount(placed("judge"), NEW, { readOnly: true });
     expect(buttonOf(shut, "Add a question")).toBeNull();

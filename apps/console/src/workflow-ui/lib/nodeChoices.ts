@@ -14,8 +14,9 @@ export type NodeFormCapabilities = {
   /** The model each tier of a model node runs on here. */
   models?: { fast?: string | null; default?: string | null; strong?: string | null };
   /** The server's tools: whether each runs here and why not, what it does, whether a call node calls it, and whether it
-   *  is a host tool over the run's own (`meta`), which nothing names. */
-  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean }[];
+   *  is a host tool over the run's own (`meta`), which nothing names; `output_schema`, the JSON Schema of what a call
+   *  node gets back from it, where the tool declares one (pdf_pages, llm). */
+  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean; output_schema?: Record<string, unknown> }[];
   workflows?: {
     /** The tools a workflow's model node may name. */
     node_tools?: readonly string[];
@@ -71,6 +72,12 @@ export const EMPTY_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ t
 /** A schema with nothing in it yet for a call: open, as a tool's result has fields of its own (pdf_pages's `pages` and
  *  `text`) that a closed one would keep later steps from reading. */
 export const OPEN_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: "object", additionalProperties: true, required: [], properties: {} });
+/** The schema a new `out` of a call node starts as: for a tool call, its tool's own output schema where the server
+ *  serves one (capabilities.tools[].output_schema), a copy the node edits as its own; else OPEN_SCHEMA. */
+export function callSchema(node: Record<string, unknown> | undefined, capabilities: NodeFormCapabilities | undefined): Record<string, unknown> {
+  const served = node?.via === "tool" && typeof node.tool === "string" ? capabilities?.tools?.find((tool) => tool.name === node.tool)?.output_schema : undefined;
+  return isObject(served) ? structuredClone(served) : { ...OPEN_SCHEMA };
+}
 
 /** `schema` made the schema of the node at `path`, whose out names none its workflow has: under the id the out names
  *  where nothing else names it, or else under a new id from the node's key (its `as`, else its label), with the out then
