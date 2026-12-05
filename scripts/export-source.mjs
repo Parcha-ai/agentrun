@@ -51,6 +51,7 @@ const LICENSE_FROM_SOURCE = new Map([
 const roots = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
 if (entries['packages/eve']) roots.push('eve');
 if (entries['packages/slack']) roots.push('slack');
+if (entries['packages/workflow-ui']) roots.push('workflow-ui');
 const inventory = new Map();
 const unresolved = [];
 function resolveDependency(from, name) {
