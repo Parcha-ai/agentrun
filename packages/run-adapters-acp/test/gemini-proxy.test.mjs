@@ -758,8 +758,10 @@ test("a reply agy cut off (Esc) is put back as the model's turn in its next requ
     return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   // One turn through the policy and the kept-replies fetch: what the provider was sent, and the answer read until `abort`.
-  const turn = async (contents, events, { hang = false, abort = false } = {}) => {
-    const body = await policy.apply({ contents, tools }, route);
+  const turn = async (contents, events, { hang = false, abort = false, note } = {}) => {
+    const applied = await policy.apply({ contents, tools }, route);
+    // Near the run's cap the proxy adds its wrap-up note after apply: the request leaves with it.
+    const body = note ? policy.addNote(applied, note) : applied;
     const controller = new AbortController();
     const response = await replies.fetch(provider(events, hang))("http://provider.test/x?alt=sse", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
     const reader = response.body.getReader();
@@ -786,6 +788,14 @@ test("a reply agy cut off (Esc) is put back as the model's turn in its next requ
   const whole = [user("Say hi")];
   await turn(whole, [sse([{ text: "Hi." }])]);
   assert.deepEqual(await turn([...whole, user("Again")], [sse([{ text: "Hi again." }])]), [...whole, user("Again")]);
+
+  // Cut off while the proxy's wrap-up note rides on the request (a capped run near its cap): kept all the same, and put
+  // back without the note, which was the proxy's and not agy's.
+  for (const shape of ["on the person's turn", "after a model turn"]) {
+    const capped = shape === "on the person's turn" ? [user(`Summarize ${shape}`)] : [user(`Summarize ${shape}`), model("Sure."), { role: "model", parts: [{ text: "More." }] }];
+    await turn(capped, [sse([{ text: `Summary so far ${shape}` }])], { hang: true, abort: true, note: "Finish now: the run is near its cap." });
+    assert.deepEqual(await turn([...capped, user("go on")], [sse([{ text: "Done." }])]), [...capped, model(`Summary so far ${shape}`), user("go on")], shape);
+  }
 
   // A cut answer holding only a call agy never ran (and its thought) puts nothing back: a call needs its response.
   const call = [user("Read it")];

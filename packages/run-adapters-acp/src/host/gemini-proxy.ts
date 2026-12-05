@@ -619,9 +619,22 @@ export interface InterruptedReplies {
  *  more), the last `most` kept. */
 export function interruptedReplies(most = 16): InterruptedReplies {
   const kept: { contents: readonly string[]; text: string }[] = [];
-  // The contents agy sent, by the contents its request left with (restore's), for the fetch to key what it keeps by.
-  const asked = new Map<string, readonly string[]>();
+  // The contents agy sent, by the contents restore gave its request, for the fetch to key what it keeps by.
+  const asked: { out: readonly string[]; sent: readonly string[] }[] = [];
   const wire = (contents: readonly unknown[]): string[] => contents.map((content) => JSON.stringify(content));
+  /** The request `leaving` (the contents the fetch sees) is one restore gave: the same, or with the proxy's wrap-up note
+   *  (addNote) after it, as one more part of its last turn or as a turn of its own. */
+  const restored = (leaving: readonly unknown[]) => {
+    const went = wire(leaving);
+    return asked.findLast(({ out }) => {
+      if (went.length !== out.length && went.length !== out.length + 1) return false;
+      if (out.some((content, i) => i < out.length - 1 && content !== went[i])) return false;
+      if (!out.length || went[out.length - 1] === out[out.length - 1]) return true;
+      const last = JSON.parse(out[out.length - 1]!) as { role?: unknown; parts?: unknown[] };
+      const now = leaving[out.length - 1] as { role?: unknown; parts?: unknown[] } | undefined;
+      return went.length === out.length && isPlain(now) && now.role === last.role && Array.isArray(now.parts) && Array.isArray(last.parts) && now.parts.length === last.parts.length + 1 && JSON.stringify(now.parts.slice(0, -1)) === JSON.stringify(last.parts);
+    })?.sent;
+  };
   return {
     restore(body) {
       const contents = Array.isArray(body.contents) ? (body.contents as unknown[]) : [];
@@ -634,15 +647,15 @@ export function interruptedReplies(most = 16): InterruptedReplies {
         if (sent.length <= at || (isPlain(next) && next.role === "model") || reply.contents.some((content, i) => content !== sent[i])) continue;
         out = [...out.slice(0, at), { role: "model", parts: [{ text: reply.text }] }, ...out.slice(at)];
       }
-      asked.set(JSON.stringify(out), sent);
-      while (asked.size > 4) asked.delete(asked.keys().next().value as string);
+      asked.push({ out: wire(out), sent });
+      if (asked.length > 4) asked.shift();
       return out.length === contents.length ? body : { ...body, contents: out };
     },
     fetch: (base = fetch) => async (input, init) => {
       let contents: readonly string[] | undefined;
       try {
         const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
-        if (isPlain(body) && answersTurn(body)) contents = asked.get(JSON.stringify(body.contents));
+        if (isPlain(body) && answersTurn(body) && Array.isArray(body.contents)) contents = restored(body.contents);
       } catch {
         contents = undefined;
       }
