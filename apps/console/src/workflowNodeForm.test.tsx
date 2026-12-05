@@ -578,10 +578,11 @@ describe("NodeForm, choices from the server", () => {
     const expected = setField(wrapped, "/root/steps/0", "itemsPath", "items");
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
     drop(host);
-    // An input list whose name no path can name (a `.` reads a key inside another; `*` is the typed choice's) is not offered.
-    const odd = setSchema(wrapped, "In", { type: "object", properties: { items: { type: "array" }, "document.pages": { type: "array" }, "*": { type: "array" } } }).doc;
+    // An input list whose name no path can name (a `.` reads a key inside another; `*` is the typed choice's) is not
+    // offered; any other name is, read as the key it is.
+    const odd = setSchema(wrapped, "In", { type: "object", properties: { items: { type: "array" }, "document.pages": { type: "array" }, "*": { type: "array" }, "source files": { type: "array" }, "document-pages": { type: "array" } } }).doc;
     const oddHost = mount(odd, "/root/steps/0");
-    expect((await optionsOf(picker(fieldOf(oddHost, "itemsPath"), "Items path")!)).map((option) => option.value)).toEqual(["items", "*"]);
+    expect((await optionsOf(picker(fieldOf(oddHost, "itemsPath"), "Items path")!)).map((option) => option.value)).toEqual(["items", "source files", "document-pages", "*"]);
     drop(oddHost);
     // A path off the list is kept, picked, saying so; another is typed under its own choice.
     const off = mount(setField(allKinds, "/root/steps/5", "itemsPath", "nowhere").doc, "/root/steps/5", { onDoc });
