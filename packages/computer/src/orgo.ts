@@ -85,6 +85,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
+import { noDaemonWords } from "./daemon-fix.js";
 import { type ComputerError, failFor, ok, type Result, vendorFail } from "./result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
@@ -470,7 +471,7 @@ export class OrgoProvider implements ComputerProvider {
 		try {
 			daemon = daemonAt(this.#daemonPath);
 		} catch {
-			return fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
+			return fail("no_daemon", noDaemonWords(this.#daemonPath));
 		}
 		marked(mark, "daemon_read", at);
 		// Its gzip, for the upload once Orgo's computer runs, made beside the create and waited for only there.
@@ -1289,7 +1290,7 @@ export class OrgoProvider implements ComputerProvider {
 		try {
 			daemon = daemonAt(this.#daemonPath);
 		} catch {
-			return fail("not_found", `${ref.name}'s daemon needs replacing, since ${why}, and there is no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
+			return fail("no_daemon", `${ref.name}'s daemon needs replacing, since ${why}, and there is ${noDaemonWords(this.#daemonPath)}`);
 		}
 		const renewed = await renewEntry(this.#ledger, ref, lease, "its daemon being replaced by an attach");
 		if (!renewed.ok) return fail(renewed.error.code, `${ref.name}'s daemon needs replacing, since ${why}, and is left as it is: ${renewed.error.message}`);
