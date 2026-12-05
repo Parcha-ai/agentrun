@@ -46,7 +46,7 @@ export async function paneOf(choose, token, base, argv, env, gitDir) {
   let pane;
   const command = {
     command: ["pane"], pathParams: [], help: [], summary: "", route: "", restArgs: true,
-    options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
+    options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
     run: async ({ values, args, env: given, io: out, cli: c }) => ((pane = await choose({ values, args, env: given, io: out, cli: c, target: c.targetOf(values, given) })), 0),
   };
   const code = await runLocal(command, ["pane", ...argv, "--base-url", base], { ...env, AGENTRUN_API_KEY: token, ...(gitDir ? { GIT_DIR: gitDir } : { GIT_DIR: "/nonexistent-git-dir" }) }, io);
