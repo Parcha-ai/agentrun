@@ -1,7 +1,7 @@
 // A run's trace (GET /runs/{id}/trace, run-trace.ts): each model request and each tool call as one span. What a span says
 // is the run's own record: a request's tokens and cost are its answer's, the costs sum to the run's cost, a call hangs
 // under the request that made it and takes no longer than its result says, and what a record does not keep is said so
-// (a CLI harness's requests), never filled in.
+// (a plan-billed CLI run's requests), never filled in.
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { test } from "node:test";
@@ -10,8 +10,10 @@ import { answersOf, asksOf, withApprovalRows } from "../dist/run-view.js";
 import { piShaped, withPaidCosts } from "../dist/store-reads/journal.js";
 import { timelineOf } from "../dist/timeline/index.js";
 import { agent, follow, serve } from "./support.mjs";
+import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const FAUX = new URL("./fixtures/faux-read-notes-priced.mjs", import.meta.url).pathname;
+const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const T0 = Date.parse("2026-11-17T20:00:00.000Z");
 const at = (ms) => new Date(T0 + ms).toISOString();
 
@@ -217,7 +219,7 @@ test("two conversations that each made a call of one id are two spans, each with
   assert.deepEqual(tools.map((s) => [s.id, s.status, s.ended_at, s.result_preview]), [["t:0:same", "ok", at(300), "first"], ["t:7:same", "ok", at(900), "second, and longer"]]);
 });
 
-test("a CLI harness's record keeps no model request: its trace is its tool calls, by the times its record wrote, and says so", () => {
+test("a CLI run whose booking keeps no request (a plan's, an older record's): its trace is its tool calls, by the times its record wrote, and says so", () => {
   const entries = [
     { id: 1, conversationId: 0, kind: "agentrun.message", data: { role: "person", text: "List the files.", at: T0 } },
     { id: 2, conversationId: 0, kind: "agentrun.call.start", data: { callId: "k1", tool: "Bash", input: { command: "ls" }, replaySafe: false, at: T0 + 1000 } },
@@ -231,6 +233,74 @@ test("a CLI harness's record keeps no model request: its trace is its tool calls
   assert.deepEqual(trace.spans.map((s) => [s.kind, s.name, s.status, s.parent_id, s.started_at, s.ended_at]), [
     ["tool", "Bash", "ok", null, at(1000), at(1750)],
     ["tool", "Bash", "failed", null, at(2000), at(2100)],
+  ]);
+});
+
+test("a CLI harness's requests are its booking's: each answered one is a model span from when it left to when it was booked, with its tokens and its cost", () => {
+  // The session's booking (its own conversation, 5): each request's record when it left, each turn's when it was booked.
+  const booking = (id, kind, data) => ({ id, conversationId: 5, kind, data });
+  const entries = [
+    { id: 1, conversationId: 0, kind: "agentrun.message", data: { role: "person", text: "List the files.", at: T0 } },
+    booking(2, "runner.request", { turn: 1, model: "gpt-6.1-terra", at: at(200) }),
+    booking(3, "runner.turn", { turn: 1, usd: 0.002, usage: { input: 900, output: 30, cacheRead: 100, cacheWrite: 0 }, bookedUsd: 0.0022, rule: "answered", at: at(1100) }),
+    { id: 4, conversationId: 0, kind: "agentrun.call.start", data: { callId: "k1", tool: "Bash", input: { command: "ls" }, replaySafe: false, at: T0 + 1200 } },
+    { id: 5, conversationId: 0, kind: "agentrun.call.end", data: { callId: "k1", status: "done", output: "a.txt", at: T0 + 1500 } },
+    // The harness's own side call (a title on its small model), a paid tool's charge and a request given back are no
+    // request of the session's model: none is a span.
+    booking(6, "runner.request", { turn: 2, model: "gpt-6.1-mini", side: true, at: at(1550) }),
+    booking(7, "runner.turn", { turn: 2, usd: 0.0001, usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 }, at: at(1580) }),
+    booking(8, "runner.request", { turn: 3, model: "gpt-6.1-terra", at: at(1600) }),
+    // Cut by a stop: a span, interrupted, with no tokens and no cost.
+    booking(9, "runner.turn", { turn: 3, usd: null, cut: true, at: at(1900) }),
+    booking(10, "runner.request", { turn: 4, model: "gpt-6.1-terra", at: at(2000) }),
+    booking(11, "runner.turn", { turn: 4, usd: 0, givenBack: true, at: at(2010) }),
+    // An older booking kept no time for a turn: its span's end is not known, never made up.
+    booking(12, "runner.request", { turn: 5, model: "gpt-6.1-terra", at: at(2100) }),
+    booking(13, "runner.turn", { turn: 5, usd: 0.001, usage: { input: 400, output: 9, cacheRead: 0, cacheWrite: 0 } }),
+    { id: 14, conversationId: 0, kind: "agentrun.message", data: { role: "model", text: "One file.", at: T0 + 3000 } },
+  ];
+  const trace = traceSpans(rowsOf(entries), entries);
+  assert.equal(trace.model_requests, "priced");
+  assert.deepEqual(trace.spans.map((s) => [s.kind, s.name, s.status, s.started_at, s.ended_at, s.tokens, s.usd]), [
+    ["model", "gpt-6.1-terra", "ok", at(200), at(1100), { input: 900, cache_read: 100, cache_write: 0, output: 30 }, 0.0022],
+    ["tool", "Bash", "ok", at(1200), at(1500), null, null],
+    ["model", "gpt-6.1-terra", "interrupted", at(1600), at(1900), null, null],
+    ["model", "gpt-6.1-terra", "ok", at(2100), null, { input: 400, cache_read: 0, cache_write: 0, output: 9 }, 0.001],
+  ]);
+});
+
+test("a CLI request's status is how its path saw it end (its booking's rule): an HTTP error, a broken stream and an error answer failed; a stop with no hold and one out at a crash interrupted; one that never left is no span", () => {
+  const booking = (id, kind, data) => ({ id, conversationId: 5, kind, data });
+  const request = (id, turn, ms) => booking(id, "runner.request", { turn, model: "gpt-6.1-terra", at: at(ms) });
+  const entries = [
+    { id: 0, conversationId: 0, kind: "agentrun.message", data: { role: "person", text: "List the files.", at: T0 } },
+    request(1, 1, 100),
+    booking(2, "runner.turn", { turn: 1, usd: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0, rule: "nothing:status", at: at(150) }),
+    request(3, 2, 200),
+    booking(4, "runner.turn", { turn: 2, usd: null, usage: { input: 300, output: 4, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.003, rule: "lost:error_after", at: at(400) }),
+    request(5, 3, 500),
+    booking(6, "runner.turn", { turn: 3, usd: 0.001, usage: { input: 300, output: 2, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.001, rule: "answered:error", at: at(600) }),
+    request(7, 4, 700),
+    // Our stop with no hold: no `stopped: true`, the rule says it.
+    booking(8, "runner.turn", { turn: 4, usd: null, usage: { input: 300, output: 6, cacheRead: 0, cacheWrite: 0 }, rule: "stopped", at: at(800) }),
+    request(9, 5, 900),
+    booking(10, "runner.turn", { turn: 5, usd: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0, rule: "nothing:never_left", at: at(905) }),
+    request(11, 6, 1000),
+    // Still out when its process died: booked at its hold on recovery, with no end of its own.
+    booking(12, "runner.turn", { turn: 6, usd: 0.004, bookedUsd: 0.004, rule: "pending" }),
+    request(13, 7, 1100),
+    booking(14, "runner.turn", { turn: 7, usd: 0.002, usage: { input: 500, output: 20, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.002, rule: "answered:over_hold", at: at(1300) }),
+    { id: 15, conversationId: 0, kind: "agentrun.message", data: { role: "model", text: "One file.", at: T0 + 3000 } },
+  ];
+  const trace = traceSpans(rowsOf(entries), entries);
+  assert.equal(trace.model_requests, "priced");
+  assert.deepEqual(trace.spans.map((s) => [s.started_at, s.ended_at, s.status, s.stop_reason]), [
+    [at(100), at(150), "failed", "error"],
+    [at(200), at(400), "failed", "error"],
+    [at(500), at(600), "failed", "error"],
+    [at(700), at(800), "interrupted", "aborted"],
+    [at(1000), null, "interrupted", "aborted"],
+    [at(1100), at(1300), "ok", null],
   ]);
 });
 
@@ -289,3 +359,28 @@ test("GET /runs/{id}/trace: a run that read a file is two requests and the call 
 
   assert.equal((await api("GET", "/runs/run_none/trace")).status, 404);
 });
+
+for (const harness of ["codex", "claude-agent"]) {
+  test(`GET /runs/{id}/trace: a ${harness} run's model requests are spans, each from when it left the session's proxy to when it was booked, after the run was made`, { timeout: 120_000 }, async (t) => {
+    const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
+    assert.equal((await api("POST", "/agents", agent(harness, { harness, instructions: "Answer the question." }))).status, 201);
+    const started = await api("POST", `/agents/${harness}/runs`, { input: { content: "What is six times seven?" } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const runId = started.body.run_id;
+    await follow(api, runId, ["completed"], { deadlineMs: 90_000 });
+    const made = Date.parse((await api("GET", `/runs/${runId}`)).body.created_at);
+    const { status, body: trace } = await api("GET", `/runs/${runId}/trace`);
+    assert.equal(status, 200, JSON.stringify(trace));
+    assert.equal(trace.model_requests, "priced");
+    const models = trace.spans.filter((s) => s.kind === "model");
+    assert.ok(models.length >= 1, JSON.stringify(trace.spans));
+    for (const span of models) {
+      assert.equal(span.status, "ok");
+      assert.ok(span.ended_at !== null && Date.parse(span.started_at) <= Date.parse(span.ended_at), JSON.stringify(span));
+      assert.ok(Date.parse(span.started_at) >= made, `${span.started_at} is after the run was made (${new Date(made).toISOString()})`);
+      assert.ok(span.tokens && span.tokens.input + span.tokens.cache_read + span.tokens.cache_write > 0, JSON.stringify(span));
+    }
+    // The run's first span is its first model request: what a bench reads as the time to it.
+    assert.equal(trace.spans[0].kind, "model");
+  });
+}

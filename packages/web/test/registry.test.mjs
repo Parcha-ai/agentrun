@@ -2,7 +2,7 @@
 // need, and an order createWeb refuses where it names an id no provider has or a provider for a tool it does not serve.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 
 const parts = { pay: web.unmetered, now: () => 0 };
 const IDS = ["parallel", "exa", "firecrawl", "firecrawl-keyless", "exa-keyless", "native", "direct"];
@@ -52,7 +52,7 @@ test("a keyed provider made with no key sends nothing: its search and its read e
   for (const provider of keyed) {
     let sent = 0;
     const run = provider.make({ ...parts, send: async () => (sent++, new Response("{}")) });
-    const found = await run.search({ query: "q", n: 1 }, new AbortController().signal);
+    const found = await run.search({ ask: { objective: "q", queries: ["q"], n: 1 }, deadline: new AbortController().signal });
     assert.match(found.answer.error ?? "", /no \w+ key/, `${provider.id}: its search`);
     const read = await run.read("https://example.com/", {});
     assert.match(read.error ?? "", /no \w+ key/, `${provider.id}: its read`);
@@ -118,14 +118,17 @@ test("a setting's refused value is named by its type, never echoed: a key pasted
   assert.throws(() => web.createWeb({ order: { search: ["exa"], fetch: ["direct"] }, settings: { exa: { type: pasted } } }), (error) => !String(error.message).includes(pasted.slice(0, 8)), "createWeb's error does not carry the value either");
 });
 
-test("createWeb's own refused options, pageGuard and the classifier's policy, are named by their kind, never echoed", () => {
+test("createWeb's own refused options, the judge's pageGuard, drop and trim, are named by their kind, never echoed", () => {
   const pasted = "pasted-value-0123456789abcdef".repeat(40);
   const order = { search: ["exa"], fetch: ["direct"] };
+  const decider = { id: "fake", sift: async () => null };
   const cases = [
-    [{ order, pageGuard: pasted }, TypeError, /^pageGuard must be true or false \(it was a string\)$/],
-    [{ order, pageGuard: { key: pasted } }, TypeError, /^pageGuard must be true or false \(it was an object\)$/],
-    [{ order, policy: pasted }, RangeError, /^the classifier's policy must be "drop", "label" or "rerank\+label" \(it was a string\)$/],
-    [{ order, policy: [pasted] }, RangeError, /^the classifier's policy must be "drop", "label" or "rerank\+label" \(it was a list\)$/],
+    [{ order, judge: { decider, pageGuard: pasted } }, TypeError, /^pageGuard must be true or false \(it was a string\)$/],
+    [{ order, judge: { decider, pageGuard: { key: pasted } } }, TypeError, /^pageGuard must be true or false \(it was an object\)$/],
+    [{ order, judge: { decider, drop: pasted } }, TypeError, /^judge\.drop must be true \(it was a string\)$/],
+    [{ order, judge: { decider, rank: { trim: { keepWhole: pasted, chars: 300, pick: "best" } } } }, TypeError, /^trim needs keepWhole, chars and pick/],
+    [{ order, judge: { decider, rank: pasted } }, TypeError, /^judge\.rank must be an object \(it was a string\)$/],
+    [{ order, judge: { decider, find: { chunks: [pasted] } } }, TypeError, /^judge\.find\.chunks must be a whole number of 1 or more \(it was a list\)$/],
   ];
   for (const [config, type, said] of cases) {
     assert.throws(() => web.createWeb(config), (error) => {

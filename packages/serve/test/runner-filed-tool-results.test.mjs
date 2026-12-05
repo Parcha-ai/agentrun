@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { AGENT, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
+import { AGENT, firstToolCall, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const { sealMcpCredential } = await import("../dist/store/index.js");
@@ -69,6 +69,8 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const run = await mode2Run(t, { harness, disk, mcp: MCP(fake, register) });
     const empty = nothingHere(run.data, AGENT, RUN);
     const { spec } = await run.claimNext(build);
+    assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
     const file = await answered(toolOf(spec));
     assert.equal(readFileSync(join(run.scratch, "stripe", file), "utf8"), PAGE, "the whole answer, in the run's files");

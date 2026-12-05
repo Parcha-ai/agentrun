@@ -24,6 +24,7 @@ import { webhookSecretMeta } from "./trigger-secrets-shown.js";
 import type { TriggerFailed } from "./triggers.js";
 import { restartToAllow, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** A run's two notices, which the server's run-change follower tells. */
 export const RUN_EVENTS = ["run.needs_input", "run.ended"] as const;
@@ -250,7 +251,7 @@ export class Webhooks {
     // A secret no setting names (one made by a PUT whose setting never landed, or the one a later PUT replaced and could not
     // remove) signs nothing: it goes, retired, still cut from what runs say.
     for (const scope of this.secrets.scopes()) {
-      if (scope !== this.config?.secret_scope) await this.secrets.remove(scope).catch((error: Error) => this.say({ condition: "secret_unremoved", error: error.message }));
+      if (scope !== this.config?.secret_scope) await this.secrets.remove(scope).catch((error: Error) => this.say({ condition: "secret_unremoved", error: error.message, level: "error" }));
     }
     for (const row of await this.store.channels.told(this.outbound.channel)) {
       const noticed = this.notices.get(row.runId) ?? {};
@@ -290,7 +291,7 @@ export class Webhooks {
    *  receiver. One that keeps the URL keeps the secret. A URL on a private network or this machine is refused (unless the
    *  operator allows it), by name or by any address its name resolves to; each try checks again (tryOnce). */
   async save(body: Record<string, unknown>): Promise<{ created: boolean; view: ReturnType<Webhooks["view"]>; secret?: string }> {
-    const issues = unknownFields(body, ["url"]);
+    const issues = unknownFields(body, BODY_FIELDS.saveWebhook);
     const url = typeof body.url === "string" && body.url.length <= MAX_URL ? URL.parse(body.url) : null;
     if (body.url === undefined) issues.push({ field: "url", reason: "missing", message: "url is the http or https address to POST each message to" });
     else if (!url || !["http:", "https:"].includes(url.protocol)) issues.push({ field: "url", reason: "invalid", message: `url is an http or https address of at most ${MAX_URL} characters` });
@@ -315,12 +316,12 @@ export class Webhooks {
     } catch (error) {
       // A secret made here and never shown signs nothing: removed (retired, still cut), so the next PUT that needs one makes
       // one and shows it, and no one keeps a secret no one was given.
-      if (secret) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message }));
+      if (secret) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
       throw error;
     }
     // The secret it replaces goes, retired: a run that echoes it is still cut. One not removed now is removed at the next
     // start (load).
-    if (rotates && was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message }));
+    if (rotates && was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
     return { created: !was, view: this.view(), ...(secret ? { secret } : {}) };
   }
 
@@ -344,10 +345,10 @@ export class Webhooks {
         // If it can't go back, the new secret stays, and the next start removes whichever secret the setting does not name
         // (load).
         const restored = await this.write(was).then(() => true, () => false);
-        if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message }));
+        if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
         throw error;
       }
-      await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message }));
+      await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
       return { view: this.view(), secret };
     });
   }
@@ -388,6 +389,13 @@ export class Webhooks {
     return { attempts: (await this.store.channels.attempts(this.outbound.channel, ATTEMPTS_KEPT)).map(attemptView) };
   }
 
+  /** Whether a run's `type` notice would be queued now: a webhook set and on. The server's follower reads a run held in its
+   *  claim waiting on its person only while something hears it (held-waits.ts); read at each of its passes, so a webhook
+   *  set, set again after a 410 turned it off, or removed counts from the next. */
+  hears(_type: (typeof RUN_EVENTS)[number]): boolean {
+    return !this.closed && this.config !== undefined && !this.config.disabled;
+  }
+
   /** A run's moment, told by the server each time it sees it (a wait reached, an end the store has): queued once, when a
    *  webhook is set and on, with its ledger row in the same transaction. `marker` makes its webhook-id: the same moment,
    *  seen again after a restart, has the same id, which is a receiver's idempotency key. An end before the webhook was
@@ -419,7 +427,7 @@ export class Webhooks {
     try {
       added = await this.posted({ id, channel: this.outbound.channel, runId: run.run_id, moment: type, body: this.body(type, data), nextAt: Date.now() }, told);
     } catch (error) {
-      this.say({ condition: "outbox_unwritable", webhook_id: id, error: (error as Error).message });
+      this.say({ condition: "outbox_unwritable", webhook_id: id, error: (error as Error).message, level: "error" });
       return "unsaved";
     }
     this.notices.set(run.run_id, ends ? { ...seen, ended: marker } : { waits: kept });
@@ -440,7 +448,7 @@ export class Webhooks {
     try {
       if ((await this.posted({ id, channel: this.outbound.channel, moment: "trigger.failed", body: this.body("trigger.failed", failed), nextAt: Date.now() })) || !this.timers.has(id)) this.schedule(id, 0);
     } catch (error) {
-      this.say({ condition: "outbox_unwritable", webhook_id: id, error: (error as Error).message });
+      this.say({ condition: "outbox_unwritable", webhook_id: id, error: (error as Error).message, level: "error" });
       return "unsaved";
     }
     return "queued";
@@ -476,7 +484,7 @@ export class Webhooks {
     }
     for (const { id, state, endedAt } of store.values()) {
       if (state === "running" || !endedAt || this.notices.get(id)?.ended === endedAt || !this.due(endedAt, config)) continue;
-      const now = await current(id).catch((error: Error) => (this.say({ condition: "notice_unread", run: id, error: error.message }), undefined));
+      const now = await current(id).catch((error: Error) => (this.say({ condition: "notice_unread", run: id, error: error.message, level: "error" }), undefined));
       if (now === undefined) continue;
       if (!now || now.state === "running" || now.endedAt !== endedAt) {
         this.say({ condition: "end_moved_on", run: id, ended: endedAt });
@@ -640,7 +648,7 @@ export class Webhooks {
       // its timer was its only one. A try of a message no longer queued (sent, dropped) claims nothing, and ends there.
       this.attempt(id, { retry: true, redelivery: false }).catch((error: unknown) => {
         try {
-          this.say({ condition: "attempt_failed", webhook_id: id, error: error instanceof Error ? error.message : String(error) });
+          this.say({ condition: "attempt_failed", webhook_id: id, error: error instanceof Error ? error.message : String(error), level: "error" });
         } catch {}
         this.schedule(id, this.storeRetryMs);
       });
@@ -785,7 +793,7 @@ export class Webhooks {
     try {
       written = await write();
     } catch (error) {
-      this.say({ condition: "attempt_unsaved", webhook_id: id, error: (error as Error).message });
+      this.say({ condition: "attempt_unsaved", webhook_id: id, error: (error as Error).message, level: "error" });
       // Not known to be written. This try's own outcome is known, so only its write is tried again, soon and until it
       // lands, never the send: a message its receiver has is not sent again when its claim runs out, and a failed one
       // keeps its schedule. A redelivery's try is recorded the same way, and its 410 still turns the webhook off.
@@ -807,7 +815,7 @@ export class Webhooks {
       if (to) this.say({ condition: "attempt_superseded", webhook_id: id, state: to.state });
     } else {
       if (delay !== undefined) this.schedule(id, Math.max(0, (to?.nextAt ?? Date.now()) - Date.now()));
-      if (to?.state === "dropped") this.say({ condition: "delivery_failed", type: attempt.type, webhook_id: id, attempts: attempts ?? 0, ...(attempt.status_code !== null ? { status_code: attempt.status_code } : {}), error: failure! });
+      if (to?.state === "dropped") this.say({ condition: "delivery_failed", type: attempt.type, webhook_id: id, attempts: attempts ?? 0, ...(attempt.status_code !== null ? { status_code: attempt.status_code } : {}), error: failure!, level: "warn" });
     }
     const current = this.config;
     const stillGone = gone !== undefined && standing !== undefined && current !== undefined && !current.disabled && current.url === standing.url && current.secret_scope === standing.secret_scope && current.updated_at === standing.updated_at;
@@ -821,9 +829,9 @@ export class Webhooks {
       } catch (error) {
         // Off here all the same, and the next PUT writes the webhook whole.
         this.config = off;
-        this.say({ condition: "webhook_unwritable", error: (error as Error).message });
+        this.say({ condition: "webhook_unwritable", error: (error as Error).message, level: "error" });
       }
-      this.say({ condition: "webhook_disabled", url: shownUrl(standing!.url), reason: off.disabled.reason });
+      this.say({ condition: "webhook_disabled", url: shownUrl(standing!.url), reason: off.disabled.reason, level: "warn" });
       // Every message whose write passed the check before the webhook went off lands first (as a DELETE waits, remove):
       // then the drop takes it too, and none reaches a receiver a later PUT sets.
       await Promise.all([...this.posting]);
@@ -849,7 +857,7 @@ export class Webhooks {
           return this.resettle(id, write, after);
         }
         await after(written);
-      }).catch((error: Error) => this.say({ condition: "attempt_unsaved", webhook_id: id, error: error.message }));
+      }).catch((error: Error) => this.say({ condition: "attempt_unsaved", webhook_id: id, error: error.message, level: "error" }));
       this.rewrites.add(task);
       void task.finally(() => this.rewrites.delete(task));
       return task;
@@ -875,7 +883,7 @@ export class Webhooks {
     }
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
-    if (count) this.say({ condition: "messages_dropped", count, reason: why });
+    if (count) this.say({ condition: "messages_dropped", count, reason: why, level: "warn" });
   }
 
   /** The webhook, set and on: a test or a redelivery sends nothing to one a 410 turned off, as no try does. */

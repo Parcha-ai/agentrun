@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { auditBlockers } from './audit-exceptions.mjs';
 import { changelogPaths, fold, hasVersionSection, loadFragments, ownVersionPackages, previousRelease, sectionDate, unreleasedSection } from './changes.mjs';
 import { isMain } from './is-main.mjs';
+import { packDirectory } from './pack-packages.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
@@ -33,6 +34,11 @@ const isHeld = directory => JSON.parse(readFileSync(join(here, '..', 'packages',
 export const heldPackages = listedPackages.filter(isHeld);
 /** What a release publishes, in order: the listed packages that are not held. */
 export const releasePackages = listedPackages.filter(directory => !heldPackages.includes(directory));
+// Uploaded alone, before the other release packages (release.yml's publish job). npm listed serve last in each release measured
+// (beta.101, beta.102 and beta.104: 323 to 734 s after the upload, the last package uploaded), and the launcher waits for it. Uploaded
+// first, its time in npm's packument (time[version], when npm committed it) says whether npm works through a batch in order, or
+// whether serve's own processing takes that time.
+export const firstUploads = ['serve'];
 /**
  * The packages whose NOTICE may carry third-party notices after the repository's, each with what it ships that they cover. A notice
  * belongs to the package that ships what it covers; every other package's NOTICE is the root NOTICE exactly. A new appendix is a
@@ -107,12 +113,24 @@ export async function checkPublished(names, view = npmView) {
  *  application. Unpinned, npm installs the newest release for the peer while the pi packages pin the tested one exactly,
  *  and nests a copy of that under each of them: five pi-ai copies, each with its own provider SDKs, and the server on a
  *  pi-ai it was never tested with. */
+/** The pi packages `agentrun pi`'s TUI imports: the launcher depends on each, as a surface reaches no workspace package. */
+export const LAUNCHER_TUI = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui'];
+
 export function launcherPins(serve, lock) {
   const pins = {};
   for (const [name, range] of Object.entries(serve.peerDependencies ?? {})) {
     if (!name.startsWith('@earendil-works/') || /^\d+\.\d+\.\d+$/.test(range)) continue;
     const version = lock?.[`node_modules/${name}`]?.version;
     assert.ok(version, `${name} is a peer of @parcha/agentrun-serve at ${range}, and pnpm-lock.yaml installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    pins[name] = version;
+  }
+  // The pi packages `agentrun pi`'s TUI draws with (packages/agentrun/lib/pi-tui.mjs), where the server runs pi: at the
+  // versions this repository installs, pi-coding-agent's the server's own exact one, so an install holds one copy of each.
+  const running = serve.dependencies?.['@earendil-works/pi-coding-agent'];
+  if (running !== undefined) for (const name of LAUNCHER_TUI) {
+    const version = lock?.[`node_modules/${name}`]?.version;
+    assert.ok(version, `${name} draws agentrun pi's TUI, and pnpm-lock.yaml installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    assert.ok(name !== '@earendil-works/pi-coding-agent' || version === running, `@parcha/agentrun-serve depends on ${name} at ${running}, and pnpm-lock.yaml installs ${version}: the TUI and the server would hold two copies`);
     pins[name] = version;
   }
   return pins;
@@ -133,8 +151,9 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
   if (directory === 'eve') for (const dependency of ['@parcha/agentrun-client', '@parcha/agentrun-dsl']) {
     assert.equal(manifest.dependencies?.[dependency], version, `eve must pin ${dependency} to the exact release version`);
   }
-  // `npx @parcha/agentrun` installs the server it was released with, at this release's exact version, and the pi packages
-  // the server takes by a range at the versions this repository installs (launcherPins): nothing else.
+  // `npx @parcha/agentrun` installs the server it was released with, at this release's exact version, the pi packages
+  // the server takes by a range and those its pi TUI draws with, at the versions this repository installs (launcherPins):
+  // nothing else.
   const pinned = Object.entries(launcher).map(([name, at]) => ` and on ${name} at ${at}`).join('');
   if (directory === 'agentrun') assert.deepEqual(manifest.dependencies, { '@parcha/agentrun-serve': workspaceVersion, ...launcher }, `@parcha/agentrun must depend on @parcha/agentrun-serve at the release version ${workspaceVersion}${pinned}, and on nothing else`);
 }
@@ -200,8 +219,11 @@ export async function checkReleaseTree(root, tag, version) {
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-/** `npmView` asks npm whether a package exists (default: the registry's own answer; a test hands in its own). */
-export async function releasePreflight(root, tag, { checkGit = true, npmView: view = npmView } = {}) {
+/** `npmView` asks npm whether a package exists (default: the registry's own answer; a test hands in its own). `queueVerified` is the
+ *  tag's tree when the archives in .release/ are the merge queue's of that tree, published as the queue verified them with no build
+ *  here (scripts/release-prebuilt.mjs --trust): there is no build to repack, so the tree the queue cut must be this one and each
+ *  archive's changelog the one this checkout folded. Every other check is the same. */
+export async function releasePreflight(root, tag, { checkGit = true, npmView: view = npmView, queueVerified } = {}) {
   const workspace = await json(join(root, 'package.json'));
   assert.match(workspace.version, /^\d+\.\d+\.\d+-beta\.\d+$/, 'Only an explicit beta version can be released');
   assert.equal(tag, `v${workspace.version}`, 'Tag must match the exact workspace version');
@@ -223,6 +245,12 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
     assert.equal(await command('git', ['rev-parse', `refs/tags/${tag}^{commit}`], root), commit, 'Release tag must identify the checked-out source');
     await checkReleaseTree(root, tag, workspace.version);
     if (process.env.GITHUB_ACTIONS === 'true') checkReleaseDispatch(tag, commit, process.env);
+  }
+  if (queueVerified !== undefined) {
+    let cut;
+    try { cut = (await readFile(join(root, '.release/tree'), 'utf8')).trim(); }
+    catch (error) { if (error.code === 'ENOENT') assert.fail('The merge queue\'s archives name no tree (.release/tree)'); throw error; }
+    assert.equal(cut, queueVerified, `The merge queue cut the tree ${cut}, not this tag's ${queueVerified}`);
   }
   const receipt = await json(join(root, '.release/verification.json'));
   assert.equal(receipt.status, 'passed', 'Clean package verification must pass first');
@@ -276,22 +304,32 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
       // A package in noticeAppendices may carry third-party notices after the repository's NOTICE, never instead of it; every other
       // package's packed NOTICE is the root NOTICE exactly.
       if (notice !== undefined) checkNotice(directory, await command('tar', ['-xOf', archive, 'package/NOTICE'], root), notice);
-      // Bind the checked source/build to the already verified bytes. Publish these exact archives, never a fresh pack.
-      const [repacked] = JSON.parse(await command('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], join(root, 'packages', directory)));
-      assert.equal(digest(await readFile(join(temporary, repacked.filename))), verified.sha256, 'Current package contents differ from the verified archive');
+      if (queueVerified !== undefined) {
+        // The queue packed these from this tree; the changelogs are the one part the fold writes on this runner.
+        if ((await command('tar', ['-tzf', archive], root)).split('\n').includes('package/CHANGELOG.md')) {
+          const folded = await readFile(join(root, 'packages', directory, 'CHANGELOG.md'), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+          assert.equal(folded?.trim(), (await command('tar', ['-xOf', archive, 'package/CHANGELOG.md'], root)).trim(), `${manifest.name}'s packed CHANGELOG.md is not this checkout's folded one`);
+        }
+      } else {
+        // Bind the checked source/build to the already verified bytes. Publish these exact archives, never a fresh pack.
+        const repacked = await packDirectory(join(root, 'packages', directory), temporary);
+        assert.equal(digest(await readFile(join(temporary, repacked.filename))), verified.sha256, 'Current package contents differ from the verified archive');
+      }
       packages.push({ name: manifest.name, version: manifest.version, directory, filename, sha256: verified.sha256, integrity: `sha512-${digest(bytes, 'sha512')}` });
     }
   } finally { await rm(temporary, { recursive: true, force: true }); }
-  return { status: 'passed', tag, commit, license: workspace.license, registry: 'https://registry.npmjs.org/', distTag: 'beta', packages };
+  return { status: 'passed', tag, commit, license: workspace.license, registry: 'https://registry.npmjs.org/', distTag: 'beta', ...(queueVerified !== undefined ? { queueVerified } : {}), packages };
 }
 
 if (isMain(import.meta)) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  assert.equal(process.argv.length, 4, 'Usage: node scripts/release-preflight.mjs --tag v0.1.0-beta.1');
-  assert.equal(process.argv[2], '--tag');
+  const usage = 'Usage: node scripts/release-preflight.mjs --tag v0.1.0-beta.1 [--queue-verified]';
+  assert.ok(process.argv.length === 4 || (process.argv.length === 5 && process.argv[4] === '--queue-verified'), usage);
+  assert.equal(process.argv[2], '--tag', usage);
   const output = join(root, '.release/release-plan.json');
   await rm(output, { force: true });
-  const result = await releasePreflight(root, process.argv[3]);
+  const queueVerified = process.argv[4] === '--queue-verified' ? await command('git', ['rev-parse', 'HEAD^{tree}'], root) : undefined;
+  const result = await releasePreflight(root, process.argv[3], { queueVerified });
   await mkdir(join(root, '.release'), { recursive: true });
   await writeFile(output, JSON.stringify(result, null, 2) + '\n');
   console.log(`Release preflight passed for ${result.tag} at ${result.commit}. Exact archive hashes: .release/release-plan.json`);

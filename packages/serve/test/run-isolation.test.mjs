@@ -492,7 +492,9 @@ test("a call past the channel's cap names what it called, even when the call has
  *  hook's secret's custody is secret-custody.test.mjs's and run-custody.test.mjs's). No relay signing key either: its
  *  custody is theirs too, and the server refuses a value that is no Ed25519 key. */
 async function launched(t, { faux = BREAKER, keys = true, extra = {} } = {}) {
-  const dir = scratchDir(t, "run-isolation-");
+  // Not scratchDir: node:test runs a test's after hooks in the order they were added, so its removal would run before the
+  // hook below stops the server, while the server still writes into the directory (rmdir's ENOTEMPTY). Removed there.
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-isolation-"));
   const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
   const own = (name) => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_SEAL_KEY";
   const secrets = Object.fromEntries(SECRET_NAMES.map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_STORE_URL" || name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_RELAY_SIGNING_KEY" || (!keys && !own(name)) ? undefined : `${canary}-${i}`]));
@@ -513,6 +515,9 @@ async function launched(t, { faux = BREAKER, keys = true, extra = {} } = {}) {
       } catch {}
     }
     await Promise.race([exited, sleep(10_000)]);
+    // A run's process is a group of its own (run-child-host.ts), which the kill above does not reach: the removal retries
+    // past a file one writes as it ends.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   });
   const out = await printed(child, /^AGENTRUN_BASE_URL=\S+$/m);
   return { api: client(/AGENTRUN_BASE_URL=(\S+)/.exec(out)[1], secrets.AGENTRUN_TOKEN), data, said: () => said };

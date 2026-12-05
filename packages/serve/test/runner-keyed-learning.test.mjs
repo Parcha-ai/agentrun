@@ -29,6 +29,9 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 import { storeBytes } from "./support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -206,7 +209,7 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
     const row = await server.runs.get(id);
     return FINAL.includes(row?.state) && row.runner === null && row;
   }, `run ${id} ended`);
-  const launchOf = (question, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...extra });
+  const launchOf = (question, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...extra });
   for (let i = 0; i < prior; i++) {
     await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
     await ended(`prior-${i}`);
@@ -632,7 +635,7 @@ test("a keyed run its promoted workflow served, whose cap leaves under a run's s
 
 test("an unkeyed run on a keyless server starts no learning work on any key: its check is skipped in words, and it reads none", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { prior: 6 });
-  await w.server.runs.create({ id: "plain-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Plain?", question: "Plain" }, title: "Plain", place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, learning: startAt((await seedOf(w.dir, w.server, "agent-1")).sha) } });
+  await w.server.runs.create({ id: "plain-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Plain?", question: "Plain" }, title: "Plain", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, learning: startAt((await seedOf(w.dir, w.server, "agent-1")).sha) } });
   await w.ended("plain-1");
   assert.ok(w.logs.some((line) => /replay check is skipped: it is tied to no run's model key, and this server holds none of its own/.test(line)), w.logs.join("\n"));
   assert.deepEqual(await w.children("replay"), []);

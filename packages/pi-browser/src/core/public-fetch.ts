@@ -125,6 +125,11 @@ export type PublicFetchOptions = {
   /** The most redirects followed, a whole number from 0 to 5; with 0 any redirect is refused before its target is
    *  dialled. Default 5. */
   maxRedirects?: number;
+  /** Asked with each redirect's target (its href) once that hop's checks pass, before it is dialled; never with the
+   *  first hop. What it throws ends the fetch there, the target unsent, as it was thrown. The signal bounds it. */
+  beforeRedirect?: (url: string) => void | Promise<void>;
+  /** The User-Agent every hop sends, the first and each redirect's. Default `pi-browser`. */
+  userAgent?: string;
 };
 
 /** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. `cut` when
@@ -243,9 +248,9 @@ export async function publicCheck(url: string, options: { lookup?: Lookup; signa
 
 /**
  * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
- * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked, asking for
- * `accept`. The answer that ends the redirects goes to `answer`, which reads what it needs of it; whatever it leaves
- * unread is cancelled, and the hop's connection closed, once it returns or throws.
+ * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
+ * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
+ * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
  */
 async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
@@ -256,10 +261,13 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
   for (let hop = 0; ; hop += 1) {
     hopUrl(target, scheme, hop > 0);
     const addresses = await hopAddresses(target, lookup, options.signal);
+    // A redirect's target, checked, is the caller's to refuse before it is dialled (beforeRedirect).
+    const ask = options.beforeRedirect;
+    if (hop > 0 && ask) await untilAborted(async () => ask(target.href), options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
     let res: Response | undefined;
     try {
-      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": "pi-browser" } });
+      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": options.userAgent ?? "pi-browser" } });
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
         if (hop >= most) throw refusedError(most === 0 ? "refused: a redirect, and this download follows none" : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);

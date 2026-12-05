@@ -181,7 +181,7 @@ test("or-6: a server with only OPENROUTER_API_KEY runs every harness, each with 
   const row = (id) => { const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = harnesses.find((h) => h.id === id); return offer; };
   assert.deepEqual(row("pi"), { id: "pi", available: true, steer: true, default_model: "openrouter/openai/gpt-6.1-terra", run_memory_mib: 128 });
   assert.deepEqual(row("claude-agent"), { id: "claude-agent", available: true, steer: true, default_model: "anthropic/claude-sonnet-5.5", run_memory_mib: 288 });
-  assert.deepEqual(row("codex"), { id: "codex", available: true, steer: false, default_model: "openai/gpt-6.1-terra", run_memory_mib: 192 });
+  assert.deepEqual(row("codex"), { id: "codex", available: true, steer: false, default_model: "openai/gpt-6.1-terra", run_memory_mib: 256 });
   for (const [id, definition] of [
     ["claude", { harness: "claude-agent", model: "anthropic/claude-sonnet-5.5" }],
     ["claude-default", { harness: "claude-agent" }],

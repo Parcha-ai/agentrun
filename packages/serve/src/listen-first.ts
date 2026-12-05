@@ -2,13 +2,15 @@
 // start, a loaded machine), loading the server's modules is most of a start, and the store, the harness probes and Docker
 // come after it. Until the server takes this socket over (ServeOptions.listener), every request is answered here: the
 // server is warming. GET /v2/health says so (503, status "warming", the store "opening"), the API answers 503
-// `unavailable` with a Retry-After, and a browser gets a page that reloads itself. Only node's own modules load here.
+// `unavailable` with a Retry-After, and a browser gets a page that reloads itself. GET /v2/live answers 200: the process is
+// up, and a start is no reason to restart it (liveness.ts). Only node's own modules load here.
 import { randomBytes } from "node:crypto";
 import { statfs } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { networkInterfaces } from "node:os";
 import type { Duplex } from "node:stream";
+import { LIVE_OK } from "./liveness.js";
 
 /** The port a server takes when none is named: the first free one from here (cli.ts). */
 export const DEFAULT_PORT = 7340;
@@ -110,6 +112,12 @@ function warming(data: string, minFreeBytes: number | undefined) {
       res.end(JSON.stringify(body));
     };
     req.resume();
+    if (path === "/v2/live") {
+      res.removeHeader("retry-after");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(LIVE_OK));
+      return;
+    }
     if (path === "/v2/health") {
       void statfs(data).then((fs) => fs.bavail * fs.bsize, () => undefined).then((free) => {
         const disk = free === undefined || minFreeBytes === undefined ? "cannot_check" : free >= minFreeBytes ? "ok" : "below_floor";

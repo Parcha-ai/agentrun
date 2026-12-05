@@ -5,9 +5,9 @@
 // step's least fits the cap; a step's least is its whole input bound at the cache-write price ($3.75 a million) and a
 // 1,024-token answer ($15 a million). The answers' usage is a desktop run's on Sonnet (3,146 tokens written to the cache
 // at first, then 1,300 more each step, 40 out), so the run spends about $0.04 in all. So:
-//  - through a gateway (OpenRouter, which counts nothing): the first request is bounded by its bytes, 10,739 tokens, most
+//  - through a gateway (OpenRouter, which counts nothing): the first request is bounded by its bytes, 11,002 tokens, most
 //    of them the computer's tools' and codemode's definitions, the computer's types among them, and the desktop skill's
-//    line in the system prompt, and the server's files note (the faux desktop mounts no folder), so it needs $0.056. Each later request carries the one before it, so it is bounded by
+//    line in the system prompt, and the server's files note (the faux desktop mounts no folder), so it needs $0.057. Each later request carries the one before it, so it is bounded by
 //    what that one billed and the bytes it adds, its screenshot at the 1,366 tokens it bills (1,744 over the last bill,
 //    against the 1,300 each step bills here): the whole run needs $0.082. $0.09, documented, takes it to its answer;
 //    $0.08 wraps it up before its last screenshot;
@@ -98,7 +98,7 @@ test("the documented minimums are what the run needs, to the cent above: $0.09 t
   for (const route of [gateway, direct]) assert.ok(JSON.stringify(route.sent[0]).includes(route.filesNote), "the first request carries the files note, as a real desktop run's does");
   assert.ok(gateway.asked[0].request.inputTokensMax > 9_000, `through a gateway the first request is read by its bytes: ${gateway.asked[0].request.inputTokensMax}`);
   assert.equal(direct.asked[0].request.inputTokensMax, 3_146 + 675 + 371, "straight to Anthropic, by its count and the tool-use prompt, and the files note's bytes placed after the count");
-  assert.deepEqual([gateway.first, direct.first].map((usd) => Math.round(usd * 1000) / 1000), [0.056, 0.031], "the first request's least");
+  assert.deepEqual([gateway.first, direct.first].map((usd) => Math.round(usd * 1000) / 1000), [0.057, 0.031], "the first request's least");
   assert.deepEqual([Math.ceil(gateway.whole * 100) / 100, Math.ceil(direct.whole * 100) / 100], [GATEWAY_MINIMUM, DIRECT_MINIMUM], JSON.stringify({ gateway: gateway.whole, direct: direct.whole }));
 });
 

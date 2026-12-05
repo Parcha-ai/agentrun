@@ -1,0 +1,120 @@
+// The top-level fields each route's JSON body takes, by its operationId: the list its handler refuses every other field
+// by (validate.ts unknownFields), so the handler and openapi.test.mjs read the same one. The test holds each to its
+// request body's properties in the served document. A route with a closed JSON body whose handler checks it some other
+// way is in UNTIED, with how.
+
+/** The launch secrets a run's start and a message take beside their own fields (server.ts handedLaunchSecrets), taken
+ *  off the body before its fields are checked. */
+export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
+
+/** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
+export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd", "capacity"] as const;
+
+/** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
+export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
+
+/** A message to a run, beside the launch secrets. */
+export const MESSAGE_FIELDS = ["content", "said", "learn"] as const;
+
+/** An email account, saved or tested (email/account.ts accountOf). */
+const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;
+/** A calendar's address, saved or tested (calendar/address.ts bodyAddress). */
+const CALENDAR_FIELDS = ["url"] as const;
+/** A trigger, created or updated (triggers.ts). */
+const TRIGGER_FIELDS = ["name", "enabled", "source", "target", "catchup_window_s", "max_active_runs"] as const;
+const NONE = [] as const;
+/** An SDK or CLI learning run's event batch (sdk/runs.ts events). */
+const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
+
+export const BODY_FIELDS = {
+  createAgent: DEFINITION_BODY_FIELDS,
+  // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
+  createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
+  // An inline run refuses `revision` in words of its own: it runs its external version's revision.
+  createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision"), ...HANDED_SECRET_FIELDS],
+  // A host's message for a firing (trigger_firing), as createRun's run for one.
+  sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
+  raiseRunCap: ["max_cost_usd", "limits", "ceiling_usd"],
+  createFile: ["path", "size_bytes", "content_type", "sha256"],
+  setCurrent: ["revision"],
+  gradeRun: ["correct", "expected", "source", "label"],
+  answerApproval: ["decision", "note", "confirm_destructive"],
+  validateWorkflow: ["workflow", "tools"],
+  startLearnedWorkflowReplay: ["inputs"],
+  handBackRunBrowser: ["outcome"],
+  takeOverRunComputer: NONE,
+  handBackRunComputer: ["outcome"],
+  createRunComputerViewer: NONE,
+  startRun: NONE,
+  callRunComputer: ["method", "params"],
+  releaseRunComputer: NONE,
+  putWorkspaceArchil: ["region", "s3Url", "image", "keys"],
+  saveToolKey: ["values"],
+  saveHarnessKey: ["value"],
+  saveEmailAccount: EMAIL_FIELDS,
+  testEmailAccount: EMAIL_FIELDS,
+  saveCalendar: CALENDAR_FIELDS,
+  testCalendar: CALENDAR_FIELDS,
+  saveModelGateway: ["base_url", "api_key", "ids", "models"],
+  testModelGateway: ["base_url", "api_key"],
+  pullLocalModel: ["tag"],
+  listComposioToolkits: ["api_key", "api_key_env"],
+  saveComposioServer: ["api_key", "api_key_env", "toolkit", "tools", "user_id", "auth_config_id", "price_usd"],
+  startMcpOAuth: ["url", "scopes", "client_id", "client_secret", "toolkit"],
+  putMcpPrivateHosts: ["hosts"],
+  connectGitHub: ["org", "contents"],
+  scanForSuggestions: ["repo", "start", "run_id", "scan"],
+  createSuggestedAgent: ["name"],
+  createApiKey: ["name"],
+  saveWebhook: ["url"],
+  saveSlack: ["url", "events"],
+  createTrigger: TRIGGER_FIELDS,
+  updateTrigger: TRIGGER_FIELDS,
+  releaseTriggerFiring: ["error"],
+  importTemplate: ["source", "files", "dry_run", "trust_publisher"],
+  // Refused whole, one input_invalid naming both fields, not unknownFields' issue per field.
+  resolveSourceSync: ["revision", "snapshot"],
+  // The JSON form of the file's text (learning-routes.ts textBody); a text body is the file itself.
+  putLearningCorrections: ["text"],
+  // An SDK run's start (sdk/runs.ts start): a CLI learning run's start takes its own fields, under its own route.
+  startSdkRun: ["runtime", "platform", "input", "instructions", "model", "workflow_tools", "workflow_adapters", "started_at", "title", "labels"],
+  // sdk/runs.ts events, both feeds.
+  sdkRunEvents: SDK_EVENTS_FIELDS,
+  cliLearningEvents: SDK_EVENTS_FIELDS,
+  applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"],
+} as const satisfies Record<string, readonly string[]>;
+
+/** The routes with a closed JSON body whose handler takes its fields by no one list here, each with the reader its
+ *  handler hands the body to. */
+export const UNTIED: Readonly<Record<string, string>> = {
+  createQuote: "Not served here: POST /quotes answers 501 unsupported_here (quotes) before it reads a body.",
+  pairComputer: "Read by computer-attach.ts's pair (attach.pair).",
+  finishChatGPTSignIn: "Reads redirect_url alone (plan.finishSignIn).",
+  turnOnClaudeLogin: "Read by turnOnClaudeLogin (the Claude login's own check).",
+  saveMcpServer: "Its fields depend on this server's settings: prices and toolkit where it prices MCP servers, source only with stand-ins (mcp-servers-store.ts save).",
+  listComposioTools: "Read by composio-preset.ts's composioTools (head).",
+  approveLearningFile: "Reads no body: the file and its agent are the path, and a body sent is not read.",
+  restoreLearningFile: "Reads no body: the file and its agent are the path, and a body sent is not read.",
+  discoverNative: "Read by discoverNative (native/schema.ts's binding).",
+  connectNative: "Read by connectNative (native/schema.ts's binding).",
+  enrollRemoteConnector: "The connector protocol: read by RemoteConnectors.enroll.",
+  registerRemoteConnector: "The connector protocol: read by the remote connector broker.",
+  importRemoteTarget: "The connector protocol: read by the remote connector broker (importTarget).",
+  importRemoteHistory: "The connector protocol: read by the remote connector broker.",
+  pollRemoteConnector: "The connector protocol: read by the remote connector broker (poll).",
+  remoteCommandEvents: "The connector protocol: read by the remote connector broker.",
+  completeRemoteCommand: "The connector protocol: read by the remote connector broker.",
+  grantSourceSync: "The connector protocol's source sync: read by the remote connector broker.",
+  publishSourceSync: "The connector protocol's source sync: read by the remote connector broker.",
+  sourceSyncFailure: "The connector protocol's source sync: read by the remote connector broker.",
+  setSourceSync: "A source agent's sync: read by sources.sync.setEnabled.",
+  moveSourceAgent: "A source agent's sync: read by its move in the agent's write turn.",
+  bindSourceTool: "A source agent's sync: read by bindSourceTool.",
+  reviewSourceProject: "A source agent's sync: read by acknowledgeProjects.",
+  completeSdkRun: "Its fields depend on the run: the seed and source-policy fields only on a CLI learning run's end (sdk/runs.ts complete).",
+  previewMcpServer: "Two bodies: a saved server by `name` alone, or an address with `url` and `auth` (mcp-servers-store.ts preview).",
+  updateDefinition: "Two bodies, told apart by `definition`: this server's `{definition, note}`, or the contract's definition itself (server.ts updateDefinition).",
+  enrollCliLearning: "A CLI learning connection: read by its grant (localSources.grant).",
+  startCliLearningRun: "A CLI learning run's start: read by the CLI learning run's own start.",
+  completeCliLearningRun: "Its fields depend on the run's runtime (sdk/runs.ts complete).",
+};

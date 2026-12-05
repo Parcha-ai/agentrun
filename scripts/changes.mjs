@@ -272,6 +272,11 @@ export async function previousRelease(root, version) {
   const exclude = version === undefined ? [] : ['--exclude', `v${version}`];
   try { tag = (await git(root, ['describe', '--tags', '--abbrev=0', '--match', 'v*', ...exclude, 'HEAD'])).trim(); } catch { return null; }
   if (!tag) return null;
+  return releaseAtTag(root, tag);
+}
+
+/** The release `tag` in `previousRelease`'s shape: its version, what changes/ held at it, and the package directories held at it. */
+export async function releaseAtTag(root, tag) {
   const carried = new Map();
   for (const path of (await git(root, ['ls-tree', '--name-only', tag, 'changes/'])).split('\n')) {
     const file = path.replace(/^changes\//, '');

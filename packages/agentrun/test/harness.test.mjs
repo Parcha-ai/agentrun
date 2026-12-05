@@ -29,7 +29,7 @@ function home(t) {
   return dir;
 }
 
-test("agentrun harness install names the harnesses it installs: goose, cursor and antigravity alone", (t) => {
+test("agentrun harness install names the harnesses it installs: goose, cursor, agy and antigravity alone", (t) => {
   const dir = home(t);
   const none = agentrun(["harness", "install"], dir);
   assert.equal(none.status, 2, none.stderr);
@@ -38,10 +38,48 @@ test("agentrun harness install names the harnesses it installs: goose, cursor an
   assert.match(other.stderr, /goose/);
   assert.match(other.stderr, /cursor/);
   assert.match(other.stderr, /antigravity/);
+  assert.match(other.stderr, /\bagy\b/);
   assert.match(other.stderr, /codex/);
   const help = agentrun(["help", "harness"], dir);
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /install/);
+});
+
+/** A stand-in for the installed server's launcher: `install-harness --list` prints `listed` (or, with `listed` undefined, is
+ *  refused as a server too old to list them is), and any other call writes its arguments and the key-named variables it
+ *  was given to `calls`, one call a line. */
+function fakeServer(t, listed) {
+  const dir = home(t);
+  const launcher = join(dir, "agentrun-serve");
+  const calls = join(dir, "calls");
+  const list = listed === undefined ? `echo "agentrun-serve install-harness: Unknown option '--list'" >&2; exit 2` : `printf '${listed.join("\\n")}\\n'; exit 0`;
+  writeFileSync(launcher, `#!/bin/sh\nif [ "$2" = "--list" ]; then ${list}; fi\necho "$* keys=$(env | grep -c -E '(^|_)(KEY|TOKEN|SECRET)')" >> '${calls}'\nexit 7\n`, { mode: 0o755 });
+  return { launcher, calls: () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : []) };
+}
+const fail = (code, message) => Object.assign(new Error(message), { code });
+const ENV = { PATH: process.env.PATH, HOME: "/nowhere", CURSOR_API_KEY: "fake-test-key", GH_TOKEN: "fake-test-key" };
+
+test("agentrun harness install installs by the names its installed server lists, and keeps no list of its own", async (t) => {
+  const { installHarness } = await import("../lib/harness.mjs");
+  const server = fakeServer(t, ["goose", "zed"]);
+  // A name the server lists, and this command never knew, is handed to it, and its exit status is the command's.
+  assert.equal(installHarness({ launcher: server.launcher, name: "zed", data: "/d", env: ENV, fail }), 7);
+  assert.deepEqual(server.calls(), ["install-harness zed --data /d keys=0"]);
+  // One it does not list is refused here, naming the server's list, and the server is never asked to install it.
+  assert.throws(() => installHarness({ launcher: server.launcher, name: "cursor", data: "/d", env: ENV, fail }), (error) => error.code === 2 && /installs goose, zed or a recipe file \(--recipe FILE\), not cursor:/.test(error.message));
+  assert.throws(() => installHarness({ launcher: server.launcher, name: undefined, data: "/d", env: ENV, fail }), (error) => error.code === 2 && /not nothing:/.test(error.message));
+  assert.equal(server.calls().length, 1);
+  // A recipe file is not checked against the list.
+  assert.equal(installHarness({ launcher: server.launcher, recipe: "r.json", data: "/d", env: ENV, fail }), 7);
+  assert.equal(server.calls()[1], "install-harness --recipe r.json --data /d keys=0");
+});
+
+test("agentrun harness install on a server too old to list its harnesses hands it the name, and it judges", async (t) => {
+  const { installHarness } = await import("../lib/harness.mjs");
+  const server = fakeServer(t, undefined);
+  assert.equal(installHarness({ launcher: server.launcher, name: "goose", data: "/d", env: ENV, fail }), 7);
+  assert.equal(installHarness({ launcher: server.launcher, name: undefined, data: "/d", env: ENV, fail }), 7);
+  assert.deepEqual(server.calls(), ["install-harness goose --data /d keys=0", "install-harness --data /d keys=0"]);
 });
 
 test("agentrun harness install antigravity, --recipe antigravity and harness-check --recipe antigravity reach the recipe AgentRun ships, by its name, unless a file of that name is in the directory", (t) => {

@@ -30,9 +30,12 @@ jq -n --arg p "$PASSWORD" '{password: $p}' | curl -sS -c jar.txt -X POST "$BASE/
 
 ## 1. Add your key and pick a toolkit
 
-In **Settings → MCP servers → Add from Composio**, paste your Composio API key, press **Load toolkits**, pick a
-toolkit (`Hacker News · hackernews`) and press **Load actions**. If the list doesn't load, or leaves your toolkit out,
-press **Not listed? Type its slug** and type it (`hackernews`); the screenshot shows the slug typed.
+In **Settings → MCP servers → Add from Composio**, paste your Composio project's API key (from the project's settings in
+Composio's dashboard; a user key, `uak_...`, is refused) and press **Continue**. **Connected in Composio** lists the
+apps your project has connected already: pick one and its actions load, and the server will call as that account, with
+nothing to connect. Or pick another toolkit under **Or another app** (`Hacker News · hackernews`): its actions load as
+soon as you pick it. If the list doesn't load, or leaves your toolkit out, press **Not listed? Type its slug**, type it
+(`hackernews`) and press **Load actions**; the screenshot shows the slug typed.
 
 <p align="center">
   <img alt="The Add from Composio form: the Composio API key field, masked, and the toolkit typed as hackernews" src="../assets/tutorials/composio-1-key.png" width="100%">
@@ -50,7 +53,9 @@ The answer lists the toolkit's actions (`tools`, each with its `slug`) and `no_a
 needs no account.
 
 `POST $BASE/v2/settings/mcp-servers/composio/toolkits` with `{"api_key": ...}` lists the toolkits the picker offers
-(`toolkits`, each with its `slug` and `name`).
+(`toolkits`, each with its `slug` and `name`) and the accounts your Composio project has connected already
+(`connected`, each with its `toolkit`, `user_id`, `auth_config_id` and `label`). Save with an account's `user_id` and
+`auth_config_id` and the server calls as that account, with nothing to connect.
 
 </details>
 
@@ -120,7 +125,7 @@ Try it:
 
 ```sh
 curl -sS -X POST "$BASE/v2/agents/hn-scout/runs" -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
-  -d '{"input": {"content": "Find the most discussed Hacker News post about SQLite and give its title and link."}, "max_cost_usd": 0.5}'
+  -d '{"input": {"content": "Find the most discussed Hacker News post about SQLite and give its title and link."}}'
 ```
 
 The run's Timeline shows each call as `hackernews · HACKERNEWS_SEARCH_POSTS`.
@@ -134,8 +139,9 @@ An app trigger needs your server's public address, since Composio sends each eve
 trigger** is off, with the line "App triggers need this server's public address: set AGENTRUN_PUBLIC_URL and restart."
 
 In **Triggers → New app trigger**, pick the saved `github` server and its event `GITHUB_ISSUE_CREATED_TRIGGER`, fill in
-the event's config (your repository's `owner` and `repo`), then the agent, what each run is asked and a cost cap, and
-press **Create app trigger**. This event polls GitHub, so it needs no webhook on the repository.
+the event's config (your repository's `owner` and `repo`), then the agent and what each run is asked, and press **Create
+app trigger**. Leave the cost cap empty unless you want one. This event polls GitHub, so it needs no webhook on the
+repository.
 
 The server does the Composio side with the saved server's key:
 
@@ -167,7 +173,7 @@ curl -sS -X POST "$BASE/v2/triggers" -H "authorization: Bearer $TOKEN" -H "conte
   "name": "new github issue",
   "source": {"kind": "composio", "server": "github", "event": "GITHUB_ISSUE_CREATED_TRIGGER",
              "config": {"owner": "<owner>", "repo": "<repo>"}},
-  "target": {"kind": "start_run", "agent_id": "hn-scout", "max_cost_usd": 0.5,
+  "target": {"kind": "start_run", "agent_id": "hn-scout",
              "input": {"content": "A GitHub issue was just opened. Find Hacker News posts about the problem it describes."}}}'
 ```
 

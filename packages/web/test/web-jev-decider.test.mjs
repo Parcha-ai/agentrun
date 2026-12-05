@@ -1,12 +1,12 @@
 // jevWebDecider: the web decider a host builds for Jev from what it is handed (the TypeSafe key, jevProvider, Jev's price
 // and a fetch), never from the process's environment: null gives none even with TYPESAFE_API_KEY set here. It pins
-// JEV_MODEL and ranks under rerank+label. And a decision request's charge: the cap settles it at the cost the provider
-// reported, never above its hold, or at the hold when it reported none (decisionPay hands Pay `charged`), and the
+// JEV_MODEL; a Web given it as judge.decider ranks web_search's results. And a decision request's charge: the cap settles it at the cost the provider
+// reported, never above its hold, or at the hold when it reported none (decisionPay's send tells its Pay), and the
 // receipt's line for it says that same figure, never the hold it was charged below. jevProvider
 // here is a fake factory over the scoring fake (fixtures/decide-runs.mjs); no socket leaves the machine.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { decideWeb, scoringProvider, SCORES, TASK } from "./fixtures/decide-runs.mjs";
 
 const SENTINEL = "ts-sentinel-web-0c1d2e3f4a5b";
@@ -28,23 +28,23 @@ test("jevWebDecider(null) gives no decider, even with TYPESAFE_API_KEY in this p
   assert.equal(web.jevWebDecider(null), undefined, "no Jev was handed, so there is no decider: the environment's key is never read");
 });
 
-test("jevWebDecider builds Jev on the key, price and fetch it is handed: JEV_MODEL on every request, rerank+label", async () => {
+test("jevWebDecider builds Jev on the key, price and fetch it is handed: JEV_MODEL on every request; it gives the decider and its model", async () => {
   assert.equal(typeof web.jevWebDecider, "function", "web exports jevWebDecider");
   const jev = fakeJevProvider();
   const fetchGiven = async () => new Response("{}");
   const got = web.jevWebDecider({ key: "fake-test-key", jevProvider: jev.jevProvider, price: PRICE, fetch: fetchGiven });
-  assert.equal(got.policy, "rerank+label", "Jev ranks web_search's results under rerank+label");
+  assert.deepEqual(Object.keys(got).sort(), ["decider", "model"]);
   assert.equal(got.model, "jev-1.14.0", "the model pin lives in the construction");
   assert.equal(got.model, web.JEV_MODEL);
   assert.deepEqual(jev.built, [{ apiKey: "fake-test-key", fetch: fetchGiven }], "jevProvider was given the handed key and fetch, nothing else");
-  const w = decideWeb({ decider: got.decider, policy: got.policy });
-  const { answer } = await w.search("widgets delaware", { n: 4, task: TASK });
+  const w = decideWeb({ decider: got.decider });
+  const { answer } = await w.search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.deepEqual(jev.asked.map(({ request }) => request.model), ["jev-1.14.0"], "the sift went out on jev-1.14.0");
   assert.deepEqual(answer.results.map((r) => r.relevance), [0.9, 0.21, 0.2, 0.05], "the results were reranked by relevance, every one kept");
   assert.match(answer.sift, /^jev ordered 4 results by relevance/);
   const bare = web.jevWebDecider({ key: "fake-test-key", jevProvider: jev.jevProvider, price: PRICE });
   assert.deepEqual(jev.built.at(-1), { apiKey: "fake-test-key" }, "with no fetch handed, none is passed");
-  assert.equal(bare.policy, "rerank+label");
+  assert.equal(bare.model, web.JEV_MODEL);
 });
 
 /** A web on the fakes whose decider reports `cost_usd` for each request, its Pay filing each decision's hold and the
@@ -52,13 +52,13 @@ test("jevWebDecider builds Jev on the key, price and fetch it is handed: JEV_MOD
 async function chargesFor(cost_usd) {
   const jev = fakeJevProvider(cost_usd);
   const filed = [];
-  const pay = async (fee, send, charged) => {
-    const response = await send();
-    if (fee.by === "jev") filed.push({ hold: fee.usd, charged: charged?.() });
-    return response;
+  const pay = async (fee, send) => {
+    const sent = await send(fee.usd);
+    if (fee.by === "jev") filed.push({ hold: fee.usd, charged: web.settledUsd(sent, fee.usd) });
+    return web.settledCharge(sent, fee.usd);
   };
   const decider = web.deciderFrom(jev.jevProvider({ apiKey: "k" }), { price: PRICE });
-  await decideWeb({ decider, pay }).search("widgets delaware", { n: 4, task: TASK });
+  await decideWeb({ decider, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   return filed;
 }
 
@@ -78,13 +78,13 @@ test("a decision request settles at the cost its provider reported, capped at it
 async function receiptFor(cost_usd, cost_basis) {
   const jev = fakeJevProvider(cost_usd, cost_basis);
   const charged = [];
-  const pay = async (fee, send, charge) => {
-    const response = await send();
-    if (fee.by === "jev") charged.push(charge?.());
-    return response;
+  const pay = async (fee, send) => {
+    const sent = await send(fee.usd);
+    if (fee.by === "jev") charged.push(web.settledUsd(sent, fee.usd));
+    return web.settledCharge(sent, fee.usd);
   };
   const decider = web.deciderFrom(jev.jevProvider({ apiKey: "k" }), { price: PRICE });
-  const { receipt } = await decideWeb({ decider, pay }).search("widgets delaware", { n: 4, task: TASK });
+  const { receipt } = await decideWeb({ decider, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   return { charged, receipt, lines: receipt.cost.lines.filter((line) => line.by === "jev") };
 }
 
@@ -110,18 +110,18 @@ test("a decision request's receipt line is what it was charged: the cost reporte
 
 test("decisionPay moves a line to its charge only once the cap's settle is written; one that failed keeps the hold, a $0 unbilled line too", async () => {
   const fee = { name: "jev's decision", by: "jev", usd: 0.0002, basis: "the most a request may cost at jev's price" };
-  /** A Pay that sends, then tells decisionPay its settle landed (`booked`), or never tells it (undefined: unmetered's). */
-  const payThat = (booked) => async (_fee, send, _charged, settled) => {
-    const response = await send();
-    if (booked !== undefined) settled?.(booked);
-    return response;
+  /** A Pay that sends, then says its settle landed (`booked`: the charge) or failed (the hold stands). */
+  const payThat = (booked) => async (fee, send) => {
+    const sent = await send(fee.usd);
+    return booked ? web.settledCharge(sent, fee.usd) : { kind: "held", usd: fee.usd };
   };
   const answered = () => Promise.resolve("an answer");
   const reported = () => ({ usd: 0.00004, basis: "reported" });
   const refused = () => Promise.reject(Object.assign(new Error("bad request"), { code: "invalid_request" }));
   const lineOf = async (pay, send) => {
-    const lines = [];
-    await web.decisionPay(pay, lines)(fee, send, reported).catch(() => undefined);
+    const fees = new web.FeeLedger();
+    await web.decisionPay(pay, fees)(fee, send, reported).catch(() => undefined);
+    const lines = fees.lines();
     assert.equal(lines.length, 1, `one line: ${JSON.stringify(lines)}`);
     return { usd: lines[0].usd, basis: lines[0].basis };
   };
@@ -129,5 +129,5 @@ test("decisionPay moves a line to its charge only once the cap's settle is writt
   assert.deepEqual(await lineOf(payThat(false), answered), { usd: 0.0002, basis: "the most a request may cost at jev's price; its settle failed, so the hold stands, not $0.00004 (the cost jev reported)" }, "a settle that failed: the hold, as the cap keeps it");
   assert.deepEqual(await lineOf(payThat(true), refused), { usd: 0, basis: "not billed (invalid_request)" }, "unbilled, its settle written: $0");
   assert.deepEqual(await lineOf(payThat(false), refused), { usd: 0.0002, basis: "the most a request may cost at jev's price; its settle failed, so the hold stands, not $0 (not billed (invalid_request))" }, "unbilled, its settle failed: the hold");
-  assert.deepEqual(await lineOf(web.unmetered, answered), { usd: 0.00004, basis: "the cost jev reported" }, "no cap (unmetered, which never calls settled): the charge, as before");
+  assert.deepEqual(await lineOf(web.unmetered, answered), { usd: 0.00004, basis: "the cost jev reported" }, "no cap (unmetered): the charge, as before");
 });

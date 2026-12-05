@@ -79,14 +79,16 @@ async function leftIn(pid) {
 /** Starts the built server from `checkout` on loopback (LOOPBACK), port chosen by the system, with a data dir and home of its own.
  *  Its environment holds only PATH, HOME, TMPDIR and `env` (e.g. AGENTRUN_PUBLIC_URL), so nothing of this machine reaches
  *  it. `faux`: the model fixture (the faux model by default); `fauxBrowser`: the browser tool's fake (a fixture, e.g.
- *  faux-browser.mjs), with `faux` only. Resolves once its banner names its URL. Its output stays in
- *  memory: `log()` gives it with keys redacted, `line(re)` waits for a line. With a public URL, `setupCode()` reads the
- *  code setup asks for from that output. */
-export async function startServer({ env = {}, faux = "faux-model.mjs", fauxBrowser, args = [], port = 0, checkout = ROOT, timeoutMs = 30_000 } = {}) {
+ *  faux-browser.mjs), with `faux` only; `fauxJev`: the fetch a workflow's Jev decisions and a TypeSafe key's check go
+ *  through (a fixture: the tests' faux-jev.mjs by default, which answers the key its CANARY names), with `faux` only,
+ *  so a judge node never reaches TypeSafe; false leaves it out, for a checkout whose server has no --faux-jev. Resolves
+ *  once its banner names its URL. Its output stays in memory: `log()` gives it with keys redacted, `line(re)` waits for
+ *  a line. With a public URL, `setupCode()` reads the code setup asks for from that output. */
+export async function startServer({ env = {}, faux = "faux-model.mjs", fauxBrowser, fauxJev = "faux-jev.mjs", args = [], port = 0, checkout = ROOT, timeoutMs = 30_000 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-e2e-"));
   const home = join(dir, "home");
   mkdirSync(home, { recursive: true });
-  const command = [join(checkout, "packages/serve/dist/cli.js"), "--data", join(dir, "data"), "--port", String(port), "--listen", LOOPBACK, ...(faux ? ["--faux", fixture(faux, checkout)] : []), ...(fauxBrowser ? ["--faux-browser", fixture(fauxBrowser, checkout)] : []), "--drain-timeout", `${DRAIN_MS}ms`, ...args];
+  const command = [join(checkout, "packages/serve/dist/cli.js"), "--data", join(dir, "data"), "--port", String(port), "--listen", LOOPBACK, ...(faux ? ["--faux", fixture(faux, checkout)] : []), ...(fauxBrowser ? ["--faux-browser", fixture(fauxBrowser, checkout)] : []), ...(faux && fauxJev ? ["--faux-jev", fixture(fauxJev, checkout)] : []), "--drain-timeout", `${DRAIN_MS}ms`, ...args];
   // Detached: the server leads a process group of its own, so what it starts can be found, and killed, with it.
   const child = spawn(process.execPath, command, {
     detached: true,

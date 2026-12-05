@@ -19,10 +19,10 @@ import { test } from "node:test";
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
-const { KEY, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
+const { firstToolCall, KEY, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
 
-/** What the computer's mount synced to the disk during the run: staging's runs left bash's TMPDIR alone, made at the claim
- *  and empty; a run whose bash cut an answer leaves one of its full outputs too. */
+/** What the computer's mount synced to the disk during the run: staging's runs left bash's TMPDIR alone, made at the
+ *  sandbox's start and empty; a run whose bash cut an answer leaves one of its full outputs too. */
 const LAYOUTS = [
   ["an empty .agentrun/tmp (as staging's runs left it)", []],
   [".agentrun/tmp and one of bash's full outputs", [".agentrun/output/call-1"]],
@@ -34,8 +34,10 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
       const disk = new FakeArchilDisk();
       const run = await mode2Run(t, { harness, disk });
       const { spec } = await run.claimNext(build);
+      assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+      await firstToolCall(spec);
       assert.equal(run.mounts.length, 1, "the computer mounted the run's folder");
-      assert.ok(existsSync(join(run.scratch, ".agentrun", "tmp")), "the claim made TMPDIR through the computer");
+      assert.ok(existsSync(join(run.scratch, ".agentrun", "tmp")), "the sandbox's start made TMPDIR through the computer");
       // The same scratch on the disk, as the mount's sync laid it.
       for (const key of [`${KEY}/.agentrun`, `${KEY}/.agentrun/tmp`]) disk.dirs.add(key);
       for (const file of files) {
@@ -69,6 +71,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk });
     const { spec } = await run.claimNext(build, { stillHolds: () => false });
+    await firstToolCall(spec);
     mkdirSync(join(run.scratch, ".agentrun", "output"), { recursive: true });
     writeFileSync(join(run.scratch, ".agentrun", "output", "call-1"), "a later claim's output\n");
     const before = disk.calls.length;

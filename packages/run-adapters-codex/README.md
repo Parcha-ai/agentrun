@@ -57,6 +57,28 @@ const runNode = createHarnessRunner(
   directory of the session's. Codex keeps nothing there, and takes no instructions from an `AGENTS.md` in it
   (`test/developer-messages.test.mjs`). Codex's environment is an allowlist (`PATH`, `LANG`, `TZ`, its own homes and the proxy key); nothing else of the host's
   reaches it, and its process group ends with the session.
+- **A state seed, copied in.** Codex creates and migrates five SQLite databases in an empty `CODEX_HOME` before it answers
+  `initialize`. `makeStateSeed({ command, version, sha256, root })` makes them afresh: a seed already in `<root>/<version>`
+  is removed first, never taken, since its stamp proves only that someone wrote it; one another make puts there while
+  this one runs is removed too, and this make's own put in its place. The pinned binary answers
+  `initialize` in an empty home, with an environment that holds no key, no auth and no proxy setting. Each database
+  passes `PRAGMA integrity_check` and is compacted with `VACUUM INTO`, so no `-wal` or `-shm` file is kept, and a make
+  whose databases hold any row but the ones the binary writes itself (state-seed.ts `STATE_SEED_ROWS`), any trigger
+  but the binary's own (`STATE_SEED_TRIGGERS`), or any view, is refused. The files
+  and a stamp (Codex's version, the binary's sha256, each file's sha256) are left read-only under `<root>/<version>`.
+  `codexAdapter({ stateSeed: { root, owner } })` gives each session a copy: new files of its own, mode 0600, written
+  into its `CODEX_HOME`, never linked. The session uses the seed only if `readStateSeed` finds the folder and files
+  owned by `owner`, nothing writable by group or others, no link, each file a regular file with one name, exactly the
+  five files and the stamp, the stamp
+  naming this binary, and every file's hash matching. Anything else gives a session today's start, where Codex makes
+  its own databases, with one log line. A seed is shared by every run after the one that reads it, so a session in a
+  process of `owner`'s own uid (or one that can't name its uid) is given none: it could rewrite it. The server's runner
+  makes one at every start when each run runs as a user of its own, beside its claims: it removes its Codex version's
+  seed on the data before its first claim, so a run it claims before the new one is there starts without one. A start
+  whose runs run as its own user removes that seed and makes none. A data folder shared by runners of both kinds at
+  once is not a boundary: the runs of the one whose runs run as its own user can write the seed the other's runs read,
+  as they can already write the installs under `<data>/harnesses` those runs load. `makeStateSeed({ ..., signal })`
+  stops a make under way.
 - **The host's skills, and no others.** `codexAdapter({ skills: [{ name, files }] })`: Codex lists each skill to the model
   by its name and description, and the model reads its `SKILL.md` and the files it names with `read_skill_file` (it has
   no shell). The skills are written into the session's `CODEX_HOME` at the start of every drive, where Codex lists a
@@ -70,7 +92,7 @@ const runNode = createHarnessRunner(
   call an effect recorded before it runs). A session a process died inside resumes from its records: a `safe` tool runs
   again, a `never` tool's cut-off call is reported to the model as interrupted and never repeated.
 
-**Tool schemas.** Codex sanitizes the schema its model is given (measured on the pinned binary, recorded in `test/fixtures/schema-column.json`). The adapter refuses, when a session is checked, the shapes Codex drops or retypes (a tuple `items`, `prefixItems`, `patternProperties`, `if`/`then`/`else`, `not`, a non-scalar or untyped non-string `enum`/`const`, `contains`, `dependentRequired`, `propertyNames`, a boolean `items`, constraints inside `allOf`), naming the tool, the JSON pointer and the keyword. The keywords Codex only strips (bounds, patterns, formats, titles, defaults, examples) are listed in the tool's description, so the model still reads them; the host checks every call against the original schema. A schema object reused in two places is described at its first path.
+**Tool schemas.** Codex sanitizes the schema its model is given (measured on the pinned binary, recorded in `test/fixtures/schema-column.json`). The adapter refuses, when a session is checked, the shapes Codex drops or retypes (a tuple `items`, `prefixItems`, `patternProperties`, `if`/`then`/`else`, `not`, a non-scalar or untyped non-string `enum`/`const`, a boolean `items`, constraints inside `allOf`), naming the tool, the JSON pointer and the keyword. The keywords Codex only strips (bounds, patterns, formats, titles, defaults, examples) are listed in the tool's description, so the model still reads them; the tool's own server checks its arguments, as on any harness. `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` Codex drops whole, keeping the node's type: they are listed in the description with their value written out, and the adapter checks each call to such a tool against the original schema before it runs, so a call that breaks one is answered with an error and never run. Two shapes Codex would change, it is offered in a form of the same meaning that it carries unchanged: an array with no `items` (which Codex makes an array of strings) is given `items: {}`, and a position with no `type` and none of `anyOf`, `oneOf`, `allOf`, `$ref`, `enum` or `const` (which Codex forwards as `{}`, losing its description, or types from its keywords: `maximum` a number, `format` a string, `properties` an object) is given every JSON type. Only Codex's copy changes; the check and each call use the host's schema. A schema object reused in two places is described at its first path.
 
 The adapter is pinned to Codex 0.164.0. `@openai/codex` is the host's: an exact optional peer dependency, never shipped
 here (`npm install --save-exact @openai/codex@0.164.0`). `codexAdapter()` checks the binary against the pins when it is

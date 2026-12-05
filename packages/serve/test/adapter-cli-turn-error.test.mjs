@@ -42,7 +42,7 @@ function failingCli(status, error) {
   };
 }
 
-async function runOnce(t, status, error, { opened: given, redact } = {}) {
+async function runOnce(t, status, error, { opened: given, redact, log } = {}) {
   const opened = given ?? (await stores({ runners: 1 }));
   await queue(opened.server, "run-1");
   const createLoop = createAdapterLoop(() => ({
@@ -51,7 +51,7 @@ async function runOnce(t, status, error, { opened: given, redact } = {}) {
     input: "Answer.",
     record: "loop",
     hooks: quiet,
-  }));
+  }), log ? { log } : {});
   const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...TIMING, ...(redact ? { redact } : {}) });
   // Each case's stores close with it, after its runner: a file of these on Postgres holds no case's connections past it.
   t.after(async () => {
@@ -69,6 +69,18 @@ test("a CLI turn that ends on its own error fails the run in the CLI's words, ne
   const row = await runOnce(t, "failed", words);
   assert.equal(row.state, "failed", JSON.stringify(row));
   assert.ok((row.summary ?? "").includes(words), `the run's summary carries the CLI's own error: ${JSON.stringify(row.summary)}`);
+});
+
+test("a CLI turn that fails says so on the run's log, with the run's id, the harness and its words cut of a held secret", async (t) => {
+  // A harness's own log (a CLI's stderr) may never reach the runner's: the run's failure is said on the run's log too.
+  const held = ["planted", "value", "Lw72Kd9Rp"].join("-");
+  const words = `codex: agentrun-kernel: journal blob 0abc (rollout:t #3) is missing (token ${held})`;
+  const lines = [];
+  const row = await runOnce(t, "failed", words, { redact: secretRedactor([held]), log: (line) => lines.push(line) });
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  const said = lines.find((line) => line.includes("turn failed"));
+  assert.ok(said?.startsWith("run run-1: its stand-in-cli turn failed (the run ends failed): codex: agentrun-kernel: journal blob 0abc (rollout:t #3) is missing"), `the run's log says the turn failed, in its words: ${JSON.stringify(lines)}`);
+  assert.ok(!said.includes(held), `cut of the held secret: ${said}`);
 });
 
 test("a CLI error that quotes a held secret is served without it: the run's view and its list row redact it, its other words kept", async (t) => {

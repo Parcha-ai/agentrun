@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { exaSearch } from "../dist/index.js";
+import { exaSearch } from "../dist/server.js";
 import * as keyless from "../dist/providers/exa-keyless.js";
 import { RATE_LIMITED } from "../dist/providers/mcp.js";
 import fakeExa, { EXA_LIMIT_TEXT, resetFauxExa } from "./fixtures/faux-exa.mjs";

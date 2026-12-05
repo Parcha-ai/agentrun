@@ -9,6 +9,11 @@
 //   node scripts/build-workspaces.mjs --stale    print the stale packages, one a line, and build nothing
 //   node scripts/build-workspaces.mjs --only a,b  build only those, in the same order, and with them every workspace they
 //                                                 depend on that is stale: none compiles against an out-of-date dist
+//   --console                                     build the console (scripts/build-console.mjs) beside the workspaces too;
+//                                                 a package that reads its dist (serve) starts after it. The root build's way.
+//   --jobs <n>                                    builds at once (default: the machine's CPUs). Each package starts once every
+//                                                 dependency it names has built, so the order holds; --jobs 1 is one at a time.
+//                                                 A build's output is printed whole when it ends, never interleaved with another's.
 //
 // Stale: a package with no build stamp (never built by this script, its dist cleared, or its last build failed), whose inputs
 // (every file under it but dist and node_modules, by path, size and time, and the root tsconfig.base.json and lockfile)
@@ -20,8 +25,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { consoleIsCurrent } from './build-console.mjs';
 import { isMain } from './is-main.mjs';
-import { npmSpawnSync } from './npm-command.mjs';
+import { spawn } from 'node:child_process';
+import { availableParallelism } from 'node:os';
+import { npmSpawn } from './npm-command.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const FIELDS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
@@ -195,18 +203,68 @@ export function withStaleDeps(packages, names, stale) {
   return [...wanted];
 }
 
-/** Builds each of `order` that has a build script, once, in that order (`build(name)` gives its exit status), and stops
- *  at the first that fails: `{ built }`, the names built, and with a failure `failed` and its `status`. */
-export function buildAll(packages, order, build) {
-  const builds = new Set(packages.filter((p) => p.build).map((p) => p.name));
+/** Builds each of `order` that has a build script, once, each after every one of its dependencies in `order` has built
+ *  (and after the names `after` gives it), at most `jobs` at a time. `build(name)` gives its exit status, or a promise of
+ *  it. The first build that fails starts no other: those already running finish, and nothing after it is built.
+ *  Resolves `{ built }`, the names built in the order they finished, and with a failure `failed` and its `status`.
+ *  Names that can never start, each waiting on another that waits on it (a cycle through `after`), are a failure too:
+ *  `stuck`, each name with the names it still waits on, never a run that ends as if they were built.
+ *  `jobs: 1` builds them one at a time, in `order`. */
+export async function buildAll(packages, order, build, { jobs = 1, after = {} } = {}) {
+  const byName = new Map(packages.map((p) => [p.name, p]));
+  const queued = order.filter((name) => byName.get(name)?.build || Object.hasOwn(after, name) || !byName.has(name));
+  const inRun = new Set(queued);
+  const waitsOn = (name) => [...(byName.get(name)?.deps ?? []), ...(after[name] ?? [])].filter((dep) => inRun.has(dep));
   const built = [];
-  for (const name of order.filter((n) => builds.has(n))) {
-    const status = build(name);
-    if (status !== 0) return { built, failed: name, status };
-    built.push(name);
-  }
-  return { built };
+  const done = new Set();
+  let failure;
+  let running = 0;
+  return new Promise((resolve) => {
+    const next = () => {
+      if (!failure) {
+        for (const name of [...queued]) {
+          if (running >= Math.max(1, jobs)) break;
+          if (!waitsOn(name).every((dep) => done.has(dep))) continue;
+          queued.splice(queued.indexOf(name), 1);
+          running += 1;
+          Promise.resolve()
+            .then(() => build(name))
+            .catch((error) => {
+              process.stderr.write(`build-workspaces: ${name}: ${error?.stack ?? error}\n`);
+              return 1;
+            })
+            .then((status) => {
+              running -= 1;
+              if (status === 0) { done.add(name); built.push(name); } else failure ??= { failed: name, status };
+              next();
+            });
+        }
+      }
+      if (running === 0 && (failure || queued.length === 0 || !queued.some((name) => waitsOn(name).every((dep) => done.has(dep))))) {
+        if (failure) resolve({ built, ...failure });
+        else if (queued.length) resolve({ built, stuck: Object.fromEntries(queued.map((name) => [name, [...new Set(waitsOn(name).filter((dep) => !done.has(dep)))]])) });
+        else resolve({ built });
+      }
+    };
+    next();
+  });
 }
+
+/** Runs npm's `args` in `cwd` and holds its output until it exits, so builds running at once never interleave a line:
+ *  `{ status, output }`. */
+function runHeld(command, args, cwd) {
+  return new Promise((resolve) => {
+    const child = command === 'npm' ? npmSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }) : spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    child.stderr.on('data', (chunk) => chunks.push(chunk));
+    child.on('error', (error) => resolve({ status: 1, output: `${error.message}\n` }));
+    child.on('close', (code) => resolve({ status: code ?? 1, output: Buffer.concat(chunks).toString('utf8') }));
+  });
+}
+
+/** The pseudo-package `--console` adds: the console's build (scripts/build-console.mjs), which serve copies into its dist. */
+export const CONSOLE = 'apps/console';
 
 if (isMain(import.meta)) {
   const flag = (name) => { const at = process.argv.indexOf(name); return at < 0 ? undefined : process.argv[at + 1]; };
@@ -215,8 +273,15 @@ if (isMain(import.meta)) {
   const only = flag('--only');
   const full = buildOrder(packages);
   const changed = process.argv.includes('--changed');
+  const withConsole = process.argv.includes('--console');
+  // The packages whose build reads the console's dist (READS): with --console each starts after the console's build.
+  const readers = withConsole ? Object.entries(READS).filter(([, r]) => r.also?.includes(`${CONSOLE}/dist`)).map(([name]) => name) : [];
+  const asksStale = only || changed || process.argv.includes('--stale');
+  // Staleness is read before the console builds: a console that will build again changes what its readers read, so they
+  // count as stale now, as they would after the console's build.
+  const consoleChanges = withConsole && asksStale && !consoleIsCurrent(root);
   // The files are only walked when a mode asks which packages are stale: the plain build rebuilds every package.
-  const stale = only || changed || process.argv.includes('--stale') ? stalePackages(packages, full, { inputs: (p) => inputsOf(p, root), force: new Set(only?.split(',').filter(Boolean)) }) : new Set();
+  const stale = asksStale ? stalePackages(packages, full, { inputs: (p) => inputsOf(p, root), force: new Set([...(only?.split(',').filter(Boolean) ?? []), ...(consoleChanges ? readers : [])]) }) : new Set();
   const named = only ? withStaleDeps(packages, only.split(',').filter(Boolean), stale) : undefined;
   let order = named ? subsetOrder(packages, named) : full;
   if (changed) order = order.filter((name) => stale.has(name));
@@ -225,20 +290,37 @@ if (isMain(import.meta)) {
   } else if (process.argv.includes('--stale')) {
     process.stdout.write(order.filter((name) => stale.has(name)).map((name) => `${name}\n`).join(''));
   } else {
-    if (order.length === 0) process.stdout.write('build-workspaces: every workspace is up to date\n');
+    if (order.length === 0 && !withConsole) process.stdout.write('build-workspaces: every workspace is up to date\n');
     const byName = new Map(packages.map((p) => [p.name, p]));
-    const result = buildAll(packages, order, (name) => {
+    const jobs = flag('--jobs') ? Number(flag('--jobs')) : availableParallelism();
+    if (!Number.isInteger(jobs) || jobs < 1) throw new Error(`build-workspaces: --jobs takes a whole number above 0, not ${flag('--jobs')}`);
+    // With --console, the console builds beside the workspaces, and each package that reads its dist (READS) after it.
+    const run = withConsole ? [CONSOLE, ...order] : order;
+    const after = Object.fromEntries(readers.map((name) => [name, [CONSOLE]]));
+    const result = await buildAll(packages, run, async (name) => {
+      const started = Date.now();
+      if (name === CONSOLE) {
+        const { status, output } = await runHeld(process.execPath, [join(root, 'scripts', 'build-console.mjs')], root);
+        process.stdout.write(`${output}build-workspaces: ${CONSOLE} ${status === 0 ? 'built' : 'failed'} in ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
+        return status;
+      }
       const p = byName.get(name);
       // The stamp goes before the build and comes back only if it succeeds on inputs that did not change under it.
       clearStamp(p);
       const before = inputsOf(p, root);
-      const status = npmSpawnSync(['run', 'build', '-w', name], { cwd: root, stdio: 'inherit' }).status ?? 1;
+      const { status, output } = await runHeld('npm', ['run', 'build', '-w', name], root);
+      process.stdout.write(`${output}build-workspaces: ${name} ${status === 0 ? 'built' : 'failed'} in ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
       if (status === 0 && inputsOf(p, root) === before) writeStamp(p, before, Object.fromEntries(p.deps.filter((dep) => byName.get(dep)?.build).map((dep) => [dep, readStamp(byName.get(dep))?.id ?? 'none'])));
       return status;
-    });
+    }, { jobs, after });
     if (result.failed) {
-      process.stderr.write(`build-workspaces: ${result.failed}'s build failed (${result.status}); nothing after it was built\n`);
+      process.stderr.write(`build-workspaces: ${result.failed}'s build failed (${result.status}); nothing that waited for it was built\n`);
       process.exit(result.status || 1);
+    }
+    if (result.stuck) {
+      const waits = Object.entries(result.stuck).map(([name, on]) => `${name} waits on ${on.join(', ')}`).join('; ');
+      process.stderr.write(`build-workspaces: ${Object.keys(result.stuck).join(', ')} never started, each waiting on another (${waits}); nothing was built for them\n`);
+      process.exit(1);
     }
   }
 }

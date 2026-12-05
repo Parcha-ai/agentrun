@@ -110,7 +110,7 @@ test("the conformance suite's code is the tests' alone: production takes only ty
     }
     assert.doesNotMatch(text, /import\(\s*["'][^"']*conformance\//, `${where} loads the conformance suite at run time`);
   }
-  const spawners = sources().filter((file) => file.startsWith(SUITE) && /["']\.\/child\.js["']/.test(readFileSync(file, "utf8")));
+  const spawners = sources().filter((file) => file.startsWith(SUITE) && /["'](?:\.\/|dist\/runner\/conformance\/)child\.js["']/.test(readFileSync(file, "utf8")));
   assert.deepEqual(spawners.map((file) => relative(SUITE, file)), ["harness.ts"], "only the harness names its runner process (child.js)");
   for (const file of production) {
     assert.doesNotMatch(readFileSync(file, "utf8"), /conformance\/child/, `${relative(ROOT, file)} names the conformance runner process`);
