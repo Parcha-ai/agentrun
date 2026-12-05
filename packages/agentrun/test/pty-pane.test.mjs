@@ -197,3 +197,53 @@ test("leaving while the connection is still opening closes it, and nothing is se
   assert.deepEqual(made[0].sent, [], "no hello on a connection opened after the leave");
   assert.equal(made.length, 1, "no new connection after the leave");
 });
+
+// Ctrl-] as a terminal sends it once the CLI turned on the kitty keyboard protocol (Claude Code, agy) or xterm's
+// modifyOtherKeys: a CSI sequence, not the byte 0x1d. The first is what Rex 1.0.1 sent for Ctrl-] under `CSI > 1 u`.
+/** The pane, ended at the test's end whatever happened (a pane that never left would wait on its terminal forever). */
+function pane(t, h, term) {
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  t.after(() => end("test over"));
+  return runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: WebSocket, pingMs: 20, ended });
+}
+/** What `running` resolved with, or "still attached" after `ms`. */
+const within = (running, ms = 2_000) => Promise.race([running, new Promise((resolve) => setTimeout(() => resolve({ left: "still attached" }), ms))]);
+
+const CTRL_BRACKET = [
+  ["kitty, disambiguate (Rex 1.0.1)", "\x1b[93;5u"],
+  ["kitty, with the press event", "\x1b[93;5:1u"],
+  ["kitty, a repeat", "\x1b[93;5:2u"],
+  ["kitty, caps lock on", "\x1b[93;69u"],
+  ["kitty, num lock on", "\x1b[93;133u"],
+  ["kitty, with the base-layout key", "\x1b[93::93;5u"],
+  ["xterm modifyOtherKeys", "\x1b[27;5;93~"],
+];
+
+for (const [name, keys] of CTRL_BRACKET) {
+  test(`Ctrl-] under the kitty keyboard protocol or modifyOtherKeys leaves too: ${name}`, async (t) => {
+    const h = await host(t, "while read line; do echo \"got=$line\"; done");
+    const term = terminal();
+    const running = pane(t, h, term);
+    term.type("before\r");
+    await term.sees("got=before");
+    term.type(`sent${keys}not-sent\r`);
+    assert.equal((await within(running)).left, "escape");
+    assert.equal(h.terminals().length, 1, "the CLI goes on after this leaves");
+  });
+}
+
+test("a release of Ctrl-], a bare ] and Ctrl-Shift-] reach the CLI and do not leave", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  const running = pane(t, h, term);
+  let left = false;
+  void running.then(() => (left = true));
+  for (const keys of ["\x1b[93;5:3u", "\x1b[93u", "\x1b[93;6u", "\x1b[27;6;93~"]) {
+    term.type(`k${keys}\r`);
+    await term.sees(`got=k033[${keys.slice(2)}`);
+    assert.equal(left, false, `${JSON.stringify(keys)} left`);
+  }
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});

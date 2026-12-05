@@ -5,7 +5,9 @@
 //
 // The first frame of an attach is the screen as it is on the runner, so an attach, or one again after a drop, shows the
 // CLI where it is at once. A dropped connection is attached again by itself, to the same terminal (keys typed meanwhile
-// are not sent: a key pressed into a screen not shown is a guess). Ctrl-] leaves, as telnet's escape; the CLI goes on, on the runner, for the next attach.
+// are not sent: a key pressed into a screen not shown is a guess). Ctrl-] leaves, as telnet's escape: the byte, or the
+// CSI form a terminal sends it as once the CLI asked for the kitty keyboard protocol or modifyOtherKeys. The CLI goes on,
+// on the runner, for the next attach.
 //
 // Measured as it runs, said with `stats` at the end: the round trip of a ping each PING_MS (the network and the server's
 // proxy, this machine to the runner and back), the time from the socket's open to the screen's first frame, and the
@@ -15,6 +17,19 @@
 export const PTY_WIRE = 1;
 /** Ctrl-]: leaves. */
 export const ESCAPE = 0x1d;
+/** Ctrl-] as a terminal sends it once the CLI turned on the kitty keyboard protocol (`CSI 93 ; mods [:event] u`, a press
+ *  or a repeat, alternate keys and text allowed) or xterm's modifyOtherKeys (`CSI 27 ; mods ; 93 ~`); and the byte. */
+const LEAVE_KEYS = /\x1d|\x1b\[93(?::\d*)*;(\d+)(?::[12])?(?:;[\d:]*)?u|\x1b\[27;(\d+);93~/g;
+/** Caps lock and num lock, which a kitty modifier field carries along with Ctrl. */
+const LOCKS = 64 | 128;
+/** Where the first Ctrl-] in `bytes` starts, or -1. Ctrl with another modifier too (Shift, Alt) is the CLI's key. */
+export function leaveAt(bytes) {
+  for (const match of bytes.toString("latin1").matchAll(LEAVE_KEYS)) {
+    const mods = match[1] ?? match[2];
+    if (mods === undefined || ((Number(mods) - 1) & ~LOCKS) === 4) return match.index;
+  }
+  return -1;
+}
 /** How often a ping is sent: the round trip measured, and the socket kept from an idle timeout on the way. */
 export const PING_MS = 2_000;
 /** Codes the host closes with. */
@@ -99,7 +114,7 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   const status = (text) => terminal.write(`\r\n\x1b[0m\x1b[2m[agentrun: ${text}]\x1b[0m\r\n`);
 
   const input = (bytes) => {
-    const escape = bytes.indexOf(ESCAPE);
+    const escape = leaveAt(bytes);
     const data = escape === -1 ? bytes : bytes.subarray(0, escape);
     if (data.length && live && send(data)) stats.bytesOut += data.length;
     else if (data.length && early && early.length < 256) early.push(Buffer.from(data));
