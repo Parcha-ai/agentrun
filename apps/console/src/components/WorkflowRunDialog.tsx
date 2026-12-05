@@ -83,8 +83,10 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
     }
   };
   const waitingSample = fetching || !!sampleProblem;
+  // More files than a run takes (a replaced sample's file whose delete failed is back): the person removes some first.
+  const over = !!limits && attachments.fileIds.length > limits.max_files_per_run;
   const start = async () => {
-    if (!built.ok || sending || attachments.busy || waitingSample) return;
+    if (!built.ok || sending || attachments.busy || waitingSample || over) return;
     setSending(true); setProblem(null);
     const r = await submitStart(keys, agent.agent_id, built.body, send);
     // A start that answers after the dialog closed still runs, and moves nobody's page.
@@ -100,8 +102,8 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
       description="Starts the saved revision of this workflow. The run opens on its own page."
       footer={<>
         <Button size="sm" onClick={onClose} disabled={sending}>Cancel</Button>
-        <Button size="sm" variant="primary" onClick={() => void start()} disabled={!built.ok || sending || attachments.busy || waitingSample} aria-busy={sending || undefined}
-          title={attachments.busy || fetching ? "Waiting for the files to be sent" : sampleProblem ? "The sample's files could not be read: pick it again, or another" : undefined}><Play aria-hidden />Start run</Button>
+        <Button size="sm" variant="primary" onClick={() => void start()} disabled={!built.ok || sending || attachments.busy || waitingSample || over} aria-busy={sending || undefined}
+          title={attachments.busy || fetching ? "Waiting for the files to be sent" : sampleProblem ? "The sample's files could not be read: pick it again, or another" : over ? `A run takes at most ${limits!.max_files_per_run} files: remove some first` : undefined}><Play aria-hidden />Start run</Button>
       </>}>
       <div className="space-y-4">
         {samples && (

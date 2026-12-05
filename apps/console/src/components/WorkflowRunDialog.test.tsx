@@ -150,4 +150,24 @@ describe("WorkflowRunDialog", () => {
     expect(page.pending.map((x) => x.name)).toEqual(["a.pdf", "b.pdf", "c.pdf"]);
     expect(page.text()).not.toContain("is not added");
   });
+
+  it("holds Start while the files attached are more than a run takes: a replaced sample's file whose delete failed is back", async () => {
+    const samples: Sample[] = [
+      { name: "two", title: "Two files", files: [{ path: "samples/a.pdf", size: 4 }, { path: "samples/b.pdf", size: 4 }], input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] } },
+      { name: "one", title: "One file", files: [{ path: "samples/c.pdf", size: 4 }], input: { documents: ["inputs/c.pdf"] } },
+    ];
+    const fetchSample = async (_t: string, path: string) => new File(["%PDF"], path.slice(8));
+    const page = open(workflowWith({ documents: strings }, { documents: [] }), { samples: { template: "t", list: samples }, fetchSample, limits: { max_files_per_run: 2, max_upload_bytes: 1 << 20 } });
+    const failing: (() => void)[] = [];
+    page.deleteUpload.mockImplementation(() => new Promise((_, reject) => { failing.push(() => reject(new Error("the store is not answering"))); }));
+    await pick(picker(document, "Sample")!, "two");
+    await page.sent(0);
+    await page.sent(1);
+    await pick(picker(document, "Sample")!, "one");
+    await page.sent(2);
+    await act(async () => { failing.splice(0).forEach((fail) => fail()); });
+    const startButton = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Start run")!;
+    expect(startButton.disabled).toBe(true);
+    expect(startButton.title).toContain("at most 2 files");
+  });
 });

@@ -91,6 +91,8 @@ export function useAttachments({ upload, remove, limits, frozen = false }: { upl
     const { items: shown, frozen: held, remove: del } = now.current;
     const item = shown.find((x) => x.key === key);
     if (held || !item || item.removing) return;
+    // Its room is free at once, so files added in the same tick (a sample's in place of the last) fit.
+    count.current -= 1;
     if (!item.file || !del) {
       sending.current.get(key)?.abort();
       sending.current.delete(key);
