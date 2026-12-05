@@ -309,13 +309,14 @@ test("a computer whose lifetime ended before docker run finished says so, with b
 	}
 });
 
-test("create() with no daemon binary is not_found, with no docker call", async () => {
+test("create() with no daemon binary is no_daemon, naming the file and how this checkout builds it, with no docker call", async () => {
 	const { calls } = fakeDocker();
-	const provider = new DockerProvider({ daemonPath: join(tmpdir(), "computer-no-such-daemon", "computerd"), docker: "docker-that-is-not-called" });
+	const daemonPath = join(tmpdir(), "computer-no-such-daemon", "computerd");
+	const provider = new DockerProvider({ daemonPath, docker: "docker-that-is-not-called" });
 	const result = await provider.create(SPEC, req());
 	assert.equal(result.ok, false);
-	assert.equal(result.error.code, "not_found");
-	assert.match(result.error.message, /build:daemon/);
+	assert.equal(result.error.code, "no_daemon");
+	assert.equal(result.error.message, `no daemon binary at ${daemonPath}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``);
 	assert.deepEqual(calls(), []);
 });
 
