@@ -29,9 +29,10 @@ export function useAttachments({ upload, remove, limits, frozen = false }: { upl
   const [said, setSaid] = useState<Said[]>([]);
   const sending = useRef(new Map<string, AbortController>());
   const next = useRef(0);
-  // The count as of the last pick, so two picks in one tick both see the files before them.
+  // The count as of the last pick, so two picks in one tick both see the files before them. A file being removed leaves
+  // room already: a run never names it.
   const count = useRef(0);
-  count.current = items.length;
+  count.current = items.filter((x) => !x.removing).length;
   // What the callbacks and the unmount see: the files on the page, whether a start holds them, and how to delete one.
   const now = useRef({ items, frozen, remove });
   now.current = { items, frozen, remove };
@@ -90,6 +91,8 @@ export function useAttachments({ upload, remove, limits, frozen = false }: { upl
     const { items: shown, frozen: held, remove: del } = now.current;
     const item = shown.find((x) => x.key === key);
     if (held || !item || item.removing) return;
+    // Its room is free at once, so files added in the same tick (a sample's in place of the last) fit.
+    count.current -= 1;
     if (!item.file || !del) {
       sending.current.get(key)?.abort();
       sending.current.delete(key);

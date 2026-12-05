@@ -42,6 +42,10 @@ export const CLAUDE_PANE_BUILTINS = ["Bash", "Agent", "AskUserQuestion", "EnterP
 
 /** The `anthropic-beta` value the pinned CLI's terminal UI sends that its headless sessions never do. */
 export const CLAUDE_PANE_BETA = "redact-thinking-2026-02-12";
+/** The beta the pinned CLI's terminal UI (2.1.286) adds to its side requests that ask a structured answer (its
+ *  `output_config.format`, which the policy already takes), recorded behind the run's proxy: admitted for this session
+ *  alone, beside CLAUDE_PANE_BETA. */
+export const CLAUDE_PANE_STRUCTURED_BETA = "structured-outputs-2025-12-15";
 
 /** The name Claude Code gives an MCP server's tool: `mcp__<server>__<tool>`. */
 export const claudeMcpToolName = (server: string, tool: string) => `mcp__${server}__${tool}`;
@@ -57,6 +61,20 @@ export const PANE_SH = servePath("dist/runner/pane-sh.js");
  *  prefix's program imports nothing (a test holds the two equal). */
 export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
 
+/** The most output tokens a pane's Claude Code asks for in one request (its CLAUDE_CODE_MAX_OUTPUT_TOKENS). The run's cap
+ *  holds each request's output bound until the request is booked, and a request the CLI drops part way (an Esc) or whose
+ *  stream ends with no usage is booked at up to that hold: the CLI's own bound (128000 for a model that thinks) let one Esc
+ *  spend nearly all a capped run had left. */
+export const CLAUDE_PANE_OUTPUT_TOKENS = 32_000;
+
+/** The output bound a pane's Claude Code is started with: CLAUDE_CODE_MAX_OUTPUT_TOKENS
+ *  as the server's environment sets it where it is a whole number below the pane's own, else the pane's. */
+export function claudePaneOutputTokens(env: NodeJS.ProcessEnv): number {
+  const set = env.CLAUDE_CODE_MAX_OUTPUT_TOKENS?.trim();
+  const tokens = set && /^\d+$/.test(set) ? Number(set) : Number.NaN;
+  return Number.isSafeInteger(tokens) && tokens >= 1 && tokens < CLAUDE_PANE_OUTPUT_TOKENS ? tokens : CLAUDE_PANE_OUTPUT_TOKENS;
+}
+
 export type ClaudeAttachOptions = PtyPaneCommon & {
   /** Claude Code's home (HOME): its conversations under claudeProjectFolder(cwd), kept by the caller. Its settings are
    *  written fresh here. Never removed here. */
@@ -67,6 +85,8 @@ export type ClaudeAttachOptions = PtyPaneCommon & {
   /** The conversation the journal's last piece grew (its id): the one a new terminal goes on with when no conversation
    *  has grown on this claim. */
   readonly latest?: string;
+  /** The most output tokens a request asks for (claudePaneOutputTokens): CLAUDE_PANE_OUTPUT_TOKENS when not given. */
+  readonly outputTokens?: number;
   /** The run's effort (low, medium, high): Claude Code's. */
   readonly effort?: string;
   /** What the model is told beside Claude Code's own system prompt (the agent's repository, as found or made). */
@@ -90,6 +110,12 @@ export type ClaudeMcp = { readonly name: string; readonly url: string; readonly 
  *  URL and the tools it offers. */
 export function claudeMcpServers(mcp: ClaudeMcp | undefined): { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] {
   return mcp ? [{ name: mcp.name, url: mcp.url, tools: mcp.tools }, ...(mcp.servers ?? [])] : [];
+}
+
+/** The run's proxy policy for a Claude pane: claude-agent's, on the run's model, offering `offered` (claudeOffered), with
+ *  the betas the pinned CLI's terminal UI adds beside its headless set. */
+export async function claudePanePolicy(route: Pick<ClaudeAttachOptions["route"], "model" | "provider">, offered: readonly string[]): Promise<ProviderPolicy> {
+  return (await import("@parcha/agentrun-harness-claude")).anthropicPolicy({ model: route.model, tools: [], builtins: [...offered], ...(route.provider.auth ? { auth: route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA] });
 }
 
 /** What claude-agent's policy offers a pane's model: the built-ins it keeps, the sandbox tools, and every tool of each
@@ -210,8 +236,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
     ...(link ? { command: (command: string) => `${link}${command}` } : {}),
     policy: async (sandboxTools) => {
       if (opts.policy) return opts.policy;
-      const offered = claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp);
-      return (await import("@parcha/agentrun-harness-claude")).anthropicPolicy({ model: opts.route.model, tools: [], builtins: offered, ...(opts.route.provider.auth ? { auth: opts.route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA] });
+      return claudePanePolicy(opts.route, claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp));
     },
     configure: async ({ bridge, sandbox, proxy }) => {
       await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)]);
@@ -242,6 +267,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         ANTHROPIC_DEFAULT_SONNET_MODEL: opts.route.model,
         ANTHROPIC_DEFAULT_OPUS_MODEL: opts.route.model,
         CLAUDE_CODE_SUBAGENT_MODEL: opts.route.model,
+        CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.outputTokens ?? CLAUDE_PANE_OUTPUT_TOKENS),
         CLAUDE_CODE_SHELL_PREFIX: prefix,
         CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",

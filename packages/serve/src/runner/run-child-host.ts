@@ -28,6 +28,7 @@ import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, VIEWER_F
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
+import { heldCodexStateSeed } from "../codex-seed-held.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
@@ -94,7 +95,7 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
-import { toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
+import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
@@ -512,6 +513,15 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
   const call = asked as { tool?: unknown; arguments?: unknown } | null;
   if (!call || typeof call !== "object" || typeof call.tool !== "string") throw new ClaimRefused("a run's tool check names its tool");
   return { kind: "tool_check", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, tool: call.tool, arguments: call.arguments };
+}
+
+/** A run's process's ask of the host about what its run is about to be given of what its agent learned (learning-judge.ts
+ *  servedCheckOf), as its runner puts it: the items as the process sends them, and the run's agent, id and labels as
+ *  the runner's row says, as checkedCallOf puts a call. */
+export function servedAskOf(asked: unknown, run: { readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, runId: string): ServedQuestion {
+  const items = (asked as { items?: unknown } | null)?.items;
+  if (!Array.isArray(items)) throw new ClaimRefused("a run's served check names its items");
+  return { kind: "learning_served", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, items: items as ServedItem[] };
 }
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
@@ -1260,6 +1270,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim);
     },
+    // The claim's own harness, whatever the process names: a Codex claim's run alone is handed the seed's bytes.
+    codexStateSeed: async () => heldCodexStateSeed(deps.data, launch.harness ?? (revision.body as { harness?: string }).harness),
     computer: (ask: HeldComputerAsk) => projectCall(async () => {
       const made = await archilOf();
       const mode: 1 | 2 = made === undefined ? 1 : 2;
@@ -1777,7 +1789,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const runRow = await rowRead;
         if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
         // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
-        const read = readLaunchBody((await launchRead).body);
+        const launchBody = (await launchRead).body;
+        const read = readLaunchBody(launchBody);
         const launch = read && launchOnItsDisk(read);
         if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
         await storedHeld;
@@ -1988,6 +2001,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
               }
               case "toolCheck":
                 return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
+              case "servedCheck":
+                return servedCheckOf(deps.store.settings, deps.data)(servedAskOf(args[0], runRow, claim.runId));
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
@@ -2012,6 +2027,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}),
             ...(loopDeps.releaseBoundMs === undefined ? {} : { releaseBoundMs: loopDeps.releaseBoundMs }),
             ...(loopDeps.releaseMarginMs === undefined ? {} : { releaseMarginMs: loopDeps.releaseMarginMs }),
+            // What this runner read of the run above (its launch's body, never its sealed bytes; its row; its revision),
+            // each a read the process may make of its own run: its start takes them from here, not over the channel again.
+            read: { run: runRow, revision: revisionRow, launchBody },
           };
           // The MCP reach and whom the server serves, read for the start; then the start sent (a point).
           mark("runner.reach", at);

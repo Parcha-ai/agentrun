@@ -252,6 +252,7 @@ import { applyBodyOf, NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPO
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
+import { typeOf } from "./file-types.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, EXTERNAL_NAME, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
@@ -919,6 +920,8 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/stats$/, name: "getStats" },
   // Who opened this request (caller/1): read from its credential each time, never kept.
   { method: "GET", pattern: /^\/caller$/, name: "getCaller" },
+  // The credential that carries this request revoked (caller/1): a key made in the console opens nothing from then on.
+  { method: "DELETE", pattern: /^\/caller$/, name: "revokeCaller" },
   // The runs waiting and held, the live runners and their free slots, and the recent hand-backs (capacity.ts).
   { method: "GET", pattern: /^\/capacity$/, name: "getCapacity" },
   // A year of the work under this machine's home (wrapped.ts), on a server on the person's own machine alone.
@@ -1019,6 +1022,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/templates\/import$/, name: "importTemplate" },
   { method: "GET", pattern: /^\/marketplace\/templates$/, name: "listMarketplaceTemplates" },
   { method: "GET", pattern: /^\/templates\/([^/]+)$/, name: "getTemplate" },
+  { method: "GET", pattern: /^\/templates\/([^/]+)\/samples\/([^/]+)$/, name: "getTemplateSample" },
   { method: "DELETE", pattern: /^\/templates\/([^/]+)$/, name: "deleteTemplate" },
   { method: "POST", pattern: /^\/templates\/([^/]+)\/apply$/, name: "applyTemplate" },
   // Answered before the bearer check: the request's signature is its credential.
@@ -1341,6 +1345,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       tool_quota_check: false as boolean,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
+      /** DELETE /caller (caller/1): the key that carries the request revokes itself, as `agentrun logout` does. */
+      caller_revoke: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer
        *  their Idempotency-Key holds, which starts nothing (replayOnly). */
       replay_only: true,
@@ -2295,7 +2301,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (round >= LOGIN_ROUNDS) throw new ApiError("unavailable", `Claude Code's login on this machine was handed over again, or the offers made from it failed, each time this request waited for them, ${LOGIN_ROUNDS} times: ask again.`);
     }
   };
-  // The boxes a place may name, read once from the computers runs execute on (place-offers.ts): AGENTRUN_BOXES lists
+  // The boxes a place may name, read from the computers runs execute on (place-offers.ts): AGENTRUN_BOXES lists
   // them, the local box (Docker's) alone when it is not set; the local box by Docker's probe, a vendor's by its
   // provider's required keys, read as a run's claim reads them. Under --faux, `fauxDocker` stands in for Docker's
   // answer, and nothing asks Docker.
@@ -2304,7 +2310,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // in AgentRun's image (the deploy walk's) says the image's words; `probeContainer` pins it for a test.
   // The probe names Docker's architecture too, which says which computerd build a Docker computer binds (below).
   let dockerArch: string | undefined;
-  const found = await placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await loadArchilSettings(store, env).catch(() => undefined)), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}) });
+  // The same read, at the start and each time a vendor's keys or Archil's settings change (boxesAgain, below), which
+  // keeps the local boxes the start found (`localOffers`): Docker is asked nothing again. At the start, Archil's settings
+  // unreadable read as none; a read again rejects instead, so boxesAgain keeps the boxes it had rather than dropping
+  // Archil's box for a read that failed.
+  const offersRead = async (localOffers?: readonly BoxOffer[]): Promise<BoxOffer[]> =>
+    placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await (localOffers ? loadArchilSettings(store, env) : loadArchilSettings(store, env).catch(() => undefined))), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}), ...(localOffers ? { localOffers } : {}) });
+  let found = await offersRead();
   // Docker answers here: the local box (on this machine's container engine) is available.
   const docker = found.some((offer) => LOCAL_BOXES.includes(offer.id) && offer.available);
   // Under --faux, the mountinfo a test gives (fauxMountinfo, or FAUX_MOUNTINFO_ENV in the process's own environment, which
@@ -2336,16 +2348,37 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // are composed again. One that failed with the operator's addresses known changes no box: the retry only removes the
   // containers it left. The close cuts a read in flight (its client killed) and stop() awaits the retry last, so the
   // read's container is removed within the stop's deadline (docker-host-addresses.ts REMOVE_MS).
-  const boxesOf = (hostAddresses: { addresses: readonly string[]; why?: string } | undefined): BoxOffer[] => {
-    if (hostAddresses) log?.(logLine("docker_host_addresses", { addresses: hostAddresses.addresses.join(",") || "none", ...(hostAddresses.why ? { read: hostAddresses.why, level: "warn" } : {}) }));
-    const dockerRefused = dockerUnrunnable ?? (hostAddresses && hostAddresses.addresses.length === 0 ? noHostAddresses(hostAddresses.why ?? "the read through Docker's socket found none") : undefined);
+  /** The Docker host's addresses as last read (none asked: undefined), which every making of the boxes reads. */
+  let hostNow: { addresses: readonly string[]; why?: string } | undefined;
+  const hostRead = (read: { addresses: readonly string[]; why?: string } | undefined): void => {
+    if (read) log?.(logLine("docker_host_addresses", { addresses: read.addresses.join(",") || "none", ...(read.why ? { read: read.why, level: "warn" } : {}) }));
+    hostNow = read;
+  };
+  const boxesOf = (): BoxOffer[] => {
+    const dockerRefused = dockerUnrunnable ?? (hostNow && hostNow.addresses.length === 0 ? noHostAddresses(hostNow.why ?? "the read through Docker's socket found none") : undefined);
     // Each box with what it reaches (place-offers.ts withNetworks).
-    const offers = withNetworks(found, boxAllow, { ...(dockerRefused !== undefined ? { refused: dockerRefused } : {}), ...(hostAddresses ? { hostAddresses: hostAddresses.addresses } : {}), faux: fauxDocker });
+    const offers = withNetworks(found, boxAllow, { ...(dockerRefused !== undefined ? { refused: dockerRefused } : {}), ...(hostNow ? { hostAddresses: hostNow.addresses } : {}), faux: fauxDocker });
     log?.(logLine("boxes", boxesLog(offers, enabledBoxes(env))));
     return offers;
   };
   const hostAddresses = dockerUnrunnable === undefined && "paths" in dockerPaths && boxAllow !== "none" ? unionOf(await hostAddressesOnce(env), dockerHostAddressesOf(env)) : undefined;
-  let boxOffers = boxesOf(hostAddresses);
+  hostRead(hostAddresses);
+  let boxOffers = boxesOf();
+  // A vendor's box follows its keys and Archil's settings with no restart: a save or removal of a provider's keys in
+  // Settings → Computers, and a save of Archil's settings or turning it off, read the boxes again (offersRead, the
+  // start's read, the local boxes kept as found), made with the host addresses known now (boxesOf), before the route
+  // answers; capabilities are composed again. Taken in turn, so a read that started first never lands over a later
+  // one's: boxOffers is the answer to the latest save. A read that fails keeps the boxes as they were and logs a warning;
+  // the save it follows has its own answer, which this never replaces.
+  let boxesTurn: Promise<void> = Promise.resolve();
+  const boxesAgain = (): Promise<void> => {
+    boxesTurn = boxesTurn.then(async () => {
+      found = await offersRead(found);
+      boxOffers = boxesOf();
+      if (caps) recompose();
+    }).catch(() => void log?.(logLine("boxes_read_again_failed", { line: "the boxes were not read again after a key or Archil settings change; they stay as they were until the next change or a restart", level: "warn" })));
+    return boxesTurn;
+  };
   const hostRetried: Promise<void> =
     hostAddresses === undefined || hostAddresses.why === undefined
       ? Promise.resolve()
@@ -2355,7 +2388,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             ? {
                 read: () => hostAddressesOnce(env, stopping.signal),
                 found: (read: HostRead) => {
-                  boxOffers = boxesOf(unionOf(read, dockerHostAddressesOf(env)));
+                  hostRead(unionOf(read, dockerHostAddressesOf(env)));
+                  boxOffers = boxesOf();
                   // Capabilities are first composed at the start's probe, below; before it, there is nothing to compose again.
                   if (caps) recompose();
                 },
@@ -7088,7 +7122,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = found.name === "saveComputerKeys" ? await bodyOf(req) : undefined;
         const controller = new AbortController();
         req.once("close", () => controller.abort());
-        return send(res, 200, await settingsComputerRoute(computersOf(), found.name, { ...(provider !== undefined ? { provider } : {}), ...(body !== undefined ? { body } : {}), signal: controller.signal, scoped: workspaceNow() !== undefined }), { "cache-control": "no-store" });
+        // A key save or removal reads the vendors' boxes again before it answers (boxesAgain), even one that failed part way.
+        const answer = await settingsComputerRoute(computersOf(), found.name, { ...(provider !== undefined ? { provider } : {}), ...(body !== undefined ? { body } : {}), signal: controller.signal, scoped: workspaceNow() !== undefined }).finally(() => (found.name === "saveComputerKeys" ? boxesAgain() : undefined));
+        return send(res, 200, answer, { "cache-control": "no-store" });
       }
       case "getWorkspaceArchil":
       case "putWorkspaceArchil":
@@ -7098,7 +7134,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = found.name === "putWorkspaceArchil" ? await bodyOf(req) : undefined;
         const controller = new AbortController();
         req.once("close", () => controller.abort());
-        return send(res, 200, await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }), { "cache-control": "no-store" });
+        // Archil's settings saved or turned off read the boxes again before the answer (boxesAgain): Archil's box needs its
+        // account key and its region.
+        const answer = await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }).finally(() => (found.name === "putWorkspaceArchil" || found.name === "deleteWorkspaceArchil" ? boxesAgain() : undefined));
+        return send(res, 200, answer, { "cache-control": "no-store" });
       }
       case "listRunFiles": {
         await needRun(id);
@@ -7332,6 +7371,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
         const tokenId = tokenUsed.get(req);
         return send(res, 200, { kind: "server_token", key: tokenId === undefined ? null : { id: tokenId, name: tokenId }, workspace }, fresh);
+      }
+      case "revokeCaller": {
+        // caller/1's revoke: the credential this request carries opens nothing from now on, as its owner's revoke in the
+        // console (revokeApiKey) makes it; the next request with it is 401. Only a key made in the console is revoked so:
+        // a page session ends when its person signs out, and a server token is set where the server is started. Either
+        // is refused in words, nothing changed.
+        if (byOwnerSession(req) || byConsoleSession(req)) throw new ApiError("forbidden", "A signed-in session is not revoked here: sign out to end it. DELETE /caller revokes an API key, sent as the request's bearer.");
+        const keyId = keyUsed.get(req);
+        if (keyId === undefined) throw new ApiError("key_set_by_server", "This request carries the server's own token (AGENTRUN_TOKEN or AGENTRUN_TOKENS), which is not revoked here: change it where the server is started.");
+        await apiKeys.revoke(keyId);
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "getStats": {
         const filter = analyticsFilter(url);
@@ -8002,6 +8052,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const pkg = registry.get(id);
         if (!pkg) throw new ApiError("not_found", `no template ${id}: GET /v2/templates lists them`);
         return send(res, 200, { ...packageDetail(pkg, await computerHere([pkg]), await tiersHere([pkg])), console_url: templateLink(linkOrigin(req), pkg.id) });
+      }
+      case "getTemplateSample": {
+        // A file one of the package's samples names, as the package holds it, under the read's own scope (a package
+        // another workspace imported reads as missing). A download, never a page: its type by its name, and nosniff.
+        const pkg = registry.get(id);
+        // A name that is not percent-encoding (`%`, `%ZZ`) names no file: the route's 404, never a server fault.
+        const path = `samples/${(() => { try { return decodeURIComponent(second!); } catch { return second!; } })()}`;
+        if (!pkg?.readSample || !pkg.samples?.some((sample) => sample.files.some((file) => file.path === path))) throw new ApiError("not_found", `no sample file ${path} in template ${id}: GET /v2/templates/{template} lists its samples`);
+        const bytes = pkg.readSample(path);
+        // An ASCII stand-in for old clients, and the real name as filename* (RFC 6266), so a header never carries a raw non-Latin-1 byte.
+        const name = path.slice("samples/".length);
+        res.writeHead(200, { "content-type": typeOf(path) ?? "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}` });
+        return void res.end(bytes);
       }
       case "deleteTemplate":
         // A request deletes its own workspace's package alone (deleteTemplate): another's reads as a missing one. With

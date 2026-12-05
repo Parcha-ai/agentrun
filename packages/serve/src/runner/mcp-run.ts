@@ -21,7 +21,7 @@ import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
 import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
-import { falBills, meterNamed, publicMedia } from "../fal-price.js";
+import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
 import { fetchOptions } from "../web-run.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
@@ -270,7 +270,12 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       capped: options.capped !== false,
       ...(options.toolSettings !== undefined ? { filed: filedBy(options.toolSettings) } : {}),
       redact,
-      ...(media ? { media: publicMedia(async () => (media.web ? fakeSaveOptions(media.web) : fetchOptions(media.env, FAUX_ENV)), media.slots) } : {}),
+      // A job's input media is read, and a copy of it too large for fal's upload_file to take as data is PUT to fal's
+      // storage, through the one public-host guard.
+      ...(media ? (() => {
+        const guard = async () => (media.web ? fakeSaveOptions(media.web) : fetchOptions(media.env, FAUX_ENV));
+        return { media: publicMedia(guard, media.slots), upload: publicMediaUpload(guard) };
+      })() : {}),
     });
   } catch (error) {
     held.abort();

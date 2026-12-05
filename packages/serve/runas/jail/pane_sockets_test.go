@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -253,6 +254,123 @@ func TestASocketWithNoListenerIsENOSYS(t *testing.T) {
 	}
 }
 
+// pollFd is a struct pollfd; poll waits up to ms for one of fds (ppoll, which every architecture has).
+type pollFd struct {
+	fd      int32
+	events  int16
+	revents int16
+}
+
+const pollIn = 0x1
+
+func poll(fds []pollFd, ms int) (int, error) {
+	ts := syscall.NsecToTimespec(int64(ms) * int64(time.Millisecond))
+	n, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&fds[0])), uintptr(len(fds)), uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
+	if e != 0 {
+		return 0, e
+	}
+	return int(n), nil
+}
+
+// Each socket() the jail answers is a new TCP socket of the caller's, however often the jail's thread is signaled while
+// it answers: the jail is a subreaper (SIGCHLD for each process of the pane that ends) and a Go process (SIGURG), and a
+// signal there must never answer a socket() with a descriptor the caller already holds. One answered 0 is the caller's
+// stdin: Codex's app-server made it non-blocking as its new socket's, read EAGAIN on it, and ended.
+func TestASocketAnsweredWhileTheJailIsSignaledIsANewTCPSocket(t *testing.T) {
+	const calls, bound = 5000, 3 * time.Second
+	// The jail's side: each call taken (RECV) and answered by answerSocket, as servePaneSockets does, on a thread of its
+	// own that this test ends: it waits in poll, never in RECV, so it sees the test's end (a RECV with no call to come
+	// waits for good).
+	tid := make(chan int, 1)
+	listeners := make(chan int, 1)
+	stop := make(chan struct{})
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		runtime.LockOSThread()
+		tid <- syscall.Gettid()
+		var listener int
+		select {
+		case listener = <-listeners:
+		case <-stop:
+			return
+		}
+		defer syscall.Close(listener)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			fds := []pollFd{{fd: int32(listener), events: pollIn}}
+			if n, err := poll(fds, 50); err != nil || n == 0 || fds[0].revents&pollIn == 0 {
+				continue // EINTR (the signals below), the time up, or no call
+			}
+			var n seccompNotif
+			if err := ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&n)); err != nil {
+				continue // EINTR, or ENOENT: the caller went before the jail took the call
+			}
+			answerSocket(listener, n, io.Discard)
+		}
+	}()
+	jail := <-tid
+	signaled := make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		<-signaled
+		<-served
+	})
+	go func() {
+		defer close(signaled)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				// The Go runtime's own signal, taken with SA_RESTART. Through Syscall, not Tgkill's RawSyscall: each send
+				// lets the scheduler run another goroutine, so this loop never starves the jail's thread of a P.
+				syscall.Syscall(syscall.SYS_TGKILL, uintptr(os.Getpid()), uintptr(jail), uintptr(syscall.SIGURG))
+			}
+		}
+	}()
+	var wrong []string
+	err := onOwnThread(func() error {
+		if err := prctl(38, 1, 0, 0, 0); err != nil {
+			return err
+		}
+		listener, err := installListener(socketToListener(), seccompFilterFlagWaitKillableRecv)
+		if err != nil {
+			return err
+		}
+		listeners <- listener
+		// At most `calls`, or for `bound`: the old jail answered a held descriptor within a quarter second here.
+		end := time.Now().Add(bound)
+		for i := 0; i < calls && len(wrong) < 5 && time.Now().Before(end); i++ {
+			// Syscall, not RawSyscall: blocked in the kernel until the jail answers, this thread gives up its P, so the
+			// jail's thread can run on a host with few CPUs (GOMAXPROCS 1 or 2).
+			fd, _, e := syscall.Syscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+			if e != 0 {
+				wrong = append(wrong, fmt.Sprintf("call %d: %s", i, errText(e)))
+				continue
+			}
+			domain, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_DOMAIN)
+			if fd <= 2 || err != nil || domain != syscall.AF_INET {
+				// Not a socket of this call's: left open, since it is another descriptor of this process (stdio at 0 to 2).
+				wrong = append(wrong, fmt.Sprintf("call %d: descriptor %d (domain %d, %v)", i, fd, domain, err))
+				continue
+			}
+			syscall.Close(int(fd))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wrong) > 0 {
+		t.Errorf("a socket() answered while the jail's thread was signaled is not a new TCP socket: %s", strings.Join(wrong, "; "))
+	}
+}
+
 // A listener that fails while the pane runs is closed (each later socket() ENOSYS), said, and ends the pane.
 func TestAFailedListenerEndsThePane(t *testing.T) {
 	var p [2]int
@@ -456,6 +574,61 @@ func TestPaneRowsByThePortRuleAlone(t *testing.T) {
 	for _, need := range r.Needs {
 		if need.Blocked {
 			t.Errorf("not met: %s (%s)", need.Row, need.Answer)
+		}
+	}
+}
+
+// sendAs answers NOTIF_SEND for the test's length as the kernel would, from `answers` in turn (the last one again once
+// they run out), and keeps every answer the jail tried to send.
+func sendAs(t *testing.T, answers ...error) *[]seccompNotifResp {
+	t.Helper()
+	sent := &[]seccompNotifResp{}
+	real := notifSend
+	notifSend = func(_ int, resp *seccompNotifResp) error {
+		*sent = append(*sent, *resp)
+		if len(*sent) > 100 {
+			t.Fatal("NOTIF_SEND tried more than 100 times")
+		}
+		return answers[min(len(*sent), len(answers))-1]
+	}
+	t.Cleanup(func() { notifSend = real })
+	return sent
+}
+
+// A call the pane may not make is refused with EPERM. NOTIF_SEND takes the listener's lock interruptibly, so a signal
+// can end it with EINTR before the answer went: the jail sends it again, or the CLI's call waits forever.
+func TestARefusalASignalInterruptedIsSentAgain(t *testing.T) {
+	sent := sendAs(t, syscall.EINTR, syscall.EINTR, nil)
+	var said bytes.Buffer
+	answerSocket(-1, seccompNotif{id: 7, data: seccompData{arch: ^native.audit}}, &said)
+	if len(*sent) != 3 {
+		t.Fatalf("NOTIF_SEND tried %d times, want 3 (two EINTRs, then sent)", len(*sent))
+	}
+	for i, resp := range *sent {
+		if resp.id != 7 || resp.errno != -int32(syscall.EPERM) {
+			t.Errorf("try %d sent id %d errno %d, want id 7 errno %d", i+1, resp.id, resp.errno, -int32(syscall.EPERM))
+		}
+	}
+	if said.Len() != 0 {
+		t.Errorf("said %q for an answer that went, want nothing", said.String())
+	}
+}
+
+// An answer the kernel refuses for any reason but the caller being gone leaves the CLI's socket() waiting: the pane's
+// log says so. A caller gone (ENOENT) is no news.
+func TestAnAnswerThatCouldNotBeSentIsSaid(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		said bool
+	}{{syscall.EBADF, true}, {syscall.ENOENT, false}} {
+		sent := sendAs(t, c.err)
+		var said bytes.Buffer
+		answerSocket(-1, seccompNotif{id: 9, data: seccompData{arch: ^native.audit}}, &said)
+		if len(*sent) != 1 {
+			t.Errorf("%v: NOTIF_SEND tried %d times, want 1", c.err, len(*sent))
+		}
+		if got := strings.Contains(said.String(), "was not answered"); got != c.said {
+			t.Errorf("%v: said %q, want a line saying the call was not answered: %v", c.err, said.String(), c.said)
 		}
 	}
 }

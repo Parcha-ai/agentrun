@@ -18,7 +18,7 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { startClaudeAttach, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf, claudeCwd, claudeResumeOf, ROLLOUT: claudeDriverRollout } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
@@ -89,6 +89,13 @@ test("a Claude Code pane: its CLI's words, its driver, its conversations' folder
   assert.equal(PANE_SH, fileURLToPath(new URL("../dist/runner/pane-sh.js", import.meta.url)), "the prefix's program is the package's own dist/runner/pane-sh.js");
   assert.equal(linkScript("/workspace"), "");
   assert.match(linkScript("/srv/it's"), /ln -s \/workspace '\/srv\/it'\\''s'/);
+});
+
+test("a Claude pane's proxy takes the betas the pinned CLI's terminal UI sends (its structured side requests' among them) and still refuses any other", async () => {
+  const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
+  assert.equal(CLAUDE_PANE_STRUCTURED_BETA, "structured-outputs-2025-12-15");
+  for (const beta of ["claude-code-20250219", CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA, `claude-code-20250219,${CLAUDE_PANE_STRUCTURED_BETA}`]) assert.equal(policy.header("anthropic-beta", beta), beta, beta);
+  assert.throws(() => policy.header("anthropic-beta", "files-api-2025-04-14"), /not one the pinned CLI sends/);
 });
 
 test("the session's file server has a name no agent's MCP server can take, so an agent's server named `sandbox` sits beside it and never replaces it", () => {
@@ -177,6 +184,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary: cli,
     path: process.env.PATH,
+    // An output bound below Claude Code's own and the pane's: every request the CLI sends asks for no more.
+    outputTokens: 8_000,
     // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
     // the image's, missing here: none.
     ...(JAIL ? { jail: JAIL } : {}),
@@ -242,7 +251,14 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.deepEqual(offered, [...CLAUDE_PANE_BUILTINS, ...["edit", "read", "write"].map((tool) => `mcp__${SANDBOX_MCP}__${tool}`)].sort(), "its tools: the pane's built-ins and the sandbox's files, nothing that reads the runner");
   assert.ok(answers.some((r) => (r.headers["anthropic-beta"] ?? "").includes(CLAUDE_PANE_BETA)), "the terminal UI's beta passed the policy");
   assert.ok(model.messages().every((r) => r.status === 200), JSON.stringify(model.messages().map((r) => [r.status, r.refused])));
+  // Nothing the pinned CLI sends in its terminal UI is refused by the run's proxy (a side request's beta among them): a
+  // refusal there never reaches the fake model above, so it is read from the session's log.
+  assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
+  // CLAUDE_CODE_MAX_OUTPUT_TOKENS held: the CLI asked for at most the pane's bound in every request, answer and side
+  // request alike, so the run's cap holds at most that much output for each.
+  const asked = model.messages().map((r) => r.body.max_tokens);
+  assert.ok(asked.length >= 3 && asked.every((n) => Number.isInteger(n) && n <= 8_000), `every request's max_tokens within the bound: ${JSON.stringify(asked)}`);
   const last = answers.at(-1);
   const results = toolResults(last.messages);
   // The stand-in sandbox runs /workspace as the folder bound there: its pwd is that folder, the runner's never.

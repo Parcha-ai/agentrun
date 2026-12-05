@@ -7,6 +7,7 @@ import { Banner, Button, buttonVariants, ConfirmDialog, Input } from "@/componen
 import { pageBodyClass, pageClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { type Agent, editBody, same, type SaveProblem, saveError, workflowIssues } from "@/lib/agentForm";
 import { type Client, ClientError } from "@/lib/client";
+import { samplesOf, type TemplateSamples } from "@/lib/templateSamples";
 import type { Upload } from "@/lib/uploads";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
@@ -33,6 +34,8 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
   const [problem, setProblem] = useState<SaveProblem | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  // The samples of the template the agent was applied from, as served now: the Run dialog offers them.
+  const [samples, setSamples] = useState<TemplateSamples | undefined>(undefined);
   const [tries, setTries] = useState(0);
   const nodeFormOptions = useMemo<NodeFormOptions | undefined>(() => (capabilities ? { capabilities } : undefined), [capabilities]);
   const shown = useRef(true);
@@ -44,6 +47,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
       if (!live) return;
       setAgent(a); setEtag(t); setProblem(null); setSaved(null);
       setText(pretty(a.definition.workflow));
+      void samplesOf(v2, a.template?.id).then((found) => { if (live) setSamples(found); });
     }, (e) => { if (live) setLoadError(problemOf(e).message); });
     return () => { live = false; };
   }, [v2, agentId, tries]);
@@ -119,7 +123,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
             serverIssues={issues} validate={v2.validateWorkflow} tools={agent.definition.tools} nodeFormOptions={nodeFormOptions} />
         </div>
       </div>
-      {running && <WorkflowRunDialog agent={agent} v2={v2} go={go} onClose={() => setRunning(false)} upload={upload} limits={limits} />}
+      {running && <WorkflowRunDialog agent={agent} v2={v2} go={go} onClose={() => setRunning(false)} upload={upload} limits={limits} samples={samples} />}
       <ConfirmDialog open={guard.asking} title="Leave without saving?" confirm="Leave" cancel="Stay" onConfirm={guard.leave} onCancel={guard.stay}>
         {saving ? "A save is on its way. Leaving now drops any edit it does not carry, and every edit if it fails." : dirty ? "The workflow's edits are not saved. Leaving drops them." : "The edits are saved now: leaving drops nothing."}
       </ConfirmDialog>

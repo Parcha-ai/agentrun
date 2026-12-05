@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowRunDialog } from "./WorkflowRunDialog";
 import type { Agent } from "@/lib/agentForm";
 import type { Client } from "@/lib/client";
+import type { Sample } from "@/lib/templateSamples";
 import type { Upload, UploadedFile } from "@/lib/uploads";
 import { pick, picker } from "@/test/picker";
 
@@ -21,15 +22,16 @@ const workflowWith = (properties: Record<string, unknown>, example: Record<strin
   schemas: { Input: { type: "object", properties, examples: [example] } },
 });
 
-function open(workflow: unknown) {
-  const pending: { name: string; resolve: (f: UploadedFile) => void }[] = [];
-  const upload: Upload = (file) => new Promise((resolve) => { pending.push({ name: file.name, resolve }); });
+function open(workflow: unknown, more: Record<string, unknown> = {}) {
+  const pending: { name: string; resolve: (f: UploadedFile) => void; reject: (e: Error) => void }[] = [];
+  const upload: Upload = (file) => new Promise((resolve, reject) => { pending.push({ name: file.name, resolve, reject }); });
   const startRun = vi.fn(async () => ({ status: 202, run: { run_id: "run_1" } }));
-  const v2 = { startRun, deleteUpload: vi.fn(async () => "") } as unknown as Client;
+  const deleteUpload = vi.fn(async (_id: string) => "");
+  const v2 = { startRun, deleteUpload } as unknown as Client;
   const agent = { agent_id: "wf", revision: "wf-r1", definition: { name: "Judge", workflow } } as unknown as Agent;
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(createElement(WorkflowRunDialog, { agent, v2, go: vi.fn(), onClose: vi.fn(), upload })));
+  act(() => root!.render(createElement(WorkflowRunDialog, { agent, v2, go: vi.fn(), onClose: vi.fn(), upload, ...more })));
   const input = () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="The workflow\'s input, as JSON"]')!;
   const attach = async (...names: string[]) => {
     await act(async () => {
@@ -43,13 +45,14 @@ function open(workflow: unknown) {
     const p = pending[i]!;
     await act(async () => { p.resolve({ file_id: `file_${++n}`, path: p.name, size_bytes: 4, content_type: "application/pdf", sha256: "a".repeat(64), status: "ready" }); });
   };
+  const refused = async (i: number) => { await act(async () => { pending[i]!.reject(new Error("the store is full")); }); };
   const text = () => document.body.textContent ?? "";
   const click = async (label: RegExp) => {
     const b = [...document.querySelectorAll<HTMLElement>("button")].find((x) => label.test((x.getAttribute("aria-label") ?? x.textContent ?? "").trim()));
     expect(b, `a control ${label}`).toBeTruthy();
     await act(async () => { b!.click(); });
   };
-  return { input, attach, sent, text, click, startRun };
+  return { input, attach, sent, refused, text, click, startRun, pending, deleteUpload };
 }
 
 describe("WorkflowRunDialog", () => {
@@ -99,5 +102,95 @@ describe("WorkflowRunDialog", () => {
     await page.sent(0);
     expect(JSON.parse(page.input().value)).toEqual({ company: "Acme" });
     expect(page.text()).toContain("The run finds them at inputs/a.pdf");
+  });
+
+  it("runs on a template's sample: its input, its files fetched and attached in order, their paths in the input; another sample takes their place", async () => {
+    const samples: Sample[] = [
+      { name: "clean", title: "A clean packet", files: [{ path: "samples/coi.pdf", size: 4 }, { path: "samples/bank.pdf", size: 4 }], input: { company: "Acme", documents: ["inputs/coi.pdf", "inputs/bank.pdf"] } },
+      { name: "altered", title: "An altered certificate", files: [{ path: "samples/forged.pdf", size: 4 }], input: { company: "Acme", documents: ["inputs/forged.pdf"] } },
+    ];
+    const fetched: string[] = [];
+    const fetchSample = vi.fn(async (template: string, path: string) => { fetched.push(`${template}:${path}`); return new File(["%PDF"], path.slice("samples/".length), { type: "application/pdf" }); });
+    const page = open(workflowWith({ company: { type: "string" }, documents: strings }, { company: "", documents: [] }), { samples: { template: "kyb-docs", list: samples }, fetchSample });
+    expect(page.text()).toContain("as the template serves them now");
+    await pick(picker(document, "Sample")!, "clean");
+    expect(fetched).toEqual(["kyb-docs:samples/coi.pdf", "kyb-docs:samples/bank.pdf"]);
+    expect(page.pending.map((x) => x.name)).toEqual(["coi.pdf", "bank.pdf"]);
+    await page.sent(1);
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ company: "Acme", documents: ["inputs/coi.pdf", "inputs/bank.pdf"] });
+    await pick(picker(document, "Sample")!, "altered");
+    expect(page.deleteUpload.mock.calls.map((c) => c[0]).sort()).toEqual(["file_1", "file_2"]);
+    await page.sent(2);
+    expect(JSON.parse(page.input().value)).toEqual({ company: "Acme", documents: ["inputs/forged.pdf"] });
+    await page.click(/^Start run$/);
+    expect(page.startRun).toHaveBeenCalledWith("wf", { input: { company: "Acme", documents: ["inputs/forged.pdf"] }, revision: "wf-r1", file_ids: ["file_3"] }, expect.any(String));
+  });
+
+  it("holds Start while a sample's files are on their way, lets None drop them unattached, and a replacing sample's files fit where the ones being removed were", async () => {
+    const samples: Sample[] = [
+      { name: "two", title: "Two files", files: [{ path: "samples/a.pdf", size: 4 }, { path: "samples/b.pdf", size: 4 }], input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] } },
+      { name: "one", title: "One file", files: [{ path: "samples/c.pdf", size: 4 }], input: { documents: ["inputs/c.pdf"] } },
+    ];
+    const held: (() => void)[] = [];
+    const fetchSample = (_t: string, path: string) => new Promise<File>((resolve) => { held.push(() => resolve(new File(["%PDF"], path.slice(8)))); });
+    const page = open(workflowWith({ documents: strings }, { documents: [] }), { samples: { template: "t", list: samples }, fetchSample, limits: { max_files_per_run: 2, max_upload_bytes: 1 << 20 } });
+    page.deleteUpload.mockImplementation(() => new Promise(() => {}));
+    const startButton = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Start run")!;
+    await pick(picker(document, "Sample")!, "two");
+    expect(startButton().disabled).toBe(true);
+    await pick(picker(document, "Sample")!, "");
+    await act(async () => { held.splice(0).forEach((go) => go()); });
+    expect(page.pending).toEqual([]);
+    await pick(picker(document, "Sample")!, "two");
+    await act(async () => { held.splice(0).forEach((go) => go()); });
+    await page.sent(0);
+    await page.sent(1);
+    await pick(picker(document, "Sample")!, "one");
+    await act(async () => { held.splice(0).forEach((go) => go()); });
+    expect(page.pending.map((x) => x.name)).toEqual(["a.pdf", "b.pdf", "c.pdf"]);
+    expect(page.text()).not.toContain("is not added");
+  });
+
+  it("holds Start while the files attached are more than a run takes: a replaced sample's file whose delete failed is back", async () => {
+    const samples: Sample[] = [
+      { name: "two", title: "Two files", files: [{ path: "samples/a.pdf", size: 4 }, { path: "samples/b.pdf", size: 4 }], input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] } },
+      { name: "one", title: "One file", files: [{ path: "samples/c.pdf", size: 4 }], input: { documents: ["inputs/c.pdf"] } },
+    ];
+    const fetchSample = async (_t: string, path: string) => new File(["%PDF"], path.slice(8));
+    const page = open(workflowWith({ documents: strings }, { documents: [] }), { samples: { template: "t", list: samples }, fetchSample, limits: { max_files_per_run: 2, max_upload_bytes: 1 << 20 } });
+    const failing: (() => void)[] = [];
+    page.deleteUpload.mockImplementation(() => new Promise((_, reject) => { failing.push(() => reject(new Error("the store is not answering"))); }));
+    await pick(picker(document, "Sample")!, "two");
+    await page.sent(0);
+    await page.sent(1);
+    await pick(picker(document, "Sample")!, "one");
+    await page.sent(2);
+    await act(async () => { failing.splice(0).forEach((fail) => fail()); });
+    const startButton = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Start run")!;
+    expect(startButton.disabled).toBe(true);
+    expect(startButton.title).toContain("at most 2 files");
+  });
+
+  it("holds Start while a sample's file did not upload, or was removed: the run would miss it; None, or the sample again, lets it go", async () => {
+    const samples: Sample[] = [
+      { name: "two", title: "Two files", files: [{ path: "samples/a.pdf", size: 4 }, { path: "samples/b.pdf", size: 4 }], input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] } },
+    ];
+    const fetchSample = async (_t: string, path: string) => new File(["%PDF"], path.slice(8));
+    const page = open(workflowWith({ documents: strings }, { documents: [] }), { samples: { template: "t", list: samples }, fetchSample });
+    const startButton = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Start run")!;
+    await pick(picker(document, "Sample")!, "two");
+    await page.sent(0);
+    await page.refused(1);
+    expect(startButton().disabled).toBe(true);
+    expect(page.text()).toContain("b.pdf is not attached");
+    await pick(picker(document, "Sample")!, "two");
+    await page.sent(2);
+    await page.sent(3);
+    expect(startButton().disabled).toBe(false);
+    await page.click(/^Remove a\.pdf$/);
+    expect(startButton().disabled).toBe(true);
+    await pick(picker(document, "Sample")!, "");
+    expect(startButton().disabled).toBe(false);
   });
 });

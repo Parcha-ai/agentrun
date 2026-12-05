@@ -95,8 +95,10 @@ export interface RunnerProcessOptions {
   dataDir: string;
   /** Most runs held at once (--loops). */
   loops?: number;
-  /** How its runs run (run-child-host.ts RunIsolation's kind): only with `uid`, each run a user of its own, does it make
-   *  the seed of Codex's state databases (adapters.ts startCodexStateSeed). None said: as `process`, no seed. */
+  /** How its runs run (run-child-host.ts RunIsolation's kind): with `uid`, each run a user of its own, it makes the seed
+   *  of Codex's state databases on disk beside its claims; with `process`, each run a process of its own user, it holds
+   *  the seed in memory, made before its first claim (adapters.ts startCodexStateSeed). None said: its runs in this
+   *  process, no seed. */
   runsAs?: "uid" | "process";
   /** How long close() lets each busy run finish its turn (--drain-timeout; RunnerOptions.drainMs). Default 0. */
   drainMs?: number;
@@ -364,10 +366,14 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     await sweepEndedScratch(store, options.dataDir, { log: warn });
     // And the folders under this machine's temporary folder that workflow runs which ended left (workflow-temp.ts).
     await sweepEndedWorkflowTemp(store, tmpdir(), { log: warn });
-    // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
-    // load, so each starts on a copy instead of making its own (adapters.ts startCodexStateSeed). A Codex run claimed
-    // before it is made starts without it, as without one.
-    seeding = (await import("../adapters.js")).startCodexStateSeed(options.dataDir, env, warn, { runsAs: options.runsAs ?? "process" });
+    // The seed of Codex's state databases, made once for the binary its Codex runs load, so each starts on a copy instead
+    // of making its own (adapters.ts startCodexStateSeed). With runs of a user of their own, beside its claims, never ahead
+    // of them: a Codex run claimed before it is made starts without it, as without one. With runs of its own user, held in
+    // memory and made before its first claim, so no run of its own can write the make's folder; waited for at most
+    // CODEX_SEED_WAIT_MS, and at once when no Codex is installed.
+    const started = (await import("../adapters.js")).startCodexStateSeed(options.dataDir, env, warn, options.runsAs ? { runsAs: options.runsAs } : {});
+    seeding = started;
+    if (options.runsAs === "process") await started.ready();
     // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts),
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.

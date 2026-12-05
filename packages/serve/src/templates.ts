@@ -33,6 +33,7 @@ import { MOVE_FIELD } from "./trigger-composio.js";
 import { firedInput, sampleFiredInput, triggerBodyIssues } from "./triggers.js";
 import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
+import { MAX_FILES_PER_RUN, MESSAGE_FILE, pathProblem } from "./uploads.js";
 import { schemaCheck } from "./answer-json.js";
 import { webFixtureOf } from "./web-fake.js";
 import { workspaceNow } from "./workspace-scope.js";
@@ -59,7 +60,7 @@ export const GRADER_TYPES = ["llm", "regex", "tool_used", "file_exists", "mailbo
  *  `none`, no shell, the file tools alone. Apply takes the first this server meets now (pickComputer). */
 export const COMPUTER_ENTRIES = ["shell", "none"] as const;
 export type ComputerEntry = (typeof COMPUTER_ENTRIES)[number];
-const FIELDS = ["name", "display_name", "version", "description", "license", "author", "repository", "category", "tags", "harness", "model", "effort", "tools", "mcp", "tool_policy", "computer", "needs", "checkout", "parameters", "inputs", "secrets", "budget", "learning", "approvals", "triggers", "output", "workflow"];
+const FIELDS = ["name", "display_name", "version", "description", "license", "author", "repository", "category", "tags", "harness", "model", "effort", "tools", "mcp", "tool_policy", "computer", "needs", "checkout", "parameters", "inputs", "secrets", "budget", "learning", "approvals", "triggers", "output", "workflow", "samples"];
 /** The manifest fields only an agentic package has: a workflow package's agent is its workflow, whose nodes carry their
  *  own tiers, tools, input and output (a workflow revision keeps none of these: validate.ts definitionIssues). */
 const AGENTIC_FIELDS = ["harness", "model", "effort", "tools", "mcp", "tool_policy", "computer", "needs", "checkout", "inputs", "output", "learning"] as const;
@@ -86,6 +87,11 @@ const PARAMETER = /^[a-z][a-z0-9_]{0,63}$/;
 export const PACKAGE_SECRETS: readonly string[] = [...new Set([...TOOL_KEY_ROWS.flatMap((row) => row.fields as readonly string[]), ...MODEL_KEYS.map((row) => row.field)])];
 /** A package's bounds (manifest.ts, where `agentrun deploy` reads them too). */
 export { MAX_EVAL_FILE_BYTES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES };
+/** A sample file's limit, and the samples/ files' together: outside the agent's bytes, as evals/ is. */
+export const MAX_SAMPLE_FILE_BYTES = 8 << 20;
+export const MAX_SAMPLE_BYTES = 32 << 20;
+/** The most samples a package names. */
+const MAX_SAMPLES = 20;
 /** A parameter's sample, of its type, for the check that compiles a package before any apply. */
 const SAMPLES = { string: "x", number: 1, integer: 1, boolean: true } as const;
 /** A string of each format a parameter (or a list parameter's items) may say, for that check. */
@@ -260,7 +266,14 @@ export type Package = {
   /** The names of its rules/ files (each one in `skills` beside every SKILL.md), so an export writes them as rules/ again. */
   rules?: string[];
   evals: string[];
+  /** Its samples (agent.md's `samples`): files under samples/ a person runs the agent on, each with its run's input. */
+  samples?: PackageSample[];
+  /** A sample file's bytes, by its path in the package (`samples/<file>`): only with samples. */
+  readSample?: (path: string) => Buffer;
 };
+
+/** A sample: its files (each attached to the run lands at inputs/<file>), each with its size, and the run's input. */
+export type PackageSample = { name: string; title: string; files: { path: string; size: number }[]; input: Json };
 
 /** A package that does not check: every problem, each naming its file. */
 export class PackageError extends Error {
@@ -496,6 +509,7 @@ export type PackageFiles = {
   kind(path: string): "dir" | "file" | "other" | undefined;
   size(path: string): number;
   text(path: string): string;
+  bytes(path: string): Buffer;
 };
 
 /** A package's folder on disk: each entry as lstat sees it, so a link is an entry of its own kind, never followed. */
@@ -510,6 +524,7 @@ export function folderFiles(dir: string): PackageFiles {
     },
     size: (path) => lstatSync(join(dir, path)).size,
     text: (path) => readFileSync(join(dir, path), "utf8"),
+    bytes: (path) => readFileSync(join(dir, path)),
   };
 }
 
@@ -531,6 +546,7 @@ export function memoryFiles(name: string, where: string, files: ReadonlyMap<stri
     kind,
     size: (path) => files.get(path)?.length ?? 0,
     text: (path) => files.get(path)?.toString("utf8") ?? "",
+    bytes: (path) => files.get(path) ?? Buffer.alloc(0),
   };
 }
 
@@ -695,7 +711,7 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   if (src.kind("") !== "dir") throw new PackageError(dir, ["it is not a folder: a package is one"]);
   if (kind(MANIFEST) !== "file") throw new PackageError(dir, [`${MANIFEST}: missing: a package is a folder with agent.md (its manifest in the front matter, the agent's instructions in the body)`]);
   for (const entry of entries("")) {
-    if (entry.isDirectory() && !["skills", "rules", "evals"].includes(entry.name)) bad(`${entry.name}/`, "a package's folders are skills/, rules/ and evals/");
+    if (entry.isDirectory() && !["skills", "rules", "evals", "samples"].includes(entry.name)) bad(`${entry.name}/`, "a package's folders are skills/, rules/, evals/ and samples/");
   }
   // Bounded before anything is read: a file, the files together, and how many there are.
   // The agent's files' bytes (evals/ is the package's own test data, never part of an agent) under POST /v2/agents'
@@ -703,13 +719,18 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   // file under evals/ an agent is given all the same (the answer's schema, which becomes its output_schema and is in its
   // instructions) keeps the agent's limits: checked once the manifest names it, before it is read.
   const listed = files("");
-  const all = listed.filter((path) => !path.startsWith("evals/"));
+  // samples/ is the package's too, never the agent's: each file under MAX_SAMPLE_FILE_BYTES, together MAX_SAMPLE_BYTES.
+  const all = listed.filter((path) => !path.startsWith("evals/") && !path.startsWith("samples/"));
+  const sampleFiles = listed.filter((path) => path.startsWith("samples/"));
+  const sampleBytes = sampleFiles.reduce((sum, path) => sum + src.size(path), 0);
   const sizes = all.map((path) => [path, src.size(path)] as const);
   const agentBytes = sizes.reduce((sum, [, size]) => sum + size, 0);
   const limits = [
     ...listed.filter((path) => path.startsWith("evals/") && src.size(path) > MAX_EVAL_FILE_BYTES).map((path) => `${path}: is over ${MAX_EVAL_FILE_BYTES} bytes, an eval file's limit`),
     ...sizes.filter(([, size]) => size > MAX_FILE_BYTES).map(([path]) => `${path}: is over ${MAX_FILE_BYTES} bytes, a package file's limit`),
     ...(agentBytes > MAX_PACKAGE_BYTES ? [`the package's files are over ${MAX_PACKAGE_BYTES} bytes together, POST /v2/agents' own limit`] : []),
+    ...sampleFiles.filter((path) => src.size(path) > MAX_SAMPLE_FILE_BYTES).map((path) => `${path}: is over ${MAX_SAMPLE_FILE_BYTES} bytes, a sample file's limit`),
+    ...(sampleBytes > MAX_SAMPLE_BYTES ? [`samples/: its files are over ${MAX_SAMPLE_BYTES} bytes together, the samples' limit`] : []),
     ...(listed.length > MAX_PACKAGE_FILES ? [`the package holds over ${MAX_PACKAGE_FILES} files`] : []),
   ];
   if (limits.length) throw new PackageError(dir, [...problems, ...limits]);
@@ -1064,6 +1085,39 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
     }
   }
 
+  // samples/: the files a person runs the agent on, each named by a sample in `samples` with its run's input (checked
+  // against the package's input schema here, a workflow's input with its workflow: workflowPackageProblems). Named,
+  // never inferred from an input. A file sits in samples/ itself, so its name is its place in the run, inputs/<file>.
+  const runSamples: PackageSample[] = [];
+  for (const path of sampleFiles) {
+    // An import is read from memory, so a name POST /files refuses (past 255 bytes) is caught here, not at the run.
+    const input = `inputs/${path.slice("samples/".length)}`, problem = pathProblem(input);
+    if (path.split("/").length > 2) bad(path, "samples/ holds files alone, no folders");
+    else if (problem) bad(path, `a run takes it as ${input}, and the upload refuses that: ${problem}`);
+  }
+  // A run's opening message is its inputs/message.md (uploads.ts MESSAGE_FILE), so an attached file of that name is renamed.
+  if (sampleFiles.includes(`samples/${MESSAGE_FILE}`)) bad(`samples/${MESSAGE_FILE}`, `inputs/${MESSAGE_FILE} is a run's opening message, so a sample file takes another name`);
+  if (f.samples !== undefined && !(Array.isArray(f.samples) && f.samples.length >= 1 && f.samples.length <= MAX_SAMPLES)) bad(MANIFEST, `samples is a list of 1 to ${MAX_SAMPLES} samples, each {name, title, files, input}`);
+  for (const [i, one] of (Array.isArray(f.samples) ? (f.samples as unknown[]) : []).entries()) {
+    const at = `samples[${i}]`;
+    if (!isObject(one)) {
+      bad(MANIFEST, `${at} is {name, title, files, input}`);
+      continue;
+    }
+    for (const issue of unknownFields(one, ["name", "title", "files", "input"])) bad(MANIFEST, `${at}: no field ${issue.field}: a sample is {name, title, files, input}`);
+    if (typeof one.name !== "string" || !NAME.test(one.name) || one.name.length > 64) bad(MANIFEST, `${at}.name is lowercase letters, digits and dashes, at most 64`);
+    else if (runSamples.some((sample) => sample.name === one.name)) bad(MANIFEST, `${at}.name: another sample is named ${one.name}`);
+    if (typeof one.title !== "string" || !one.title.trim() || one.title.length > 200) bad(MANIFEST, `${at}.title is text of 1 to 200 characters`);
+    const files = Array.isArray(one.files) && one.files.length >= 1 && one.files.length <= MAX_FILES_PER_RUN && one.files.every((path) => typeof path === "string") ? (one.files as string[]) : (bad(MANIFEST, `${at}.files is a list of 1 to ${MAX_FILES_PER_RUN} files under samples/, the most a run takes`), []);
+    if (new Set(files).size !== files.length) bad(MANIFEST, `${at}.files names a file twice`);
+    for (const path of files) if (path.split("/").length !== 2 || !sampleFiles.includes(path)) bad(MANIFEST, `${at}.files: ${path} is not a file under samples/`);
+    if (!isObject(one.input)) bad(MANIFEST, `${at}.input is its run's input, a mapping`);
+    else if (!workflow) for (const issue of inputIssues(one.input, inputSchemaOf(inputSchema), `${at}.input`)) bad(MANIFEST, `${issue.field}: ${issue.message}`);
+    runSamples.push({ name: String(one.name), title: String(one.title), files: files.map((path) => ({ path, size: sampleFiles.includes(path) ? src.size(path) : 0 })), input: isObject(one.input) ? one.input : {} });
+  }
+  const named = new Set(runSamples.flatMap((sample) => sample.files.map((file) => file.path)));
+  for (const path of sampleFiles) if (path.split("/").length === 2 && !named.has(path)) bad(path, "no sample names it: samples/ holds the files its samples name");
+
   if (problems.length) throw new PackageError(dir, [...new Set(problems)]);
   const p: Package = {
     id: name, origin: null, name, ...(typeof f.display_name === "string" ? { displayName: f.display_name } : {}), version: f.version as string, description: f.description as string,
@@ -1073,6 +1127,7 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
     ...(tools ? { tools } : {}), mcp, ...(computer ? { computer } : {}), ...(needs ? { needs } : {}), ...(toolPolicy ? { toolPolicy } : {}), ...(f.checkout === "pull_request" || f.checkout === "repository" ? { checkout: f.checkout } : {}), parameters, ...(inputSchema ? { inputSchema } : {}), secrets, ...(isObject(f.budget) ? { budget: { per_run_usd: f.budget.per_run_usd as number, ...(f.budget.max_requests !== undefined ? { max_requests: f.budget.max_requests as number } : {}) } } : {}), ...(f.learning !== undefined ? { learning: learningSettingOf(f.learning as LearningSetting) } : {}), ...(f.approvals === "ask" || f.approvals === "never" ? { approvals: f.approvals } : {}),
     triggers: triggers as Json[], ...(isObject(f.output) ? { output: { schema: f.output.schema as string } } : {}), ...(isObject(outputSchema) ? { outputSchema } : {}), instructions, skills, ...(ruleNames.length ? { rules: ruleNames.sort() } : {}), evals,
     ...(workflow ? { workflowFile: f.workflow as string, workflow } : {}),
+    ...(runSamples.length ? { samples: runSamples, readSample: (path: string) => src.bytes(path) } : {}),
   };
   // What an apply makes, made here with each parameter's default, else a sample of its type, and checked as POST
   // /v2/agents and POST /v2/triggers check their bodies (all but the agent the trigger names, which an apply makes). A
@@ -1186,9 +1241,14 @@ export async function workflowPackageProblems(p: Package): Promise<string[]> {
     const target = p.triggers[i]?.target;
     return strings(isObject(target) ? target.input : undefined).some((text) => [...text.matchAll(PLACEHOLDER)].some((m) => Object.hasOwn(fields, m[1]!) && fields[m[1]!]!.default === undefined));
   };
-  return (await workflowTriggerInputIssues(workflow, made.triggers))
+  const { validateWorkflow } = await import("@parcha/agentrun-dsl");
+  const samples = (p.samples ?? []).flatMap((sample, i) => {
+    const checked = validateWorkflow(workflow as never, { executeCode: false, input: sample.input });
+    return checked.ok ? [] : [`${MANIFEST}: samples[${i}].input: the workflow does not take it: ${checked.issues.map((issue) => `${issue.message}${issue.path ? ` (at ${issue.path})` : ""}`).join("; ")}`];
+  });
+  return [...(await workflowTriggerInputIssues(workflow, made.triggers))
     .filter((issue) => !sampled(Number(/^triggers\.(\d+)\./.exec(issue.field)?.[1])))
-    .map((issue) => `${MANIFEST}: ${issue.field.replace(/^triggers\.(\d+)\./, "triggers[$1].")}: ${issue.message}`);
+    .map((issue) => `${MANIFEST}: ${issue.field.replace(/^triggers\.(\d+)\./, "triggers[$1].")}: ${issue.message}`), ...samples];
 }
 
 /** readPackage's refusal for what workflowPackageProblems finds: every place that reads a package to keep or apply it
@@ -1216,6 +1276,7 @@ export function packageView(p: Package) {
     harness: p.harness ?? null, model: modelView(p.model), effort: p.effort ?? null, tools: p.tools ?? null, tool_policy: p.toolPolicy ?? null, computer: p.computer ?? null, needs: p.needs ?? null, checkout: p.checkout ?? null,
     mcp: p.mcp.map(({ source, toolkit, tools, required, reason, allow, pin, file }) => ({ source, toolkit, required, reason: reason ?? null, tools: tools.map((name) => ({ name, tool: mcpToolName(toolkit, name), asks: allow.includes(name) ? "allow" : "ask", ...(Object.hasOwn(pin, name) ? { pin: pin[name]! } : {}), ...(file && Object.hasOwn(file, name) ? { file: file[name]! } : {}) })) })), parameters: p.parameters, input_schema: p.inputSchema ?? null, secrets: p.secrets,
     budget: p.budget ?? null, learning: p.learning ?? false, approvals_default: p.approvals ?? "ask", triggers: p.triggers, skills: Object.keys(p.skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.slice(0, -"/SKILL.md".length)), evals: p.evals,
+    ...(p.samples ? { samples: p.samples } : {}),
   };
 }
 

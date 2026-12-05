@@ -546,6 +546,7 @@ __all__ = [
     "GetRunLearningResponseObjectProblemsItem",
     "GetRunLearningResponseObjectUsed",
     "GetRunLearningResponseObjectUsedWorkflowsItem",
+    "GetRunLearningResponseObjectWithheldItem",
     "GetRunLearningResponseObjectWorkflowsItem",
     "GetRunResponse",
     "GetRunTraceResponse",
@@ -616,6 +617,8 @@ __all__ = [
     "GetTemplateResponseTemplateModelChoicesItem",
     "GetTemplateResponseTemplateModelTiersHere",
     "GetTemplateResponseTemplateOutput",
+    "GetTemplateResponseTemplateSamplesItem",
+    "GetTemplateResponseTemplateSamplesItemFilesItem",
     "GetTemplateResponseTemplateToolPolicy",
     "GetTemplateResponseTemplateToolPolicyFal",
     "GetTimelineResponse",
@@ -729,6 +732,8 @@ __all__ = [
     "ImportTemplateResponseTemplateModelChoicesItem",
     "ImportTemplateResponseTemplateModelTiersHere",
     "ImportTemplateResponseTemplateOutput",
+    "ImportTemplateResponseTemplateSamplesItem",
+    "ImportTemplateResponseTemplateSamplesItemFilesItem",
     "ImportTemplateResponseTemplateToolPolicy",
     "ImportTemplateResponseTemplateToolPolicyFal",
     "InputIssue",
@@ -884,6 +889,8 @@ __all__ = [
     "ListTemplatesResponseTemplatesItemModelChoicesItem",
     "ListTemplatesResponseTemplatesItemModelTiersHere",
     "ListTemplatesResponseTemplatesItemOutput",
+    "ListTemplatesResponseTemplatesItemSamplesItem",
+    "ListTemplatesResponseTemplatesItemSamplesItemFilesItem",
     "ListTemplatesResponseTemplatesItemToolPolicy",
     "ListTemplatesResponseTemplatesItemToolPolicyFal",
     "ListToolKeysResponse",
@@ -3635,7 +3642,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunSummaryWorkflow | None
     workflow_calls: list[RunSummaryWorkflowCallsItem] | None
-    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held"] | None
+    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
 
 
 RunStatus: TypeAlias = "Literal[\"queued\", \"working\", \"paused\", \"input_required\", \"completed\", \"failed\", \"cancelled\"]"
@@ -6206,7 +6213,7 @@ class Run(_RunRequired, total=False):
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
-    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held"] | None
+    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
 
 
 class _RunResultRequired(TypedDict):
@@ -8586,6 +8593,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     seed_failed: Literal["unreadable", "not_copied", "other_disk"] | None
     seed_waited: Literal["ended", "timed_out"] | None
     learned_chars: int
+    withheld: list[GetRunLearningResponseObjectWithheldItem]
     merged: str | None
     workflows: list[GetRunLearningResponseObjectWorkflowsItem]
     corrections: int
@@ -8599,6 +8607,11 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
 
 class GetRunLearningResponseObject(_GetRunLearningResponseObjectRequired, total=False):
     graded: GetRunLearningResponseObjectGraded
+
+
+class GetRunLearningResponseObjectWithheldItem(TypedDict):
+    item: str
+    why: Literal["refused", "unjudged"]
 
 
 class _GetRunLearningResponseObjectWorkflowsItemRequired(TypedDict):
@@ -9443,6 +9456,7 @@ class Features(_FeaturesRequired, total=False):
     thinking: list[str]
     learning: Literal["on", "off"]
     caller: bool
+    caller_revoke: bool
     replay_only: bool
     tool_quotas: bool
     tool_quota_check: bool
@@ -9787,6 +9801,7 @@ class _CapabilitiesToolsItemRequired(TypedDict):
 class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     blurb: str
     output_schema: dict[str, Any]
+    input_schema: dict[str, Any]
     call_only: bool
     meta: bool
     sandbox_only: bool
@@ -10309,7 +10324,7 @@ class GetTemplateResponse(TypedDict):
     console_url: str
 
 
-class GetTemplateResponseTemplate(TypedDict):
+class _GetTemplateResponseTemplateRequired(TypedDict):
     id: str
     bundled: bool
     source: str | None
@@ -10346,6 +10361,10 @@ class GetTemplateResponseTemplate(TypedDict):
     triggers: list[dict[str, Any]]
     skills: list[str]
     evals: list[str]
+
+
+class GetTemplateResponseTemplate(_GetTemplateResponseTemplateRequired, total=False):
+    samples: list[GetTemplateResponseTemplateSamplesItem]
 
 
 class _GetTemplateResponseTemplateAuthorRequired(TypedDict):
@@ -10452,6 +10471,18 @@ class GetTemplateResponseTemplateBudget(_GetTemplateResponseTemplateBudgetRequir
     max_requests: int
 
 
+class GetTemplateResponseTemplateSamplesItem(TypedDict):
+    name: str
+    title: str
+    files: list[GetTemplateResponseTemplateSamplesItemFilesItem]
+    input: dict[str, Any]
+
+
+class GetTemplateResponseTemplateSamplesItemFilesItem(TypedDict):
+    path: str
+    size: int
+
+
 class ImportTemplateBody(TypedDict, total=False):
     source: str
     files: list[ImportTemplateBodyFilesItem]
@@ -10476,7 +10507,7 @@ class ImportTemplateResponse(TypedDict):
     console_url: str
 
 
-class ImportTemplateResponseTemplate(TypedDict):
+class _ImportTemplateResponseTemplateRequired(TypedDict):
     id: str
     bundled: bool
     source: str | None
@@ -10513,6 +10544,10 @@ class ImportTemplateResponseTemplate(TypedDict):
     triggers: list[dict[str, Any]]
     skills: list[str]
     evals: list[str]
+
+
+class ImportTemplateResponseTemplate(_ImportTemplateResponseTemplateRequired, total=False):
+    samples: list[ImportTemplateResponseTemplateSamplesItem]
 
 
 class _ImportTemplateResponseTemplateAuthorRequired(TypedDict):
@@ -10619,11 +10654,23 @@ class ImportTemplateResponseTemplateBudget(_ImportTemplateResponseTemplateBudget
     max_requests: int
 
 
+class ImportTemplateResponseTemplateSamplesItem(TypedDict):
+    name: str
+    title: str
+    files: list[ImportTemplateResponseTemplateSamplesItemFilesItem]
+    input: dict[str, Any]
+
+
+class ImportTemplateResponseTemplateSamplesItemFilesItem(TypedDict):
+    path: str
+    size: int
+
+
 class ListTemplatesResponse(TypedDict):
     templates: list[ListTemplatesResponseTemplatesItem]
 
 
-class ListTemplatesResponseTemplatesItem(TypedDict):
+class _ListTemplatesResponseTemplatesItemRequired(TypedDict):
     id: str
     bundled: bool
     source: str | None
@@ -10660,6 +10707,10 @@ class ListTemplatesResponseTemplatesItem(TypedDict):
     triggers: list[dict[str, Any]]
     skills: list[str]
     evals: list[str]
+
+
+class ListTemplatesResponseTemplatesItem(_ListTemplatesResponseTemplatesItemRequired, total=False):
+    samples: list[ListTemplatesResponseTemplatesItemSamplesItem]
 
 
 class _ListTemplatesResponseTemplatesItemAuthorRequired(TypedDict):
@@ -10764,6 +10815,18 @@ class _ListTemplatesResponseTemplatesItemBudgetRequired(TypedDict):
 
 class ListTemplatesResponseTemplatesItemBudget(_ListTemplatesResponseTemplatesItemBudgetRequired, total=False):
     max_requests: int
+
+
+class ListTemplatesResponseTemplatesItemSamplesItem(TypedDict):
+    name: str
+    title: str
+    files: list[ListTemplatesResponseTemplatesItemSamplesItemFilesItem]
+    input: dict[str, Any]
+
+
+class ListTemplatesResponseTemplatesItemSamplesItemFilesItem(TypedDict):
+    path: str
+    size: int
 
 
 class ListToolKeysResponse(TypedDict):
@@ -13190,6 +13253,7 @@ OPERATIONS: dict[str, Operation] = {
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getTemplateSample": Operation(method="GET", path="/templates/{template}/samples/{file}", path_params=("template", "file"), multi_segment=(), query=(), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getTriggerFiring": Operation(method="GET", path="/triggers/{trigger_id}/firings/{firing_id}", path_params=("trigger_id", "firing_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceArchil": Operation(method="GET", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13727,6 +13791,14 @@ class LocalResource(Group):
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""
         return self._call("getSuggestion", (suggestion_id,), None, {"name": name}, timeout=timeout)
+
+    @overload
+    def get_template_sample(self, template: str, file: str, *, stream: Literal[False] = False, timeout: float | None = None) -> bytes: ...
+    @overload
+    def get_template_sample(self, template: str, file: str, *, stream: Literal[True], timeout: float | None = None) -> StreamedResponse: ...
+    def get_template_sample(self, template: str, file: str, *, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
+        """A file one of a template package's samples names (GET /templates/{template}/samples/{file})."""
+        return self._call("getTemplateSample", (template, file), None, None, timeout=timeout, stream=stream)
 
     def get_trigger_conversation(self, trigger_id: str, key: str, *, timeout: float | None = None) -> GetTriggerConversationResponse:
         """One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key})."""

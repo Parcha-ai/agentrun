@@ -163,7 +163,8 @@ test("two parameters with no default that name two nodes are the apply's to chec
   const both = { ...flow, root: { node: "chain", steps: [step("${parameters.first}", "answer"), step("${parameters.first}", "again")] } };
   const twice = await workflowPackageProblems(readPackage(await pkg(t, { manifest, flow: both })));
   assert.equal(twice.length, 1, twice.join("\n"));
-  assert.match(twice[0], /^triage\.workflow\.json: .*unique labels/);
+  // At the second node, as every other issue of the workflow is.
+  assert.match(twice[0], /^triage\.workflow\.json\/root\/steps\/1: .*unique labels/);
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const server = await serve(t, { templates: join(dir, "..") });
   const owner = asOwner(server);

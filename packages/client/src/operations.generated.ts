@@ -590,7 +590,7 @@ export type RunSummary = {
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
   }> | null;
-  first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+  first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
 
 export type RunStatus = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
@@ -976,7 +976,7 @@ export type Run = {
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
   }> | null;
-  first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+  first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
 
 export type RunResult = {
@@ -1383,6 +1383,7 @@ export type Capabilities = {
     nodes: boolean;
     calls: boolean;
     output_schema?: Record<string, unknown>;
+    input_schema?: Record<string, unknown>;
     call_only?: boolean;
     meta?: boolean;
     sandbox_only?: boolean;
@@ -1519,6 +1520,7 @@ export type Features = {
   thinking?: Array<string>;
   learning?: "on" | "off";
   caller?: boolean;
+  caller_revoke?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
   tool_quota_check?: boolean;
@@ -3895,6 +3897,8 @@ export type GetSuggestionResponse = {
   };
 };
 
+/** A file one of a template package's samples names (GET /templates/{template}/samples/{file}). */
+
 /** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
 export type GetTriggerConversationResponse = {
   key: string;
@@ -5600,6 +5604,10 @@ export type GetRunLearningResponse = {
   seed_failed: "unreadable" | "not_copied" | "other_disk" | null;
   seed_waited: "ended" | "timed_out" | null;
   learned_chars: number;
+  withheld: Array<{
+    item: string;
+    why: "refused" | "unjudged";
+  }>;
   merged: string | null;
   workflows: Array<{
     file: string;
@@ -6490,6 +6498,15 @@ export type GetTemplateResponse = {
     triggers: Array<Record<string, unknown>>;
     skills: Array<string>;
     evals: Array<string>;
+    samples?: Array<{
+      name: string;
+      title: string;
+      files: Array<{
+        path: string;
+        size: number;
+      }>;
+      input: Record<string, unknown>;
+    }>;
   };
   instructions: string;
   skill_files: Record<string, string>;
@@ -6607,6 +6624,15 @@ export type ImportTemplateResponse = {
     triggers: Array<Record<string, unknown>>;
     skills: Array<string>;
     evals: Array<string>;
+    samples?: Array<{
+      name: string;
+      title: string;
+      files: Array<{
+        path: string;
+        size: number;
+      }>;
+      input: Record<string, unknown>;
+    }>;
   };
   instructions: string;
   skill_files: Record<string, string>;
@@ -6717,6 +6743,15 @@ export type ListTemplatesResponse = {
     triggers: Array<Record<string, unknown>>;
     skills: Array<string>;
     evals: Array<string>;
+    samples?: Array<{
+      name: string;
+      title: string;
+      files: Array<{
+        path: string;
+        size: number;
+      }>;
+      input: Record<string, unknown>;
+    }>;
   }>;
 };
 
@@ -8342,6 +8377,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getTemplateSample: {"method":"GET","path":"/templates/{template}/samples/{file}","pathParams":["template","file"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTriggerFiring: {"method":"GET","path":"/triggers/{trigger_id}/firings/{firing_id}","pathParams":["trigger_id","firing_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceArchil: {"method":"GET","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8685,6 +8721,8 @@ export function resources(call: Call) {
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
+      /** A file one of a template package's samples names (GET /templates/{template}/samples/{file}). */
+      getTemplateSample: <S extends boolean = false>(template: string, file: string, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("getTemplateSample", [template, file], undefined, undefined, options),
       /** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
       getTriggerConversation: (triggerId: string, key: string, options?: RequestOptions): Promise<GetTriggerConversationResponse> => call("getTriggerConversation", [triggerId, key], undefined, undefined, options),
       /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */

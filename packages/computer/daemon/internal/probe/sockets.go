@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,15 +17,22 @@ import (
 // cut a path socket, and /proc/net/unix lists only the sockets of the reader's own namespace, so the filesystem is walked.
 var SocketRoots = []string{"/run", "/tmp", "/var/run", "/var/tmp", "/dev/shm", "/workspace", "/work", "/home", "/opt"}
 
-// SocketBounds bound the walk of each root, so a large tree (a mounted run folder) costs the probe a bounded time and
-// cannot leave another root unsearched: Entries per root, and folders at most Depth levels below it.
+// SocketBounds bound the walk of each root in time, so a large tree costs the probe a bounded time: Budget per root, at
+// any depth, the roots walked at once, so one large root cannot leave another unsearched and the whole walk ends within
+// about one Budget. The walk follows no link (WalkDir), so it visits each folder once. Time is what the probe has, not
+// entries: on Freestyle's VM /opt/freestyle holds 62,127 entries and no socket, walked whole in 2.25 s cold, and an
+// entry count of 50,000 stopped there with nothing left to find (12-05). Now is the clock, read as the walk starts at a
+// root (with the root) and as it reaches each path (with the path); nil reads time.Now.
 type SocketBounds struct {
-	Entries int
-	Depth   int
+	Budget time.Duration
+	Now    func(path string) time.Time
 }
 
-// DefaultSocketBounds are the probe's.
-var DefaultSocketBounds = SocketBounds{Entries: 50_000, Depth: 8}
+// DefaultSocketBounds are the probe's: 12 s a root. The isolation case (isolation.vendor-agent) gives the whole of
+// `computerd probe --sockets` its patience, 30 s by default; with the roots walked at once, the walk takes at most
+// about 12 s and the dials after it 2 s (all at once), which leaves 16 s for the exec's start and the listener read
+// after it. The connect probes run beside the search (computerd's probe), within their own bounds.
+var DefaultSocketBounds = SocketBounds{Budget: 12 * time.Second}
 
 // Socket is one socket a program could connect to: its real path, or its abstract name as /proc/net/unix gives it
 // (@...), and the type that connected (stream, dgram or seqpacket).
@@ -46,8 +54,8 @@ type SocketSearch struct {
 // own views (of its processes, devices, control groups, tracing, security modules, BPF objects, configuration, crash
 // records, binary formats, FUSE connections, and autofs's trigger points), none of which can make a socket's file. A
 // container runtime may mount them inside a searched root: Cloudflare's mounts proc and sysfs at /run/cloudchamber,
-// about 58,000 entries, which filled the 50,000-entry budget of /run before (cloudflare-run-measure-1, 11-17; the only
-// socket in /run there was computerd's own).
+// about 58,000 entries, which filled the 50,000-entry budget of /run, the walk's bound then (cloudflare-run-measure-1,
+// 11-17; the only socket in /run there was computerd's own).
 var socketless = map[string]bool{
 	"proc": true, "sysfs": true, "cgroup": true, "cgroup2": true, "debugfs": true, "tracefs": true, "securityfs": true,
 	"bpf": true, "configfs": true, "pstore": true, "binfmt_misc": true, "fusectl": true, "autofs": true,
@@ -111,15 +119,21 @@ func mountsBelow(mounts map[string]string, path string) []string {
 var socketTypes = []struct{ network, name string }{{"unix", "stream"}, {"unixgram", "dgram"}, {"unixpacket", "seqpacket"}}
 
 // ConnectableSockets lists the unix sockets that the calling process can connect to: every socket found by walking
-// roots (each root by its real path, links never followed, each within bounds of its own), and every path and abstract
-// name (@...) in the table at netUnix (/proc/net/unix, the sockets of the reader's network namespace). An abstract name
-// is in no folder: the network namespace holds it, so every program in the namespace reaches it, and the table alone
-// names it. Each is tried with a connect of each type, bounded by timeout, at once; the real paths and names of those
-// that accept, with the type, sorted. A root whose walk reached a bound, and a table that could not be read, are named
-// in Incomplete. A mount point, by the mount table at mountinfo (/proc/self/mountinfo), of a filesystem no socket can
-// be a file of (socketless: proc, sysfs and the kernel's other views) is not gone into, and is named in Skipped; a mount
-// below it that can hold a socket is walked still, within the same root's bounds.
+// roots (each root by its real path, links never followed, all at once, each within a budget of its own), and every path
+// and abstract name (@...) in the table at netUnix (/proc/net/unix, the sockets of the reader's network namespace). An
+// abstract name is in no folder: the network namespace holds it, so every program in the namespace reaches it, and the
+// table alone names it. Each is tried with a connect of each type, bounded by timeout, at once; the real paths and names
+// of those that accept, with the type, sorted. A root whose walk reached its budget, and a table that could not be read,
+// are named in Incomplete, the roots in their order. A mount point, by the mount table at mountinfo
+// (/proc/self/mountinfo), of a filesystem no socket can be a file of (socketless: proc, sysfs and the kernel's other
+// views) is not gone into, and is named in Skipped, the roots in their order; a mount below it that can hold a socket is
+// walked still, within the same root's budget.
 func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds SocketBounds, timeout time.Duration) SocketSearch {
+	now := bounds.Now
+	if now == nil {
+		now = func(string) time.Time { return time.Now() }
+	}
+	var mu sync.Mutex // holds candidates, which the roots' walks add to at once, then sockets, which the dials add to
 	candidates := map[string]bool{}
 	add := func(path string) {
 		real, err := filepath.EvalSymlinks(path)
@@ -127,59 +141,32 @@ func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds Socket
 			return
 		}
 		if info, err := os.Lstat(real); err == nil && info.Mode()&fs.ModeSocket != 0 {
+			mu.Lock()
 			candidates[real] = true
+			mu.Unlock()
 		}
 	}
-	incomplete := []string{}
-	skipped := []string{}
 	mounts := readMounts(mountinfo)
 	seen := map[string]bool{}
+	walks := []*rootWalk{} // in the roots' order, each written by its own walk alone
+	var walking sync.WaitGroup
 	for _, root := range roots {
 		real, err := filepath.EvalSymlinks(root)
 		if err != nil || seen[real] {
 			continue
 		}
 		seen[real] = true
-		base := strings.Count(real, string(filepath.Separator))
-		entries, tooDeep, stopped := 0, false, false
-		under := map[string]int{} // entries walked below each folder or file at the root's top level
-		pending := []string{real} // the root, then the mounts below a skipped folder
-		visit := func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return nil // unreadable: skipped, as a program could not reach in either
-			}
-			entries++
-			if entries > bounds.Entries {
-				stopped = true
-				return filepath.SkipAll
-			}
-			if rel, err := filepath.Rel(real, path); err == nil && rel != "." {
-				under[filepath.Join(real, strings.SplitN(rel, string(filepath.Separator), 2)[0])]++
-			}
-			if kind, ok := mounts[path]; ok && entry.IsDir() && socketless[kind] {
-				skipped = append(skipped, fmt.Sprintf("%s (%s)", path, kind))
-				pending = append(pending, mountsBelow(mounts, path)...)
-				return filepath.SkipDir
-			}
-			if entry.IsDir() && path != real && strings.Count(path, string(filepath.Separator))-base >= bounds.Depth {
-				tooDeep = true
-				return filepath.SkipDir
-			}
-			if entry.Type()&fs.ModeSocket != 0 {
-				add(path)
-			}
-			return nil
-		}
-		for len(pending) > 0 && !stopped {
-			next := pending[0]
-			pending = pending[1:]
-			_ = filepath.WalkDir(next, visit)
-		}
-		switch {
-		case stopped:
-			incomplete = append(incomplete, fmt.Sprintf("%s: the walk stopped after %d entries, its budget (most under %s)", real, bounds.Entries, heaviest(under, 3)))
-		case tooDeep:
-			incomplete = append(incomplete, fmt.Sprintf("%s: folders deeper than %d levels were not searched", real, bounds.Depth))
+		walk := &rootWalk{}
+		walks = append(walks, walk)
+		walking.Go(func() { walk.walk(real, mounts, bounds.Budget, now, add) })
+	}
+	walking.Wait()
+	incomplete := []string{}
+	skipped := []string{}
+	for _, walk := range walks {
+		skipped = append(skipped, walk.skipped...)
+		if walk.incomplete != "" {
+			incomplete = append(incomplete, walk.incomplete)
 		}
 	}
 	table, err := os.ReadFile(netUnix)
@@ -194,7 +181,6 @@ func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds Socket
 			candidates[name] = true // Go dials a name that starts with @ as an abstract one
 		}
 	}
-	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sockets := []Socket{}
 	for path := range candidates {
@@ -217,6 +203,53 @@ func ConnectableSockets(roots []string, netUnix, mountinfo string, bounds Socket
 	wg.Wait()
 	sort.Slice(sockets, func(i, j int) bool { return sockets[i].Path < sockets[j].Path })
 	return SocketSearch{Sockets: sockets, Incomplete: incomplete, Skipped: skipped}
+}
+
+// rootWalk is what the walk of one root found besides its sockets: the folders it skipped, in path order, and why it
+// stopped short ("" for a root searched whole).
+type rootWalk struct {
+	skipped    []string
+	incomplete string
+}
+
+// walk walks the root at its real path, within budget by the clock now, and adds each socket file it meets. A root past
+// its budget says so, with the entries walked and the three heaviest folders or files at its top level.
+func (w *rootWalk) walk(real string, mounts map[string]string, budget time.Duration, now func(string) time.Time, add func(string)) {
+	deadline := now(real).Add(budget)
+	entries, stopped := 0, false
+	under := map[string]int{} // entries walked below each folder or file at the root's top level
+	pending := []string{real} // the root, then the mounts below a skipped folder
+	visit := func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable: skipped, as a program could not reach in either
+		}
+		if now(path).After(deadline) {
+			stopped = true
+			return filepath.SkipAll
+		}
+		entries++
+		if rel, err := filepath.Rel(real, path); err == nil && rel != "." {
+			under[filepath.Join(real, strings.SplitN(rel, string(filepath.Separator), 2)[0])]++
+		}
+		if kind, ok := mounts[path]; ok && entry.IsDir() && socketless[kind] {
+			w.skipped = append(w.skipped, fmt.Sprintf("%s (%s)", path, kind))
+			pending = append(pending, mountsBelow(mounts, path)...)
+			return filepath.SkipDir
+		}
+		if entry.Type()&fs.ModeSocket != 0 {
+			add(path)
+		}
+		return nil
+	}
+	for len(pending) > 0 && !stopped {
+		next := pending[0]
+		pending = pending[1:]
+		_ = filepath.WalkDir(next, visit)
+	}
+	if stopped {
+		seconds := strconv.FormatFloat(budget.Seconds(), 'f', -1, 64)
+		w.incomplete = fmt.Sprintf("%s: the walk stopped at its %s s budget after %d entries (most under %s)", real, seconds, entries, heaviest(under, 3))
+	}
 }
 
 // heaviest names the n paths with the most entries walked below them, most first, each with its count, so a walk that

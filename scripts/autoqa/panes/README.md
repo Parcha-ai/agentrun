@@ -32,7 +32,7 @@ failures, skips, p50/p95), `OUT/screens/*.txt` for the grader (GRADER.md), and `
 | `kinds/pty.mjs` | The terminal wire (PTY_WIRE 1: binary terminal bytes, JSON control `hello`/`ready`/`resize`/`ping`/`pong`/`exit`, and with `events: true` the session's `turn`/`model`/`tool` events) read through a headless xterm; the events give turns, first tokens, tools and aborts, the screen markers are the fallback |
 | `kinds/claude.mjs`, `kinds/agy.mjs` | The two terminal kinds: pane, tools, screen markers, TUI keys |
 | `lib/scenarios.mjs` | The scenarios, written once over the driver interface, and `LIMITS` |
-| `lib/tui.mjs` | The real CLI in tmux: cold draw, prompt, Esc, resize, a second terminal, leave, `--run`, park and wake |
+| `lib/tui.mjs` | The real CLI in tmux: cold draw, prompt, Esc, resize, a second terminal, leave (the leave keys one at a time, none once the CLI has left), `--run`, park and wake |
 | `lib/report.mjs` | TAP lines, report.json, summary.md |
 | `lib/core.mjs` | Clocks, masking, the token read by name, the HTTP API and the attach socket |
 | `lib/labels.mjs` | The computers provider's packed Archil labels (`packages/computer/src/hosted/values.ts`) read back |
@@ -46,8 +46,10 @@ failures, skips, p50/p95), `OUT/screens/*.txt` for the grader (GRADER.md), and `
 
 A kind is a plain object. `pane` is the run's `pane` value. `attach` is the `/v2/runs/{id}/attach/{attach}` segment.
 `harness` is the agent's harness, `word` is the CLI command (`agentrun <word>`), `model(o)` returns the model flag,
-`tools` gives the tool names the model sees, `journal` (terminal kinds) the names the server journals them under
-(`sandbox.read|write|edit|bash`, `Bash`, `shell`, `agentrun.web_fetch`), and `tui` holds the CLI's screen markers and leave keys. `caps` lists what
+`tools` gives the tool names the model sees (a terminal kind's file tools are the session's files server's,
+`agentrun_files`: Claude Code shows `mcp__agentrun_files__read`, agy `McpAgentrunFilesRead`), `journal` the names the
+server journals a kind's sandbox calls under, or the reason it journals none (a terminal pane's sandbox calls are its
+CLI's own: only the agentrun server's, such as `agentrun.web_fetch`, reach the run's journal), and `tui` holds the CLI's screen markers and leave keys. `caps` lists what
 the harness can drive (true, or the reason it can't). `open(client, runId, {hello, log})` returns a session with:
 
 | Method | pi | codex | claude / agy |

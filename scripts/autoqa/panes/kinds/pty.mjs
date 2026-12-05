@@ -7,7 +7,7 @@
 // A hello with `events: true` is also sent the session's events, each with `at` on the runner's clock: one `turn`
 // {state: "idle" | "busy"} after `ready`, then `model` {id, phase: "start" | "first" | "end", ms?, end?: "answered" |
 // "stopped" | "refused"} for each model request (side requests too: a title, a rater), `tool` {id, name, phase: "start" |
-// "end", ms?, ok?} for each call that runs in the sandbox (named as journaled: sandbox.read|write|edit|bash, Bash, shell),
+// "end", ms?, ok?} for each call that runs in the sandbox (by the name the CLI calls it),
 // and `turn` busy when work starts and idle {ms} a second after the last of it ends (ms: busy to the last end). They are
 // the driver's first signal: time to first token is the model's "first" less the send, a tool's time is its own `ms`, a
 // turn ends at idle, an Esc is a model end "stopped". A host that sends none (an older one) leaves the screen.

@@ -379,7 +379,13 @@ async function smoke(tarballs) {
   const npmUmask = Number((await run('npm', ['config', 'get', 'umask'], consumer)).stdout.trim());
   const installedDaemonMode = npmExecutableMode(npmUmask, process.umask());
   receipt.installedPermissions = { npmUmask, systemUmask: process.umask(), daemonMode: installedDaemonMode };
-  await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', ...tarballs], consumer);
+  // The workflow views are a browser package with React as a peer: in this consumer npm would install a React for them,
+  // which @earendil-works/chord's optional React peer (one exact version) then refuses. The server's packages and the
+  // harness module below install without them; the views are smoked in consumers of their own.
+  const browserPackages = ['workflow-ui'];
+  const together = tarballs.filter((_, index) => !browserPackages.includes(packageDirectories[index]));
+  const installedTogether = receipt.packages.filter((_, index) => !browserPackages.includes(packageDirectories[index]));
+  await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', ...together], consumer);
   const typescript = await json(join(root, 'node_modules', 'typescript', 'package.json'));
   const nodeTypes = await json(join(root, 'node_modules', '@types', 'node', 'package.json'));
   const zod = await json(join(root, 'node_modules', 'zod', 'package.json'));
@@ -396,7 +402,7 @@ async function smoke(tarballs) {
   const copies = listCopies(consumerLock.packages);
   const developed = developedVersions(rootLock);
   const peerRanges = {};
-  for (const packed of receipt.packages) {
+  for (const packed of installedTogether) {
     const ranges = Object.fromEntries(Object.entries((await json(join(consumer, 'node_modules', packed.name, 'package.json'))).peerDependencies ?? {}).filter(([name]) => name in developed));
     if (Object.keys(ranges).length) peerRanges[packed.name] = ranges;
   }
@@ -405,7 +411,7 @@ async function smoke(tarballs) {
   const piProblems = checkPiFamily(copies, developed, peerRanges, laggingWorkspaces(rootLock, developed));
   if (piProblems.length) throw new Error(`The packages installed together do not land on the pi version the repository develops on:\n${piProblems.join('\n')}`);
   receipt.checks.push(`The consumer holds one pi-durable and one chord, at ${developed['@earendil-works/pi-durable']} and ${developed['@earendil-works/chord']}, the versions the repository develops the durable packages on.`);
-  for (const packed of receipt.packages) {
+  for (const packed of installedTogether) {
     const installed = await json(join(consumer, 'node_modules', packed.name, 'package.json'));
     assert.equal(installed.version, packed.version, `Installed version mismatch: ${packed.name}`);
   }
@@ -466,7 +472,7 @@ syncBuiltinESMExports();
     assert.equal(result.exitCode, 0, `Harness module example: npm ${args.join(' ')} failed: ${result.stderr || result.stdout}`);
     return result.stdout;
   }
-  await harnessModuleCommand(['install', '--ignore-scripts', '--no-audit', '--no-fund', ...tarballs]);
+  await harnessModuleCommand(['install', '--ignore-scripts', '--no-audit', '--no-fund', ...together]);
   assert.ok((await lstat(join(harnessModule, 'node_modules/@parcha/agentrun-harness-acp'))).isDirectory(), 'The harness module must install the ACP adapter package, not a workspace symlink');
   const harnessModuleOutput = await harnessModuleCommand(['test']);
   assert.match(harnessModuleOutput, /ℹ fail 0/);
@@ -492,6 +498,9 @@ import { z } from 'zod';
 import { supportTriage } from '@parcha/agentrun-dsl/demo';
 import { openRecovery, withRecovery, memoryStore } from '@parcha/agentrun-dsl/recovery';
 import { registerStoreConformance } from '@parcha/agentrun-dsl/recovery/testing';
+import { WORKFLOW_NODE_KINDS } from '@parcha/agentrun-dsl/vocabulary';
+import { formatPointerWarning, parsePointerWarning } from '@parcha/agentrun-dsl/pointer-warning';
+import { compileQuestions } from '@parcha/agentrun-dsl/system-one';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -557,6 +566,7 @@ assert.ok(loadAuthorReference('language').includes(authorContract()));
 { assert.equal(webServer.parallelExtractFee(1).usd,0.001); assert.ok(new web.PaidRefused('no price') instanceof Error); assert.equal(typeof web.createWeb,'function'); assert.equal(web.fetchPage,undefined,'a server piece is in ./server alone'); assert.deepEqual([...webUrls.linksOf('see https://example.org/a and more')],['https://example.org/a']); const page=await webServer.fetchPage('https://example.org/'); assert.equal(page.ok,false,'with no guard nothing is fetched'); assert.match(page.error,/no public-host guard/); }
 { const key='fake-test-key-0123456789'; const seen=[]; const fetch=async(url,init)=>{ seen.push([url,init.headers.authorization]); return new Response(JSON.stringify({error:{code:'bad_request',message:'echo '+key}}),{status:400,headers:{'content-type':'application/json'}}); }; const c=new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:key,fetch}); await assert.rejects(c.runs.get('..'),client.AgentRunUsage); assert.throws(()=>new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:'a\\nb'}),client.AgentRunAuthError); const refused=await c.agents.get('a b').catch((error)=>error); assert.ok(refused instanceof client.AgentRunRefused); assert.deepEqual([refused.status,refused.code,refused.error.message],[400,'bad_request','echo [hidden]']); assert.ok(!refused.message.includes(key)); assert.deepEqual(seen,[['https://agentrun.example.com/v2/agents/a%20b','Bearer '+key]]); }
 assert.equal(typeof agentrunEve,'function'); assert.ok(eveWorkflow);
+{ assert.ok(WORKFLOW_NODE_KINDS.includes('judge')); assert.deepEqual(parsePointerWarning(formatPointerWarning('X','/root','m')),{code:'X',pointer:'/root',message:'m'}); assert.equal(compileQuestions({type:'object',properties:{ok:{type:'boolean',description:'Okay?'}},required:['ok']}).ok,true,'the browser subpaths an editor reads: ./vocabulary, ./pointer-warning and ./system-one'); }
 console.log(JSON.stringify({core:true,jev:true,browser:true,serve:true,decisions:true,adapters:true,computer:true,import:true,web:true,client:true,eve:true,network:'prohibited'}));
 `);
   const smoke = JSON.parse((await offlineNode(['smoke.mjs'])).stdout);

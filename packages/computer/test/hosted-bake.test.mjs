@@ -44,6 +44,16 @@ const uploadsOf = (fake, id) => fake.uploads.filter(({ machine }) => machine ===
 /** Until the bakes in flight settle: a create kicks its bake and never waits for it. */
 const settled = () => new Promise((done) => setTimeout(done, 30));
 
+/** Until the fake holds `n` snapshots in all: a fixed pause raced a loaded box, whose seed reached its snapshot after the
+ *  pause, so the release let nothing go and the snapshot waited out the test. */
+async function held(fake, n) {
+	const end = Date.now() + 20_000;
+	while (fake.bakes.length < n) {
+		if (Date.now() > end) throw new Error(`no snapshot ${n} held within 20 s; held ${fake.bakes.length}`);
+		await new Promise((done) => setTimeout(done, 5));
+	}
+}
+
 test("the first create installs the daemon as ever and bakes the image once beside it; the next starts a new machine from the baked image with no upload and no install, in one command", async () => {
 	const { fake, provider } = setup({ sockets: ["/tmp/dbus-Y8OW6E3FDx"] });
 	const first = made(await create(provider));
@@ -118,6 +128,7 @@ test("bakes of one image and daemon are one, whichever provider of the process a
 	const a = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
 	const b = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
 	const both = Promise.all([a.bakeImage("img"), b.bakeImage("img"), a.bakeImage("img")]);
+	await held(fake, 1);
 	await settled();
 	await fake.releaseBake();
 	const [one, two, three] = (await both).map(made);
@@ -127,6 +138,7 @@ test("bakes of one image and daemon are one, whichever provider of the process a
 	const c = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
 	assert.equal(made(await c.bakeImage("img")), one, "a provider made later finds it");
 	const other = c.bakeImage("img-2");
+	await held(fake, 2);
 	await settled();
 	await fake.releaseBake();
 	assert.notEqual(made(await other), one);

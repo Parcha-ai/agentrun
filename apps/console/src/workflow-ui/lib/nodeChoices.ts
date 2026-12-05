@@ -14,8 +14,10 @@ export type NodeFormCapabilities = {
   /** The model each tier of a model node runs on here. */
   models?: { fast?: string | null; default?: string | null; strong?: string | null };
   /** The server's tools: whether each runs here and why not, what it does, whether a call node calls it, and whether it
-   *  is a host tool over the run's own (`meta`), which nothing names. */
-  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean }[];
+   *  is a host tool over the run's own (`meta`), which nothing names; `output_schema`, the JSON Schema of what a call
+   *  node gets back from it, and `input_schema`, of the args a call node gives it, where the tool declares them
+   *  (pdf_pages, llm). */
+  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean; output_schema?: Record<string, unknown>; input_schema?: Record<string, unknown> }[];
   workflows?: {
     /** The tools a workflow's model node may name. */
     node_tools?: readonly string[];
@@ -66,11 +68,33 @@ export function schemasOf(doc: WorkflowDocument, scope: string): Record<string, 
 }
 const schemasAround = (doc: WorkflowDocument, path: string): string[] => Object.keys(schemasOf(doc, schemaScope(doc, path)));
 
+/** The keys of the input of the workflow the node at `path` is in whose schema is a list (`type: "array"`), and that a
+ *  path can name: an items path is read a key at a time, split at each `.`, so a key holding one is not one; an empty
+ *  or blank one reads the whole state or is refused; and `*` is the picker's own value for a path typed. */
+function inputLists(doc: WorkflowDocument, path: string): string[] {
+  const scope = schemaScope(doc, path);
+  const workflow = scope === "" ? doc : nodeAt(doc, scope)?.workflow;
+  const id = isObject(workflow) && isObject(workflow.input) ? workflow.input.schemaId : undefined;
+  const input = typeof id === "string" ? schemasOf(doc, scope)[id] : undefined;
+  const properties = isObject(input) && isObject(input.properties) ? input.properties : {};
+  return Object.keys(properties).filter((key) => {
+    if (key.trim() === "" || key.includes(".") || key === "*") return false;
+    const type = isObject(properties[key]) ? properties[key].type : undefined;
+    return type === "array" || (Array.isArray(type) && type.includes("array"));
+  });
+}
+
 /** A schema with nothing in it yet, as the workflows write theirs: closed, each property listed as required. */
 export const EMPTY_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: "object", additionalProperties: false, required: [], properties: {} });
 /** A schema with nothing in it yet for a call: open, as a tool's result has fields of its own (pdf_pages's `pages` and
  *  `text`) that a closed one would keep later steps from reading. */
 export const OPEN_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: "object", additionalProperties: true, required: [], properties: {} });
+/** The schema a new `out` of a call node starts as: for a tool call, its tool's own output schema where the server
+ *  serves one (capabilities.tools[].output_schema), a copy the node edits as its own; else OPEN_SCHEMA. */
+export function callSchema(node: Record<string, unknown> | undefined, capabilities: NodeFormCapabilities | undefined): Record<string, unknown> {
+  const served = node?.via === "tool" && typeof node.tool === "string" ? capabilities?.tools?.find((tool) => tool.name === node.tool)?.output_schema : undefined;
+  return isObject(served) ? structuredClone(served) : { ...OPEN_SCHEMA };
+}
 
 /** `schema` made the schema of the node at `path`, whose out names none its workflow has: under the id the out names
  *  where nothing else names it, or else under a new id from the node's key (its `as`, else its label), with the out then
@@ -128,6 +152,10 @@ export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeFie
       ...(offer.available ? (offer.note ? { description: offer.note } : {}) : { description: offer.reason ?? "Does not run on this server.", ...(offer.id === value ? {} : { disabled: true }) }),
     })), "Not a provider this server lists.");
   }
+  // A map's, pick's or sift's items path names a list: one of its workflow's input lists, or another path typed (a list an
+  // earlier node writes, a path into the item).
+  const lists = field.name === "itemsPath" ? inputLists(doc, path) : [];
+  if (lists.length) return { ...keep(value, lists.map((name) => ({ value: name, label: name, description: "A list of the workflow's input." })), "Not a list of the workflow's input."), other: "Another path…" };
   // A route by value's otherwise names the branch taken when no branch matches: one of its branches.
   const branches = field.name === "otherwise" ? routeBranches(doc, path) ?? [] : [];
   if (branches.length) return keep(value, branches.map((name) => ({ value: name, label: name })), "Not a branch of this route.");
