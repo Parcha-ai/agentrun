@@ -59,3 +59,23 @@ test('a parallel whose first branch\'s pdf_pages finds no file while two branche
   settleCut();
   assertToolFailure(failure, 2);
 });
+
+test('a parallel whose failing branch cuts a nested parallel of two calls in flight fails in pdf_pages\' words, both cut effects counted', async () => {
+  const workflow = {
+    v: 2, name: 'nested', schemas: SCHEMAS, output: { schemaId: 'Any' },
+    root: { node: 'parallel', label: 'all', branches: [
+      pages('first', 'inputs/no-such-file.pdf'),
+      { node: 'parallel', label: 'rest', branches: [pages('second', 'inputs/a.pdf'), pages('third', 'inputs/b.pdf')] },
+    ] },
+  };
+  const { runEffect, settleCut } = adapter(({ node }) => node.label === 'first', 2);
+  let failure;
+  await assert.rejects(runWorkflow(workflow, {}, { runEffect }), (error) => { failure = error; return true; });
+  settleCut();
+  assert.equal(failure.message, `${MISSING} (2 sibling effects are uncertain; reconcile each effect before retrying)`);
+  assert.ok(failure.cause instanceof EffectFailure, String(failure.cause));
+  assert.equal(failure.errors[0], failure.cause);
+  const cut = failure.errors.slice(1);
+  assert.equal(cut.length, 2);
+  assert.ok(cut.every((error) => error instanceof EffectOutcomeUnknownError && error.interruption === 'cancelled'));
+});

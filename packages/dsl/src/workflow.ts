@@ -1891,13 +1891,15 @@ export function isItemFailure(error: unknown): boolean {
 /** The failure a structure reports when several of its branches (a parallel's, a stopping map's items) fail at once: the
  *  first, unless that is an item failure and another is not, whichever came first. An item failure never hides a failure a
  *  collecting map must stop on. A sibling that ended on the structure's own stop (its reason, an abort, a decision its
- *  provider reports `aborted`, as Jev and OpenRouter report a request cancelled in flight, or an effect cut before it
- *  settled, whose outcome is unknown: withSiblingUncertainty counts it) is not one: a run's own cancel still stops a
- *  collecting map, which checks its signal first. */
+ *  provider reports `aborted`, as Jev and OpenRouter report a request cancelled in flight, an effect cut before it
+ *  settled, whose outcome is unknown, or a structure in it that failed so: withSiblingUncertainty counts their effects)
+ *  is not one: a run's own cancel still stops a collecting map, which checks its signal first. */
 function reportedFailure(first: unknown, others: unknown[]): unknown {
   if (!isItemFailure(first)) return first;
-  const stopped = (error: unknown) => (error as { name?: unknown } | null)?.name === "AbortError" || (error instanceof DecisionProviderError && error.code === "aborted")
-    || (error instanceof EffectOutcomeUnknownError && error.interruption === "cancelled");
+  const stopped = (error: unknown): boolean => (error as { name?: unknown } | null)?.name === "AbortError" || (error instanceof DecisionProviderError && error.code === "aborted")
+    || (error instanceof EffectOutcomeUnknownError && error.interruption === "cancelled")
+    // A structure inside a sibling that the stop cut fails by what it cut, with its uncertain effects beside it.
+    || (error instanceof AggregateError && siblingFailures.has(error) && stopped(error.cause));
   return others.find((error) => error !== first && !stopped(error) && !isItemFailure(error)) ?? first;
 }
 
