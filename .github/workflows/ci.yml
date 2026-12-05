@@ -766,17 +766,6 @@ jobs:
           AGENTRUN_PANE_JAIL="$RUNNER_TEMP/agentrun-jail" AGENTRUN_CODEX_CACHE="$RUNNER_TEMP/codex"
           node --test --test-reporter=spec --import=./test/fixtures/sqlite-guard-register.mjs
           test/codex-pane-jail.test.mjs test/codex-pane-leak.test.mjs
-      - name: TEMPORARY (diagnosis, removed before review) the leak test 20 times under the real jail
-        if: steps.paths.outputs.run == 'true'
-        working-directory: packages/serve
-        env:
-          AGENTRUN_JAIL_TIER_B: required
-        run: |
-          fails=0
-          for i in $(seq 1 20); do
-            AGENTRUN_PANE_JAIL="$RUNNER_TEMP/agentrun-jail" AGENTRUN_CODEX_CACHE="$RUNNER_TEMP/codex" node --test --test-reporter=spec --import=./test/fixtures/sqlite-guard-register.mjs test/codex-pane-leak.test.mjs > "$RUNNER_TEMP/leak-$i.txt" 2>&1 && echo "run $i ok" || { fails=$((fails+1)); echo "run $i FAILED"; sed -n '/failing tests:/,$p' "$RUNNER_TEMP/leak-$i.txt" | head -80; }
-          done
-          echo "fails: $fails / 20"
 
   image-custody:
     # A run of the image holds its own model's key and nothing else, runs as a uid of its own, and reaches neither the data
