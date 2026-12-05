@@ -1573,13 +1573,14 @@ for (const [how, instructions, ends, rule] of [
     assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${await state()}`);
     assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
     // The first ends a second in. Its hold is let go at once: it is booked, at a figure at most its hold, and the waiting
-    // request is judged again on what the run has spent, here refused for the cap it took (an answer cut part way may
-    // cost all it held), in words of spend, never of holds for steps still running, and long before a wait's stall bound.
+    // request is judged again on what the run has spent: sent, where what the first can have streamed in its second left
+    // room, else refused for the cap it took, in words of spend, never of holds for steps still running, and long before a
+    // wait's stall bound.
     const booked = await until(async () => (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn), "the first request booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
     assert.equal(booked.data.rule, rule, `booked by the rule of a request that ${how}: ${JSON.stringify(booked.data)}`);
     assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= first.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
-    await until(() => /spend_cap_reached/.test(said()), "the waiting request judged again once the first was booked", 10_000).catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
-    assert.match(said(), /this run has spent \$[0-9.]+ of its \$0\.02 cap/, "refused in words of what the run spent");
+    await until(() => requests.length === 2 || /spend_cap_reached/.test(said()), "the waiting request judged again once the first was booked", 10_000).catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    if (requests.length === 1) assert.match(said(), /this run has spent \$[0-9.]+ of its \$0\.02 cap/, "refused in words of what the run spent");
     assert.doesNotMatch(said(), /for steps still running/, "never for a hold still counted");
     const asked = (await entries()).filter((e) => e.kind === "runner.request");
     const turns = (await entries()).filter((e) => e.kind === "runner.turn");
