@@ -22,7 +22,7 @@ import { answerText, loadXterm, ptySession, readScreen, shellOutput, toolLines, 
 import { cleanUp, cleanupChecks, sandboxCheck } from "../lib/cleanup.mjs";
 import { matchProvider, owner, pack, unpack } from "../lib/labels.mjs";
 import { createReport } from "../lib/report.mjs";
-import { LIMITS, mcpName, paneRefusal, SCENARIOS } from "../lib/scenarios.mjs";
+import { LIMITS, mcpName, paneRefusal, SCENARIOS, searchUnjudged } from "../lib/scenarios.mjs";
 import { tuiKit } from "../lib/tui.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -329,7 +329,7 @@ test("tools: an answer passes only with its token, and the edited file is read a
 
 test("web_search booked: tools_usd is judged after the run ends (null while it works), $0 passes for a keyless provider only", async () => {
   // The server answers tools_usd null while a run is at work, and the run's tool spend once it has ended.
-  const run = async ({ provider, endedUsd }) => {
+  const run = async ({ provider, endedUsd, stop = true }) => {
     let ended = false;
     const rows = [];
     const { api } = fakeApi((m, p) => {
@@ -350,7 +350,9 @@ test("web_search booked: tools_usd is judged after the run ends (null while it w
     x.S.toolNames = ["web_search"];
     await SCENARIOS.webSearch(x);
     session.closed = true;
-    await SCENARIOS.stop(x);
+    if (stop) await SCENARIOS.stop(x);
+    // What the harness does after a kind's scenarios: a search whose booking no stop judged is a skip, said why.
+    searchUnjudged(x);
     return x.R.report.checks.filter((c) => c.scenario === "web_search" && c.id === "booked");
   };
   const keyless = await run({ provider: "firecrawl-keyless", endedUsd: 0 });
@@ -364,6 +366,11 @@ test("web_search booked: tools_usd is judged after the run ends (null while it w
   assert.equal(paid[0].pass, true, paid[0].detail);
   const unread = await run({ provider: "firecrawl-keyless", endedUsd: null });
   assert.equal(unread[0].pass, false, "null after the end is no booking, keyless or not");
+  // Left out by --only or --skip (no stop): one booked check still, a skip that says why, never a check missing.
+  const unjudged = await run({ provider: "parallel", endedUsd: 0.005, stop: false });
+  assert.equal(unjudged.length, 1, "the check is still reported");
+  assert.equal(unjudged[0].pass, null, "as a skip");
+  assert.match(unjudged[0].detail, /stop scenario did not judge it/);
 });
 
 const fixture = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));

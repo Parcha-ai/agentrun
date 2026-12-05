@@ -615,11 +615,20 @@ function searchProvider(text) {
 async function searchBooked(x, ended) {
   const K = { kind: x.k.name, severity: "warn" };
   const { provider } = x.S.search;
+  x.S.search = undefined;
   if (!ended) return x.R.skip("web_search", "booked", "the run did not end: tools_usd is read only once it has", K);
   const usd = (await x.c.api("GET", `/runs/${x.S.run}`)).json?.cost?.tools_usd;
   const keyless = KEYLESS_SEARCH.has(provider);
   const pass = typeof usd === "number" && (keyless ? usd >= 0 : usd > 0);
   x.R.check("web_search", "booked", pass, `after the run ended: cost.tools_usd=${usd}, provider ${provider ?? "unknown"} (${keyless ? "keyless, $0 is its booking" : "paid, its price must show"})`, K);
+}
+
+/** web_search/booked as a skip, for a kind whose search ran and whose `stop` never judged its booking (left out by --only
+ *  or --skip, the kind's scenarios cut short, or a crash before it read the cost): never a check silently missing. */
+export function searchUnjudged(x) {
+  if (!x.S.search) return;
+  x.S.search = undefined;
+  x.R.skip("web_search", "booked", "the stop scenario did not judge it: tools_usd is read only once the run has ended, and the run's stop did not run (--only, --skip, or the kind's scenarios stopped first)", { kind: x.k.name, severity: "warn" });
 }
 
 /** The tool names the model says it has (asked, one line). */
