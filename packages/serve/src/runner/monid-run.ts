@@ -33,7 +33,7 @@ import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
-export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf">;
+export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf">;
 /** The longest answer, as JSON, a script reads whole as its value (monidTools): a nested call's value is recorded with
  *  its call, so a longer one reaches the script as its text, cut and filed as the model reads it. */
 export const SCRIPT_VALUE_MAX = 1_000_000;
@@ -144,7 +144,15 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
       const usd = pin[name]!.usd;
       return usd === null ? "priced by usage" : usd;
     },
+    schemaOf: (name) => monidSchemaOf(pin, name),
   };
+}
+
+/** An endpoint's input schema as `pin` holds it, by its catalog name, as an MCP tool's is read (ClaimMcp.schemaOf): what a
+ *  checked call's encoded bytes are found by (tool-quotas.ts checkedArguments). Undefined for a name the pin does not
+ *  hold. */
+export function monidSchemaOf(pin: MonidPinBody | undefined, name: string): unknown {
+  return pin && Object.hasOwn(pin, name) ? pin[name]!.input : undefined;
 }
 
 /** The calls of `pin`'s endpoints on the claim's environment `env` (its key, and the tests' fake under faux), each a paid
@@ -277,7 +285,8 @@ type Held = { usd: number; basis: string };
 /** The claim's MCP with the run's monid endpoints beside it: the one catalog seam the loop reads (AdapterRunSpec.mcp).
  *  Its credentials' hooks are MCP's alone, and so is the closure of a pinned tool's arguments (argumentsOf: the gate's
  *  settings pins are on MCP tools; a monid endpoint's input is held to its pinned schema by the harness), and so is each
- *  tool's effect (effectOf: Allow reads and the destructive confirm read an MCP tool's annotations; an endpoint has none). */
+ *  tool's effect (effectOf: Allow reads and the destructive confirm read an MCP tool's annotations; an endpoint has none).
+ *  A tool's input schema is either's (schemaOf), each by its own catalog names. */
 export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefined): ClaimMcp | undefined {
   if (!monid) return mcp;
   return {
@@ -286,6 +295,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
     ...(mcp?.leftOut ? { leftOut: mcp.leftOut } : {}),
     catalogOf: (tool) => mcp?.catalogOf(tool) ?? monid.catalogOf(tool),
     argumentsOf: (name) => mcp?.argumentsOf(name),
+    schemaOf: (name) => mcp?.schemaOf?.(name) ?? monid.schemaOf?.(name),
     effectOf: (name) => mcp?.effectOf(name),
     priceOf: (name) => mcp?.priceOf(name) ?? monid.priceOf(name),
     fresh: async () => (await mcp?.fresh()) ?? [],

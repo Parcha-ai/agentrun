@@ -102,7 +102,13 @@ const GPT_6_2_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  (it lists Gemini 4 Argon alone): the model gateway serves them, so without a price a capped run on one is refused at
  *  launch. Each is a copy of Gemini 4 Argon on the same provider (its wire and thinking levels), at Google's limits and
  *  its own price: the list price on google, Vertex's non-global price on google-vertex. A gateway id names no provider,
- *  so it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed. */
+ *  so it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed.
+ *
+ *  The same three on OpenRouter (google/...), which pi-ai 1.5.2 does not list either: with no model gateway set, agy runs
+ *  a Gemini model OpenRouter serves (provider.ts providerFor, gemini-4-neon its default), and a model with no price is
+ *  booked at an unknown cost, after which a capped run's every request is refused. Each is a copy of OpenRouter's Gemini
+ *  4 Argon at Google's limits and its list price, which OpenRouter bills (GET https://openrouter.ai/api/v1/models, read
+ *  2026-12-05: prompt, completion and input_cache_read). */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean }[] = [
   { provider: "openrouter", id: "baidu/ernie-5.5-flash-preview:free", like: "inclusionai/ling-3.1-flash", name: "Baidu: ERNIE 5.5 Flash Preview (free)", input: ["text"], contextWindow: 1_024_000, maxTokens: 921_600, cost: ZERO, mustReason: true },
   { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, cost: ZERO, mustReason: false },
@@ -116,6 +122,9 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "google-vertex", id: "gemini-4-neon", like: "gemini-4-argon", name: "Gemini 4 Neon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_NEON_VERTEX_PRICE, mustReason: false },
   { provider: "google-vertex", id: "gemini-4-carbon", like: "gemini-4-argon", name: "Gemini 4 Carbon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_CARBON_VERTEX_PRICE, mustReason: false },
   { provider: "google-vertex", id: "gemini-4-hydrogen", like: "gemini-4-argon", name: "Gemini 4 Hydrogen", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_HYDROGEN_VERTEX_PRICE, mustReason: false },
+  { provider: "openrouter", id: "google/gemini-4-neon", like: "google/gemini-4-argon", name: "Google: Gemini 4 Neon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_NEON_PRICE, mustReason: false },
+  { provider: "openrouter", id: "google/gemini-4-carbon", like: "google/gemini-4-argon", name: "Google: Gemini 4 Carbon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_CARBON_PRICE, mustReason: false },
+  { provider: "openrouter", id: "google/gemini-4-hydrogen", like: "google/gemini-4-argon", name: "Google: Gemini 4 Hydrogen", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_HYDROGEN_PRICE, mustReason: false },
 ];
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left

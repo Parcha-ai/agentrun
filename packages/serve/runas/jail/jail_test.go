@@ -37,6 +37,10 @@ func TestHelper(t *testing.T) {
 		os.Exit(paneLayersHelper(args[1:]))
 	case "panetty":
 		os.Exit(paneTtyHelper(args[1:]))
+	case "gatewhy":
+		os.Exit(gateWhyHelper(args[1:]))
+	case "listening":
+		os.Exit(listeningHelper(args[1:]))
 	case "rows":
 		// Never as root or with a capability: unjailed, a row that holds nothing back acts with that reach.
 		if caps, err := effectiveCaps(); os.Geteuid() == 0 || os.Getuid() == 0 || err != nil || caps != 0 {
@@ -156,6 +160,12 @@ func TestHelper(t *testing.T) {
 		}
 		fmt.Fprintf(os.Stderr, "outer: %v\n", err)
 		os.Exit(3)
+	case "touch":
+		// `-- touch PATH`: makes PATH, empty.
+		if err := os.WriteFile(args[1], nil, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "touch: %v\n", err)
+			os.Exit(3)
+		}
 	case "sleep":
 		// A program that never ends on its own (and, in init, tried to clear its parent-death signal); says ready.
 		fmt.Println("ready")
@@ -298,7 +308,7 @@ func TestHelper(t *testing.T) {
 		err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
 		listener := -1
 		if err == nil {
-			listener, err = installListener([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(syscall.SYS_GETPPID)}, {Code: bpfRet, K: retUserNotif}, {Code: bpfRet, K: retAllow}})
+			listener, err = installListener([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(syscall.SYS_GETPPID)}, {Code: bpfRet, K: retUserNotif}, {Code: bpfRet, K: retAllow}}, 0)
 		}
 		if err == nil {
 			err = syscall.Sendmsg(3, []byte{0}, syscall.UnixRights(listener), nil, 0)
@@ -1087,71 +1097,6 @@ func TestTheDeathSignalIsSetBeforeTheParentCheck(t *testing.T) {
 	if got := out(); got != "" {
 		t.Errorf("the caller died at the jail's parent check, and the program ran anyway: stdout %q, stderr %q; want nothing run (the parent-death signal set before the check)", got, said())
 	}
-}
-
-// What the kernel hands a seccomp listener, and the answer it takes (linux/seccomp.h: seccomp_notif, seccomp_data,
-// seccomp_notif_resp), with their ioctls and the flag that makes a filter's listener.
-type seccompData struct {
-	nr   int32
-	arch uint32
-	ip   uint64
-	args [6]uint64
-}
-
-type seccompNotif struct {
-	id    uint64
-	pid   uint32
-	flags uint32
-	data  seccompData
-}
-
-type seccompNotifResp struct {
-	id    uint64
-	val   int64
-	errno int32
-	flags uint32
-}
-
-const (
-	retUserNotif                 = 0x7fc00000 // SECCOMP_RET_USER_NOTIF
-	seccompFilterFlagNewListener = 1 << 3     // SECCOMP_FILTER_FLAG_NEW_LISTENER
-	seccompIoctlNotifRecv        = 0xc0502100 // SECCOMP_IOWR(0, struct seccomp_notif)
-	seccompIoctlNotifSend        = 0xc0182101 // SECCOMP_IOWR(1, struct seccomp_notif_resp)
-)
-
-// installListener loads `ins` on this thread, as installFilter does, and gives the listener the kernel hands back.
-func installListener(ins []insn) (int, error) {
-	prog := sockFprog{len: uint16(len(ins)), filter: &ins[0]}
-	fd, _, e := syscall.RawSyscall(sysno("seccomp"), 1, seccompFilterFlagNewListener, uintptr(unsafe.Pointer(&prog)))
-	if e != 0 {
-		return -1, e
-	}
-	return int(fd), nil
-}
-
-// receiveListener reads the one descriptor a message on `sock` carries.
-func receiveListener(sock int) (int, error) {
-	buf, oob := make([]byte, 1), make([]byte, syscall.CmsgSpace(4))
-	_, oobn, _, _, err := syscall.Recvmsg(sock, buf, oob, 0)
-	if err != nil {
-		return -1, err
-	}
-	msgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
-	if err != nil || len(msgs) != 1 {
-		return -1, fmt.Errorf("control messages %d: %v", len(msgs), err)
-	}
-	fds, err := syscall.ParseUnixRights(&msgs[0])
-	if err != nil || len(fds) != 1 {
-		return -1, fmt.Errorf("descriptors %v: %v", fds, err)
-	}
-	return fds[0], nil
-}
-
-func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
-	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
-		return e
-	}
-	return nil
 }
 
 // The jail runs only as one plain uid and gid that is not root's: no saved or real id the program could switch to (an

@@ -583,6 +583,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             if (sessionEnd !== undefined) {
               const message = redact(sessionEnd);
+              host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
               await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, ...patch });
               return { state: "failed" as const, error: { code: "pane_ended", message } };
             }
@@ -600,6 +601,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               await append(KINDS.end, end, { ...end, costUsd: spend() }, stopped.commandId);
               return { state: "stopped" as const };
             }
+            // Said in the runner's log as well as on the run's row: a pane that never came up has no other trace there.
+            host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
             await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
             return { state: "failed" as const, error: { code: "pane_failed", message } };
           } finally {

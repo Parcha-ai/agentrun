@@ -11,7 +11,8 @@ import { cn } from "@/lib/utils";
 export type UploadLimits = Pick<Capabilities["limits"], "max_upload_bytes" | "max_files_per_run">;
 
 /** One file the person picked: sending (`progress` 0 to 1), or sent (`file`), and `removing` while its delete is asked. */
-export type Attached = { key: string; name: string; size: number; progress: number; file?: { file_id: string }; removing?: boolean };
+/** `file.path`: the file's path as the server keeps it, where a run that names it finds it under inputs/. */
+export type Attached = { key: string; name: string; size: number; progress: number; file?: { file_id: string; path?: string }; removing?: boolean };
 /** A line under the picker; `about`: the file it is about, so a later delete of that file that works takes it away. */
 type Said = { about?: string; text: string };
 

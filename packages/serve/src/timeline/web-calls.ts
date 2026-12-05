@@ -12,8 +12,9 @@ const WEB_FETCH = "web_fetch";
 /** The names eachString has tried for a property, counted so a test can bound the work, not time it. */
 export const namesTried = { count: 0 };
 
-/** A web call's output with each text that gives way cut to `keep` characters (a cut one ending "…"), the rest whole. */
-export type WebShown = (keep: number) => string;
+/** A web call's output with each text that gives way cut to `keep` characters (a cut one ending "…"), the rest whole; a
+ *  page's text cut by `page` in its place when given (a grader's input keeps its head and tail). */
+export type WebShown = (keep: number, page?: (text: string, keep: number) => string) => string;
 
 const isObj = (value: unknown): value is Obj => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -166,11 +167,11 @@ export function webShownOf(tool: string, text: string, each: (text: string) => s
   if (typeof shown.url !== "string" || typeof shown.text !== "string") return undefined;
   const page = shown as Obj & { text: string };
   const links = Array.isArray(page.links) ? page.links : undefined;
-  return (keep) => {
+  return (keep, cutText = clip) => {
     const kept = links ? linksWithin(links, keep) : 0;
     const cut = links ? links.length - kept : 0;
     const before = typeof page.links_cut === "number" ? page.links_cut : 0;
-    return `${JSON.stringify({ ...page, text: clip(page.text, keep), ...(links ? { links: links.slice(0, kept) } : {}), ...(cut ? { links_cut: before + cut } : {}) })}${after}`;
+    return `${JSON.stringify({ ...page, text: cutText(page.text, keep), ...(links ? { links: links.slice(0, kept) } : {}), ...(cut ? { links_cut: before + cut } : {}) })}${after}`;
   };
 }
 

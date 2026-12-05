@@ -5,8 +5,9 @@
 //       lays the package to pack in OUT (scripts/pack-packages.mjs packs OUT in place of the package's folder).
 // Each entry keeps its path under dist/, so every file anything outside the bundle reaches by path still exists there:
 // the package's exports and bin, each worker and file the server names through serveFile (src/serve-file.ts), and the
-// dist files an image built on this package imports (ENTRIES says which is which). A module named nowhere here is
-// reachable only from inside the bundle. Declarations, JSON, the console (its scripts too) and every other file under dist/
+// dist files an image built on this package imports (ENTRIES says which is which). The script host is bundled alone
+// (ALONE): one file that shares no chunk, since the script jail lets the child that runs it read no other file of the
+// package. A module named nowhere here is reachable only from inside the bundle. Declarations, JSON, the console (its scripts too) and every other file under dist/
 // that is not tsc's build of a module in src/ are copied as the build left them.
 import { build } from "esbuild";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -27,6 +28,7 @@ export const ENTRIES = {
   cli: "launcher/agentrun-serve runs it",
   // What the server starts by path (serveFile in src/), each a worker or a process of its own.
   "cut-worker": "serveFile",
+  "export-worker": "serveFile",
   "feed/parse-worker": "serveFile",
   "import-worker": "serveFile",
   "learn/dry-run-worker": "serveFile",
@@ -50,7 +52,15 @@ export const ENTRIES = {
   "computer-record": "docker/ffmpeg-check.mjs",
   "computer-attach": "scripts/dial-conformance.mjs",
   "runner/claim-secrets": "docker/image-custody-check.mjs",
+  "runner/meta-tools": "docker/script-jail-check.mjs",
+  "runner/script-jail": "docker/script-jail-check.mjs",
   templates: "a derived image's templates step (readPackages)",
+};
+
+/** Each path under dist/ (no extension) bundled alone: one file holding all of its own code, sharing no chunk, so a process
+ *  that runs it reads no other file of the package. */
+export const ALONE = {
+  "runner/script-host": "the script jail execs it by path, in a child that may read the host and the manifest of the package alone",
 };
 
 const isScript = (path) => path.endsWith(".js") || path.endsWith(".mjs");
@@ -74,15 +84,27 @@ export async function stage(root = PACKAGE, out) {
     if (!existsSync(join(root, entry))) continue;
     cpSync(join(root, entry), join(out, entry), { recursive: true, filter: (source) => !(source.startsWith(`${dist}/`) && isScript(source) && statSync(source).isFile() && compiled(root, source)) });
   }
-  const missing = Object.keys(ENTRIES).filter((entry) => !existsSync(join(dist, `${entry}.js`)));
+  const missing = [...Object.keys(ENTRIES), ...Object.keys(ALONE)].filter((entry) => !existsSync(join(dist, `${entry}.js`)));
   if (missing.length) throw new Error(`pack-stage: the build left no ${missing.map((entry) => `dist/${entry}.js`).join(", ")}: build the package first`);
+  const shared = await bundle(root, out, ENTRIES, true);
+  const alone = await bundle(root, out, ALONE, false);
+  const outputs = [...shared.outputs, ...alone.outputs];
+  const written = outputs.map(([file]) => file).sort();
+  const from = Object.fromEntries(outputs.filter(([file]) => isScript(file)));
+  return { bundled: new Set([...shared.inputs, ...alone.inputs]).size, written, from };
+}
+
+/** esbuild's bundle of `entries` from `root`'s dist into `out`'s, split into shared chunks or each alone. Returns each
+ *  file written (a path from `out`) with the dist modules whose code it holds, and the modules bundled. */
+async function bundle(root, out, entries, splitting) {
+  const dist = join(root, "dist");
   const result = await build({
     absWorkingDir: root,
-    entryPoints: Object.keys(ENTRIES).map((entry) => join(dist, `${entry}.js`)),
+    entryPoints: Object.keys(entries).map((entry) => join(dist, `${entry}.js`)),
     outdir: join(out, "dist"),
     outbase: dist,
     bundle: true,
-    splitting: true,
+    splitting,
     format: "esm",
     platform: "node",
     target: "node22",
@@ -98,9 +120,7 @@ export async function stage(root = PACKAGE, out) {
   });
   // The metafile's paths are relative to absWorkingDir.
   const outputs = Object.entries(result.metafile.outputs).map(([file, output]) => [relative(out, resolve(root, file)), Object.keys(output.inputs).map((input) => relative(root, resolve(root, input))).sort()]);
-  const written = outputs.map(([file]) => file).sort();
-  const from = Object.fromEntries(outputs.filter(([file]) => isScript(file)));
-  return { bundled: Object.keys(result.metafile.inputs).length, written, from };
+  return { outputs, inputs: Object.keys(result.metafile.inputs) };
 }
 
 if (isMain(import.meta)) {
