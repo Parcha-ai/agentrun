@@ -97,7 +97,7 @@
         "args": { "url": "{url}" },
         "out": "Page",
         "as": "page",
-        "deadline_s": 45
+        "deadline_s": 200
       },
       {
         "node": "escalate",
