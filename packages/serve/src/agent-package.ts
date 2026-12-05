@@ -207,12 +207,15 @@ export function agentPackage(input: ExportInput): AgentPackage {
   if (typeof computer?.provider === "string" && computer.provider.startsWith(PAIRED_ID_PREFIX)) remade.push({ kind: "paired_computer", name: computer.provider, reason: "A computer paired with this server: pair one with the target." });
 
   // Its model: the agent's own, and the tier whose model it is (that tier's entry then left out), else balanced; with no
-  // model, the tier the package it came from names, so the target picks its own model for it.
+  // model, the tier the package it came from names, so the target picks its own model for it. An agent that names no
+  // model and no tier models, from no package that named a tier, gets no entry: it runs on the target's default, read at
+  // each run, as it ran on this server's (an entry's tier would have the target's apply pin the model it has for it).
   const model = typeof definition.model === "string" ? definition.model : undefined;
   const tiers = (isObject(definition.model_tiers) ? definition.model_tiers : {}) as Record<string, string>;
   const ownTier = model ? MODEL_TIER_NAMES.find((tier) => tiers[tier] === model) : undefined;
   const tier = ownTier ?? (model ? "balanced" : origin?.model?.tier ?? "balanced");
-  const modelEntry = { tier, ...(model ? { prefer: model } : {}), ...Object.fromEntries(MODEL_TIER_NAMES.flatMap((one) => (one !== ownTier && typeof tiers[one] === "string" ? [[one, tiers[one]]] : []))) };
+  const tierModels = Object.fromEntries(MODEL_TIER_NAMES.flatMap((one) => (one !== ownTier && typeof tiers[one] === "string" ? [[one, tiers[one]]] : [])));
+  const modelEntry = model || origin?.model?.tier || Object.keys(tierModels).length ? { tier, ...(model ? { prefer: model } : {}), ...tierModels } : undefined;
 
   // Its triggers, as POST /triggers bodies with no agent: a composio one's server read as its need's toolkit, and what
   // this server set on it (its instance, its hook, its sealed values) left out.
@@ -317,7 +320,7 @@ export function agentPackage(input: ExportInput): AgentPackage {
   // The manifest, in the order templates.ts reads its fields.
   const manifest: Json = {
     name: pkgName, display_name: agent.name, version: template?.version ?? "1.0.0", description,
-    harness: [definition.harness], model: modelEntry,
+    harness: [definition.harness], ...(modelEntry ? { model: modelEntry } : {}),
     ...(typeof definition.thinking === "string" ? { effort: definition.thinking } : {}),
     ...(plain ? { tools: plain } : {}), ...(mcp.length ? { mcp } : {}),
     ...(Object.keys(policy).length ? { tool_policy: policy } : {}),
