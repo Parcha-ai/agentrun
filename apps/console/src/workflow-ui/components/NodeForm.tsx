@@ -246,7 +246,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                           onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                         : state
                           ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
-                            complete={(prefix) => completions(doc, path, field.name, prefix)} onValue={(next) => write(field, next)}
+                            complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)} onValue={(next) => write(field, next)}
                             onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
                             complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}

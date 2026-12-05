@@ -2,6 +2,7 @@
 // fields fill `{placeholders}` from the state, and the names an open placeholder can be completed with.
 
 import { EditError, namesInScope, readsOf, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { schemaScope, schemasOf } from "./nodeChoices";
 import { nodeAt } from "./nodeFields";
 
 /** Whether `pointer` is the field `field` of the node at `path`, or inside it. */
@@ -43,14 +44,63 @@ export function fillsPlaceholders(node: WorkflowNodeJson, field: string): boolea
 /** A name to complete a placeholder with, and what sets it. */
 export type Completion = { name: string; from: string };
 
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+/** The kinds whose key holds a value of their out schema: a model node's answer, a judge's, a call's result, a child
+ *  workflow's output. A map's, a pick's or a sift's key holds items, and a route's its choice, which no out describes. */
+const OUT_VALUE: ReadonlySet<string> = new Set(["agent", "decide", "extract", "judge", "call", "workflow", "code"]);
+/** How deep a path into a name goes, and how many paths one name gives at most. */
+const DEPTH = 4, PATHS = 60;
+
+/** The schema of the value under `name`, which `from` sets (as namesInScope gives it), where the document has one: the
+ *  out schema of the node that writes it under its key, or the input schema's property for an input key of the scope
+ *  `scope`. Undefined for an engine's name and a node whose out is not in its workflow's schemas. */
+function schemaOfName(doc: WorkflowDocument, scope: string, name: string, from: string): unknown {
+  if (from === "engine") return undefined;
+  if (from === "input") {
+    const workflow = scope === "" ? doc : nodeAt(doc, scope)?.workflow;
+    const id = isObject(workflow) && isObject(workflow.input) ? workflow.input.schemaId : undefined;
+    const input = typeof id === "string" ? schemasOf(doc, scope)[id] : undefined;
+    return isObject(input) && isObject(input.properties) ? input.properties[name] : undefined;
+  }
+  const writer = nodeAt(doc, from);
+  if (!writer || !OUT_VALUE.has(String(writer.node)) || typeof writer.out !== "string") return undefined;
+  if (writer.as !== name && !(writer.as === undefined && writer.label === name)) return undefined;
+  return schemasOf(doc, schemaScope(doc, from))[writer.out];
+}
+
+const typeWords = (schema: Record<string, unknown>): string | undefined =>
+  typeof schema.type === "string" ? schema.type : Array.isArray(schema.type) ? schema.type.join(" or ") : undefined;
+/** The paths into a value of `schema` its schema lists, each with its type's words: an object's properties, and a list's
+ *  first item (`.0`), then the paths into each, to DEPTH segments. */
+function pathsInto(schema: unknown, depth = 0): { path: string; type?: string }[] {
+  if (!isObject(schema) || depth >= DEPTH) return [];
+  const out: { path: string; type?: string }[] = [];
+  const parts: [string, unknown][] = isObject(schema.properties) ? Object.entries(schema.properties) : isObject(schema.items) ? [["0", schema.items]] : [];
+  for (const [part, sub] of parts) {
+    const type = isObject(sub) ? typeWords(sub) : undefined;
+    out.push({ path: part, ...(type ? { type } : {}) });
+    for (const inner of pathsInto(sub, depth + 1)) out.push({ ...inner, path: `${part}.${inner.path}` });
+  }
+  return out;
+}
+
 /** The names `field` of the node at `path` may read that begin with `prefix`, once each, in the order the edits give
- *  them, with what sets each: the workflow's input, the engine (an item), or the node that writes it, by its label. */
-export function completions(doc: WorkflowDocument, path: string, field: string, prefix: string): Completion[] {
+ *  them, with what sets each: the workflow's input, the engine (an item), or the node that writes it, by its label.
+ *  `deep` (by default, once a `.` is typed): each name followed by the paths into it that its schema lists (`call.text`,
+ *  `call.pages.0.image`, from the out schema of the node that writes it, or the input schema), each saying its type. */
+export function completions(doc: WorkflowDocument, path: string, field: string, prefix: string, deep = prefix.includes(".")): Completion[] {
   const out = new Map<string, Completion>();
+  const scope = deep ? schemaScope(doc, path) : "";
   for (const { name, from } of namesInScope(doc, path, field)) {
-    if (!name.startsWith(prefix) || out.has(name)) continue;
+    if (out.has(name) || !(name.startsWith(prefix) || (deep && prefix.startsWith(`${name}.`)))) continue;
     const label = nodeAt(doc, from)?.label;
-    out.set(name, { name, from: from === "input" ? "The workflow's input" : from === "engine" ? (name === "item_index" ? "The place of the item this node is on, from 0" : "The item this node is on") : typeof label === "string" ? `${label} (${from})` : from });
+    const said = from === "input" ? "The workflow's input" : from === "engine" ? (name === "item_index" ? "The place of the item this node is on, from 0" : "The item this node is on") : typeof label === "string" ? `${label} (${from})` : from;
+    if (name.startsWith(prefix)) out.set(name, { name, from: said });
+    if (!deep) continue;
+    for (const { path: into, type } of pathsInto(schemaOfName(doc, scope, name, from)).slice(0, PATHS)) {
+      const full = `${name}.${into}`;
+      if (full.startsWith(prefix) && !out.has(full)) out.set(full, { name: full, from: type ? `${type}, in ${said}` : `In ${said}` });
+    }
   }
   return [...out.values()];
 }
