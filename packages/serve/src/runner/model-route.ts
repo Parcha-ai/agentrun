@@ -237,15 +237,16 @@ function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept
 }
 
 /** The provider's own error, read by its fields, from what the tap kept of its last answer: the error event its 200
- *  stream ended in (streamErrorOf), or its refusal by status (a 4xx or 5xx before any stream: a request it will not take,
- *  a rate limit), whose body is its error object (OpenRouter's `{error: {code, message}}`, Messages' error) or, unread,
- *  no words of its own. The model never ran on a refusal by status. Undefined for a failure the provider did not say (a
- *  transport's). */
+ *  stream ended in (streamErrorOf), or its refusal by status (a 4xx before any stream: a request it will not take, a rate
+ *  limit), whose body is its error object (OpenRouter's `{error: {code, message}}`, Messages' error) or, unread, no words
+ *  of its own. The model never ran on a refusal. A 5xx is none (a gateway's timeout, 504 or 524, gave up on a model that
+ *  may still run and be billed; a server's error may come after it ran): its cost stays unknown. Undefined, too, for a
+ *  failure the provider did not say (a transport's). */
 function statusErrorOf(tap: { kept: () => string; status: () => number | undefined }): (StreamError & { status?: number }) | undefined {
   const streamed = streamErrorOf(tap.kept());
   if (streamed) return streamed;
   const status = tap.status();
-  if (status === undefined || (status >= 200 && status < 300)) return undefined;
+  if (status === undefined || status < 400 || status >= 500) return undefined;
   const read = streamErrorOf(`${tap.kept().trim().split(/\r?\n/).map((line) => `data: ${line}`).join("\n")}\n\n`);
   return { words: read?.words ?? "", rateLimit: status === 429 || read?.rateLimit === true, status };
 }
@@ -608,7 +609,7 @@ async function heardText(answer: Response, heard: ProviderHeard | undefined): Pr
  *  translates onto, which asks things pi-ai never does. It takes POST /v1/messages and POST /v1/messages/count_tokens
  *  alone; anything else is a 404, never run as a chat. Its token count (free, asked beside its turns) is answered here
  *  and never run on the model, which has no count of its own: the body's bytes over four (COUNT_BYTES_PER_TOKEN), a
- *  bound for its context, not a price. A request with no `stream: true` (a side request) gets its answer whole, one JSON
+ *  bound for its context, not a price. A request with no `stream: true` (a side request) gets its answer whole (joinable), one JSON
  *  message as Messages writes it, joined from the stream (wholeOf). Its output schema (output_config.format) is the
  *  model's format (outputSchema). What the model here cannot keep is refused with a 400 before it is asked: a tool_choice
  *  that forces a call (forcedChoice), an output schema beside tools. */
@@ -633,8 +634,45 @@ export function forMessagesClients(route: typeof fetch): typeof fetch {
     // The schema rides the in-process call (messagesFetch reads edgeAsks on an Ollama model), never the body.
     const asked: RequestInit & { edgeAsks?: EdgeAsks } = output.schema ? { ...init, edgeAsks: { format: output.schema } } : init;
     const answer = await route(url, asked);
-    return streamed || answer.status !== 200 ? answer : wholeOf(await heardText(answer, (init as { heard?: ProviderHeard }).heard));
+    if (streamed || answer.status !== 200) return answer;
+    const sse = await heardText(answer, (init as { heard?: ProviderHeard }).heard);
+    // One that failed after it began, or in words alone, goes as it came: the proxy books it by its stream (what it
+    // reported, else an unknown cost), which an error joined whole would leave at nothing.
+    return joinable(sse) ? wholeOf(sse) : new Response(sse, { status: 200, headers: answer.headers });
   }) as typeof fetch;
+}
+
+/** Whether a stream may be joined into one answer whole (wholeOf): it ended in no error, or in the provider's own error
+ *  (an error event of JSON) before anything began (no block opened, no usage beyond zero). Not one that failed in words
+ *  (a translation's failure the provider did not say, its cost unknown), nor one that failed after the model began or
+ *  reported usage: joined, its error alone would be answered, and the proxy would book it as nothing. */
+function joinable(sse: string): boolean {
+  let began = false;
+  for (const frame of sse.replace(/\r\n|\r/g, "\n").split("\n\n")) {
+    const lines = frame.split("\n");
+    const kind = lines.find((line) => line.startsWith("event: "))?.slice("event: ".length);
+    const data = lines.filter((line) => line.startsWith("data: ")).map((line) => line.slice("data: ".length)).join("\n");
+    if (!kind || !data) continue;
+    if (kind === "error") {
+      try {
+        JSON.parse(data);
+      } catch {
+        return false;
+      }
+      return !began;
+    }
+    if (kind === "content_block_start") began = true;
+    else if (kind === "message_delta") {
+      let usage: Record<string, unknown>;
+      try {
+        usage = (JSON.parse(data) as { usage?: Record<string, unknown> }).usage ?? {};
+      } catch {
+        return false;
+      }
+      if (Object.values(usage).some((value) => typeof value === "number" && value > 0)) began = true;
+    }
+  }
+  return true;
 }
 
 /** The route's translation onto each wire it translates a model onto (wires.ts TRANSLATED), by wire: what a harness's

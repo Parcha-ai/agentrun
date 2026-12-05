@@ -196,6 +196,29 @@ test("a rate limit OpenRouter answers by status (429) is booked as refused at $0
   assert.match(text, /rate_limit_error/, "the client reads a rate limit, as Messages writes one");
 });
 
+test("a gateway timeout or a server error OpenRouter answers by status (a 504, a 524, a 500) is not refused: the model may have run, so its cost stays unknown", async (t) => {
+  for (const status of [504, 524, 500]) {
+    const { usage, ended } = await bookedOn(t, await routeOf(MODEL, OR_ALONE, "default", undefined, statusUpstream(status, { error: { code: status, message: "upstream gave up" } })));
+    assert.notEqual(ended.end, "nothing", `${status}: never refused at $0: ${JSON.stringify(ended)}`);
+    assert.equal(usage.usd, null, `${status}: an unknown cost: ${JSON.stringify(usage)}`);
+  }
+});
+
+test("a Messages client's request with no stream whose answer failed after it began (content, or a failure in words) is handed back as the stream it came as, so the proxy books it as a stream, never joined into an error of $0", async () => {
+  const { forMessagesClients } = await import("../dist/runner/model-route.js");
+  const ev = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+  const start = ev("message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 0, output_tokens: 0 } } });
+  const began = start + ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) + ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "Hel" } }) + ev("error", { message: "Provider disconnected", error: { type: "api_error", message: "Provider disconnected" } });
+  const worded = start + "event: error\ndata: socket hang up\n\n";
+  for (const [what, sse] of [["after content", began], ["in words", worded]]) {
+    const route = async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    const answer = await forMessagesClients(route)("https://model-route.invalid/v1/messages", { method: "POST", body: JSON.stringify({ model: "m", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }) });
+    assert.equal(answer.status, 200, what);
+    assert.match(answer.headers.get("content-type") ?? "", /text\/event-stream/, `${what}: the stream as it came`);
+    assert.equal(await answer.text(), sse, what);
+  }
+});
+
 // An error with no usage is refused at $0 only when the provider generated nothing. The route's translation holds some of
 // what the model generates before it sends it (a text-tools model's whole reply, a thinking block until its end): an
 // error that comes while it holds some must not read as "nothing generated" to the proxy. The model ran; its cost is
