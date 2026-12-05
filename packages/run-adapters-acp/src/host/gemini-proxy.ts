@@ -6,8 +6,9 @@
 //  - the turn's `POST /v1beta/models/<model>:streamGenerateContent?alt=sse`, <model> the wire id of the model the session
 //    set (`gemini-4-neon` for agy's `gemini-4-neon-high`), its body `contents`, `systemInstruction`, `generationConfig`
 //    and `tools` holding `functionDeclarations` alone;
-//  - a side call with no tools on `gemini-3.1-flash-lite-preview` (a title), sent here on the session's own model
-//    (ProxyRoute.upstreamPath), so nothing reaches a model the session does not run;
+//  - a call with no tools on `gemini-3.1-flash-lite-preview` (its title), whatever model the session runs: not in the
+//    table, so refused (403) and never paid for. agy ends its turns as before and asks it at most twice more;
+//  - past its context limit, a compaction on the session's own model with its tools (a turn's request);
 //  - for its own `search_web` tool, a call offering Google's hosted `googleSearch`: refused (a hosted tool), as is any
 //    other tool that is not a function declaration.
 // agy offers its model its own tools beside ours (read_file, run_command, write_file, ...), and has no setting that turns
@@ -19,9 +20,14 @@
 // part the provider would fetch (`fileData`, a URI) or one only its hosted code runner writes is refused, never trimmed.
 // Inline data is an image or nothing: each image is held, before the request leaves, at what Gemini bills it as by its
 // size (the kernel's image rule), never its bytes; audio, video, a PDF, whose bill no header bounds, are refused.
-// `generationConfig.maxOutputTokens` is clamped. Usage is read from the answer's last `usageMetadata`, by its place in the
+// `generationConfig.maxOutputTokens` is clamped, and thinking goes at a level the gateway meters (a budget or MINIMAL as
+// LOW: THINKING_LEVELS). Usage is read from the answer's last `usageMetadata`, by its place in the
 // answer (a long stream's last chunk walked back from its end), never from a function call's arguments: the prompt, less what the provider read from its cache, as input; the answer and its
 // thoughts as output.
+//
+// Behind a gateway (a bearer key), each request leaves with the text it sends as `input` too (gatewayInputOf): LiteLLM's
+// budget reservation counts a request's prompt from it, and drops it before it builds Gemini's request. A gateway's
+// refusal for a spent key budget (`budget_exceeded`) ends the run in its own words (gatewayFinal).
 //
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
@@ -30,8 +36,12 @@ import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startMod
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
-/** The model agy 1.5.14 sends its side calls (a session's title) on, whatever model the session runs. */
+/** The model agy 1.5.14 asks a session's title on, whatever model the session runs. No route holds it: the title is
+ *  refused (403), so a run pays for no title. */
 export const AGY_SIDE_MODEL = "gemini-3.1-flash-lite-preview";
+/** The model agy 1.5.14's tool rater (PolicyGuardian) escalates a pending tool call to, after a first look on
+ *  AGY_SIDE_MODEL: measured in its terminal UI, each tool call before it runs. */
+export const AGY_RATER_MODEL = "gemini-3.8-flash";
 
 /** The keys a generateContent request may carry: the API's own client-side ones. `cachedContent` (a cache the provider
  *  holds) is not among them. */
@@ -45,23 +55,35 @@ const PART_KEYS: ReadonlySet<string> = new Set(["text", "thought", "thoughtSigna
 const RESPONSE_PART_KEYS: ReadonlySet<string> = new Set(["inlineData"]);
 /** The answer's finish reasons that are the provider's content filter. */
 const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"]);
+/** The thinking levels a request leaves with: the ones a gateway answers on Gemini 4 natively, with the usage it billed.
+ *  On a thinking budget, or at MINIMAL, it answers by a translation that reports every token count as 0 (measured on
+ *  `gemini-4-neon`), so a request asking either goes at LOW: agy asks a budget on its title call (refused, on its own
+ *  model) and MINIMAL on the call that rates a command. */
+const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 /** The tokens a request keeps for its answer when its output is limited. */
 const ANSWER_TOKENS_LEAST = 1024;
+/** How agy's turn requests share what the run has left (ProviderPolicy.outputShare). agy sends up to two of a turn's
+ *  requests at once; each asks for what half the run has left buys at its model's output price, at most 65,535 tokens
+ *  (one under the 65,536 Gemini 4 takes) and at least 32,768, so a turn's answer always fits. A gateway holds a request's
+ *  output priced in full before it is sent, so asking past that share is what it refuses mid-run. */
+export const AGY_OUTPUT_SHARE = { inFlight: 2, least: 32_768, most: 65_535 } as const;
 
 /** The path of a streamed and of a whole generateContent request on `model`. */
 const streamPath = (model: string): string => `/v1beta/models/${model}:streamGenerateContent`;
 const wholePath = (model: string): string => `/v1beta/models/${model}:generateContent`;
 
-/** The routes: the session's model, streamed (`alt=sse`) or whole, and agy's side model sent on the session's. Nothing
+/** The routes: the session's model, streamed (`alt=sse`) or whole, and the side models named (`sideModels`, none by
+ *  default: agy's title model, AGY_SIDE_MODEL, is refused, so a run pays for no title) sent on the session's. Nothing
  *  else: no model list, no token count, no file or cache API. */
-export function geminiRoutes(model: string): readonly ProxyRoute[] {
+export function geminiRoutes(model: string, sideModels: readonly string[] = []): readonly ProxyRoute[] {
   const routes: ProxyRoute[] = [
     { method: "POST", path: streamPath(model), query: ["alt=sse"] },
     { method: "POST", path: wholePath(model) },
   ];
-  if (model !== AGY_SIDE_MODEL) {
-    routes.push({ method: "POST", path: streamPath(AGY_SIDE_MODEL), query: ["alt=sse"], upstreamPath: streamPath(model) });
-    routes.push({ method: "POST", path: wholePath(AGY_SIDE_MODEL), upstreamPath: wholePath(model) });
+  for (const side of new Set(sideModels)) {
+    if (side === model) continue;
+    routes.push({ method: "POST", path: streamPath(side), query: ["alt=sse"], upstreamPath: streamPath(model) });
+    routes.push({ method: "POST", path: wholePath(side), upstreamPath: wholePath(model) });
   }
   return Object.freeze(routes);
 }
@@ -79,6 +101,10 @@ export interface GeminiPolicyOptions {
   tools: readonly string[];
   /** Our MCP server's name at this start (AcpProxySession.server). Default `agentrun`. */
   server?: string;
+  /** More MCP servers' tools, by server: offered beside `tools` (a pane's agy, whose sandbox server is its own). */
+  servers?: Readonly<Record<string, readonly string[]>>;
+  /** The models agy's side calls name, each sent on the session's model. Default its title model alone (AGY_SIDE_MODEL). */
+  sideModels?: readonly string[];
 }
 
 /** A host tool's name as agy offers it to its model: `mcp_`, our MCP server's name at this start, `_`, the tool's. */
@@ -159,17 +185,37 @@ export function limitGeminiOutput(body: Record<string, unknown>, max: number): R
   return { ...body, generationConfig: out };
 }
 
-/** The body the provider gets: checked, its output clamped. The model is the route's (the path's), never the body's. */
+/** `body` with its thinking asked as a level the gateway meters (THINKING_LEVELS): a budget dropped, the level kept
+ *  beside it, else LOW; MINIMAL sent as LOW. A level it does not know is refused. */
+function meteredThinking(body: Record<string, unknown>): Record<string, unknown> {
+  const config = body.generationConfig;
+  if (config === undefined) return body;
+  if (!isPlain(config)) return refuse(400, "generationConfig must be an object");
+  const thinking = config.thinkingConfig;
+  if (thinking === undefined) return body;
+  if (!isPlain(thinking)) return refuse(400, "generationConfig.thinkingConfig must be an object");
+  const { thinkingBudget, thinkingLevel, ...rest } = thinking;
+  if (thinkingLevel !== undefined && typeof thinkingLevel !== "string") return refuse(400, "thinkingLevel must be a string");
+  const asked = thinkingLevel?.toUpperCase();
+  if (asked !== undefined && asked !== "MINIMAL" && !THINKING_LEVELS.has(asked)) return refuse(400, `thinkingLevel ${JSON.stringify(thinkingLevel).slice(0, 40)} is not one this session sends`);
+  if (asked === undefined && thinkingBudget === undefined) return body;
+  const level = asked === undefined || asked === "MINIMAL" ? "LOW" : asked;
+  return { ...body, generationConfig: { ...config, thinkingConfig: { ...rest, thinkingLevel: level } } };
+}
+
+/** The body the provider gets: checked, its thinking at a metered level, its output clamped. The model is the route's
+ *  (the path's), never the body's. */
 export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record<string, unknown> {
   if (!isPlain(body)) return refuse(400, "the body is not an object");
   for (const key of Object.keys(body)) if (!BODY_KEYS.has(key)) refuse(403, "generateContent: a key outside the API's own client-side ones is not allowed");
   if (!Array.isArray(body.contents)) refuse(400, "contents must be a list");
   for (const content of body.contents as unknown[]) parts(content, "a content");
   parts(body.systemInstruction, "systemInstruction");
-  let out: Record<string, unknown> = body;
+  let out: Record<string, unknown> = meteredThinking(body);
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools)) refuse(400, "tools must be a list");
     const ours = new Set(options.tools.map((name) => agyToolName(name, options.server)));
+    for (const [server, tools] of Object.entries(options.servers ?? {})) for (const name of tools) ours.add(agyToolName(name, server));
     const kept: unknown[] = [];
     for (const tool of body.tools as unknown[]) {
       if (!isPlain(tool)) refuse(400, "a tool must be an object");
@@ -180,7 +226,7 @@ export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record
       // agy's own tools are never offered: only ours, by the name agy gives them at this start.
       kept.push(...(declared as unknown[]).filter((d) => isPlain(d) && typeof d.name === "string" && ours.has(d.name)));
     }
-    const { tools: _offered, ...rest } = body;
+    const { tools: _offered, ...rest } = out;
     // None of ours left: the request offers no tool, and function calling is off, so the model calls none.
     out = kept.length ? { ...rest, tools: [{ functionDeclarations: kept }] } : { ...rest, toolConfig: { functionCallingConfig: { mode: "NONE" } } };
   }
@@ -323,14 +369,18 @@ function answerFields(text: string): AnswerFields {
 }
 
 /** The usage an answer reports: its last `usageMetadata`, once a candidate said why it finished (or the prompt was
- *  blocked). Input is the prompt less the tokens read from the provider's cache; output is the answer and its thoughts. */
+ *  blocked) or the stream ended in its error event (streamFailureOf: what it reported before the error, booked as the
+ *  proxy books any provider's), and only when it counts the prompt. Input is the prompt less the tokens read from the
+ *  provider's cache; output is the answer and its thoughts. */
 export function geminiUsage(text: string): ProxyUsage | undefined {
   const fields = answerFields(text);
-  if (fields.finish === undefined && !fields.blocked) return undefined;
+  if (fields.finish === undefined && !fields.blocked && streamFailureOf(text) === undefined) return undefined;
   const usage = fields.usage;
   if (!usage) return undefined;
+  // A request always has a prompt: a usage counting none (a gateway's translation writes every count as 0) counted
+  // nothing, and the request's cost is unknown, never $0.
   const prompt = tokenCount(usage.promptTokenCount);
-  if (prompt === undefined) return undefined;
+  if (prompt === undefined || prompt === 0) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
   const thoughts = tokenCount(usage.thoughtsTokenCount) ?? 0;
   const answer = tokenCount(usage.candidatesTokenCount) ?? 0;
@@ -362,27 +412,215 @@ function addNote(body: Record<string, unknown>, text: string): Record<string, un
   return { ...body, contents: [...contents, { role: "user", parts: [note] }] };
 }
 
+/** The text a request sends, for a gateway's budget reservation to count (the policy's `gatewayFields`, as `input`): its
+ *  system instruction's and contents' text, their function calls and responses, and the tools it offers, as JSON. Not an
+ *  image's bytes (Gemini bills an image by its size, a few hundred tokens, never its bytes) nor a thought's signature,
+ *  which no tokenizer counts as the prompt.
+ *
+ *  LiteLLM (1.106.12, the gateway's) holds each request's worst case against its key before the request runs, its input
+ *  counted from `messages`, `prompt` or `input` alone. A native Gemini body has none of them (`contents`), so it holds the
+ *  model's whole context window as input: 1,048,576 tokens, $3.46 on gemini-4-neon, more than a run key's budget, which
+ *  the hold then takes whole, so agy's next request, or a call beside the turn, is refused (`budget_exceeded`).
+ *  The gateway builds Gemini's request from the API's own fields and drops `input`: Gemini reads, and bills, the request
+ *  as it was. */
+export function gatewayInputOf(body: Record<string, unknown>): string {
+  const out: string[] = [];
+  const contents = [body.systemInstruction, ...(Array.isArray(body.contents) ? body.contents : [])];
+  for (const content of contents) {
+    if (!isPlain(content) || !Array.isArray(content.parts)) continue;
+    for (const part of content.parts as unknown[]) {
+      if (!isPlain(part)) continue;
+      if (typeof part.text === "string") out.push(part.text);
+      if (isPlain(part.functionCall)) out.push(JSON.stringify(part.functionCall));
+      if (isPlain(part.functionResponse)) {
+        const { parts: _media, ...response } = part.functionResponse;
+        out.push(JSON.stringify(response));
+      }
+    }
+  }
+  if (body.tools !== undefined) out.push(JSON.stringify(body.tools));
+  return out.join("\n");
+}
+
+/** The statuses agy 1.5.14 asks its turn's request again on: AGY_TRIES requests in all, over about 2.5 minutes. Measured
+ *  on the binary against a recording origin: 408, 429, 502, 503 and 504 are asked again; 400, 401, 403, 404, 409, 422,
+ *  500, 501, 524 and 529 are not. An error event inside a stream that began 200 counts as the status it names when no
+ *  words of the model's came before it, and is asked again whatever its code when some did. Either way agy then ends its
+ *  turn (`end_turn`) with the error written up as its answer, so the run would complete on it. */
+export const AGY_RETRIED_STATUSES: ReadonlySet<number> = new Set([408, 429, 502, 503, 504]);
+/** How many requests agy sends for a turn's request that keeps failing with a status it retries. */
+export const AGY_TRIES = 9;
+
+/** How a turn's request failed, past its status: inside a stream that began 200 (`inStream`), and after the model's
+ *  words had come (`afterWords`), which agy asks again whatever the error's code. */
+export interface TurnFailure {
+  inStream?: boolean;
+  afterWords?: boolean;
+}
+
+/** The words the run ends in where agy gives up on its turn's request: at once on a status it does not retry, on the
+ *  AGY_TRIES-th failure in a row on one it does (`failedInARow`, this one counted). The status alone: the provider's
+ *  words (a gateway's, which can name its user) stay out of the run's. */
+export function agyGivesUp(status: number, failedInARow: number, how: TurnFailure = {}): string | undefined {
+  if (status < 400) return undefined;
+  const said = how.inStream ? `${status} inside its answer` : String(status);
+  if (!how.afterWords && !AGY_RETRIED_STATUSES.has(status)) return `model_request_failed: the model gateway failed the turn's request (${said}), and agy does not ask it again.`;
+  if (failedInARow < AGY_TRIES) return undefined;
+  return `model_request_failed: the model gateway failed the turn's request ${AGY_TRIES} times in a row (${said}), where agy stops asking.`;
+}
+
+/** How much of a turn's stream is kept to read its end by: its last event, and whether any came before it. */
+const STREAM_TAIL = 64 * 1024;
+
+/** The error a stream that began 200 ends in, as Gemini writes one (`data: {"error": {"code", "message", "status"}}`):
+ *  its status (the error's code, else 500) and whether any event came before it (`cut`: the stream was longer than what
+ *  was kept, so some did). Undefined for a stream that ends in anything else, a whole JSON body's included. */
+export function streamFailureOf(text: string, cut = false): { status: number; afterWords: boolean } | undefined {
+  const events = text.replace(/\r\n|\r/g, "\n").split("\n\n")
+    .map((event) => event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("\n"))
+    .filter((data) => data && data !== "[DONE]");
+  const last = events.at(-1);
+  if (last === undefined) return undefined;
+  let error: unknown;
+  try {
+    error = (JSON.parse(last) as Record<string, unknown> | null)?.error;
+  } catch {
+    return undefined;
+  }
+  if (!isPlain(error)) return undefined;
+  const code = error.code;
+  const status = typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599 ? code : 500;
+  return { status, afterWords: cut || events.length > 1 };
+}
+
+/** A turn's 200 body, passed on as it came; once it ends, `ended` is told the error it ended in (streamFailureOf), or
+ *  undefined when it ended clean. A stream that does not end (its reader gone, the proxy's abort) tells nothing. */
+function watchStreamEnd(ended: (failure: { status: number; afterWords: boolean } | undefined) => void): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  let tail = "";
+  let cut = false;
+  const keep = (text: string) => {
+    tail += text;
+    if (tail.length > STREAM_TAIL) {
+      tail = tail.slice(-STREAM_TAIL);
+      cut = true;
+    }
+  };
+  return new TransformStream({
+    transform(chunk, controller) {
+      controller.enqueue(chunk);
+      keep(decoder.decode(chunk, { stream: true }));
+    },
+    flush() {
+      keep(decoder.decode());
+      ended(streamFailureOf(tail, cut));
+    },
+  });
+}
+
+/** The status the proxy answers agy with when the gateway sent no answer (a refused or reset connection): agy asks it
+ *  again, as any 502. */
+const NO_ANSWER_STATUS = 502;
+
+/** The proxy's fetch, watched for where agy gives up on its turn's request (agyGivesUp): `halt` is told then, in those
+ *  words, and the run fails instead of completing on the error agy writes up as its answer. Each answer goes to agy
+ *  as it came and is booked as it came (a gateway's timeout at an unknown cost). Only the turn's own requests count
+ *  (answersTurn): a side call neither fails the turn nor starts its count again; the turn's next answer, a stream that
+ *  ends clean, does. A stream that began 200 and ends in an error event fails it (streamFailureOf). A fetch
+ *  that throws counts as the proxy's 502, unless the proxy aborted it (a stall, which ends the turn itself, or agy gone).
+ *  A refusal of the spent budget is the policy's (gatewayFinal) and is left to it. */
+export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fetch = fetch): typeof fetch {
+  let failedInARow = 0;
+  const failed = (status: number, how: TurnFailure = {}) => {
+    failedInARow += 1;
+    const words = agyGivesUp(status, failedInARow, how);
+    if (words) halt(new Error(words));
+  };
+  return async (input, init) => {
+    let turn = false;
+    try {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      turn = isPlain(body) && answersTurn(body);
+    } catch {
+      turn = false;
+    }
+    let response: Response;
+    try {
+      response = await base(input, init);
+    } catch (error) {
+      if (turn && !init?.signal?.aborted) failed(NO_ANSWER_STATUS);
+      throw error;
+    }
+    if (!turn) return response;
+    if (response.status >= 400) {
+      if (!gatewayFinal(response.status, await response.clone().text().catch(() => ""))) failed(response.status);
+      return response;
+    }
+    if (!response.body) {
+      failedInARow = 0;
+      return response;
+    }
+    // A 200 is the turn's answer only once its stream ends clean: one that ends in an error event failed it.
+    const body = response.body.pipeThrough(watchStreamEnd((failure) => {
+      if (failure) failed(failure.status, { inStream: true, afterWords: failure.afterWords });
+      else failedInARow = 0;
+    }));
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+}
+
+/** The words the run ends in when the proxy refuses a turn's request before it is sent (ModelProxyOptions.onRefused: the
+ *  session's own request, past the peer check): a provider-hosted tool, a provider-fetched part, a cache, a thinking level
+ *  it does not send. agy asks no 400 or 403 again and writes it up as its answer, so the run would complete on it. The
+ *  turn's request alone (answersTurn, read from the body agy sent): a side call's refusal ends nothing. */
+export function turnRefusedWords(refusal: { status: number; message: string; body: unknown }): string | undefined {
+  if (!isPlain(refusal.body) || !answersTurn(refusal.body)) return undefined;
+  return `model_request_refused: the runner refused the turn's request before it was sent (${refusal.status}): ${refusal.message.slice(0, 200)}`;
+}
+
+/** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
+ *  No retry mends it while the run's requests hold the key, and agy would write the error up as its answer. Only on the
+ *  turn's own request: a side call (one with no tools) refused beside a turn whose hold took most of the key goes to agy
+ *  as it came; a key that is spent ends the run on the turn's next request. */
+export function gatewayFinal(status: number, text: string, request: { answering: boolean } = { answering: true }): { message: string; code: string } | undefined {
+  if (!request.answering) return undefined;
+  if (status < 400 || status >= 500) return undefined;
+  let error: unknown;
+  try {
+    error = (JSON.parse(text) as Record<string, unknown> | null)?.error;
+  } catch {
+    return undefined;
+  }
+  if (!isPlain(error) || error.type !== "budget_exceeded") return undefined;
+  return { message: "The model gateway refused the run's request: the run's model budget there is spent.", code: "model_budget_spent" };
+}
+
+/** Whether a request body is the turn's own (ProviderPolicy.answers): it offers tools (ours, after apply; with none of ours
+ *  left, function calling turned off). A side call (its command rating) offers none and sets no toolConfig. */
+const answersTurn = (body: Record<string, unknown>): boolean => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined;
+
 /** agy's provider policy for one session. */
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
     id: "agy-gemini",
-    routes: geminiRoutes(options.model),
+    routes: geminiRoutes(options.model, options.sideModels),
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
     apply: (body) => applyGemini(body, options),
-    // The turn's own request offers tools (ours, after apply; with none of ours left, function calling turned off); a
-    // side call (a title) offers none and sets no toolConfig.
-    answers: (body) => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined,
+    answers: answersTurn,
     // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
     // (Gemini documents none of its own).
     serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
     outputAsked,
     outputLeast: () => ANSWER_TOKENS_LEAST,
+    outputShare: AGY_OUTPUT_SHARE,
     limitOutput: limitGeminiOutput,
     addNote,
     usageOf: geminiUsage,
     filtered,
     cut,
+    // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
+    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
   };
 }
 
@@ -415,8 +653,9 @@ export interface GeminiProxyOptions {
  *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
+    const policy = geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
     const proxy = await startModelProxy({
-      policy: geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) }),
+      policy,
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
       model: options.model,
@@ -425,9 +664,15 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.price ? { price: options.price } : {}),
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.log ? { log: options.log } : {}),
-      ...(options.fetch ? { fetch: options.fetch } : {}),
+      // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
+      ...(options.provider.auth === "x-goog-api-key" ? (options.fetch ? { fetch: options.fetch } : {}) : { fetch: watchTurnFailures((reason) => session.halt(reason), options.fetch) }),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
+      // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
+      onRefused: (refusal) => {
+        const words = turnRefusedWords(refusal);
+        if (words) session.halt(new Error(words));
+      },
       // The key is in agy's environment, which every process of its user can read: the proxy checks that it comes from
       // the agy process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },

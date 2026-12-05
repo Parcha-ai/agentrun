@@ -96,10 +96,18 @@ const entryNumber = (entry: EntryRecord): number => Number(entry.id);
 const dataOf = <T>(entry: EntryRecord): T => entry.data as unknown as T;
 const asRecords = (from: readonly EntryRecord[] | JournalRecords): JournalRecords => (Array.isArray(from) ? { entries: from, tasks: [] } : (from as JournalRecords));
 
+const sessionsOf = (entries: readonly EntryRecord[]): Set<string> => new Set(entries.filter((entry) => entry.kind === KINDS.sessionKey).map((entry) => String(dataOf<SessionKeyData>(entry).conversation)));
+
 /** The run's own record: every entry but those inside a CLI session's conversation (its resume log), whatever their kind. */
 export function recordOf(entries: readonly EntryRecord[]): EntryRecord[] {
-  const sessions = new Set(entries.filter((entry) => entry.kind === KINDS.sessionKey).map((entry) => String(dataOf<SessionKeyData>(entry).conversation)));
+  const sessions = sessionsOf(entries);
   return entries.filter((entry) => !sessions.has(String(entry.conversationId)));
+}
+
+/** The entries inside the run's CLI sessions' conversations: what recordOf leaves out. */
+export function sessionEntriesOf(entries: readonly EntryRecord[]): EntryRecord[] {
+  const sessions = sessionsOf(entries);
+  return sessions.size === 0 ? [] : entries.filter((entry) => sessions.has(String(entry.conversationId)));
 }
 
 type PiToolInput = { kind?: string; assistant?: number; callId?: string };

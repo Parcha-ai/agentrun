@@ -26,6 +26,10 @@
       "types": "./dist/facts.d.ts",
       "default": "./dist/facts.js"
     },
+    "./harness-facts": {
+      "types": "./dist/harness-facts.d.ts",
+      "default": "./dist/harness-facts.js"
+    },
     "./testing": {
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"

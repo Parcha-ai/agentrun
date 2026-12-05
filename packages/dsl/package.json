@@ -16,6 +16,10 @@
       "types": "./dist/graph.d.ts",
       "import": "./dist/graph.js"
     },
+    "./edit": {
+      "types": "./dist/edit.d.ts",
+      "import": "./dist/edit.js"
+    },
     "./demo": {
       "types": "./dist/demo.d.ts",
       "import": "./dist/demo.js"

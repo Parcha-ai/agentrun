@@ -8,10 +8,11 @@
 //   AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_<PROVIDER>_<GPU_TYPE>    USD per GPU-second, by the provider's own GPU type name
 //   AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_<PROVIDER>            USD per GB-month of disk (a month: 730 hours)
 //
-// <PROVIDER> and <GPU_TYPE> in capitals, every other character an underscore (daytona, H100 → DAYTONA_H100). No price is
-// built in: a provider whose descriptor bills nothing (metered false) is $0, as is a resource set at 0 (booked at $0, its
-// usage line $0, never `unpriced`), and any other resource with no price set, or
-// with a figure its provider never said, is unpriced: its time is never $0 and never refused. A metered provider whose
+// <PROVIDER> and <GPU_TYPE> in capitals, every other character an underscore (daytona, H100 → DAYTONA_H100). A provider
+// whose descriptor bills nothing (metered false) is $0, as is a resource set at 0 (booked at $0, its usage line $0, never
+// `unpriced`). A setting wins over a list price (COMPUTE_LIST_PRICES: Archil's vCPU and memory alone), and a setting
+// that can't be read is unpriced, never the list. Any other resource with no price set, or with a figure its provider
+// never said, is unpriced: its time is never $0 and never refused. A metered provider whose
 // create never answers the size it runs a computer at (its descriptor not `sized`) is unpriced for every resource, whatever
 // its settings say: a size only the spec asked for is not one the vendor said it billed. An unpriced resource runs
 // outside the cap, as a tool call with no price does (TOOL_UNMETERED): nothing of it is held or booked, and its usage line
@@ -92,15 +93,30 @@ export const unmetered = (provider: string): boolean => PROVIDERS.some((entry) =
  *  `sized`): its time has no figure the vendor said, so it is unpriced whatever its price settings say. */
 export const unsized = (provider: string): boolean => PROVIDERS.some((entry) => entry.id === provider && entry.metered && entry.sized !== true);
 
-/** The operator's price of `resource` of `provider`, in USD per its unit: a non-negative decimal, $0 for a provider
- *  that bills nothing; null when none is set, the setting can't be read, or the provider never says a computer's size
- *  (unpriced, never $0). */
+/** List prices by provider and resource, in USD an hour of one vCPU or one GiB of memory, as the vendor publishes them.
+ *  Archil: $0.055 a vCPU-hour and $0.020 a GiB-hour of a sandbox's time (https://archil.com/pricing,
+ *  https://docs.archil.com/administration/billing); its disks bill apart, by what they store, and are no computer's time. */
+export const COMPUTE_LIST_PRICES: Readonly<Record<string, Readonly<Partial<Record<"vcpu" | "memory", number>>>>> = Object.freeze({
+  archil: Object.freeze({ vcpu: 0.055, memory: 0.02 }),
+});
+
+/** The list price of `resource` of `provider` in USD per its unit (a second), or undefined when none is listed. */
+export function computeListRate(provider: string, resource: ComputeResource): number | undefined {
+  if (resource !== "vcpu" && resource !== "memory") return undefined;
+  const hourly = Object.hasOwn(COMPUTE_LIST_PRICES, provider) ? COMPUTE_LIST_PRICES[provider]![resource] : undefined;
+  return hourly === undefined ? undefined : hourly / 3600;
+}
+
+/** The price of `resource` of `provider`, in USD per its unit: the operator's setting (a non-negative decimal), else its
+ *  list price, $0 for a provider that bills nothing; null when neither names one, the setting can't be read, or the
+ *  provider never says a computer's size (unpriced, never $0). */
 export function computeRate(provider: string, resource: ComputeResource, gpuType: string | null, env: NodeJS.ProcessEnv): number | null {
   if (unmetered(provider)) return 0;
   if (unsized(provider)) return null;
   if (resource === "gpu" && gpuType === null) return null;
   const text = env[computePriceEnvOf(resource, provider, gpuType)]?.trim();
-  if (!text || !/^(\d+(\.\d*)?|\.\d+)$/.test(text)) return null;
+  if (!text) return computeListRate(provider, resource) ?? null;
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(text)) return null;
   const rate = Number(text);
   return Number.isFinite(rate) ? rate : null;
 }
@@ -167,6 +183,8 @@ export type ComputeMeterOptions = {
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
   readonly log?: (line: string) => void;
+  /** The run whose computers it meters, named on its lines (compute_spend_unbooked) so one ties to its run. */
+  readonly runId?: string;
 };
 
 const everyDefault = (tick: () => void, ms: number) => {
@@ -228,7 +246,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         const tag = computeTag(resource);
         const stepped = await paidStep(paid, undefined, { name: `${one.provider}'s computer time (${tag})`, holdUsd: usd, basis: `${ms / 1000} s of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: one.provider, tool: COMPUTE_TOOL, tag, ...OWED.bookedTime, ref: `compute:${one.provider}:${one.providerId}:${tag}@${from}-${from + ms}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
         if (!("refused" in stepped)) return true;
-        log(logLine("compute_spend_unbooked", { said: `${ms / 1000} s of ${one.provider} ${one.providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
+        log(logLine("compute_spend_unbooked", { ...(options.runId ? { run: options.runId } : {}), said: `${ms / 1000} s of ${one.provider} ${one.providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
         return false;
       }));
       if (landed.includes(false)) return;

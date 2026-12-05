@@ -51,6 +51,8 @@ test("it counts as gpt-tokenizer's o200k_base did: special tokens' spellings as 
     ["\u{10efa}'s", 6],
     ["a\u{10efa}'s", 7],
     ['    indented\n\n\tcode();\r\n', 6],
+    // A word whose merge order turns on ranks close together: a rank read without its last digit counts it 6.
+    ['earendil-works', 5],
     ['a'.repeat(10_000), 1_250],
     [JSON.stringify({ model: 'gpt-6.1-sol', input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Look up the capital of France.' }] }] }), 42],
   ];

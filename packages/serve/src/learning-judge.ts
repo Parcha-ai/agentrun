@@ -38,10 +38,9 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as undiciFetch } from "undici";
-import { API_ONLY_ENV } from "./env-switch.js";
 import { LONE_SURROGATE } from "./run-labels.js";
 import { signedRequest } from "./standard-webhooks.js";
-import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_TIMEOUT_MS, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
+import { LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
 import type { Settings } from "./store/index.js";
 
 /** The store.settings key of whether this server judges what its agents learn: `{ v: 1, judged, relay }`. */
@@ -118,10 +117,6 @@ export type LearningKept = { readonly kept: boolean; readonly judged_by: "host" 
  *  learn is kept (`not_kept: "no_launch_hook"`). Any other server keeps what passes its own checks, judged by no host. */
 export const learningKeptOf = (apiOnly: boolean, hooked: boolean): LearningKept =>
   !apiOnly ? { kept: true, judged_by: null } : hooked ? { kept: true, judged_by: "host" } : { kept: false, judged_by: "host", not_kept: "no_launch_hook" };
-
-/** The start's warning on an API-only server with no launch hook: it keeps nothing its agents learn. */
-export const LEARNING_JUDGE_UNAVAILABLE = "learning_judge_unavailable";
-export const NO_HOOK_WORDS = `this server serves the run API only (${API_ONLY_ENV}=1) and has no launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}), so no host judges what its agents learn and none of it is kept: set the launch hook to keep what the host lets them learn`;
 
 /** Writes whether this server judges what its agents learn: at its start, before any runner reads it. */
 export async function writeLearningJudge(settings: Pick<Settings, "put">, row: LearningJudgeRow): Promise<void> {
@@ -286,7 +281,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
  *  and set), asks `hook`, and writes the verdict on its row; an ask its runner never took back is removed
  *  LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the next poll; close() stops it and cuts
  *  the asks in flight. */
-export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string) => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
   const now = deps.now ?? Date.now;
   const stopped = new AbortController();
   const inFlight = new Set<Promise<void>>();
@@ -305,7 +300,7 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
       if (failing) deps.log?.("learning judge: the relay reads its asks again");
       failing = false;
     } catch (error) {
-      if (!failing) deps.log?.(`learning judge: the relay could not read its asks: ${error instanceof Error ? error.message : String(error)}`);
+      if (!failing) deps.log?.(`learning judge: the relay could not read its asks: ${error instanceof Error ? error.message : String(error)}`, "error");
       failing = true;
       return;
     }

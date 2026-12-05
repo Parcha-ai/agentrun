@@ -630,10 +630,26 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   on the gateway at `AGENT_MODEL_BASE_URL` with its key. No Google key of the host's is read. Any other model is
   refused before anything starts.
 - **Its proxy**: agy gets the proxy's address in `GOOGLE_GEMINI_BASE_URL` and a key that only opens the proxy in
-  `GEMINI_API_KEY`. The proxy forwards the run's model's `streamGenerateContent` and `generateContent` alone. agy's side
-  call on `gemini-3.1-flash-lite-preview` (a title) is sent on the run's model. Every request is booked against the
-  run's cap. A hosted tool (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a
-  cached context are refused.
+  `GEMINI_API_KEY`. The proxy forwards the run's model's `streamGenerateContent` and `generateContent` alone. agy's title
+  call, on `gemini-3.1-flash-lite-preview`, is refused (403): agy ends its turns without a title, so the run pays for none.
+  Its compaction goes on the run's model, with tools. Every request is booked against the run's cap. A hosted tool
+  (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a cached context are refused.
+- **A failed model request fails the run**: agy writes a gateway's error on its turn's request up as its answer and
+  ends the turn as if it had answered. The harness counts the failures of the turn's own requests (those offering tools)
+  and fails the run with `model_request_failed` where agy gives up: at once on a status agy does not ask again (400,
+  401, 403, 404, 409, 422, 500, 501, 524, 529, measured), and on the 9th failure in a row of one it does (408, 429, 502,
+  503, 504). A gateway that can't be reached counts as the proxy's own 502. Each answer still reaches agy and is booked
+  as it came, so a gateway timeout keeps its unknown cost. A turn answer starts the count again; a side call neither
+  counts nor resets it. The run's words carry the status, never the gateway's own. A stream that began 200 and ends in
+  an error event fails the turn's request too: as the status it names when none of the model's words came before it,
+  and as one agy asks again whatever its code when some did (measured: agy retries those, its answer each try's words
+  and the error). Only a stream that ends clean starts the count again.
+- **A turn's request the proxy refuses fails the run**: a turn's request the proxy refuses before it is sent (a
+  provider-hosted tool, a provider-fetched part, a cache, a thinking level it does not send) ends the run with
+  `model_request_refused` in the refusal's words, with or without a gateway; agy would write the 400 or 403 up as its
+  answer. Only the session's own request: its key, from the agy process the peer check admits. Another process that
+  read the key, a side call's refusal, and one refused before its body is read (another model, such as the title's)
+  end nothing.
 - **Its own tools are never offered**: agy declares its own tools (`run_command`, `write_file`, `edit_file`,
   `invoke_subagent`, `swarm`, `run_workflow`, ...) beside AgentRun's. The proxy takes out every function declaration
   but AgentRun's, by the name agy gives them at that start (`mcp_<server>_<tool>`). With none of AgentRun's left, it
@@ -641,6 +657,21 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   `"work": "fresh"` starts agy in an emptied folder of its own.
 - **Off where the server serves others** until `AGENTRUN_SERVE_HARNESSES` names it, as Goose, OpenCode, Cursor and the
   Antigravity recipe are.
+- **Not started while an earlier runner is there**: agy's floor is `0.1.0-beta.105`, the first image it is baked into
+  (`HARNESS_FLOORS`, runner/presence.ts). While a live runner's build is below it and is not the server's own, a start of
+  agy and a message to an agy run get a retryable 503 `unavailable`, and capabilities serve agy `available: false`.
+  Otherwise a deploy that rolls the server first would have that runner claim the run and fail it for good
+  (`harness_not_allowed`). A harness added later names its floor there, in the release that carries it.
+- **Baked into an image**: `node packages/serve/scripts/bake-harnesses.mjs <root> agy` lays the pinned archive for the
+  build's platform at `<root>/agy@1.5.14-<platform>`, checked as `agentrun harness install agy` checks it (the
+  archive's sha256, then the binary's). The binary is left root's and exec-only (mode 0711), and the seal beside the
+  install names its sha256, mode and size and the archive it came from. A server whose image's root
+  (`/etc/agentrun/baked-harnesses`) holds that install uses it and never its data's install. It checks the install
+  without reading the binary, and refuses it, naming no path, when someone other than root or the server's user can
+  write it, its seal is missing or names another archive, or its files differ from the seal. The image's build writes
+  that file (the agentrun image does): a root named by `AGENTRUN_BAKED_HARNESSES` alone can't vouch for a binary the
+  server's user can't read, so an exec-only agy there is refused. A baked agy is still off until
+  `AGENTRUN_SERVE_HARNESSES` names it.
 
 ### Limits today
 

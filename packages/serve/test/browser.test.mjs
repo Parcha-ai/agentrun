@@ -64,11 +64,11 @@ test("an agentic run calls the browser: the provider on its runner is reached an
   assert.ok(released.length >= 1 && released.every((task) => task.state?.status === "terminal" && task.state.outcome?.status === "completed"), `the session's release in the run's journal: ${JSON.stringify(tasks.map((task) => [task.kind, task.state?.status]))}`);
 });
 
-test("a workflow whose model node names browser is refused when it is saved, in the words a node tool this server does not give is refused in, never accepted and then failed at its run (#2098)", async (t) => {
+test("a workflow whose model node names browser is refused when it is saved, in the claim's reason (it needs the run's computer), never accepted and then failed at its run (#2098)", async (t) => {
   withEnv(t, { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project" });
   const { api } = await serve(t, { fauxBrowser: FAUX_BROWSER });
   const nodeTools = (await api("GET", "/capabilities")).body.workflows.node_tools;
-  const said = `A workflow's model nodes get the tools ${nodeTools.join(", ")} here; this workflow also names browser.`;
+  const said = `A workflow's model node names browser, which the runner does not bind for a model node yet (it needs the run's workspace or computer); a workflow's model nodes take ${nodeTools.join(", ")} here.`;
   const flow = answerFlow();
   flow.root.steps[0].tools = ["browser"];
   const saved = await api("POST", "/agents", { definition: { id: "flow", name: "flow", workflow: flow, tools: ["browser"] } });

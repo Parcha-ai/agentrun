@@ -30,6 +30,10 @@ import { HOST_PHASE } from '../timeline/index.js';
 import { KINDS } from './journal-kinds.js';
 import { servedCheckOf } from '../learning-judge.js';
 import { servedLearning } from './learning-served.js';
+import { agentOfRun, tracedAgent, written } from '../otel/genai.js';
+import type { RunTrace } from '../otel/tracer.js';
+import type { ModelUsage } from '@parcha/agentrun-kernel';
+import { claimTrace, endingTrace } from './loop-trace.js';
 import { bookedSpend, cliRunMetrics } from './metrics.js';
 import { stopEnd, type AlsoRow, type Claim, type LoopFactory, type StopReason } from './loop-contract.js';
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from './loop.js';
@@ -77,6 +81,10 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
  command:async()=>({refused:'Native jobs support stop and cancel. Start a new run for another task; in-session steering and approvals are unavailable.'}),
  stop:async(reason)=>{stopped=reason;abort.abort(new Error('Native run stopped'));await session?.close();await settled?.catch(()=>{});},
  start(claim){
+  const claimedAt=Date.now();
+  // The claim's trace of its run (loop-trace.ts), ended with the claim: a chat span per turn (its CLI's requests are its
+  // own: the turn's usage) and an execute_tool span per call its CLI reports.
+  let trace:RunTrace|undefined;let traceOpened=false;
   const work=async()=>{
    const journal=deps.journal(claim);const ctx=withAbortSignal(deps.signal,BACKGROUND_CONTEXT);let rooted=false;
    let sequence=Promise.resolve();
@@ -92,12 +100,21 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
    };
    const source=await host.store.runs.get(claim.runId);if(!source)throw new Error('Native run no longer exists.');
    const agentId=source.agentId;
+   // The run's trace, opened once the job holds its project and its keys are held (a claim that finds the project busy
+   // parks and comes back: it has none), or at the end it writes: its harness as analytics files it (its runtime), and
+   // the model its target asks its CLI for.
+   const openTrace=async()=>{
+    if(traceOpened)return;traceOpened=true;
+    trace=await claimTrace(host,claimedAt);
+    trace?.known({runId:claim.runId,agent:tracedAgent(await agentOfRun(host.store.agents,agentId),deps.redact),harness:written(launch.native?.runtime??'native',deps.redact),...(launch.native?.model?{model:written(launch.native.model,deps.redact)}:{})});
+   };
    const revision=(await host.store.agents.revision(source.revisionId))?.body as {instructions?:string;outputSchema?:unknown;maxToolCalls?:number}|undefined;
    const outputSchema=revision?.outputSchema;
    const savedInstructions=revision?.instructions??'';
    const previous=await journalEntries(journal,ctx);
    if(previous.some(e=>e.kind===KINDS.end))return {state:'ended' as const};
    if(previous.some(e=>e.kind===`${MARK}.sending`)){
+    await openTrace();
     await append(KINDS.end,{state:'failed',error:'Native execution was interrupted after dispatch. Its effects are unknown; it was not sent again.'},{state:'failed',outcome:null,summary:'Native execution outcome unknown; inspect the source project.',costUsd:null});
     return {state:'failed' as const,error:{code:'native_outcome_unknown',message:'Native execution interrupted after dispatch; no automatic replay.'}};
    }
@@ -113,6 +130,8 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     else if(event.type==='text'){partialText+=event.text;live();}
     else if(event.type==='usage'){pendingUsage=event.usage;}
     else if(event.type==='tool'){
+     if(event.status==='started')trace?.event({type:'tool_start',callId:event.id,shownId:written(event.id,redact),name:written(event.name,redact)});
+     else trace?.event({type:'tool_end',callId:event.id,isError:event.status==='failed'});
      if(event.status==='started')liveTools.set(event.id,{callId:event.id,name:event.name,args:event.input});else liveTools.delete(event.id);live();
      if(event.status==='started')await append(KINDS.callStart,{callId:event.id,tool:event.name,input:redactData(event.input??{}),replaySafe:false,cwd:launch.native?.project});
      else await append(KINDS.callEnd,{callId:event.id,tool:event.name,status:event.status==='completed'?'done':'failed',output:redactData(event.output??'')});
@@ -128,9 +147,20 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
    };
    const send=async(prompt:string,label:'task'|'reflection',timeoutMs=180_000)=>{
     turn++;partialText='';pendingUsage=undefined;live();await append('runner.request',{turn,model:launch.native?.model??launch.native?.runtime,aggregate:true});await deps.flush();
+    // The turn's chat span, ended with the usage its CLI reports for the whole turn (a turn cut before any: interrupted).
+    const chat=trace?.request(undefined);
     let result:NativeResult;
     try{result=await session!.send(prompt,{signal,reflection:label==='reflection',timeoutMs});}
-    catch(error){if(pendingUsage)await recordResult({sessionId:nativeSessionId??'',answer:'',usage:pendingUsage},label);throw error;}
+    catch(error){
+     // A turn that did not answer: stopped, its claim's abort; else failed after it began (the kernel's error_after).
+     // (Set by the CLI's events, which TypeScript does not see: read as what it may be.)
+     const reported=pendingUsage as NativeUsage|undefined;
+     chat?.(reported?tracedUsage(reported,launch.native?.runtime):NO_USAGE,signal.aborted?{end:'stopped',streamedTokens:reported?.output_tokens??0}:{end:'lost',label:'error_after',began:true});
+     trace?.event({type:'turn_end',status:signal.aborted?'interrupted':'failed'});
+     if(pendingUsage)await recordResult({sessionId:nativeSessionId??'',answer:'',usage:pendingUsage},label);throw error;
+    }
+    chat?.(tracedUsage(result.usage,launch.native?.runtime),{end:'answered',usd:result.usage.cost_usd},result.model?written(result.model,redact):undefined);
+    trace?.event({type:'turn_end',status:'completed'});
     await sequence;
     if(nativeSessionId&&result.sessionId!==nativeSessionId)throw new Error('Native session identity changed during the run.');
     nativeSessionId=result.sessionId;await recordResult(result,label);partialText='';live();return result;
@@ -175,6 +205,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     signal.throwIfAborted();
     const refuse=runnerSecrets(process.env,await storeSecrets(host.store,host.sealKey,host.data));
     openedSecrets=refuse;held.hold(refuse);
+    await openTrace();
     const instructions=withSavedNativeInstructions(prepared?.instructions??await snapshotNativeInstructions(target,secretRedactor(refuse)),savedInstructions,redact);
     await append(`${MARK}.instructions`,instructions);
     // Preparation can withdraw learning after this launch was queued. The final
@@ -233,25 +264,36 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     const partial=await readEndPatch(launch.native?.model??launch.native?.runtime??'native',launch.native?.runtime);
     if(interrupted())return {state:'interrupted' as const};
     if(stopped?.kind==='command'){
+     await openTrace();
      const stoppedEnd=stopEnd(stopped.cancel);
      await append(KINDS.end,stoppedEnd,{...stoppedEnd,...partial},undefined,stopped.commandId);return {state:'stopped' as const};
     }
     // A waiting run may receive its cancel before the source owner releases the lock. Its stop is final even while
     // the project is busy; parking it again would keep the optimistic cancelled view unsettled indefinitely.
     if(error instanceof NativeProjectBusy){await append(`${MARK}.waiting`,{project:launch.native?.project},{state:'parked',summary:'Waiting for the other native job in this source project.'});return {state:'parked' as const,wakeAt:Date.now()+1000};}
+    await openTrace();
     const hook=automaticLearningUnavailable?undefined:learningEndOfRun(launch,{store:host.store,data:host.data});
     if(hook&&!also)also=(await hook({runId:claim.runId,agentId,claim,outcome:'failed',cut:reflect?'stopped-looking':'faulted',signal,ask:async()=>({failed:{code:'native_failed',message}})}))?.also;
     await append(KINDS.end,{state:'failed',error:message},{state:'failed',outcome:null,summary:message,...partial},also);
     return {state:'failed' as const,error:{code:'native_failed',message}};
    }finally{await session?.close();await unlock?.();await rm(join(host.data,'native-context',claim.runId),{recursive:true,force:true});}
   };
-  const run=work();settled=run;return run;
+  const run=endingTrace(()=>trace,work());settled=run;return run;
  }
  };
  };
 }
 
 // Codex's input counter includes both cache components; Claude already reports uncached input.
+/** A turn's usage as its chat span reads it (ModelUsage): its input as the run's books count it (nativeInput), a count its
+ *  CLI did not report none (NaN: the span then has no counts), its cost as reported. */
+/** A turn that ended before its CLI reported any usage: no counts. */
+const NO_USAGE:ModelUsage={input:Number.NaN,output:Number.NaN,usd:null};
+
+function tracedUsage(usage:NativeUsage,runtime?:string):ModelUsage{
+ return {input:nativeInput(usage,runtime)??Number.NaN,output:usage.output_tokens??Number.NaN,...(usage.cache_read_tokens===null?{}:{cacheRead:usage.cache_read_tokens}),...(usage.cache_write_tokens===null?{}:{cacheWrite:usage.cache_write_tokens}),usd:usage.cost_usd};
+}
+
 function nativeInput(usage:NativeUsage,runtime?:string):number|null{
  if(runtime!=='codex')return usage.input_tokens;
  return usage.input_tokens===null||usage.cache_read_tokens===null||usage.cache_write_tokens===null?null:Math.max(0,usage.input_tokens-usage.cache_read_tokens-usage.cache_write_tokens);

@@ -29,8 +29,8 @@ test("serve pins @secretlint/profiler at the version @secretlint/core loads, so 
 const LOADED = ["aws", "gcp", "privatekey", "npm", "basicauth", "slack", "sendgrid", "shopify", "stripe", "github", "gitlab", "grafana", "openai", "anthropic", "groq", "huggingface", "linear", "notion", "1password", "database-connection-string", "hashicorp-vault", "vercel", "databricks", "docker", "figma", "cloudflare", "tailscale"].map((name) => `@secretlint/secretlint-rule-${name}`);
 
 test("the scan loads exactly the 27 recommended rules but the comment filter, in secretlint's order", async () => {
-  const { SECRETLINT_RULE_IDS } = await import("../dist/secret-cut.js");
-  assert.deepEqual(SECRETLINT_RULE_IDS, LOADED);
+  const { secretlintRuleIds } = await import("../dist/secret-cut.js");
+  assert.deepEqual(await secretlintRuleIds(), LOADED);
 });
 
 test("a secretlint-disable comment in what an import reads switches nothing off: the key after it is still cut", async () => {

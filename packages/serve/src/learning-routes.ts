@@ -20,7 +20,8 @@ import { ApiError, invalid } from "./errors.js";
 import type { ServingState } from "./learn/promote.js";
 import { type ItemStatus, detailShown, filesView, type Learning, reasonShown, type Shown } from "./learning.js";
 import type { Impact } from "./learning-run.js";
-import { isObject } from "./validate.js";
+import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf } from "./run-launch.js";
 import { type LearnedUse, runLearningEnd } from "./store-reads/learning.js";
@@ -306,7 +307,7 @@ export async function textBody(req: IncomingMessage, max: number): Promise<strin
     throw new ApiError("bad_request", "the body is not JSON");
   }
   if (!isObject(value)) throw new ApiError("bad_request", "the body is not a JSON object");
-  const issues = Object.keys(value).filter((key) => key !== "text").map((key) => ({ field: key, reason: "not_allowed", message: `The body keeps no field ${key}.` }));
+  const issues = unknownFields(value, BODY_FIELDS.putLearningCorrections);
   // A lone surrogate is no text: UTF-8 would carry it as U+FFFD, a text other than the one sent.
   if (typeof value.text !== "string" || /\p{Cs}/u.test(value.text)) issues.push({ field: "text", reason: value.text === undefined ? "missing" : "wrong_type", message: "text is the file's whole text" });
   if (issues.length) throw invalid(issues);

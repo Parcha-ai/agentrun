@@ -195,7 +195,7 @@ test("create() deletes a computer whose bind is not what was asked: another fold
 		assert.equal(result.error.code, "refused");
 		assert.match(result.error.message, words);
 		assert.match(result.error.message, /HostConfig\.Mounts/);
-		assert.deepEqual(calls().slice(-3), removal(valuesOf(runOf(calls()), "--name")[0]));
+		assert.deepEqual(calls().slice(-4), removal(valuesOf(runOf(calls()), "--name")[0]));
 		assert.deepEqual(names(), []);
 	}
 });

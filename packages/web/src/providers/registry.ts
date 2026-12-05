@@ -1,5 +1,4 @@
-// Every provider, once. An order names providers by these ids; the id unions (ProviderId, SearchProvider, FetchProvider,
-// a search's `provider`, a page's `via`) and the settings a Web takes are read from here, so a provider is added in its
+// Every provider, once. The id unions and the settings a Web takes are read from here, so a provider is added in its
 // own file and here alone.
 import type { SettingsSpec, WebProvider } from "../provider.js";
 import { direct } from "./direct.js";
@@ -23,12 +22,12 @@ export type KeyedProvider = Registered extends infer P ? (P extends { id: infer 
 export type SaidProvider = Registered extends infer P ? (P extends { id: infer I; fetch: { miss: "said" } } ? I : never) : never;
 /** A provider web_fetch may ask ahead of the one that ends its order: the page names why it gave none under its id. */
 export type AheadProvider = Registered extends infer P ? (P extends { id: infer I; fetch: { miss: unknown } } ? I : never) : never;
-/** Each provider's settings, typed, by its id: those of a provider that takes any (each with its defaults, in its file). */
+/** Each provider's settings, typed, by its id. */
 export type ProviderSettings = { [P in Registered as P extends { settings: SettingsSpec<unknown> } ? P["id"] : never]?: P extends { settings: SettingsSpec<infer S> } ? S : never };
 
 const BY_ID: ReadonlyMap<string, WebProvider> = new Map(PROVIDERS.map((provider) => [provider.id, provider]));
 export const isProviderId = (id: unknown): id is ProviderId => typeof id === "string" && BY_ID.has(id);
-/** The provider `id` names; a throw for an id no provider has (an order is checked when the Web is made). */
+/** The provider `id` names; throws for an unknown id. */
 export function providerOf(id: string): WebProvider {
   const provider = BY_ID.get(id);
   if (!provider) throw new Error(`web: no provider ${JSON.stringify(id)} (the providers are ${[...BY_ID.keys()].join(", ")})`);

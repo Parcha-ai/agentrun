@@ -163,6 +163,30 @@ for (const [where, split] of [["", false], [" (a run in a process of its own)", 
   assert.match(JSON.stringify(done.result ?? {}), /No notes about the merger\./, JSON.stringify(done.result));
 });
 
+// A learned workflow served first (adapter-loop.ts serveFirst) is asked at the gate once, before anything is written,
+// with the run's counts and approvals, as the agent's own learned_workflow call is: a quota whose `most` names the tool
+// counts it and lets it run (asked with no count, it was refused as uncounted and the run fell to the agent unsaid), and
+// a quota that checks it puts it to the host once, not once per ask.
+for (const [what, quota] of [["most", { tools: [LEARNED_WORKFLOW_TOOL], most: 1 }], ["check", { tools: [LEARNED_WORKFLOW_TOOL], check: true }]]) test(`a learned workflow served first under a quota naming learned_workflow (${what}) runs on one ask of the gate: counted, and put to the host once`, { timeout: 180_000 }, async (t) => {
+  const { server, api, notes, hook } = await served(t, { host: () => ({ status: 200, body: { verdict: "allow" } }) });
+  assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" }, [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
+  const made = await whenFree(() => api("POST", "/agents", agent("first", { harness: "pi", learning: true, tools: ["mcp:fake/note"] })));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  await putLearning(server.store, "first", { "workflows/note-it/workflow.json": JSON.stringify(NOTE_FLOW), "workflows/note-it/README.md": "---\nname: note-it\ndescription: Writes a note\n---\n" });
+  await promoteChecked(server.store, "first", [{ name: "note-it", workflow: NOTE_FLOW }]);
+  const run = await whenFree(() => api("POST", "/agents/first/runs", { input: { content: "Note it", text: "hello" }, tool_quotas: [quota] }));
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const runId = run.body.run_id;
+  const { rows } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(notes, ["hello"], `served first, the workflow sent its note once: ${JSON.stringify(rows.map(({ kind, text, tool_name }) => [kind, tool_name, text?.slice(0, 200)]))}`);
+  assert.equal(rows.some((row) => /handed it back/.test(row.text ?? "")), false, "never handed back");
+  const checks = hook.got.filter(({ sent }) => sent.kind === "tool_check" && sent.run_id === runId).map(({ sent }) => sent.tool);
+  assert.deepEqual(checks, quota.check ? [LEARNED_WORKFLOW_TOOL] : [], "put to the host once where the quota checks it, never where it doesn't");
+  if (quota.most) assert.equal(view.tool_quotas[0].used, 1, "counted against the quota");
+});
+
 test("a server with no launch hook refuses check at the start (422 under tool_quotas[i].check) and says tool_quota_check false; one with a hook says true", { timeout: 120_000 }, async (t) => {
   const bare = await serve(t, {});
   assert.equal((await bare.api("GET", "/capabilities")).body.features.tool_quota_check, false);

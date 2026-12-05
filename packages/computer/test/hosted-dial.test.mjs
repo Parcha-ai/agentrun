@@ -186,10 +186,25 @@ test("a token store that never answers a revoke holds a delete back no longer th
 	const notes = [];
 	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, requestMs: 300 }, dial, onNote: (note) => notes.push(note.note) });
 	const ref = made(await create(provider));
+	// Network none's tripwire, settled before the release: the outside addresses that accepted are said on onNote.
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
 	made(await provider.release(ref, "delete"));
 	assert.equal(hub.online(ref.name), false);
 	assert.deepEqual(fake.live(), []);
-	assert.deepEqual(notes, ["its machine token could not be revoked (the token store did not answer within 0.3 s): it is refused past the machine's backstop either way"]);
+	assert.deepEqual(notes, [
+		"network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443",
+		"its machine token could not be revoked (the token store did not answer within 0.3 s): it is refused past the machine's backstop either way",
+	]);
+});
+
+test("network none on a dial machine: a probe that never answers is tried once, and deletes the computer in the probe's words; a second try would wait on the one socket the machine dialed", async () => {
+	const { fake, provider } = setup({ box: { tripwire: "hang" } }, { timeouts: { ...TIMEOUTS, probeMs: 300 } });
+	const ref = made(await create(provider));
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /the probe in computer-[0-9a-f]{12} did not answer within 0\.3 s$/, "tried once, never on a bridge of its own");
+	assert.equal(fake.machines.get(ref.id).deleted, true);
 });
 
 // A runner apart from the server (serve's dial-relay.ts): the server keeps its refusal to relay a machine's dial on the

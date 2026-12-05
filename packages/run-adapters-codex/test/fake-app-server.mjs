@@ -86,7 +86,10 @@
  * - `recall` answers with the code word an earlier message of the thread
  *   ("the code word is …") named, from the rollout it resumed;
  * - `thread/start` refuses a dynamic tool named `mcp` or `mcp__…`, as Codex
- *   0.164 does (its own MCP client's names are reserved).
+ *   0.164 does (its own MCP client's names are reserved);
+ * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
+ *   one JSON line with when it came and this process's pid
+ *   (`{ at, pid, frame }`).
  */
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -115,6 +118,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 const notify = (method, params) => send({ method, params });
 const methodLog = process.env.FAKE_CODEX_LOG;
+const frameLog = process.env.FAKE_CODEX_FRAMES;
 
 let thread; // { id, path, dynamicTools, lines: [] }
 let active; // { id, steers: [] }
@@ -538,6 +542,7 @@ async function runTurn(turnId, clientId, text) {
 
 async function handle(m) {
   if (methodLog) appendFileSync(methodLog, `${m.method ?? 'response'}\n`);
+  if (frameLog) appendFileSync(frameLog, `${JSON.stringify({ at: Date.now(), pid: process.pid, frame: m })}\n`);
   if (m.id != null && m.method == null) {
     const w = waiting.get(m.id);
     waiting.delete(m.id);
@@ -553,6 +558,8 @@ async function handle(m) {
       // FAKE_CODEX_START_MS: app-server takes that long to start (the drive places nothing before it has).
       return void setTimeout(() => reply({ userAgent: 'fake-app-server/0', codexHome: home }), Number(process.env.FAKE_CODEX_START_MS ?? 0));
     case 'initialized':
+      // FAKE_CODEX_SAY_AT_START: a line app-server writes once initialized, before any thread (as Codex's start notes).
+      if (process.env.FAKE_CODEX_SAY_AT_START) process.stdout.write(`${process.env.FAKE_CODEX_SAY_AT_START}\n`);
       return;
     case 'thread/start': {
       const id = randomUUID();

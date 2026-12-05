@@ -73,8 +73,9 @@ export interface ArchilClaimOptions {
   /** The server's environment, passed in (never read here): an ARCHIL_API_KEY variable overrides the saved key. */
   readonly env?: KeyEnv;
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
-   *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave). */
-  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: { readonly settings: RunDiskOptions["store"]["settings"] & Pick<Settings, "replaceIf"> } };
+   *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave), with
+   *  the runs and agents a launch disk's workspace is read from. */
+  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: Omit<RunDiskOptions["store"], "settings"> & { readonly settings: RunDiskOptions["store"]["settings"] & Pick<Settings, "replaceIf"> } };
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;

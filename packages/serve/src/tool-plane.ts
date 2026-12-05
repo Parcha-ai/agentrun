@@ -1,17 +1,17 @@
 // The tool plane: the capabilities a pack or a revision may grant, the providers a user may pick for the two that reach
 // the web, and what each resolves to on a run. A capability resolves in one order: (1) the provider the user picked, the
-// agent's own (`definition.tool_settings`) over the server's (`PUT /v2/settings/tools`), optional; (2) for web_search,
-// Parallel where the server holds its key (env or saved, which then bills it); (3) the keyless fallback: Firecrawl's
-// public keyless MCP endpoint (@parcha/agentrun-web providers/firecrawl-keyless.ts), with Exa's
-// (providers/exa-keyless.ts) behind it. web_fetch's `auto` is Parallel's extract where the server holds a Parallel key,
-// with the guarded direct fetch behind it, else keyless Firecrawl with the guarded direct fetch behind it. Both tools'
-// `auto` order is one table, DEFAULT_WEB_ORDER. Through Firecrawl web_fetch sends each URL to a third party, and its
+// agent's own (`definition.tool_settings`) over the server's (`PUT /v2/settings/tools`), optional; (2) Firecrawl on its
+// key where the server holds one (env or saved, which then bills it), else Parallel where the server holds its key; (3)
+// the keyless fallback: Firecrawl's public keyless MCP endpoint (@parcha/agentrun-web providers/firecrawl-keyless.ts),
+// with Exa's (providers/exa-keyless.ts) behind it for web_search and the guarded direct fetch behind it for web_fetch.
+// A keyed provider's web_fetch has the guarded direct fetch behind it. Both tools' `auto` order is one table,
+// DEFAULT_WEB_ORDER. Through Firecrawl web_fetch sends each URL to a third party, and its
 // `why` says so; a URL the public-host guard refuses never goes (web-fetch.ts). The native search, a harness's own
 // (Claude's WebSearch, Codex's live search) or on pi one request to the run's own model provider with its hosted search
 // (hosted-search.ts), runs only where it is picked, `native`: `auto` never resolves to it, on any harness.
 // `off` turns web_search off. web_search's default, `auto`, is that order; a pick of `native` is native only,
-// unavailable where there is none, never a keyless search. A grant names a capability, never a provider. A pick of parallel without
-// PARALLEL_API_KEY resolves unavailable, never to something else. The server resolves a run's tools at its first
+// unavailable where there is none, never a keyless search. A grant names a capability, never a provider. A pick of firecrawl
+// without FIRECRAWL_API_KEY, or of parallel without PARALLEL_API_KEY, resolves unavailable, never to something else. The server resolves a run's tools at its first
 // launch, from its pinned revision and the settings then, keeps them for the run's life (runs.ts), and hands the run's
 // process the outcome as a non-secret description (TOOL_PLANE_ENV): the run reads its tools' providers there, never from
 // a request.
@@ -22,12 +22,13 @@
 // harness's own search (inside its CLI, where no call can wait for a person) gives way to the kernel's. A run is never
 // told a deny: its Plane resolves a denied capability as under ask, and the gate, which reads the permission at each
 // call, is the one place that refuses it, so a deny lifted mid-run is lifted at the next call.
+import { FAL_TOOL, falModelsIssues } from "./fal-gateway-models.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { blurbOf, isAskable, isTableTool, tableTools } from "./tool-list.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
 import { decisionKeysOf, jevWebWhy, PARALLEL_KEY_ENV } from "./decisions.js";
 import { webJevOff } from "./env-switch.js";
-import { keyNeeded } from "./key-words.js";
+import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import type { InputIssue } from "./errors.js";
 import type { Settings } from "./store/index.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessId } from "./harness.js";
@@ -59,11 +60,12 @@ export const CAPABILITIES = ["read", "write", "edit", "web_search", "web_fetch",
 /** web_fetch's guarded direct fetch, by its id: "kernel", the kernel's own fetch, never the Kernel browser provider.
  *  Named once here, so the scan of vendor ids (scripts/check-vendor-ids.mjs) counts it once. */
 const DIRECT_FETCH = "kernel" as const;
-/** The providers a user may pick for each capability that has a choice, its default first: `auto`, for web_search the
- *  Parallel where the server holds its key, else keyless Firecrawl, on every harness (a native search is never `auto`,
- *  only `native`); for web_fetch Parallel's extract where the server holds a Parallel key (the guarded direct fetch
- *  behind it), else keyless Firecrawl (both in DEFAULT_WEB_ORDER); `native`, the harness's own tool or its model
- *  provider's hosted one, and nothing else; `firecrawl-keyless`, Firecrawl's public MCP endpoint, no key, with keyless Exa behind it for
+/** The providers a user may pick for each capability that has a choice, its default first, then Firecrawl's: `auto`,
+ *  for both web tools Firecrawl on its key where the server holds one, else Parallel where the server holds its key,
+ *  else keyless Firecrawl, on every harness (DEFAULT_WEB_ORDER; a native search is never `auto`, only `native`; a keyed
+ *  web_fetch has the guarded direct fetch behind it); `firecrawl`, Firecrawl's search and scrape APIs on
+ *  FIRECRAWL_API_KEY; `native`, the harness's own tool or its model provider's hosted one, and nothing else;
+ *  `firecrawl-keyless`, Firecrawl's public MCP endpoint, no key, with keyless Exa behind it for
  *  web_search and the guarded direct fetch behind it for web_fetch; `exa-keyless`, Exa's public MCP endpoint alone, no
  *  key; `kernel`, the guarded direct fetch; `parallel`, Parallel's Search and Extract APIs on PARALLEL_API_KEY; `off`,
  *  web_search turned off: nothing is searched, and an
@@ -71,7 +73,7 @@ const DIRECT_FETCH = "kernel" as const;
  *  provider whose keys the server holds (Browserbase, else Kernel); a browser provider's id (`browserbase`, `kernel`:
  *  BROWSER_VENDOR_IDS), that one alone; `chrome`, a Chrome on the server's own host, which no server sets up yet
  *  (browserBy). */
-export const PROVIDERS = Object.freeze({ web_search: ["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"] as const, web_fetch: ["auto", "firecrawl-keyless", DIRECT_FETCH, "parallel"] as const, browser: Object.freeze(["auto", ...browserProviderIds(), "chrome"]) });
+export const PROVIDERS = Object.freeze({ web_search: ["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"] as const, web_fetch: ["auto", "firecrawl", "firecrawl-keyless", "parallel", DIRECT_FETCH] as const, browser: Object.freeze(["auto", ...browserProviderIds(), "chrome"]) });
 export type Pickable = keyof typeof PROVIDERS;
 export const PICKABLE = Object.keys(PROVIDERS) as Pickable[];
 /** The permissions `name` may be set to: ask is offered for the tools whose approved call the kernel runs itself, outside
@@ -119,7 +121,7 @@ export const DECISION_PROVIDER_KEYS: readonly string[] = ["jev", "parallel", "op
 export const isSettingsKey = (name: string): boolean => parseToolName(name) !== undefined && (isTableTool(name) || SERVE_OWN_TOOLS.includes(name) || KIND_KEYS.includes(name) || DECISION_PROVIDER_KEYS.includes(name) || isCatalogName(name));
 /** One tool's settings: its provider (a capability that has a choice), its permission, and an MCP tool's pin (the
  *  arguments its calls must carry, tool-gate.ts pinRefusal). */
-export type ToolSetting = { provider?: string; permission?: Permission; pin?: Pin; /** On an MCP server's wildcard (`mcp:<server>/*`) in the server's settings only: the tools its server marks read-only run with no approval (tool-gate.ts readsLift). Kept only when true. */ allow_reads?: true; /** bash's policy, an agent's own only (bash-read-only.ts). */ policy?: BashPolicy; /** An email read tool's scope, an agent's own only (email/tools.ts): its email run's thread (the default), or the whole account. */ scope?: EmailScope; /** An MCP tool's file setting, an agent's own only, on the tool's own key (filed-tool.ts): its answers filed whole in the run's files, the model reading a summary. */ file?: FileSetting; /** Jev off for the agent's web tools, an agent's own only, on web_search or web_fetch: either turns it off for both (agentJevOff). */ jev?: "off"; /** Read as a stand-in for a value not offered (checkToolSettings); never shown or written. */ fallback?: true; /** The stand-in's value as written in the file, which a save that keeps the stand-in writes back (ToolSettings.put). Never shown. */ raw?: unknown; /** A pin in the file that does not read (readToolSettings): the gate refuses every call of the tool, and a save keeps it (ToolSettings.put) until the owner sets a valid pin or removes the tool's setting. Served as `pin_broken: true`. */ brokenPin?: true; /** The broken pin as written in the file, which a save that keeps it writes back. Never shown. */ rawPin?: unknown };
+export type ToolSetting = { provider?: string; permission?: Permission; pin?: Pin; /** On an MCP server's wildcard (`mcp:<server>/*`) in the server's settings only: the tools its server marks read-only run with no approval (tool-gate.ts readsLift). Kept only when true. */ allow_reads?: true; /** bash's policy, an agent's own only (bash-read-only.ts). */ policy?: BashPolicy; /** An email read tool's scope, an agent's own only (email/tools.ts): its email run's thread (the default), or the whole account. */ scope?: EmailScope; /** An MCP tool's file setting, an agent's own only, on the tool's own key (filed-tool.ts): its answers filed whole in the run's files, the model reading a summary. */ file?: FileSetting; /** Jev off for the agent's web tools, an agent's own only, on web_search or web_fetch: either turns it off for both (agentJevOff). */ jev?: "off"; /** Read as a stand-in for a value not offered (checkToolSettings); never shown or written. */ fallback?: true; /** The stand-in's value as written in the file, which a save that keeps the stand-in writes back (ToolSettings.put). Never shown. */ raw?: unknown; /** A pin in the file that does not read (readToolSettings): the gate refuses every call of the tool, and a save keeps it (ToolSettings.put) until the owner sets a valid pin or removes the tool's setting. Served as `pin_broken: true`. */ brokenPin?: true; /** The broken pin as written in the file, which a save that keeps it writes back. Never shown. */ rawPin?: unknown; /** fal's models and the price of one job of each, an agent's own only (fal-gateway-models.ts): what its fal tool may send to the model gateway, at what the run's cap holds for it. */ models?: Readonly<Record<string, number>> };
 /** The longest pinned string. */
 export const MAX_PIN_TEXT = 1024;
 /** A pinned argument's name: a top-level argument of the tool, as MCP tools name theirs. */
@@ -156,10 +158,11 @@ export const sortedPin = (pin: Pin): Pin => canonicalPin(pin);
 /** The tools' settings, the server's (`/v2/settings/tools`) and an agent's own (`definition.tool_settings`), one shape:
  *  by settings key. */
 export type ToolSettingsMap = Partial<Record<string, ToolSetting>>;
-/** What a capability resolves to on a run: the native tool, the kernel's own, keyless Firecrawl (keyless Exa behind it),
- *  keyless Exa, Parallel, or why not. */
-export type Resolution = "native" | typeof DIRECT_FETCH | "firecrawl-keyless" | "exa-keyless" | "parallel" | "browserbase" | `unavailable: ${string}`;
+/** What a capability resolves to on a run: the native tool, the kernel's own, Firecrawl on its key, keyless Firecrawl
+ *  (keyless Exa behind it), keyless Exa, Parallel, or why not. */
+export type Resolution = "native" | typeof DIRECT_FETCH | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "browserbase" | `unavailable: ${string}`;
 export const NO_PARALLEL_KEY: Resolution = "unavailable: parallel picked, no PARALLEL_API_KEY";
+export const NO_FIRECRAWL_KEY: Resolution = "unavailable: firecrawl picked, no FIRECRAWL_API_KEY";
 /** web_search with `off` picked: no search leaves the server. */
 export const SEARCH_OFF: Resolution = "unavailable: web_search is turned off in settings";
 /** A capability set to deny: no provider is asked, and the gate refuses each call, so its run still starts. */
@@ -183,6 +186,9 @@ export type ResolveInput = {
   /** The server holds PARALLEL_API_KEY; `parallelKeyFrom`, where from: its own environment, or saved on Tool keys. */
   parallelKey: boolean;
   parallelKeyFrom?: "server" | "saved";
+  /** The server holds FIRECRAWL_API_KEY; `firecrawlKeyFrom`, where from, as for Parallel's. Absent, it holds none. */
+  firecrawlKey?: boolean;
+  firecrawlKeyFrom?: "server" | "saved";
   /** Which of the browser's providers the server holds the keys of (BROWSER_KEYS); none given, neither. */
   browserKeys?: Record<BrowserVendor, boolean>;
   /** The run has a spend cap: Codex's own search sends a request with no input bound, which a cap cannot admit. */
@@ -256,6 +262,8 @@ const nativeWhy = (input: ResolveInput): string => (input.facts?.webSearch ? own
 
 /** Keyless Firecrawl in a sentence, as web_search and web_fetch use it. web_fetch's says plainly that each URL leaves
  *  the server, and how to keep it here. */
+/** Firecrawl on the server's key, as web_fetch's why says it: each URL goes to Firecrawl, billed to the key. */
+const firecrawlKeyedFetch = (key: string) => `Firecrawl's scrape on ${key}, the guarded direct fetch behind it. web_fetch sends each URL to Firecrawl (never a private or local one); choose kernel to fetch directly`;
 const FIRECRAWL_SEARCH = "Firecrawl's free keyless search, no key, keyless Exa behind it";
 export const FIRECRAWL_FETCH = "Firecrawl's free keyless fetch, no key, the guarded direct fetch behind it. web_fetch sends each URL to Firecrawl's keyless service (never a private or local one); choose kernel to fetch directly";
 
@@ -279,10 +287,10 @@ export const SETTINGS_NOT_READ: Resolution = "unavailable: the server's tool set
  *  tool is not granted in today's tooling: it runs nothing, never the value it was kept with (claimPlane). */
 export const CEILING_LEAVES_NONE: Resolution = "unavailable: the server's tool setting keeps it from this run, with nothing it allows in its place";
 const KEYLESS: readonly string[] = ["firecrawl-keyless", "exa-keyless"];
-/** Whether `provider`, as picked or as resolved, goes past ceiling `pick`: a keyless third party or Parallel, under any
- *  ceiling; a native search, under one that is not native search itself (`off`). */
+/** Whether `provider`, as picked or as resolved, goes past ceiling `pick`: a keyless third party, Firecrawl on its key or
+ *  Parallel, under any ceiling; a native search, under one that is not native search itself (`off`). */
 const pastCeiling = (pick: string, provider: string | undefined): boolean =>
-  provider !== undefined && (KEYLESS.includes(provider) || provider === "parallel" || (provider === "native" && pick !== "native"));
+  provider !== undefined && (KEYLESS.includes(provider) || provider === "firecrawl" || provider === "parallel" || (provider === "native" && pick !== "native"));
 /** The ceiling `pick` (the server's setting for `capability`) sets over a run's capability, where it goes past it; else
  *  undefined. Past it: the agent's `choice` named past it, whatever it resolves to (Parallel with no key, a native
  *  search the harness lacks), or `resolves`, what it resolves to (the agent's auto, or a kept run's from before the
@@ -320,6 +328,11 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   const key = `your Parallel key (${input.parallelKeyFrom ?? "server"})`;
   if (input.permission === "deny") return { resolves: DENIED, why: "set to deny: the gate refuses each call" };
   if (chosen === "off") return { resolves: SEARCH_OFF, why: "turned off in settings" };
+  if (chosen === "firecrawl") {
+    const firecrawlKey = `your Firecrawl key (${input.firecrawlKeyFrom ?? "server"})`;
+    if (!input.firecrawlKey) return { resolves: NO_FIRECRAWL_KEY, why: `Firecrawl is picked, and it needs ${keyNeeded([FIRECRAWL_KEY_ENV])}` };
+    return { resolves: "firecrawl", why: `Firecrawl, ${picked}: ${capability === "web_fetch" ? firecrawlKeyedFetch(firecrawlKey) : `Firecrawl's search on ${firecrawlKey}`}` };
+  }
   if (chosen === "parallel") return input.parallelKey ? { resolves: "parallel", why: `Parallel, ${picked}: ${key}` } : { resolves: NO_PARALLEL_KEY, why: `Parallel is picked, and it needs ${keyNeeded([PARALLEL_KEY_ENV])}` };
   if (capability === "web_fetch") {
     if (chosen === DIRECT_FETCH) return { resolves: DIRECT_FETCH, why: `the guarded direct fetch, ${picked}` };
@@ -340,25 +353,35 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
 }
 
 /** The order `auto` asks for each web tool: the first provider here the server can run is what auto resolves to
- *  (Parallel only where the server holds its key; keyless Firecrawl always), keyless Firecrawl where none can.
- *  Capabilities' `why` and every run's plane read it (autoWeb). Parallel is first for both. To put Firecrawl first, swap
- *  the two ids in a list: that one line is the whole change. */
-export const DEFAULT_WEB_ORDER: Readonly<Record<"web_search" | "web_fetch", readonly AutoWeb[]>> = Object.freeze({ web_search: Object.freeze(["parallel", "firecrawl-keyless"] as const), web_fetch: Object.freeze(["parallel", "firecrawl-keyless"] as const) });
+ *  (Firecrawl on its key and Parallel each only where the server holds that key; keyless Firecrawl always), keyless
+ *  Firecrawl where none can. Capabilities' `why` and every run's plane read it (autoWeb). Firecrawl's key is first for
+ *  both, then any other provider's key the server holds (Parallel's), then keyless Firecrawl: no key ever resolves to
+ *  anything but Firecrawl. */
+export const DEFAULT_WEB_ORDER: Readonly<Record<"web_search" | "web_fetch", readonly AutoWeb[]>> = Object.freeze({ web_search: Object.freeze(["firecrawl", "parallel", "firecrawl-keyless"] as const), web_fetch: Object.freeze(["firecrawl", "parallel", "firecrawl-keyless"] as const) });
 /** What `auto` may resolve either web tool to: the ids DEFAULT_WEB_ORDER holds. */
-type AutoWeb = "parallel" | "firecrawl-keyless";
+type AutoWeb = "firecrawl" | "parallel" | "firecrawl-keyless";
+
+/** The key a keyed provider of DEFAULT_WEB_ORDER runs on here, in our words (`your Firecrawl key (saved)`), and whether
+ *  the server holds it. Keyless Firecrawl needs none. */
+const keyedBy = (id: AutoWeb, input: ResolveInput): { held: boolean; words: string } =>
+  id === "firecrawl" ? { held: input.firecrawlKey === true, words: `your Firecrawl key (${input.firecrawlKeyFrom ?? "server"})` }
+  : id === "parallel" ? { held: input.parallelKey, words: `your Parallel key (${input.parallelKeyFrom ?? "server"})` }
+  : { held: true, words: "" };
 
 /** What `auto` resolves `capability` to on a run of `input`, and why, by DEFAULT_WEB_ORDER. `auto` never resolves
  *  native, on any harness: where a native search would run, web_search's why names it as the pick it is; where none
  *  runs (noNative), it says why not. */
 export function autoWeb(capability: "web_search" | "web_fetch", input: ResolveInput): { resolves: Resolution; why: string } {
-  const runs = (id: AutoWeb): boolean => id !== "parallel" || input.parallelKey;
-  const id = DEFAULT_WEB_ORDER[capability].find(runs) ?? "firecrawl-keyless";
-  const key = `your Parallel key (${input.parallelKeyFrom ?? "server"})`;
-  if (capability === "web_fetch") return id === "parallel" ? { resolves: "parallel", why: `Parallel's extract on ${key}, the guarded direct fetch behind it` } : { resolves: "firecrawl-keyless", why: FIRECRAWL_FETCH };
-  const said = id === "parallel" ? key : FIRECRAWL_SEARCH;
+  const id = DEFAULT_WEB_ORDER[capability].find((one) => keyedBy(one, input).held) ?? "firecrawl-keyless";
+  const key = keyedBy(id, input).words;
+  if (capability === "web_fetch") {
+    if (id === "firecrawl") return { resolves: "firecrawl", why: firecrawlKeyedFetch(key) };
+    return id === "parallel" ? { resolves: "parallel", why: `Parallel's extract on ${key}, the guarded direct fetch behind it` } : { resolves: "firecrawl-keyless", why: FIRECRAWL_FETCH };
+  }
+  const said = id === "firecrawl-keyless" ? FIRECRAWL_SEARCH : id === "firecrawl" ? `Firecrawl's search on ${key}` : key;
   const without = noNative(input);
   if (without !== undefined) return { resolves: id, why: `${without.why}; ${said}` };
-  return { resolves: id, why: id === "parallel" ? said : `${said}; ${ownSearch(input)} is an explicit pick` };
+  return { resolves: id, why: id !== "firecrawl-keyless" ? said : `${said}; ${ownSearch(input)} is an explicit pick` };
 }
 
 /** What `capability` resolves to on a run of `input`. */
@@ -437,9 +460,10 @@ export const agentJevOff = (overrides: ToolSettingsMap | undefined): boolean => 
 /** The server's environment's part of every resolution: its gateway and Parallel's key, and where the key is from. */
 const served = (env: NodeJS.ProcessEnv) => {
   const parallelKey = PARALLEL_KEY_ENV in decisionKeysOf(env);
+  const firecrawlKey = Boolean(env[FIRECRAWL_KEY_ENV]?.trim());
   const jevWhy = jevWebWhy(env, "web_search");
   const jevFetchWhy = jevWebWhy(env, "web_fetch");
-  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
+  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(firecrawlKey ? { firecrawlKey, firecrawlKeyFrom: savedIn(env).has(FIRECRAWL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
 };
 
 /** Each pickable capability on each harness under the server's `settings` and an agent's `overrides`, on `model`
@@ -520,14 +544,14 @@ export function recheckPlane(
   now?: { fresh: Plane; permission: (name: Pickable) => Permission },
   browserKeys: Readonly<Record<string, boolean>> = browserKeysOf(env),
 ): Plane {
-  const keyed = served(env).parallelKey;
+  const { parallelKey: keyed, firecrawlKey } = served(env);
   const { jev: kept, ...resolved } = plane;
   // Jev off is read when the run is created (planeFor) and is never lifted here: `env`'s switch (a runner's own) can add
   // "off", never remove it.
   return withJevSwitch(Object.fromEntries(Object.entries(resolved).map(([name, value]) => {
     const fresh = name === "model" ? undefined : now?.fresh[name as Pickable];
     if (fresh !== undefined && (value === DENIED || (name !== "browser" && now!.permission(name as Pickable) !== "allow"))) return [name, fresh];
-    return [name, name === "browser" && isVendor(value) && !browserKeys[value] ? noBrowserKey(value) : value === "parallel" && !keyed ? NO_PARALLEL_KEY : value];
+    return [name, name === "browser" && isVendor(value) && !browserKeys[value] ? noBrowserKey(value) : value === "parallel" && !keyed ? NO_PARALLEL_KEY : value === "firecrawl" && !firecrawlKey ? NO_FIRECRAWL_KEY : value];
   })) as Plane, env, kept === "off");
 }
 
@@ -551,6 +575,11 @@ export function keptVendor(plane: Plane): Plane {
  *  resolved to, else the one picked, else the default (DEFAULT_BROWSER_VENDOR), so a page links a missing key to the row
  *  it is saved on. */
 export const browserKeyRow = (picked: string | undefined, resolution: string | undefined): string => (isVendor(resolution) ? resolution : isVendor(picked) ? picked : DEFAULT_BROWSER_VENDOR);
+
+/** The key row (tool-keys.ts) of web_search's or web_fetch's provider on `resolution` with `picked` the provider in
+ *  force: Parallel's where Parallel is resolved, or picked and missing its key; else Firecrawl's, the key `auto` asks
+ *  for first. So a missing key is linked to the row that fixes it, never to another provider's. */
+export const webKeyRow = (picked: string | undefined, resolution: string | undefined): string => (resolution === "parallel" || resolution === NO_PARALLEL_KEY || picked === "parallel" ? "parallel" : "firecrawl");
 
 /** The Plane a run's process is handed at a launch, under the server's `settings` now: its kept Plane (as keptVendor
  *  reads it) checked again (recheckPlane) against the one it would get today; with none kept, today's, its browser kept
@@ -609,10 +638,10 @@ export const handsParallel = (plane: Plane): boolean => PICKABLE.some((name) => 
 
 /** What each resolution of web_search its run's Web runs (web-run.ts webOf) asks, in turn: keyless Firecrawl has keyless
  *  Exa behind it. */
-const SEARCH_CHAINS: Readonly<Record<string, readonly SearchProvider[]>> = { parallel: ["parallel"], native: ["native"], "firecrawl-keyless": ["firecrawl-keyless", "exa-keyless"], "exa-keyless": ["exa-keyless"] };
+const SEARCH_CHAINS: Readonly<Record<string, readonly SearchProvider[]>> = { firecrawl: ["firecrawl"], parallel: ["parallel"], native: ["native"], "firecrawl-keyless": ["firecrawl-keyless", "exa-keyless"], "exa-keyless": ["exa-keyless"] };
 /** What each resolution of web_fetch its run's Web runs asks, in turn: the guarded direct fetch behind any provider,
  *  and alone for the direct fetch's own. */
-const FETCH_CHAINS: Readonly<Record<string, readonly FetchProvider[]>> = { parallel: ["parallel", "direct"], "firecrawl-keyless": ["firecrawl-keyless", "direct"], [DIRECT_FETCH]: ["direct"] };
+const FETCH_CHAINS: Readonly<Record<string, readonly FetchProvider[]>> = { firecrawl: ["firecrawl", "direct"], parallel: ["parallel", "direct"], "firecrawl-keyless": ["firecrawl-keyless", "direct"], [DIRECT_FETCH]: ["direct"] };
 /** The search order a resolution of web_search names, under no --faux; none for one that runs no search. */
 export const searchChainOf = (resolved: string | undefined): readonly SearchProvider[] => (resolved !== undefined && Object.hasOwn(SEARCH_CHAINS, resolved) ? SEARCH_CHAINS[resolved]! : []);
 /** The fetch order a resolution of web_fetch names, under no --faux: the guarded direct fetch alone for any other. */
@@ -638,7 +667,7 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
   return Object.entries(value).flatMap(([name, setting]): InputIssue[] => {
     const pickable = Object.hasOwn(PROVIDERS, name);
     if (!isSettingsKey(name)) return [{ field: field(name), reason: "not_allowed", message: `Tool settings are kept for this server's tools (${[...tableTools(), ...SERVE_OWN_TOOLS, ...KIND_KEYS, ...DECISION_PROVIDER_KEYS].join(", ")}), catalog tools (mcp:<server>/<tool>, monid:<provider>/<endpoint>) and a group's tools (mcp:<server>/*, monid:<provider>/*); ${name} is none of them.` }];
-    if (!isPlain(setting)) return [{ field: field(name), reason: "wrong_type", message: `${field(name)} is an object, {${pickable ? "provider, " : ""}permission${isMcpName(name) ? ", pin" : ""}${layer === "agent" && name === "bash" ? ", policy" : ""}${layer === "agent" && JEV_TOOLS.includes(name) ? ", jev" : ""}}` }];
+    if (!isPlain(setting)) return [{ field: field(name), reason: "wrong_type", message: `${field(name)} is an object, {${pickable ? "provider, " : ""}permission${isMcpName(name) ? ", pin" : ""}${layer === "agent" && name === "bash" ? ", policy" : ""}${layer === "agent" && JEV_TOOLS.includes(name) ? ", jev" : ""}${layer === "agent" && name === FAL_TOOL ? ", models" : ""}}` }];
     return Object.entries(setting).flatMap(([key, given]): InputIssue[] => {
       if (key === "pin") return pinIssues(given, field(name, key), name);
       // bash's policy (bash-read-only.ts): an agent's own, on bash's key only, as what its commands may do is the agent's.
@@ -655,6 +684,12 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
       if (key === "jev") {
         if (layer !== "agent" || !JEV_TOOLS.includes(name)) return [{ field: field(name, key), reason: "not_allowed", message: `Jev is turned off on web_search or web_fetch in an agent's own tool settings (definition.tool_settings.web_search.jev), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
         return given === "off" ? [] : [{ field: field(name, key), reason: "not_an_option", message: `${field(name, key)} is off: Jev ranks neither of the agent's web tools' results; leave it out for Jev on` }];
+      }
+      // fal's models and their prices (fal-gateway-models.ts): an agent's own, on fal only, set as bash's policy is. The
+      // caller that owns the model gateway sends its price list with the agent; the server's settings never hold one.
+      if (key === "models") {
+        if (layer !== "agent" || name !== FAL_TOOL) return [{ field: field(name, key), reason: "not_allowed", message: `fal's models are set on fal in an agent's own tool settings (definition.tool_settings.fal.models), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
+        return falModelsIssues(given, field(name, key));
       }
       // An MCP tool's file setting (filed-tool.ts): an agent's own, on the tool's own key only, set as bash's policy is.
       if (key === "file") {
@@ -684,7 +719,7 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
   });
 }
 
-/** `map` as a revision body keeps it: each tool's provider, permission, pin, policy, scope, jev and file setting as written (never a stand-in's internal
+/** `map` as a revision body keeps it: each tool's provider, permission, pin, policy, scope, jev, file setting and fal's models as written (never a stand-in's internal
  *  marks), tools, fields and a pin's arguments sorted, and a tool with none of them gone. The one form, so two
  *  revisions whose settings say the same (a pin's arguments in another order) are the same text, and so one revision
  *  where its id is the body's digest (the store keeps the body as given: store/sqlite/store.ts). */
@@ -692,7 +727,7 @@ export function canonicalToolSettings(map: ToolSettingsMap): ToolSettingsMap {
   const sorted = <T>(record: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]!]));
   return sorted(Object.fromEntries(Object.entries(map).flatMap(([name, setting]) => {
     if (!setting) return [];
-    const kept: ToolSetting = sorted({ ...(setting.permission ? { permission: setting.permission } : {}), ...(setting.allow_reads === true ? { allow_reads: true as const } : {}), ...(setting.pin ? { pin: sortedPin(setting.pin) } : {}), ...(setting.policy ? { policy: setting.policy } : {}), ...(setting.scope ? { scope: setting.scope } : {}), ...(setting.jev ? { jev: setting.jev } : {}), ...(setting.file ? { file: { folder: setting.file.folder, show: [...setting.file.show] } } : {}), ...(setting.provider ? { provider: setting.provider } : {}) });
+    const kept: ToolSetting = sorted({ ...(setting.permission ? { permission: setting.permission } : {}), ...(setting.allow_reads === true ? { allow_reads: true as const } : {}), ...(setting.pin ? { pin: sortedPin(setting.pin) } : {}), ...(setting.policy ? { policy: setting.policy } : {}), ...(setting.scope ? { scope: setting.scope } : {}), ...(setting.jev ? { jev: setting.jev } : {}), ...(setting.file ? { file: { folder: setting.file.folder, show: [...setting.file.show] } } : {}), ...(setting.models ? { models: sorted(setting.models) } : {}), ...(setting.provider ? { provider: setting.provider } : {}) });
     return Object.keys(kept).length ? [[name, kept]] : [];
   })));
 }

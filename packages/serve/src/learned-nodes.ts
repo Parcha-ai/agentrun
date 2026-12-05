@@ -27,7 +27,9 @@ export const failedRecord = (call: string, workflow: string, digest: string, cal
  *  refusal (runner/workflow-calls.ts workflowCallsOf). */
 export const refusedRecord = (call: string, workflow: string, digest: string, caller: "platform" | "agent") => ({ ...failedRecord(call, workflow, digest, caller), refused: true as const });
 /** The mark an agent's learned_workflow call on a CLI gets in the run's journal when its gate lets it go, before it runs:
- *  `{ call }`, its call's id (adapter-loop.ts sessionGate). An attempt a crash cuts before its record is kept leaves
+ *  `{ call, workflow, digest }`, its call's id and the workflow it names (adapter-loop.ts sessionGate; a mark kept before
+ *  they were named holds `call` alone). A call cut before it kept any record is still one of the run's workflow_calls,
+ *  failed, from its mark (runner/workflow-calls.ts cutBeforeRecord). An attempt a crash cuts before its record is kept leaves
  *  this, so a later refusal of the call issued again knows an attempt after any earlier refusal may have run. */
 export const LEARNED_ALLOWED = "agentrun.learned_allowed";
 /** Whether an attempt of learned_workflow call `call` may have run, from its root's `entries`: the newest of its allow

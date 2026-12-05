@@ -1,5 +1,5 @@
 {
-  "secretBody": ["saveToolKey", "saveMcpServer", "previewMcpServer", "startMcpOAuth", "listComposioTools", "listComposioToolkits", "saveComposioServer", "rotateTriggerSecret", "rotateWebhookSecret", "saveSlack", "saveModelGateway", "testModelGateway"],
+  "secretBody": ["saveToolKey", "saveMcpServer", "previewMcpServer", "startMcpOAuth", "listComposioTools", "listComposioToolkits", "saveComposioServer", "rotateTriggerSecret", "setTriggerSecret", "rotateWebhookSecret", "saveSlack", "saveModelGateway", "testModelGateway"],
   "publicFields": {
     "saveMcpServer": ["url", "auth.type"],
     "previewMcpServer": ["url", "auth.type", "name"],
@@ -18,23 +18,11 @@
     "writeHomeFile": "path",
     "deleteHomeFile": "path"
   },
+  "emit": ["customer", "owner"],
+  "machineKept": ["cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun", "getCliLearningRun", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync", "importRemoteHistory", "importRemoteTarget", "pollRemoteConnector", "publishSourceSync", "receiveHook_composio", "registerRemoteConnector", "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun"],
   "omit": {
     "getCaller": "`agentrun whoami` reads it once both backends serve it (capabilities features.caller); until then whoami checks the key on the agents list, and no command or client method of its own is made.",
-    "getAuthSession": "The console reads it for its own browser: whether it is signed in and may save a secret. With the token, the CLI's only credential, it says only that the token can't.",
-    "approveLearningFile": "It takes the owner's password session in the console; the server refuses every token on it.",
-    "answerApproval": "Only the owner's password session answers a tool call's approval, on the console's own origin; the server refuses every token on it.",
-    "getRunBrowser": "A run's live browser view is a full-control credential for its session; only the owner's password session reads it, in the console. The server refuses every token on it.",
-    "handBackRunBrowser": "Handing a run's browser back answers its agent's ask; only the owner's password session does it, in the console. The server refuses every token on it.",
-    "getRunComputer": "A run's live computer view is a full-control credential for its session; only the owner's password session reads it, in the console. The server refuses every token on it.",
-    "receiveHook": "A sender fires it with a request signed by the trigger's secret and no token; the CLI sends the server's token, so it has no command.",
-    "receiveHook_github": "GitHub fires it with a request signed by the App's webhook secret and no token: the owner's CLI and clients never call it.",
-    "putMcpPrivateHosts": "Allowing private-network hosts for MCP servers' sign-ins takes the owner's password session in the console; the server refuses every token on it.",
-    "restoreLearningFile": "Restoring a retired learning file takes the owner's password session in the console, as an approval does; the server refuses every token on it.",
-    "startLearnedWorkflowReplay": "Replaying a learned workflow's revision takes the owner's password session, as an approval does; the server refuses every token on it.",
-    "mcpOAuthCallback": "The owner's browser reaches it, sent back by the authorization server with the cookie the start set there; it takes no token, and the CLI has no such cookie, so it has no command.",
-    "pairComputer": "A computer's driver (Computerd) calls it with the pairing code the owner made, and no token: the owner's CLI and clients make the code (createPairing) and never pair.",
-    "attachComputer": "A paired computer's driver dials it, a WebSocket upgrade with the computer's own token: no request of the owner's CLI or clients is one.",
-    "getComputerDaemon": "A hosted machine fetches it as it boots, with the token its create minted: the owner's token is not one, so the CLI and clients never call it."
+    "revokeCaller": "`agentrun logout` sends it with the key it kept, where capabilities features.caller_revoke says the server serves it; no command or client method of its own is made."
   },
   "commands": {
     "getCapabilities": ["server", "capabilities"],
@@ -115,6 +103,7 @@
     "fireTrigger": ["triggers", "fire"],
     "listTriggerFirings": ["triggers", "firings"],
     "rotateTriggerSecret": ["triggers", "rotate-secret"],
+    "setTriggerSecret": ["triggers", "set-secret"],
     "releaseTriggerFiring": ["triggers", "release-firing"],
     "listTemplates": ["template", "list"],
     "getTemplate": ["template", "get"],

@@ -54,7 +54,7 @@ import type { HostTool } from "@parcha/agentrun-kernel";
 import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, withoutOps } from "@parcha/agentrun-kernel/kernel";
 import type { ComputerClient, HelloResult, Result } from "@parcha/agentrun-computer";
 import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
-import type { AttachableComputer, MountCheck, Processes } from "./attach.js";
+import type { AttachableComputer, AttachCaller, MountCheck, Processes, ReadBackOptions } from "./attach.js";
 import { claimCutClient } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
@@ -67,6 +67,7 @@ import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "
 import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
 import { readingSkills } from "./revision-skills.js";
 import type { SkillTexts } from "../skills.js";
+import { type StepMarks, stepEpoch, stepNow } from "../step-marks.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
@@ -95,10 +96,11 @@ export type RunComputer =
  *  of it is underway (at once when none is), never starting one. `setUp`: `step` run on it as part of its start, handed
  *  a computer of its own (the new one while the step runs): no other call reaches it until the step is done, each
  *  waiting for the start as it does for the create. A step that throws fails the start (the run ends in its words, code
- *  computer_unavailable, the sandbox let go). */
+ *  computer_unavailable, the sandbox let go). `askedAt`: when the run's process asked it (step-marks.ts stepEpoch), for
+ *  the hop's mark on the runner's side (computer.hop). */
 export type LazySandbox = {
   made(): boolean | Promise<boolean>;
-  make(): Promise<string>;
+  make(askedAt?: number): Promise<string>;
   starting(): Promise<void>;
   setUp(step: (computer: AttachableComputer) => Promise<void>): void | Promise<void>;
 };
@@ -140,7 +142,7 @@ export async function attachedIn(workspace: Workspace, claimed: RunComputer | un
   const cut = claimCut(claimed, signal);
   try {
     const mounted = mountedIn(cut.computer);
-    return mounted === undefined ? undefined : await workspace.attach(mounted.computer, mounted.check);
+    return mounted === undefined ? undefined : await workspace.attach(askedBy(mounted.computer, "attached_in"), mounted.check);
   } finally {
     cut.release();
   }
@@ -169,7 +171,7 @@ function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefi
   const cut = claimCutClient(claimed.computer.client, signal);
   const own = claimed.computer;
   // The mount's read-back (the provider's read of the machine, the attach's check) is cut by it too.
-  const readBack = "readBack" in own ? { readBack: (options?: { readonly signal?: AbortSignal }) => own.readBack({ signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : {};
+  const readBack = "readBack" in own ? { readBack: (options?: ReadBackOptions) => own.readBack({ ...options, signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : {};
   return { computer: { ...claimed, computer: { ...own, client: cut.client, ...readBack } } as RunComputer, release: cut.release };
 }
 
@@ -180,6 +182,19 @@ function mountedIn(computer: RunComputer | undefined): { readonly computer: Atta
   if (computer?.kind === "sandbox") return computer;
   if (computer?.kind === "desktop" && computer.check && computer.hello.groups.includes("files") && computer.hello.groups.includes("exec")) return { computer: computer.computer, check: computer.check };
   return undefined;
+}
+
+/** `computer` as attach takes it, its read-back asked by `caller` (its mark's, AttachCaller): its id and client its own. */
+function askedBy(computer: AttachableComputer, caller: AttachCaller): AttachableComputer {
+  return {
+    get id() {
+      return computer.id;
+    },
+    get client() {
+      return computer.client;
+    },
+    readBack: (options) => computer.readBack({ ...options, caller }),
+  };
 }
 
 /**
@@ -195,9 +210,9 @@ function mountedIn(computer: RunComputer | undefined): { readonly computer: Atta
  * lets go of the claim's cut of them once the attach and the scratch folder are done. `start`: the run's own tools,
  * whose attach and scratch folder are part of the sandbox's start (lazy.setUp), so one that fails ends the run as a
  * failed start does, never a tool's error on a sandbox left rented; the runner's filing elsewhere (attachedIn) attaches
- * once it is made.
+ * once it is made. `mark`: the run's step marks (step-marks.ts), told the attach and the scratch folder's make.
  */
-async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly mounted: { readonly computer: AttachableComputer; readonly check: MountCheck }; release(): void }, lazy: LazySandbox, start?: true): Promise<{ readonly made: Workspace; readonly following: Workspace; isMade(): Promise<boolean> }> {
+async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly mounted: { readonly computer: AttachableComputer; readonly check: MountCheck }; release(): void }, lazy: LazySandbox, start?: true, mark?: StepMarks): Promise<{ readonly made: Workspace; readonly following: Workspace; isMade(): Promise<boolean> }> {
   /** Attached to it, by `id`: through `during` (the set-up's own computer) while the attach and the scratch folder are
    *  made, through the run's after. */
   const attachTo = async (id: string, during?: AttachableComputer): Promise<Workspace> => {
@@ -209,8 +224,14 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
       close: () => mounted.computer.client.close(),
     };
     try {
-      const attached = await workspace.attach({ id, client, readBack: (options) => now().readBack(options) }, mounted.check);
+      let at = stepNow();
+      // Its read-back asked by the set-up (`during`), else by the run's tools' first call (`start`) or the runner's folder.
+      const caller: AttachCaller = during !== undefined ? "setup" : start ? "attach_to" : "following";
+      const attached = await workspace.attach({ id, client, readBack: (options) => now().readBack({ ...options, caller }) }, mounted.check);
+      mark?.("computer.attach", at);
+      at = stepNow();
       await attached.mkdir(TMP_DIR);
+      mark?.("computer.scratch", at);
       return attached;
     } finally {
       setting = false;
@@ -223,7 +244,7 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
   let live: Promise<Workspace> | undefined;
   const ensure = (): Promise<Workspace> =>
     (live ??= (async () => {
-      const id = await lazy.make();
+      const id = await lazy.make(stepEpoch());
       return setUp ?? (await attachTo(id));
     })().catch((error: unknown) => {
       live = undefined;
@@ -394,8 +415,8 @@ export type RunHands = {
  *  refused; never the shell's, the files' or a browser's (its take-over is pi-browser's own). `replaced`: the computer
  *  replaced an earlier claim's (ClaimComputer.replaced), so a desktop's or a phone's act is held to what it showed.
  *  `skills`: the claim's skill files (layOwnSkills'), from which the run's reads under .agents/skills/ are answered
- *  (agentsShut). */
-export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts }): Promise<RunHands> {
+ *  (agentsShut). `mark`: the run's step marks (step-marks.ts), told the attach and the scratch folder's make. */
+export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks }): Promise<RunHands> {
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
@@ -411,13 +432,21 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const shell = noPrograms(computer) ? "none" : shellPlaceOf(mounted !== undefined, options.mode, options.noExec);
   // A sandbox made at the run's first call of it is attached then (lazyAttached); any other now.
   // Its calls are cut by the run's own cut (above) until its end, so making it lets go of nothing.
-  const lazy = cut.computer?.kind === "sandbox" && cut.computer.lazy && mounted ? await lazyAttached(workspace, () => ({ mounted, release: () => {} }), cut.computer.lazy, true) : undefined;
-  const attached = lazy ? lazy.made : mounted === undefined ? workspace : await workspace.attach(mounted.computer, mounted.check);
+  const lazy = cut.computer?.kind === "sandbox" && cut.computer.lazy && mounted ? await lazyAttached(workspace, () => ({ mounted, release: () => {} }), cut.computer.lazy, true, options.mark) : undefined;
+  // The attach (its mount's read-back) and the scratch folder's make, each a step mark (step-marks.ts) where one is given:
+  // a lazy sandbox's at its start (lazyAttached).
+  let at = stepNow();
+  const attached = lazy ? lazy.made : mounted === undefined ? workspace : await workspace.attach(askedBy(mounted.computer, "hands"), mounted.check);
+  if (mounted !== undefined && !lazy) options.mark?.("computer.attach", at);
   // The folder's name: /workspace in a computer (and on Archil's exec, which has no path of this machine), its own path here.
   const cwd = mounted === undefined && here !== undefined ? here : COMPUTER_ROOT;
   const names = [cwd, ...(here !== undefined && here !== cwd ? [here] : []), ...(options.aliases ?? [])];
   const maxExecS = mounted === undefined && options.mode === 2 ? ARCHIL_MAX_EXEC_S : MAX_EXEC_S;
-  if (!lazy) await attached.mkdir(TMP_DIR);
+  if (!lazy) {
+    at = stepNow();
+    await attached.mkdir(TMP_DIR);
+    options.mark?.(mounted === undefined ? "workspace.scratch" : "computer.scratch", at);
+  }
   // Under a bash policy (an agent's tool_settings.bash.policy), what the policy adds: git's config locked down.
   const env = { ...shellEnv({ tmpdir: `${cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...policyEnv(options.bashPolicy) };
   // And a prelude: git run only where it holds the whole lock-down (policyPrelude).
@@ -606,7 +635,7 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
  * their executors to the run. A browser computer brings none of the registry's: the run's browser tool (tools.ts,
  * pi-browser's durable extension) drives it.
  */
-export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts }): Promise<RunTools> {
+export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, kinds: run.kinds, groups: run.groups, executors: run.executors });
   const brought: ReadonlySet<string> = new Set(COMPUTER_TOOLS);

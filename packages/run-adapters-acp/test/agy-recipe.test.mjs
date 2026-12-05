@@ -27,10 +27,10 @@ test("the recipe file runs `<binary> acp --disable-telemetry`, refuses agy's own
   assert.equal(file.files, undefined, 'no settings file: its allow list is the one path that runs a command unasked');
 });
 
-test('its variables: update check off, file storage, and the dead proxy with loopback exempt; never the Gemini origin or key', () => {
+test('its variables: update check off (agy reads only "true"; "1" leaves it on), file storage, and the dead proxy with loopback exempt; never the Gemini origin or key', () => {
   const env = recipeFile('agy').env;
   assert.deepEqual(env, {
-    AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
     AGY_ACP_FORCE_FILE_STORAGE: '1',
     HTTPS_PROXY: PROXY, HTTP_PROXY: PROXY, https_proxy: PROXY, http_proxy: PROXY,
     NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',

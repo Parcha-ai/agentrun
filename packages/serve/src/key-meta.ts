@@ -21,6 +21,14 @@ export type KeyEnv = Readonly<Record<string, string | undefined>>;
  *  kept in. */
 export type KeySlot = { readonly secret: string; readonly env: string; readonly row: string };
 
+/** The sealed-key row of the Archil account key Mode 2 keeps (the file API and exec), saved through server-keys.ts.
+ *  Named *_ROW: a constant named like a key holding a string reads as a literal credential to the source export. */
+export const ARCHIL_API_KEY_ROW = "archil.api_key";
+/** A provider key that is another key the server keeps, by its name: the row read when none is saved under the name.
+ *  Archil's sandboxes take the account key Mode 2 already holds (ARCHIL_API_KEY), so a server with Archil on has
+ *  Archil's sandbox set up with no second save of the same key. */
+const KEY_ROW_FALLBACKS: Readonly<Record<string, string>> = { ARCHIL_API_KEY: ARCHIL_API_KEY_ROW };
+
 /** The environment's value for `name`, when it gives one. */
 export const envValue = (env: KeyEnv, name: string): string | undefined => {
   const value = Object.hasOwn(env, name) ? env[name] : undefined;
@@ -31,14 +39,19 @@ export const envValue = (env: KeyEnv, name: string): string | undefined => {
  *  without a seal key). The one reader Settings → Computers and a run's computer take a provider's keys through (the
  *  claim-time computer composer, workspace/computer-deps.ts). */
 export const keyReader = (store: { sealedKeys: Pick<Store["sealedKeys"], "get"> }, sealKey: Buffer | undefined, env: KeyEnv = {}) =>
-  async (name: string): Promise<string | undefined> => envValue(env, name) ?? (sealKey ? await getSealedKey(store, sealKey, name) : undefined);
+  async (name: string): Promise<string | undefined> => {
+    const given = envValue(env, name);
+    if (given !== undefined || !sealKey) return given;
+    const fallback = Object.hasOwn(KEY_ROW_FALLBACKS, name) ? KEY_ROW_FALLBACKS[name] : undefined;
+    return (await getSealedKey(store, sealKey, name)) ?? (fallback === undefined ? undefined : await getSealedKey(store, sealKey, fallback));
+  };
 
 /** Each slot's SecretMeta: from the environment when it names the key, else from the store's sealed-key rows (read once). */
 export async function keyMetaOf(store: { sealedKeys: Pick<Store["sealedKeys"], "all"> }, slots: readonly KeySlot[], env: KeyEnv = {}): Promise<SecretMeta[]> {
   const rows = new Map((await store.sealedKeys.all()).map((row) => [row.name, row.updatedAt]));
   return slots.map((slot) => {
     if (envValue(env, slot.env) !== undefined) return secretMeta(slot.secret, { set: true, source: "env", changedAt: null });
-    const at = rows.get(slot.row);
+    const at = rows.get(slot.row) ?? (Object.hasOwn(KEY_ROW_FALLBACKS, slot.env) ? rows.get(KEY_ROW_FALLBACKS[slot.env]!) : undefined);
     return at === undefined ? secretMeta(slot.secret, { set: false }) : secretMeta(slot.secret, { set: true, source: "console", changedAt: new Date(at) });
   });
 }

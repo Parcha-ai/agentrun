@@ -88,13 +88,13 @@ async function open(v2: ReturnType<typeof createClient>, view: ScheduleView, ref
 type Page = Awaited<ReturnType<typeof open>>;
 
 /** Each form that makes a trigger: its page, its submit button, and its own fields filled (all but the agent and the cap). */
-const FORMS: { kind: NonNullable<ScheduleView["kind"]>; submit: RegExp; needed: string; fill: (t: Page) => Promise<void> }[] = [
-  { kind: "schedule", submit: /^Create schedule$/, needed: "A cost cap is needed: every run a schedule starts is capped.", fill: async (t) => { await act(async () => { (t.host.querySelector('input[name="kind"][value="every"]') as HTMLInputElement).click(); }); await t.set("every", "5"); } },
-  { kind: "webhook", submit: /^Create webhook$/, needed: "A cost cap is needed: every run a webhook starts is capped.", fill: async () => {} },
-  { kind: "github", submit: /^Create GitHub trigger$/, needed: "A cost cap is needed: every run a GitHub trigger starts is capped.", fill: async () => {} },
-  { kind: "composio", submit: /^Create app trigger$/, needed: "A cost cap is needed: every run a trigger starts is capped.", fill: async (t) => { await t.choose("Composio server", "gh"); await t.choose("Event", EVENT.slug); await t.set("config-repo", "scratch"); } },
-  { kind: "feed", submit: /^Create feed trigger$/, needed: "A cost cap is needed: every run a feed trigger starts is capped.", fill: async (t) => { await t.set("urls", "https://status.example.com/history.atom"); } },
-  { kind: "email", submit: /^Create email trigger$/, needed: "A cost cap is needed: every run an email trigger starts is capped.", fill: async () => {} },
+const FORMS: { kind: NonNullable<ScheduleView["kind"]>; submit: RegExp; fill: (t: Page) => Promise<void> }[] = [
+  { kind: "schedule", submit: /^Create schedule$/, fill: async (t) => { await act(async () => { (t.host.querySelector('input[name="kind"][value="every"]') as HTMLInputElement).click(); }); await t.set("every", "5"); } },
+  { kind: "webhook", submit: /^Create webhook$/, fill: async () => {} },
+  { kind: "github", submit: /^Create GitHub trigger$/, fill: async () => {} },
+  { kind: "composio", submit: /^Create app trigger$/, fill: async (t) => { await t.choose("Composio server", "gh"); await t.choose("Event", EVENT.slug); await t.set("config-repo", "scratch"); } },
+  { kind: "feed", submit: /^Create feed trigger$/, fill: async (t) => { await t.set("urls", "https://status.example.com/history.atom"); } },
+  { kind: "email", submit: /^Create email trigger$/, fill: async () => {} },
 ];
 
 describe("Triggers: a connected agent takes no cost cap", () => {
@@ -106,8 +106,10 @@ describe("Triggers: a connected agent takes no cost cap", () => {
       await t.set("content", "Look.");
       // A cap typed for another agent, and what was said of its cap, go with the field: neither reaches a connected one.
       await t.choose("Agent", "triage");
+      await t.set("maxCost", "lots");
       await t.click(form.submit);
-      expect(t.issue("target.max_cost_usd")).toBe(form.needed);
+      expect(t.issue("target.max_cost_usd")).toBe("A number is needed.");
+      expect(s.sent("POST")).toEqual([]);
       await t.set("maxCost", "3");
       await t.choose("Agent", "local");
       expect(t.cap()).toBeNull();
@@ -119,16 +121,25 @@ describe("Triggers: a connected agent takes no cost cap", () => {
       expect(made!.target).toEqual({ kind: "start_run", agent_id: "local", input: { content: "Look." } });
     });
 
-    it(`the new ${form.kind} form still requires a cap of an agent that is not connected`, async () => {
+    it(`the new ${form.kind} form takes a cap of an agent that is not connected, and needs none`, async () => {
       const s = server();
       const t = await open(s.v2, { trigger: null, kind: form.kind });
       await form.fill(t);
       await t.set("content", "Look.");
       await t.choose("Agent", "triage");
       expect(t.noCap()).toBeNull();
+      expect(t.cap()).not.toBeNull();
       await t.click(form.submit);
-      expect(t.issue("target.max_cost_usd")).toBe(form.needed);
-      expect(s.sent("POST")).toEqual([]);
+      expect(t.issue("target.max_cost_usd")).toBeNull();
+      expect(s.sent("POST")[0]!.target).toEqual({ kind: "start_run", agent_id: "triage", input: { content: "Look." } });
+    });
+
+    it(`the new ${form.kind} form sends the cap the person typed`, async () => {
+      const s = server();
+      const t = await open(s.v2, { trigger: null, kind: form.kind });
+      await form.fill(t);
+      await t.set("content", "Look.");
+      await t.choose("Agent", "triage");
       await t.set("maxCost", "3");
       await t.click(form.submit);
       expect(s.sent("POST")[0]!.target).toEqual({ kind: "start_run", agent_id: "triage", input: { content: "Look." }, max_cost_usd: 3 });

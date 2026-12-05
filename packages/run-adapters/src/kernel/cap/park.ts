@@ -5,23 +5,37 @@
 // unless the run has since parked anew under it. Raises taken together resume the run once, at the latest cap, with one
 // follow-up in the server's words.
 import type { CapRefused } from "./admit.js";
+import type { AllowanceRoom } from "./types.js";
 import { CAP_TOLERANCE } from "./price.js";
 import { CAP_REFUSAL_CODE, money, SPEND_CAP_REACHED, suggestedRaise } from "./words.js";
 
 const micro = (usd: number): number => Math.round(usd * 1e6) / 1e6;
 
+/** On a run with allowances, what the refused step could draw when it was refused (AllowanceRoom, to a millionth): the
+ *  provider its charge names (null: none), what was left of that provider's allowance (null: it has none), and what was
+ *  left of the run's pool. A host reads from it, never from the words, whether the cap or a missing allowance refused it. */
+export type PendingAllowance = { provider: string | null; allowance_left_usd: number | null; pool_left_usd: number };
+
 /** A run parked at its cap waits on a raise: its cap, what it had spent (never a hold), what it held for steps still
- *  running when it was refused, the least the refused step needs, the least cap that sends it, and the raise it is offered. */
-export type BudgetPending = { kind: "budget"; cap_usd: number; spent_usd: number; held_usd: number; needs_usd: number; least_cap_usd: number; suggested_cap_usd: number };
+ *  running when it was refused, the least the refused step needs, the least cap that sends it, the raise it is offered,
+ *  and on a run with allowances what the step could draw (`allowance`). */
+export type BudgetPending = { kind: "budget"; cap_usd: number; spent_usd: number; held_usd: number; needs_usd: number; least_cap_usd: number; suggested_cap_usd: number; allowance?: PendingAllowance };
 
 export type Park =
   | { outcome: "parked"; pending: BudgetPending; words: string; event: { kind: "pause"; text: string }; error?: undefined }
   | { outcome: "failed"; error: string; pending?: undefined };
 
+/** A refusal's AllowanceRoom as a pending budget carries it: its figures to a millionth, none below 0. */
+export const pendingAllowance = (room: AllowanceRoom): PendingAllowance => ({
+  provider: room.provider,
+  allowance_left_usd: room.allowanceLeftUsd === null ? null : micro(Math.max(0, room.allowanceLeftUsd)),
+  pool_left_usd: micro(Math.max(0, room.poolLeftUsd)),
+});
+
 /** The run's end for `refusal` under `capUsd`. */
 export function parkOf(refusal: CapRefused, capUsd: number): Park {
   if (refusal.forGood || !refusal.figures) return { outcome: "failed", error: refusal.message };
-  const { spentUsd, heldUsd = 0, needsUsd, leastCapUsd } = refusal.figures;
+  const { spentUsd, heldUsd = 0, needsUsd, leastCapUsd, allowance } = refusal.figures;
   // Its words without the refusal's code: a model request's ("spend_cap_reached (out of budget): ") or a paid step's
   // ("spend_cap_reached: "), so a pause reads its sentence alone, whichever step was refused.
   const words = [CAP_REFUSAL_CODE, `${SPEND_CAP_REACHED}: `].reduce((said, code) => (said.startsWith(code) ? said.slice(code.length) : said), refusal.message);
@@ -29,7 +43,7 @@ export function parkOf(refusal: CapRefused, capUsd: number): Park {
     outcome: "parked",
     // What it spent is what it spent, never a hold of a step still running (those settle at what they cost); the raise it
     // is offered counts the holds too, so it covers them whatever they settle at.
-    pending: { kind: "budget", cap_usd: capUsd, spent_usd: micro(spentUsd), held_usd: micro(heldUsd), needs_usd: micro(needsUsd), least_cap_usd: leastCapUsd, suggested_cap_usd: suggestedRaise(capUsd, spentUsd + heldUsd, needsUsd) },
+    pending: { kind: "budget", cap_usd: capUsd, spent_usd: micro(spentUsd), held_usd: micro(heldUsd), needs_usd: micro(needsUsd), least_cap_usd: leastCapUsd, suggested_cap_usd: suggestedRaise(capUsd, spentUsd + heldUsd, needsUsd), ...(allowance ? { allowance: pendingAllowance(allowance) } : {}) },
     words,
     event: { kind: "pause", text: words },
   };

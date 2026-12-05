@@ -77,7 +77,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
   for (const [method, raw] of [
     ["POST", "/v2/agents/a1/runs"], ["POST", "/v2/runs"], ["GET", "/v2/runs"], ["GET", "/v2/agents/a1/runs"],
     ["GET", "/v2/runs/run_1"], ["HEAD", "/v2/runs/run_1"], ["PATCH", "/v2/runs/run_1"], ["GET", "/v2/runs/run_1/timeline"],
-    ["GET", "/v2/runs/run_1/usage"], ["HEAD", "/v2/runs/run_1/usage"],
+    ["GET", "/v2/runs/run_1/usage"], ["HEAD", "/v2/runs/run_1/usage"], ["GET", "/v2/runs/run_1/trace"], ["HEAD", "/v2/runs/run_1/trace"],
     ["PUT", "/v2/runs/run_1/grade"], ["POST", "/v2/runs/run_1/messages"], ["POST", "/v2/runs/run_1/stop"], ["POST", "/v2/runs/run_1/cancel"],
     ["GET", "/v2/runs/run_1/files"], ["GET", "/v2/runs/run_1/files/out/report.md"], ["POST", "/v2/files"], ["GET", "/v2/files/file_1"],
     ["GET", "/v2/capabilities"], ["GET", "/v2/settings/mcp-server-names"], ["GET", "/v2/settings/prices"], ["GET", "/v2/health"], ["GET", "/v2/usage"], ["GET", "/v2/capacity"], ["POST", "/v2/templates/import"],
@@ -97,7 +97,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["POST", "/v2/settings/mcp-servers/composio/toolkits"], ["POST", "/v2/settings/mcp-servers/composio/tools"],
     // A trigger's reads and its turn on or off (PATCH takes `enabled` alone here), for one auto-paused to be seen and
     // turned on again: an API-only server has no console to do it in.
-    ["GET", "/v2/triggers"], ["HEAD", "/v2/triggers"], ["GET", "/v2/triggers/trg_1"], ["GET", "/v2/triggers/trg_1/firings"], ["PATCH", "/v2/triggers/trg_1"],
+    ["GET", "/v2/triggers"], ["HEAD", "/v2/triggers"], ["GET", "/v2/triggers/trg_1"], ["GET", "/v2/triggers/trg_1/firings"], ["GET", "/v2/triggers/trg_1/firings/fir_1"], ["GET", "/v2/triggers/trg_1/conversations/C1"], ["PATCH", "/v2/triggers/trg_1"],
     // The launch hook's host releases a firing it took and will start no run for.
     ["POST", "/v2/triggers/trg_1/firings/fir_1/release"],
     // An ended run's share bundle (`agentrun share`'s one request, its ?restore= on the same route), cut as the console's.
@@ -124,10 +124,10 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["POST", "/v2/computers/pairings"], ["POST", "/v2/computers/pair"], ["GET", "/v2/computers/attach"],
     ["PUT", "/v2/computers/e2b/keys"], ["POST", "/v2/computers/e2b/test"], ["GET", "/v2/computers/e2b/choices"], ["DELETE", "/v2/computers/pc_1"],
     ["PUT", "/v2/workspace/archil"], ["DELETE", "/v2/workspace/archil"], ["POST", "/v2/workspace/archil/test"],
-    // The share preview is the console's page (an owner's session, which no one has here), and the graph and trace stay
+    // The share preview is the console's page (an owner's session, which no one has here), and the graph stays
     // refused as routes of their own: the export carries a workflow run's graph cut, as the share page shows it.
     ["GET", "/share/run_1"], ["GET", "/share/run_1/"], ["POST", "/v2/runs/run_1/export"], ["GET", "/v2/runs/run_1/export/x"],
-    ["GET", "/v2/runs/run_1/graph"], ["GET", "/v2/runs/run_1/trace"],
+    ["GET", "/v2/runs/run_1/graph"],
     ...LEARNING_REFUSED.map(([method, path]) => [method, at(path, "a1", "run_1")]),
     // An SDK start and its inbox, scoped or not: its receipt hands the agent's learned text to its caller with no
     // learning_served ask (runner/learning-served.ts), which an API-only server's runs are given only through.
@@ -195,7 +195,7 @@ async function inlineRun(server, expert, content, extra = {}) {
   return inline.body;
 }
 
-test("an API-only server serves a run's usage lines with the token, and still refuses a settings route", { timeout: 120_000 }, async (t) => {
+test("an API-only server serves a run's usage and trace with the token, and still refuses a settings route", { timeout: 120_000 }, async (t) => {
   const server = await serve(t, { apiOnly: true });
   const { run_id: run } = await inlineRun(server, "usage-1", "What is six times seven.");
   await ended(server.api, run);
@@ -209,6 +209,15 @@ test("an API-only server serves a run's usage lines with the token, and still re
   const missing = await send(server, "GET", "/v2/runs/run_missing/usage");
   assert.equal(missing.status, 404, "a run it does not have is the route's own 404");
   assert.notEqual(missing.body.error?.message?.includes("AGENTRUN_API_ONLY"), true, "not the profile's");
+
+  const trace = await send(server, "GET", `/v2/runs/${run}/trace`);
+  assert.equal(trace.status, 200, JSON.stringify(trace.body));
+  assert.equal(trace.body.run_id, run);
+  assert.ok(trace.body.spans.length > 0, "the run's call spans are available to its backend");
+  assert.equal((await send(server, "GET", `/v2/runs/${run}/trace`, { token: false })).status, 401, "the trace still takes the token");
+  const missingTrace = await send(server, "GET", "/v2/runs/run_missing/trace");
+  assert.equal(missingTrace.status, 404, "a missing trace is the route's own 404");
+  assert.notEqual(missingTrace.body.error?.message?.includes("AGENTRUN_API_ONLY"), true, "not the profile's");
 
   const settings = await send(server, "GET", "/v2/settings/tools");
   assert.deepEqual([settings.status, settings.body.error?.message], [404, "this server serves the run API only (AGENTRUN_API_ONLY=1): /v2/settings/tools is not served here"], "a settings route is the profile's 404");

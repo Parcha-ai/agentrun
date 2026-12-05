@@ -1,9 +1,9 @@
-// A package's triggers are capped when it has a budget (per_run_usd, each run's cap), or when every trigger carries a
-// spend cap of its own (target.max_cost_usd, a number above 0). One trigger without one, with no budget, refuses the
-// package, naming that trigger; a cap of 0, below 0, NaN or Infinity is none. The export holds to the same rule: an
-// agent with no max_cost_usd whose triggers each have their own cap exports a package that reads, an upload and an apply
-// make its trigger, and a run it fires is capped at the trigger's cap. A run its person starts on that agent takes no
-// cap, as one on an agent applied from a package with neither triggers nor a budget does.
+// A package's triggers need no cap: a budget (per_run_usd, each run's cap) caps them, a trigger may carry a spend cap of
+// its own (target.max_cost_usd, a number above 0), and one with neither starts its runs with no cap, as a run started
+// directly with none does. A cap that is named and is none (0, below 0, NaN or Infinity) refuses the package, naming that
+// trigger. The export holds to the same rule: an agent with no max_cost_usd exports each of its triggers, a capped one
+// with its cap, an upload and an apply make it, and a run it fires is capped at the trigger's cap. A run its person
+// starts on that agent takes no cap, as one on an agent applied from a package with neither triggers nor a budget does.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -55,22 +55,22 @@ async function problemsOf(t, name, files) {
 /** An export's files (GET /agents/{id}/package) as path -> text. */
 const textOf = (files) => Object.fromEntries(files.map((file) => [file.path, Buffer.from(file.content, file.encoding).toString("utf8")]));
 
-test("a package with triggers and no budget reads when every trigger has its own cap; one trigger without one is refused, named, and a cap of 0, below 0, NaN or Infinity is none", async (t) => {
+test("a package with triggers and no budget reads whether or not each trigger has its own cap; a cap of 0, below 0, NaN or Infinity is refused, named", async (t) => {
   const capped = await problemsOf(t, "digest", { "agent.md": agentMd("digest", [...trigger("morning", 1), ...trigger("evening", 0.25)]) });
   assert.deepEqual(capped, [], "every trigger capped: no budget needed");
   const mixed = await problemsOf(t, "digest", { "agent.md": agentMd("digest", [...trigger("morning", 1), ...trigger("evening")]) });
-  assert.equal(mixed.length, 1, JSON.stringify(mixed));
-  assert.match(mixed[0], /triggers\[1\] \(evening\) has no max_cost_usd of its own/);
-  assert.ok(!mixed[0].includes("morning"), "the capped trigger is not named");
+  assert.deepEqual(mixed, [], "a trigger with no cap of its own and no budget: its runs start with none");
+  assert.deepEqual(await problemsOf(t, "digest", { "agent.md": agentMd("digest", trigger("morning")) }), [], "no trigger capped, no budget");
   for (const cap of ["0", "-1", ".nan", ".inf", "1e999"]) {
-    const problems = await problemsOf(t, "digest", { "agent.md": agentMd("digest", trigger("morning", cap)) });
-    assert.ok(problems.some((p) => /triggers\[0\] \(morning\) has no max_cost_usd of its own/.test(p)), `${cap}: ${JSON.stringify(problems)}`);
+    const problems = await problemsOf(t, "digest", { "agent.md": agentMd("digest", [...trigger("morning", cap), ...trigger("evening", 1)]) });
+    assert.equal(problems.length, 1, `${cap}: ${JSON.stringify(problems)}`);
+    assert.match(problems[0], /triggers\[0\] \(morning\) has a max_cost_usd that is no cap/, cap);
   }
   // The package's budget still caps every trigger as before.
   assert.deepEqual(await problemsOf(t, "digest", { "agent.md": agentMd("digest", [...trigger("morning", 1), ...trigger("evening")], ["budget: { per_run_usd: 0.5 }"]) }), []);
 });
 
-test("an export blocks an agent with no max_cost_usd only for a trigger with no cap of its own, naming it; with every trigger capped the package reads with no budget", { timeout: 120_000 }, async (t) => {
+test("an export of an agent with no max_cost_usd keeps a trigger with no cap of its own, uncapped, beside a capped one; with every trigger capped the package reads with no budget", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t, { runner: false });
   // Mixed: one trigger capped, one capped only by the agent's default, which is then cleared.
   await made(api, "mixed", { name: "Mixed digest", max_cost_usd: 0.5 });
@@ -80,9 +80,10 @@ test("an export blocks an agent with no max_cost_usd only for a trigger with no 
   const { version: __, ...definition } = (await api("GET", "/agents/mixed")).body.definition;
   assert.equal((await api("PUT", "/agents/mixed/definition", { definition: { ...definition, max_cost_usd: 0 } })).status, 200);
   const mixed = (await api("GET", "/agents/mixed/package")).body;
-  const notes = mixed.report.blocked.filter((note) => /max_cost_usd/.test(note.reason));
-  assert.deepEqual(notes.map((note) => [note.kind, note.name]), [["trigger", "evening"]], JSON.stringify(mixed.report));
-  assert.ok(!mixed.report.blocked.some((note) => note.name.includes("morning")), JSON.stringify(mixed.report.blocked));
+  assert.ok(!mixed.report.blocked.some((note) => note.kind === "trigger" || /max_cost_usd/.test(note.reason)), JSON.stringify(mixed.report.blocked));
+  const mixedPkg = readPackage(await folderOf(t, mixed.name, textOf(mixed.files)));
+  assert.equal(mixedPkg.budget, undefined);
+  assert.deepEqual(mixedPkg.triggers.map((one) => [one.name, one.target.max_cost_usd]).sort(), [["evening", undefined], ["morning", 1]]);
 
   // Every trigger capped: nothing blocked, no budget, the trigger's cap kept, and the files read as a package.
   await made(api, "solo", { name: "Solo digest" });

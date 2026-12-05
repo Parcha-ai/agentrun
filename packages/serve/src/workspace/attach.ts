@@ -86,12 +86,23 @@ const MOUNT_AT: typeof WORKSPACE = "/workspace";
  *  the runner's Workspace across the run channel, where a function is a handle whose call is answered later. */
 export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number) => MountReadBack | Promise<MountReadBack>; readonly epoch?: number; readonly sync?: true };
 
+/** Who asked for a read-back of a computer's mount (the provider's read of the machine), as its step mark says it
+ *  (computer.provider_attach's `caller`, step-marks.ts): the run's tools' attach as part of the sandbox's start (`setup`),
+ *  or at its first call (`attach_to`); the runner's folder that follows a sandbox made at the run's first call
+ *  (`following`), or attached to an eager one (`attached_in`); the run's tools' attach of an eager one (`hands`); the
+ *  attach of a sandbox made again in a lost one's place (`remake`). */
+export type AttachCaller = "setup" | "attach_to" | "following" | "attached_in" | "hands" | "remake";
+
+/** A read-back's options: `signal` cuts it (the claim's, so a provider that never answers holds no close); `caller` is
+ *  who asked it (AttachCaller), for its mark alone. */
+export type ReadBackOptions = { readonly signal?: AbortSignal; readonly caller?: AttachCaller };
+
 /** A computer as attach takes it: its ref, its computerd client, and D's read-back of what it mounts at /workspace (the
- *  provider's read of the machine; `signal` cuts it: the claim's, so a provider that never answers holds no close). */
+ *  provider's read of the machine; ReadBackOptions). */
 export interface AttachableComputer {
   readonly id: string;
   readonly client: ComputerClient;
-  readBack(options?: { readonly signal?: AbortSignal }): Promise<Result<MountReadBack>>;
+  readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>;
 }
 
 /** A computer's background processes, computerd's process calls: what the background tools call, through the

@@ -18,7 +18,7 @@
 // is dropped, so the model is offered exactly the host's tools. With `webSearch`, one hosted tool passes: Anthropic's web
 // search, exactly as the pinned CLI asks for it in the request its WebSearch tool makes. Usage is read from the stream's
 // `message_start` (input and cache tokens) and its last `message_delta` (output, and the searches the provider ran).
-import { messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix of the session's own tools, as the CLI names them (its in-process MCP server, `hands`). */
 export const OWN_TOOL_PREFIX = "mcp__hands__";
@@ -98,6 +98,9 @@ export interface AnthropicPolicyOptions {
   toolSearch?: boolean;
   /** How the provider takes its credential. Default `x-api-key` (Anthropic's API). */
   auth?: "x-api-key" | "bearer";
+  /** `anthropic-beta` values admitted beside CLAUDE_BETAS: what the same pinned CLI sends in a mode the headless session
+   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`). Default none. */
+  betas?: readonly string[];
   /** Told when a request on the session's main model carries no thinking and no effort: the model would answer without
    *  reasoning, which a session never asks for (the small model's background calls are not told). */
   onThinkingDisabled?: (request: { model: string }) => void;
@@ -520,7 +523,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     authHeaders: (credential): Record<string, string> => (options.auth === "bearer" ? { authorization: `Bearer ${credential}` } : { "x-api-key": credential }),
     header: (name, value) => {
       if (name !== "anthropic-beta") return value;
-      const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
+      const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !options.betas?.includes(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
       if (unknown.length) refuse(403, "an anthropic-beta value is not one the pinned CLI sends");
       return value;
     },
@@ -539,6 +542,9 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     // (Claude through OpenRouter, which counts nothing, held at its bytes four times what it bills). Not with the hosted
     // search offered: what its searches read in has no bound.
     inputAfter: (earlier: BilledRequest, body: Record<string, unknown>) => (offersWebSearch(body) ? undefined : messagesInputAfter(earlier, body)),
+    // What of a request that carries the session's earlier one whole its provider is expected to read from the cache:
+    // what the earlier one read from it and wrote to it (its cache markers). Not with the hosted search offered, as above.
+    cachedAfter: (earlier: BilledRequest, body: Record<string, unknown>) => (offersWebSearch(body) ? undefined : messagesCachedAfter(earlier, body)),
     outputLeast: anthropicOutputLeast,
     effortOf: anthropicEffort,
     reasoningHidden: anthropicReasoningHidden,

@@ -16,30 +16,39 @@ import { npmTree } from './pnpm-lock.mjs';
 const exec = promisify(execFile);
 
 // npm can take well over five minutes to show a version it has just accepted (beta.10: about 5 minutes; beta.11: 16 minutes for the
-// first package). A wait for registry visibility therefore gets a wall budget of 20 minutes, polled with a backoff of 5 s rising by half
-// each time to 30 s, so a slow registry is asked a few dozen times, not every 5 s.
+// first package). A wait for registry visibility therefore gets a wall budget of 20 minutes.
 export const REGISTRY_WAIT_MS = 20 * 60_000;
+// Within it, a registry in trouble (429, 5xx, a failed request, a body it can't read) is asked again after a backoff of 5 s rising by
+// half each time to 30 s, so it is asked a few dozen times, not every 5 s.
 export const registryBackoffMs = attempt => Math.min(30_000, Math.round(5000 * 1.5 ** attempt));
+// A registry that answers, but does not list the version yet (404, or a packument without it), is npm still processing the upload, and
+// is asked every 5 s: these waits are the release's critical path, and with the backoff they ended 25 to 30 s after npm listed the last
+// pin (beta.89 to beta.100) and up to 28 s after it served the tarball (beta.102). Each poll asks only for what is still missing.
+export const LISTING_POLL_MS = 5000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// 404 is registry lag only when the caller says the version must exist (`retryNotFound`); 429, 5xx and a failed request always are, and
-// every other status is final. Without `retryNotFound` a request is tried six times; with it, until `budgetMs` of wall time is spent.
+// 404 is registry lag only when the caller says the version must exist (`retryNotFound`), asked again every LISTING_POLL_MS; 429, 5xx
+// and a failed request always are, with the backoff, and every other status is final. Without `retryNotFound` a request is tried six
+// times; with it, until `budgetMs` of wall time is spent.
 // `elapsed` counts the time spent in requests as well as in waits, and the waits an injected `wait` was asked for, so a test clock works.
 export async function registryResponse(url, { fetchImpl = fetch, wait = sleep, now = Date.now, retryNotFound = false, timeoutMs = 10_000, budgetMs = REGISTRY_WAIT_MS } = {}) {
   const started = now();
   let waited = 0;
+  let troubled = 0;
   for (let attempt = 0; ; attempt++) {
-    const delay = registryBackoffMs(attempt);
-    const exhausted = () => retryNotFound ? Math.max(waited, now() - started) + delay > budgetMs : attempt === 5;
+    const exhausted = delay => retryNotFound ? Math.max(waited, now() - started) + delay > budgetMs : attempt === 5;
     let response;
     try { response = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) }); }
     catch (error) {
-      if (exhausted()) throw error;
+      const delay = registryBackoffMs(troubled++);
+      if (exhausted(delay)) throw error;
       await wait(delay); waited += delay;
       continue;
     }
-    const transient = response.status === 429 || response.status >= 500 || (retryNotFound && response.status === 404);
-    if (!transient || exhausted()) return response;
+    const unlisted = retryNotFound && response.status === 404;
+    const transient = response.status === 429 || response.status >= 500 || unlisted;
+    const delay = unlisted ? LISTING_POLL_MS : registryBackoffMs(troubled++);
+    if (!transient || exhausted(delay)) return response;
     await response.body?.cancel();
     await wait(delay); waited += delay;
   }
@@ -53,39 +62,45 @@ export const PACKUMENT_ACCEPT = { full: 'application/json', abbreviated: 'applic
 export async function waitForRegistryVersions(registry, packages, { fetchImpl = fetch, wait = sleep, now = Date.now, timeoutMs = 10_000, budgetMs = REGISTRY_WAIT_MS } = {}) {
   // One probe per package and view, run together so a poll costs at most one request timeout. Anything
   // that can be registry lag (404, 429, 5xx, a failed request, an unreadable body) is retried; any other
-  // HTTP status is permanent. The wall budget also bounds time spent in requests, not just in waits, and polls back off like `registryResponse`.
+  // HTTP status is permanent. The wall budget also bounds time spent in requests, not just in waits. A packument once listed is not asked again.
   const probe = async (pkg, view, accept) => {
     let response;
     try { response = await fetchImpl(`${registry}${encodeURIComponent(pkg.name)}`, { headers: { accept }, signal: AbortSignal.timeout(timeoutMs) }); }
-    catch { return `${pkg.name}@${pkg.version} (${view}: request failed)`; }
+    catch { return { why: `${pkg.name}@${pkg.version} (${view}: request failed)`, trouble: true }; }
     const transient = response.status === 404 || response.status === 429 || response.status >= 500;
     if (!response.ok && !transient) throw new Error(`Registry rejected the ${view} packument of ${pkg.name}: HTTP ${response.status}`);
-    if (!response.ok) { await response.body?.cancel().catch(() => {}); return `${pkg.name}@${pkg.version} (${view}: HTTP ${response.status})`; }
+    if (!response.ok) { await response.body?.cancel().catch(() => {}); return { why: `${pkg.name}@${pkg.version} (${view}: HTTP ${response.status})`, trouble: response.status !== 404 }; }
     let packument;
     try { packument = await response.json(); }
-    catch { return `${pkg.name}@${pkg.version} (${view}: unreadable body)`; }
-    return packument?.versions && Object.hasOwn(packument.versions, pkg.version) ? null : `${pkg.name}@${pkg.version} (${view})`;
+    catch { return { why: `${pkg.name}@${pkg.version} (${view}: unreadable body)`, trouble: true }; }
+    return packument?.versions && Object.hasOwn(packument.versions, pkg.version) ? null : { why: `${pkg.name}@${pkg.version} (${view})`, trouble: false };
   };
   const started = now();
   let waited = 0;
+  let pending = packages.flatMap(pkg => Object.entries(PACKUMENT_ACCEPT).map(([view, accept]) => ({ pkg, view, accept })));
   let missing = [];
+  let troubled = 0;
   for (let attempt = 0; ; attempt++) {
-    missing = (await Promise.all(packages.flatMap(pkg => Object.entries(PACKUMENT_ACCEPT).map(([view, accept]) => probe(pkg, view, accept))))).filter(Boolean);
+    const results = await Promise.all(pending.map(({ pkg, view, accept }) => probe(pkg, view, accept)));
+    pending = pending.filter((_, index) => results[index]);
+    missing = results.filter(Boolean);
     if (!missing.length) return { attempts: attempt + 1 };
-    const delay = registryBackoffMs(attempt);
+    const delay = missing.some(each => each.trouble) ? registryBackoffMs(troubled++) : LISTING_POLL_MS;
     if (Math.max(waited, now() - started) + delay > budgetMs) break;
     await wait(delay); waited += delay;
   }
-  throw new Error(`Registry packuments never listed ${missing.join(', ')}`);
+  throw new Error(`Registry packuments never listed ${missing.map(each => each.why).join(', ')}`);
 }
 
 /** Waits until the registry lists, in both packuments, every release package an install of `selected` needs at the plan's version:
  *  the ones its manifest names in its dependencies, peers or optional dependencies (the edges `releaseLayers` orders by), the ones
  *  their manifests name, and so on. The publish step runs it before the launcher's publish: npm accepts a package whose pins it does
  *  not list yet, and an install of it then fails with ETARGET, at any depth (the launcher pins serve, which pins dsl, the kernel and
- *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. Returns the
- *  packages it waited for, in the plan's order. */
-export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
+ *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. With `self`,
+ *  `selected` is waited for too, in the same wait: the launcher, uploaded under a holding tag beside the others, becomes latest only
+ *  once npm lists it as well as what it pins. Then it waits until npm serves each one's tarball, the bytes the plan verified
+ *  (waitForTarballs): listed is not yet installable. Returns the packages it waited for, in the plan's order. */
+export async function waitForPins(root, selected, { self = false, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
   assert.ok(releasePackages.includes(selected), `--pins selects one release package, not ${selected}`);
   const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
   assert.equal(plan.status, 'passed');
@@ -99,9 +114,51 @@ export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sl
       if (pkg && pkg.directory !== selected && !needed.has(pkg)) { needed.add(pkg); queue.push(pkg.directory); }
     }
   }
+  if (self) needed.add(plan.packages.find(pkg => pkg.directory === selected));
   const pins = plan.packages.filter(pkg => needed.has(pkg));
+  const started = now();
   if (pins.length) await waitForRegistryVersions(plan.registry, pins, { fetchImpl, wait, now, budgetMs });
+  if (pins.length) await waitForTarballs(plan.registry, pins, { fetchImpl, wait, now, budgetMs: Math.max(0, budgetMs - (now() - started)) });
   return pins.map(pkg => `${pkg.name}@${pkg.version}`);
+}
+
+/** Waits until npm serves each package's tarball, and checks that it is the archive the plan verified. A version both packuments
+ *  list can still answer 404 for its tarball: beta.151's launcher moved to latest at 13:33:12Z, once npm listed every pin, and an
+ *  install of it at 13:33:18Z failed with E404 on pi-browser's tarball, 26 s after npm listed pi-browser. Each package's version
+ *  document names its tarball; a 404 for either is npm still processing, asked again every LISTING_POLL_MS, and a registry in trouble
+ *  is asked with the backoff (a body that breaks off included), all within one wall budget. The packages are asked one after another: npm serves them in its own
+ *  time, so a tarball served while an earlier one was waited for answers at once. */
+export async function waitForTarballs(registry, packages, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
+  const started = now();
+  const left = () => Math.max(0, budgetMs - (now() - started));
+  for (const pkg of packages) {
+    const spec = `${pkg.name}@${pkg.version}`;
+    const document = await servedBody(`${registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, `the version document of ${spec}`, response => response.json(), { fetchImpl, wait, now, timeoutMs: 10_000, budgetMs: left() });
+    assert.ok(document.response.ok, `Registry never served the version document of ${spec}: HTTP ${document.response.status}`);
+    const url = new URL(document.body.dist.tarball);
+    assert.equal(url.origin, new URL(registry).origin, `${spec}'s tarball is not on the registry: ${url}`);
+    const tarball = await servedBody(url, `the tarball of ${spec}`, async response => Buffer.from(await response.arrayBuffer()), { fetchImpl, wait, now, timeoutMs: 30_000, budgetMs: left() });
+    assert.ok(tarball.response.ok, `Registry never served the tarball of ${spec}: HTTP ${tarball.response.status}`);
+    assert.equal(createHash('sha256').update(tarball.body).digest('hex'), pkg.sha256, `The tarball npm serves for ${spec} differs from the verified archive`);
+  }
+}
+
+// A 200 whose body breaks off (the connection dropped, or the request's timeout ran out mid-download) is a registry in trouble like a
+// 5xx: asked again with the backoff, within the same budget. What the body says is the caller's to check, and a wrong one fails at once.
+async function servedBody(url, what, read, { fetchImpl, wait, now, timeoutMs, budgetMs }) {
+  const started = now();
+  let waited = 0;
+  const left = () => budgetMs - Math.max(waited, now() - started);
+  for (let troubled = 0; ; troubled++) {
+    const response = await registryResponse(url, { fetchImpl, wait, now, retryNotFound: true, timeoutMs, budgetMs: Math.max(0, left()) });
+    if (!response.ok) return { response };
+    try { return { response, body: await read(response) }; }
+    catch (error) {
+      const delay = registryBackoffMs(troubled);
+      if (delay > left()) throw new Error(`Registry's body of ${what} broke off: ${error.message}`, { cause: error });
+      await wait(delay); waited += delay;
+    }
+  }
 }
 
 // The consumer has no lockfile of its own, so an @earendil-works package that another one depends on by range floats to the newest release
@@ -205,23 +262,23 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
 }
 
 /** The command's arguments (`argv` as process.argv): `--package <directory|all>`, then `--allow-absent` and `--canary` in any
- *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` alone (wait for the release
- *  packages one package pins; see waitForPins). Anything else throws the usage line. */
+ *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` (wait for the release packages
+ *  one package pins), then optionally `--self` (and for that package too; see waitForPins). Anything else throws the usage line. */
 export function commandArgs(argv) {
-  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins';
+  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins [--self]';
   const flags = argv.slice(4);
-  const pins = flags.length === 1 && flags[0] === '--pins' && argv[3] !== 'all';
+  const pins = flags[0] === '--pins' && (flags.length === 1 || (flags.length === 2 && flags[1] === '--self')) && argv[3] !== 'all';
   assert.ok(argv[2] === '--package' && argv.length >= 4 && (pins || (flags.every(flag => ['--allow-absent', '--canary'].includes(flag)) && new Set(flags).size === flags.length)), usage);
-  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins };
+  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins, self: pins && flags.includes('--self') };
 }
 
 if (isMain(import.meta)) {
-  const { selected, allowAbsent, canary, pins } = commandArgs(process.argv);
+  const { selected, allowAbsent, canary, pins, self } = commandArgs(process.argv);
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   if (pins) {
     try {
-      const listed = await waitForPins(root, selected);
-      console.log(listed.length ? `Registry lists every release package ${selected} pins: ${listed.join(', ')}.` : `${selected} pins no release package.`);
+      const listed = await waitForPins(root, selected, { self });
+      console.log(listed.length ? `Registry lists, and serves the verified tarball of, every release package ${selected} ${self ? 'needs, itself included' : 'pins'}: ${listed.join(', ')}.` : `${selected} pins no release package.`);
     } catch (error) {
       console.error(error instanceof Error ? error.message : 'Registry wait for pins failed');
       process.exitCode = 1;

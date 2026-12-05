@@ -5,7 +5,7 @@ import { BATCH_DURATION, batchRunAt, fixturePages, juryRun, kybRun } from "@/dem
 import type { Agent } from "@/lib/agentForm";
 import type { AgentLearning } from "@/lib/learning";
 import type { Stats } from "@/lib/mission";
-import type { RunGraph } from "@/lib/runGraph";
+import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import type { LearnedItem } from "@/lib/learning";
 import type { Firing, GradeAnswer, GradeBody, LearningAudits, LearningCost, LearningLoop, Promotions, RaiseAnswer, Run, RunLearningRead, TemplateApply, TemplateApplied, TemplateView, RunTrace, RunUsage, TimelineRow, Trigger, TriggerCreate, TriggerInput, TriggerSecret, WorkflowRevisions } from "@/lib/v2";
 import { nextFiring } from "./schedule";
