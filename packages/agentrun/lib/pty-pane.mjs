@@ -122,8 +122,9 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
     if (data.length && live && send(data)) stats.bytesOut += data.length;
     else if (data.length && early && early.length < 256) early.push(Buffer.from(data));
   };
-  // Where a key typed now goes: the first attach (early), this attach, or nowhere (after a drop, until the next ready).
-  const where = () => (live ? stats.attaches : early ? "early" : "nowhere");
+  // Where a key typed now goes: this attach, or nowhere (after a drop, until the next ready). Before the first ready a
+  // key is kept for the first attach, so it is that attach's.
+  const where = () => (live ? stats.attaches : early ? 1 : "nowhere");
   // A start of a sequence that may be a Ctrl-] split across reads, held for the next read or HOLD_MS, and sent only where
   // it was typed: one typed while the connection was down is not sent after the attach again, as no key typed then is.
   let held;

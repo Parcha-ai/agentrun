@@ -309,3 +309,30 @@ test("a start of a sequence held while the connection was down is not sent after
   term.type(String.fromCharCode(ESCAPE));
   assert.equal((await within(running)).left, "escape");
 });
+
+test("a start of a sequence typed before the first attach is held into it: an arrow split across the first ready arrives whole", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  // Typed just before the host's first ready is handled, so the ready lands inside the hold (HOLD_MS): kept for the
+  // first attach.
+  let typed = false;
+  class TypingAtOpen extends WebSocket {
+    set onmessage(handle) {
+      super.onmessage = (frame) => {
+        if (!typed && typeof frame.data === "string" && JSON.parse(frame.data).t === "ready") typed = true, term.type("q\x1b[");
+        handle(frame);
+      };
+    }
+    get onmessage() {
+      return super.onmessage;
+    }
+  }
+  let end;
+  t.after(() => end("test over"));
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: TypingAtOpen, pingMs: 20, ended: new Promise((resolve) => (end = resolve)) });
+  await until(() => term.written.includes("\x1bc"), "the first screen");
+  term.type("A\r");
+  await term.sees("got=q033[A\\n");
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});
