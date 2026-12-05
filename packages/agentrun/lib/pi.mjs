@@ -15,7 +15,7 @@
 // on this machine, an `agentrun pi` that starts the pane opens a new session, and `agentrun pi resume` picks an earlier
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
-import { attachPath, call, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "pi";
@@ -101,10 +101,10 @@ export const PI = {
     clearInterval(watch);
     if (result.ended) {
       io.stderr.write(`agentrun pi: run ${runId} ended (${result.ended}): its pi session with it\n`);
-      return 0;
+      return leaveWith(io, 0);
     }
     if (result.failed) io.stderr.write(`agentrun pi: ${result.failed.message}\n`);
     io.stderr.write(`agentrun pi: run ${runId}'s session goes on. To attach again: agentrun pi --run ${runId}\n  To end it: agentrun runs stop ${runId}\n`);
-    return result.failed ? 1 : 0;
+    return leaveWith(io, result.failed ? 1 : 0);
   },
 };
