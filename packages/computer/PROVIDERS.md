@@ -933,6 +933,7 @@ The codes are a closed set (`ComputerErrorCode` in `src/result.ts`). A provider 
 | `denied`, `limit` | Not allowed; over a bound (a size, a rate, an extend past the cap). |
 | `not_dir`, `is_dir`, `stale` | A file call's path is the wrong kind; a `ui` ref or point no longer holds. |
 | `unauthorized`, `unreachable` | From `testConnection` alone: the vendor refused the key; the vendor was not reached. |
+| `no_daemon` | No daemon binary where the provider reads it on this machine (`create`, a bake, a daemon replaced): a checkout that never ran `build:daemon`, or a broken install. Never the vendor's doing; the message names the file and how to get it. |
 | `vendor` | The vendor failed (its API, CLI or device); the error's `vendor` names the descriptor's id. |
 
 ### How the report judges a run
