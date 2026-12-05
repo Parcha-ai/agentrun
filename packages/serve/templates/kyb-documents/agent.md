@@ -11,4 +11,13 @@ tags: [kyb, documents, registry, jev, parallel, decision-workflow]
 workflow: kyb.workflow.json
 secrets: [TYPESAFE_API_KEY]
 budget: { per_run_usd: 1.00 }
+samples:
+  - name: consistent
+    title: A consistent packet for one Delaware company
+    files: [samples/kyb-brisklow-coi.pdf, samples/kyb-brisklow-ein.pdf, samples/kyb-brisklow-bank.pdf]
+    input: { company: "Brisklow Marine Coatings, Inc.", jurisdiction: Delaware, documents: [inputs/kyb-brisklow-coi.pdf, inputs/kyb-brisklow-ein.pdf, inputs/kyb-brisklow-bank.pdf], as_of: "2026-10-30" }
+  - name: bank-mismatch
+    title: The bank letter names a different entity, a holding company
+    files: [samples/kyb-brisklow-coi.pdf, samples/kyb-brisklow-ein.pdf, samples/kyb-brisklow-bank-mismatch.pdf]
+    input: { company: "Brisklow Marine Coatings, Inc.", jurisdiction: Delaware, documents: [inputs/kyb-brisklow-coi.pdf, inputs/kyb-brisklow-ein.pdf, inputs/kyb-brisklow-bank-mismatch.pdf], as_of: "2026-10-30" }
 ---
