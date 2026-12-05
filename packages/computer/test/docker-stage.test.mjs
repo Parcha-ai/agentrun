@@ -84,12 +84,15 @@ test("a daemon that is a named pipe with no writer is refused in words at once, 
 	const { daemonStage } = await import(STAGE);
 	const staged = daemonStage(fifo, cache, volume);
 	assert.equal(staged.ok, false);
-	assert.equal(staged.error.code, "not_found");
-	assert.match(staged.error.message, new RegExp(`the daemon at ${fifo} is not a regular file`));
+	assert.equal(staged.error.code, "no_daemon");
+	assert.equal(staged.error.message, `the daemon at ${fifo} is not a regular file: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``);
+	const missing = daemonStage(join(root, "computerd-never-built"), cache, volume);
+	assert.deepEqual([missing.ok, missing.error?.code, missing.error?.message], [false, "no_daemon", `the daemon at ${join(root, "computerd-never-built")} is not there: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``]);
 	// Through the provider: create refuses it before any docker call.
 	const provider = new DockerProvider({ daemonPath: fifo, daemonCache: cache, docker: join(root, "no-docker"), volume });
 	const made = await provider.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none" }, { requestId: "docker-stage-1" });
 	assert.equal(made.ok, false);
+	assert.equal(made.error.code, "no_daemon");
 	assert.match(made.error.message, /is not a regular file/);
 	assert.throws(() => statSync(cache), { code: "ENOENT" }, "nothing is staged: the source is refused before the cache is made");
 });

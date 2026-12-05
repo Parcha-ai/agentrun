@@ -6,5 +6,5 @@
     "rootDir": "src", "outDir": "dist", "emitDeclarationOnly": true,
     "paths": { "@dsl/*": ["../dsl/dist/*"] }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx"]
+  "include": ["src/index.ts"]
 }
