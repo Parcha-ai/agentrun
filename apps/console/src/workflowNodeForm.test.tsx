@@ -956,6 +956,18 @@ describe("NodeForm, the names a node reads", () => {
       expect([describe.value, describe.selectionStart]).toEqual([taken, taken.lastIndexOf("}") + 1]);
     }
   });
+  it("takes a path in place of the whole path the cursor is in", async () => {
+    const deeper = setSchema(allKinds, "Notes", { type: "object", required: ["summary"], properties: { summary: { type: "object", properties: { short: { type: "string" } } } } }).doc;
+    const host = mount(deeper, "/root/steps/5");
+    const describe = textControl(host, "describe");
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(describe, "for {notes.summary.short} now");
+    describe.setSelectionRange("for {notes.".length, "for {notes.".length);
+    await act(async () => { describe.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect(options()).toEqual(["notes.summary", "notes.summary.short"]);
+    await key(describe, "ArrowDown");
+    await key(describe, "Enter");
+    expect(describe.value).toBe("for {notes.summary.short} now");
+  });
   it("completes inside a JSON field's strings", async () => {
     const host = mount(allKinds, "/root/steps/4");
     await type(textControl(host, "images"), '{ "page": "{fa');
@@ -1541,11 +1553,11 @@ describe("NodeForm, a node's state", () => {
     const host = mount(doc, CHECK, { onDoc });
     expect(keysOf(host)).toEqual(["text", "whole", "quoted", "n"]);
     expect(valueOf(host, "whole")!.getAttribute("data-value")).toBe("{draft}");
-    // A path into a name and words with a placeholder in them are kept as typed, under Other.
-    expect([valueOf(host, "text")!.getAttribute("data-value"), typedOf(host, "text")!.value]).toEqual(["*", "{draft.summary}"]);
+    // A path into a name its schema lists is picked; words with a placeholder in them are kept as typed, under Other.
+    expect([valueOf(host, "text")!.getAttribute("data-value"), typedOf(host, "text")]).toEqual(["{draft.summary}", null]);
     expect(typedOf(host, "quoted")!.value).toBe("About {state.draft.summary}.");
     expect([valueOf(host, "n")!.getAttribute("data-value"), (labelled(host, "n value, JSON") as HTMLTextAreaElement).value]).toEqual(["#", "3"]);
-    expect((await optionsOf(valueOf(host, "whole")!)).map((option) => option.value)).toEqual([...completions(doc, CHECK, "state", "").map(({ name }) => `{${name}}`), "*", "#"]);
+    expect((await optionsOf(valueOf(host, "whole")!)).map((option) => option.value)).toEqual([...completions(doc, CHECK, "state", "", true).map(({ name }) => `{${name}}`), "*", "#"]);
     for (const control of fieldOf(host, "state").querySelectorAll("input, textarea")) await leave(control);
     expect(onDoc).not.toHaveBeenCalled();
     drop(host);
@@ -1687,13 +1699,62 @@ describe("NodeForm, a node's state", () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(mapped, BODY, { onDoc });
     const options = await optionsOf(valueOf(host, "document")!);
-    expect(options.map((option) => option.value)).toEqual([...completions(mapped, BODY, "state", "").map(({ name }) => `{${name}}`), "*", "#"]);
+    expect(options.map((option) => option.value)).toEqual([...completions(mapped, BODY, "state", "", true).map(({ name }) => `{${name}}`), "*", "#"]);
     expect(options.map((option) => option.value)).toEqual(expect.arrayContaining(["{documents}", "{item}", "{item_index}"]));
     expect(options.find((option) => option.value === "{item}")?.text).toContain("The item this node is on");
     expect(options.find((option) => option.value === "{item_index}")?.text).toContain("The place of the item this node is on, from 0");
     await pick(valueOf(host, "document")!, "{item}");
     const expected = setField(mapped, BODY, "state", { document: "{item}" });
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+  });
+  // A call on each document, then a judge reading what it returned: the fields of the call's out schema are picked.
+  const PAGES = { type: "object", required: ["pages", "text"], properties: { pages: { type: "array", items: { type: "object", properties: { page: { type: "integer" }, image: { type: "string" } } } }, text: { type: "string" } } };
+  const paged = {
+    ...mapped,
+    schemas: { ...(mapped.schemas as Record<string, unknown>), Call: PAGES },
+    root: { node: "chain", steps: [{ node: "map", label: "each", itemsPath: "documents", as: "verdicts", body: { node: "chain", steps: [
+      { node: "call", label: "call", via: "tool", tool: "pdf_pages", args: { path: "{item}" }, as: "call", out: "Call", deadline_s: 60 },
+      { node: "judge", label: "read", state: { text: "", page: "{call.pages.0.image}" }, out: "Answer", as: "verdict" },
+    ] } }] },
+  } as unknown as WorkflowDocument;
+  const READ = "/root/steps/0/body/steps/1";
+  it("offers the fields of an earlier node's out schema, a list's first item among them, and writes the path picked", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(paged, READ, { onDoc });
+    const values = (await optionsOf(valueOf(host, "text")!)).map((option) => option.value);
+    expect(values).toEqual(expect.arrayContaining(["{call}", "{call.text}", "{call.pages}", "{call.pages.0}", "{call.pages.0.image}", "{call.pages.0.page}", "{documents.0}"]));
+    expect(values.indexOf("{call.text}")).toBeGreaterThan(values.indexOf("{call}"));
+    // A path the schema lists is picked, not typed under Other.
+    expect([valueOf(host, "page")!.getAttribute("data-value"), typedOf(host, "page")]).toEqual(["{call.pages.0.image}", null]);
+    await pick(valueOf(host, "text")!, "{call.text}");
+    const expected = setField(paged, READ, "state", { text: "{call.text}", page: "{call.pages.0.image}" });
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+  });
+  it("completes a typed placeholder with paths only once a . is typed, saying each one's type", () => {
+    expect(completions(paged, READ, "state", "ca").map(({ name }) => name)).toEqual(["call"]);
+    expect(completions(paged, READ, "state", "call.p")).toEqual([
+      { name: "call.pages", from: "array, in call (/root/steps/0/body/steps/0)" },
+      { name: "call.pages.0", from: "object, in call (/root/steps/0/body/steps/0)" },
+      { name: "call.pages.0.page", from: "integer, in call (/root/steps/0/body/steps/0)" },
+      { name: "call.pages.0.image", from: "string, in call (/root/steps/0/body/steps/0)" },
+    ]);
+    // A writer whose out names no schema of the workflow gives no paths.
+    expect(completions(setField(paged, "/root/steps/0/body/steps/0", "out", "Nope").doc, READ, "state", "call.")).toEqual([]);
+  });
+  it("reads a name as its last write leaves it, follows a schema's references, and lists no property a path cannot name", () => {
+    const names = (doc: WorkflowDocument) => completions(doc, READ, "state", "call.").map(({ name }) => name);
+    // The input has a `call` of its own; the call node's write replaces it.
+    const shadowed = { ...paged, schemas: { ...(paged.schemas as Record<string, unknown>), In: { type: "object", properties: { documents: { type: "array", items: { type: "string" } }, call: { type: "object", properties: { old: { type: "string" } } } } } } } as unknown as WorkflowDocument;
+    expect(names(shadowed)).toContain("call.text");
+    expect(names(shadowed)).not.toContain("call.old");
+    // A page by reference: an inline definition, and a schema of the workflow.
+    const referenced = (pages: Record<string, unknown>, more: Record<string, unknown> = {}) => ({ ...paged, schemas: { ...(paged.schemas as Record<string, unknown>), ...more, Call: { type: "object", ...pages } } }) as unknown as WorkflowDocument;
+    expect(names(referenced({ definitions: { Page: { type: "object", properties: { image: { type: "string" } } } }, properties: { pages: { type: "array", items: { $ref: "#/definitions/Page" } } } }))).toEqual(["call.pages", "call.pages.0", "call.pages.0.image"]);
+    expect(names(referenced({ properties: { page: { $ref: "#/definitions/Page" } } }, { Page: { type: "object", properties: { image: { type: "string" } } } }))).toEqual(["call.page", "call.page.image"]);
+    // A name with a hyphen or a dot is no path; a schema of many properties gives 60 paths at most.
+    expect(names(referenced({ properties: { "first-name": { type: "string" }, "a.b": { type: "string" }, ok: { type: "string" } } }))).toEqual(["call.ok"]);
+    const wide = Object.fromEntries(Array.from({ length: 30 }, (_, n) => [`f${n}`, { type: "object", properties: Object.fromEntries(Array.from({ length: 30 }, (_, m) => [`g${m}`, { type: "string" }])) }]));
+    expect(names(referenced({ properties: wide }))).toHaveLength(60);
   });
 });
 
