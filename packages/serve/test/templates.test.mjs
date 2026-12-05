@@ -1218,7 +1218,7 @@ function notesPackage(root, { name, samples, agentic = false, files = { "samples
   return dir;
 }
 
-test("a package's samples are read with each file's size; a missing, unnamed, nested or oversize file, too many files, and an input the agent does not take are refused", async (t) => {
+test("a package's samples are read with each file's size; a missing, unnamed, nested, oversize or message.md file, too many files, and an input the agent does not take are refused", async (t) => {
   const root = await scratch(t);
   const refusal = async (dir) => {
     try {
@@ -1236,6 +1236,7 @@ test("a package's samples are read with each file's size; a missing, unnamed, ne
   const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`samples/n${i}.txt`, `${i}`]));
   assert.match(await refusal(notesPackage(root, { name: "many", files: many, samples: [{ ...TWO_NOTES, files: Object.keys(many), input: { documents: ["inputs/n0.txt"] } }] })), /samples\[0\]\.files is a list of 1 to 20 files/);
   assert.match(await refusal(notesPackage(root, { name: "oversize", files: { "samples/a.txt": "a", "samples/b.txt": Buffer.alloc((8 << 20) + 1) }, samples: [TWO_NOTES] })), /samples\/b\.txt: is over 8388608 bytes, a sample file's limit/);
+  assert.match(await refusal(notesPackage(root, { name: "message", files: { "samples/a.txt": "a", "samples/message.md": "b" }, samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/message.md"] }] })), /samples\/message\.md: inputs\/message\.md is a run's opening message, so a sample file takes another name/);
   assert.match(await refusal(notesPackage(root, { name: "not-taken", samples: [{ ...TWO_NOTES, input: { documents: [] } }] })), /samples\[0\]\.input: the workflow does not take it/);
   assert.match(await refusal(notesPackage(root, { name: "agentic-not-taken", agentic: true, samples: [TWO_NOTES] })), /samples\[0\]\.input/);
 });
