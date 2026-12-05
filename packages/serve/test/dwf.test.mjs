@@ -374,6 +374,42 @@ test("a pause while a map that runs one item at a time has a decision in flight:
   assert.equal(await asked(), items.length, "each decision is asked once");
 });
 
+// A pause asked while the run's last step is in flight, and a pause the run refuses once it ended: neither leaves a
+// finished run's graph saying paused. The first is taken (its command written) and the run ends anyway, its last step's
+// answer committing with no step left to pause at; the second is refused (409) and writes nothing.
+test("a finished run's graph never says paused: not after a pause that raced its end, nor after a refused one", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS", "AGENTRUN_SMOKE_DECISION_CALLS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const flow = heldFlow(1);
+  flow.root.steps = [flow.root.steps[0]];
+  flow.output = { schemaId: "Any", path: "verdicts" };
+  flow.schemas.Any = {};
+  assert.equal((await api("POST", "/agents", flowAgent("held", flow))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items: ["FAUX_HOLD FAUX_YES doc only"] } })).body.run_id;
+  for (const end = Date.now() + 60_000; ; ) {
+    if ((await api("GET", `/runs/${id}/timeline`)).body.in_flight?.length === 1) break;
+    assert.ok(Date.now() < end, "the one decision is in flight within a minute");
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  await rm(hold);
+  const { last } = await follow(api, id, ["paused", "completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  if (last.status === "paused") {
+    // The runner paused at the map's end instead: resume, and pause the finished run below.
+    assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+    await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  }
+  const ended = (await api("GET", `/runs/${id}/graph`)).body;
+  assert.equal(ended.run.status, "completed", JSON.stringify(ended.run));
+  assert.equal(ended.run.paused, false, "a finished run whose last command was a pause");
+  const refused = await api("POST", `/runs/${id}/pause`);
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal((await api("GET", `/runs/${id}/graph`)).body.run.paused, false, "a refused pause sets nothing");
+});
+
 test("a tool that fails in a map item fails that item only when the map collects: the others run, the run completes", async (t) => {
   const dir = await scratch(t);
   const docs = join(dir, "docs");
