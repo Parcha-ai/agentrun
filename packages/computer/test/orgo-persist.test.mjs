@@ -6,7 +6,7 @@
 // Orgo offers Linux desktops alone: Windows and macOS are parked (in no configuration), their code kept, and these tests
 // keep it honest beside the Linux ones. Against the fakes; nothing reaches the network.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -55,8 +55,8 @@ function desktop(os = "windows", { fake = fakeOrgoDesktop({ os }), ledger = stor
 	const provider = create({ os, apiKey: KEY, workspaceId: WORKSPACE, apiUrl: API, fetch: fake.fetch, timeouts: DESKTOP_TIMEOUTS, ledger });
 	return { fake, provider, ledger };
 }
-function linux({ api = fakeOrgoApi(), channel = fakeOrgoChannel(), ledger = storeLedger() } = {}) {
-	const provider = create({ apiKey: KEY, workspaceId: WORKSPACE, apiUrl: API, fetch: api.fetch, channel, daemonPath: DAEMON_PATH, timeouts: LINUX_TIMEOUTS, ledger });
+function linux({ api = fakeOrgoApi(), channel = fakeOrgoChannel(), ledger = storeLedger(), daemonPath = DAEMON_PATH } = {}) {
+	const provider = create({ apiKey: KEY, workspaceId: WORKSPACE, apiUrl: API, fetch: api.fetch, channel, daemonPath, timeouts: LINUX_TIMEOUTS, ledger });
 	return { api, channel, provider, ledger };
 }
 const calls = (api, verb) => api.requests.filter(({ method, path }) => method === "POST" && path.endsWith(`/${verb}`));
@@ -524,6 +524,24 @@ test("Orgo Linux: an attach that finds an agent's computer's daemon of another v
 	assert.equal(refused.error?.code, "refused");
 	assert.match(refused.error.message, /version "?0\.0\.1/);
 	assert.equal(channel.boxOf(run.id).stopped, undefined, "a run's daemon is never replaced");
+});
+
+test("Orgo Linux: an attach whose agent's computer's daemon needs replacing while this server has no daemon binary is no_daemon, naming the file and how this checkout builds it; the old init is left running", async () => {
+	const daemonPath = join(dir, "computerd-removed");
+	writeFileSync(daemonPath, "a stand-in for computerd, linux/amd64\n");
+	const { channel, provider } = linux({ daemonPath });
+	const ref = (await provider.create(linuxSpec(), newRequest())).value;
+	const box = channel.boxOf(ref.id);
+	assert.deepEqual(await provider.release(ref, "detach"), { ok: true, value: undefined });
+	box.init.version = "0.0.1";
+	unlinkSync(daemonPath);
+	const attached = await provider.attach({ id: ref.id }, { claim: { run: "run-2", epoch: 1 } });
+	assert.equal(attached.ok, false);
+	assert.equal(attached.error.code, "no_daemon");
+	assert.match(attached.error.message, /daemon needs replacing, since .*0\.0\.1.*, and there is no daemon binary at /);
+	// The attach puts the computer back as it found it (suspended), and says so after.
+	assert.ok(attached.error.message.includes(`no daemon binary at ${daemonPath}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\`; `), attached.error.message);
+	assert.equal(box.stopped, undefined, "the old init is never stopped for a daemon it can't replace");
 });
 
 test("Orgo Linux: two attaches at once of an agent's computer whose daemon needs replacing, at epochs 1 and 2: in one process they take turns, in two the ledger keeps them apart; the older never stops the init the newer started", async () => {

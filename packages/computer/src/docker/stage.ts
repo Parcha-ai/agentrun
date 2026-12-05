@@ -20,7 +20,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { privateCacheDirectory } from "../daemon-copy.js";
-import { fail, ok, type Result } from "../result.js";
+import { daemonFix } from "../daemon-fix.js";
+import { type ComputerErrorCode, fail, ok, type Result } from "../result.js";
 import { CODE_FILES, type EgressCode } from "./egress.js";
 import { type DockerVolume, subpathOf } from "./volume.js";
 
@@ -161,16 +162,16 @@ function treeAt(directory: string, prefix: string, entries: Entry[]): string {
 /**
  * The bytes of the regular file at `path`, as daemonCopy reads the daemon: opened with O_NONBLOCK, so a named pipe with
  * no writer is not waited on, and checked to be a regular file before it is read. Anything else is refused in words;
- * `what` names it, and `missing` is the advice when it is not there.
+ * `what` names it, and `missing` is the advice when it is not there, and `absent` the code (no_daemon for the daemon).
  */
-function readRegular(path: string, what: string, missing: string): Result<Buffer> {
-	const notFile = () => fail("not_found", `${what} at ${path} is not a regular file: ${missing}`);
+function readRegular(path: string, what: string, missing: string, absent: ComputerErrorCode = "not_found"): Result<Buffer> {
+	const notFile = () => fail(absent, `${what} at ${path} is not a regular file: ${missing}`);
 	let fd: number;
 	try {
 		fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
 	} catch (error) {
 		const code = codeOf(error);
-		return code === "ENOENT" || code === "ENOTDIR" ? fail("not_found", `${what} at ${path} is not there: ${missing}`) : fail("invalid", `${what} at ${path} cannot be read (${code ?? wordsOf(error)})`);
+		return code === "ENOENT" || code === "ENOTDIR" ? fail(absent, `${what} at ${path} is not there: ${missing}`) : fail("invalid", `${what} at ${path} cannot be read (${code ?? wordsOf(error)})`);
 	}
 	try {
 		if (!fstatSync(fd).isFile()) return notFile();
@@ -184,7 +185,7 @@ function readRegular(path: string, what: string, missing: string): Result<Buffer
 
 /** The daemon's tree's entries: computerd, 0755, read from `source`, and the egress volume's mount point. */
 function daemonEntries(source: string): Result<Entry[]> {
-	const bytes = readRegular(source, "the daemon", "run pnpm --filter @parcha/agentrun-computer run build:daemon");
+	const bytes = readRegular(source, "the daemon", daemonFix(), "no_daemon");
 	if (!bytes.ok) return bytes;
 	return ok([
 		{ path: "computerd", bytes: bytes.value, mode: 0o755 },
