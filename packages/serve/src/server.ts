@@ -2311,9 +2311,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The probe names Docker's architecture too, which says which computerd build a Docker computer binds (below).
   let dockerArch: string | undefined;
   // The same read, at the start and each time a vendor's keys or Archil's settings change (boxesAgain, below), which
-  // keeps the local boxes the start found (`localOffers`): Docker is asked nothing again.
+  // keeps the local boxes the start found (`localOffers`): Docker is asked nothing again. At the start, Archil's settings
+  // unreadable read as none; a read again rejects instead, so boxesAgain keeps the boxes it had rather than dropping
+  // Archil's box for a read that failed.
   const offersRead = async (localOffers?: readonly BoxOffer[]): Promise<BoxOffer[]> =>
-    placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await loadArchilSettings(store, env).catch(() => undefined)), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}), ...(localOffers ? { localOffers } : {}) });
+    placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await (localOffers ? loadArchilSettings(store, env) : loadArchilSettings(store, env).catch(() => undefined))), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}), ...(localOffers ? { localOffers } : {}) });
   let found = await offersRead();
   // Docker answers here: the local box (on this machine's container engine) is available.
   const docker = found.some((offer) => LOCAL_BOXES.includes(offer.id) && offer.available);
