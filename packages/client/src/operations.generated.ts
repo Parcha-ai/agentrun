@@ -1379,6 +1379,7 @@ export type Capabilities = {
     blurb?: string;
     nodes: boolean;
     calls: boolean;
+    output_schema?: Record<string, unknown>;
     call_only?: boolean;
     meta?: boolean;
     sandbox_only?: boolean;

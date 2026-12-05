@@ -9771,6 +9771,7 @@ class _CapabilitiesToolsItemRequired(TypedDict):
 
 class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     blurb: str
+    output_schema: dict[str, Any]
     call_only: bool
     meta: bool
     sandbox_only: bool
