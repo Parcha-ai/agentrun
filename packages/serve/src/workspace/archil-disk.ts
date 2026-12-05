@@ -201,13 +201,42 @@ function checkS3Url(s3BaseUrl: unknown, region: string, baseUrl: string | undefi
 class S3CallError extends Error {
   readonly status: number;
   readonly code: string | undefined;
-  constructor(operation: string, status: number, statusText: string, body: string) {
+  /** Archil's answer, for the runner log (archil-again.ts archilAnswer): its body (an XML error, never an object's
+   *  bytes), its request id, and how long its Retry-After asked to wait. */
+  readonly body: string;
+  readonly requestId: string | undefined;
+  readonly retryAfterMs: number | undefined;
+  constructor(operation: string, status: number, statusText: string, body: string, headers?: Headers) {
     const code = /<Code>([^<]*)<\/Code>/.exec(body)?.[1];
     super(`S3 ${operation} failed: ${status}${code === undefined ? "" : ` ${code}`} ${statusText}`.trim());
     this.name = "S3CallError";
     this.status = status;
     this.code = code;
+    this.body = body.slice(0, 2_000);
+    this.requestId = headers?.get("x-amz-request-id") ?? /<RequestId>([^<]*)<\/RequestId>/.exec(body)?.[1] ?? undefined;
+    this.retryAfterMs = retryAfterMsOf(headers?.get("retry-after"));
   }
+}
+
+/** A Retry-After header's wait in ms: seconds, or an HTTP date; undefined when there is none or it can't be read. */
+function retryAfterMsOf(value: string | null | undefined): number | undefined {
+  if (value === null || value === undefined || value.trim() === "") return undefined;
+  if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1_000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
+}
+
+/** `error` marked with how long its call ran, from `at` (its tries the SDK made again included), for the runner log
+ *  (archil-again.ts archilAnswer). The first mark stays. */
+function timed(error: unknown, at: number): unknown {
+  if (error !== null && typeof error === "object" && !Object.hasOwn(error, "archilMs")) {
+    try {
+      Object.defineProperty(error, "archilMs", { value: Date.now() - at, enumerable: false });
+    } catch {
+      // A frozen error keeps no mark.
+    }
+  }
+  return error;
 }
 
 const RANGE_TRIES = 3;
@@ -320,7 +349,14 @@ class SdkArchilDisk implements ArchilDisk {
 
   /** `call` made with the client and the disk. */
   async #call<T>(call: (sdk: { readonly client: ArchilClient; readonly disk: SdkDisk }) => Promise<T>): Promise<T> {
-    return call(await this.#sdk()).catch((error: unknown) => this.#after(error));
+    const at = Date.now();
+    return call(await this.#sdk()).catch(async (error: unknown) => {
+      try {
+        return await this.#after(error);
+      } catch (thrown) {
+        throw timed(thrown, at);
+      }
+    });
   }
 
   /** Throws `error`. A 404 is a missing key, or the disk itself removed at Archil since #sdk looked it up: the disk is
@@ -345,7 +381,8 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }> {
-    const got = await this.#ranged(key, range, () => AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS));
+    const at = Date.now();
+    const got = await this.#ranged(key, range, () => AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS)).catch((error: unknown) => { throw timed(error, at); });
     if (got.response === undefined) return { status: 416, body: new Uint8Array(0) };
     // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
     return { status: got.response.status, body: await slice(got.response, got.skip, got.limit) };
@@ -372,7 +409,8 @@ class SdkArchilDisk implements ArchilDisk {
       arm();
       return idle.signal;
     };
-    const got = await this.#ranged(key, range, tried).finally(() => clearTimeout(timer));
+    const at = Date.now();
+    const got = await this.#ranged(key, range, tried).catch((error: unknown) => { throw timed(error, at); }).finally(() => clearTimeout(timer));
     if (got.response === undefined) return;
     const reader = got.response.body?.getReader();
     if (reader === undefined) return;
@@ -438,7 +476,7 @@ class SdkArchilDisk implements ArchilDisk {
         await pause(100 * 2 ** attempt);
         continue;
       }
-      return this.#after(new S3CallError("GetObject (ranged)", response.status, response.statusText, body));
+      return this.#after(new S3CallError("GetObject (ranged)", response.status, response.statusText, body, response.headers));
     }
   }
 
@@ -492,7 +530,7 @@ class SdkArchilDisk implements ArchilDisk {
         continue;
       }
       if (transient(response.status) && (await this.#holds(key, body).catch(() => false))) return true;
-      return this.#after(new S3CallError("PutObject (If-None-Match: *)", response.status, response.statusText, words));
+      return this.#after(new S3CallError("PutObject (If-None-Match: *)", response.status, response.statusText, words, response.headers));
     }
   }
 
@@ -533,7 +571,7 @@ class SdkArchilDisk implements ArchilDisk {
     if (response.ok && !failedIn200) return true;
     if (response.status === 412 || (failedIn200 && /<Code>PreconditionFailed<\/Code>/.test(words ?? ""))) return false;
     if ((failedIn200 || transient(response.status)) && (await this.#holds(key, body).catch(() => false))) return true;
-    return this.#after(new S3CallError("CompleteMultipartUpload (If-None-Match: *)", response.status, response.statusText, words ?? ""));
+    return this.#after(new S3CallError("CompleteMultipartUpload (If-None-Match: *)", response.status, response.statusText, words ?? "", response.headers));
   }
 
   /** Whether the object at `key` is `body`, byte for byte: one byte past its length is asked for, so a longer object is
