@@ -304,7 +304,7 @@ test("a create that throws not found after boxd made the machine finds it by its
 	assert.ok(Math.abs(seconds - (Date.parse(req.backstopAt) - Date.now()) / 1000) <= 2, `the timer create asked for, at the request's backstop: ${seconds}`);
 });
 
-test("a found machine refused before its timer is set, whose delete fails too, gets its timer by its id; only a machine boxd answers neither for is left to the sweep by name", async () => {
+test("a found machine refused before its timer is set gets its timer by its id first, through boxd's not found, then the delete; only a machine whose timer boxd refuses is left to the sweep by name", async () => {
 	const found = (answers) => {
 		let mine;
 		return setup(
@@ -315,42 +315,47 @@ test("a found machine refused before its timer is set, whose delete fails too, g
 					return Promise.reject(MADE_THEN_NOT_FOUND());
 				},
 				list: () => [mine],
-				waitUntilReady: () => mine,
+				waitUntilReady: () => Promise.reject(named("RateLimitError")),
 				delete: () => Promise.reject(named("APIConnectionError")),
 				...answers,
 			},
 		);
 	};
-	// The delete's reply may be lost after boxd deleted it, and a sweep by name could then delete another create's
-	// replacement: the timer, set by this machine's id, ends it with nothing swept.
-	const timed = found({ waitUntilReady: () => Promise.reject(named("RateLimitError")) });
+	const cleanup = (rec) => rec.calls.map(([name]) => name).filter((name) => name === "setDeleteAfter" || name === "delete");
+	// The timer first, by this machine's id: a sweep by name could delete another create's replacement, and a delete
+	// whose reply was lost, or that reads not found, proves nothing about a machine boxd reads not found for a moment.
+	const timed = found({});
 	await assert.rejects(timed.host.create(request(), { timeoutMs: 5_000 }), (error) => {
 		assert.equal(timed.host.errorCode(error), "limit", `${error.name}: ${error.message}`);
-		assert.match(error.message, /m-1 it made could not be deleted \(APIConnectionError\); its delete timer was set at the backstop by its id/);
+		assert.match(error.message, /its delete timer was set at the backstop by its id; the machine m-1 it made could not be deleted \(APIConnectionError\)$/);
 		return true;
 	});
-	const timers = timed.rec.calls.filter(([name]) => name === "setDeleteAfter");
-	assert.equal(timers.length, 1);
-	assert.equal(timers[0][1], "m-1");
-	// boxd reads it not found by its id: gone (the lost reply's delete), as a delete that reads not found is.
-	const gone = found({ waitUntilReady: () => Promise.reject(named("RateLimitError")), setDeleteAfter: () => Promise.reject(named("NotFoundError")) });
-	await assert.rejects(gone.host.create(request(), { timeoutMs: 5_000 }), (error) => gone.host.errorCode(error) === "limit" && /boxd reads it gone by its id/.test(error.message));
-	// boxd answers neither: nothing ends it, so the adapter's sweep by name is the last resort.
-	const neither = found({ setDeleteAfter: () => Promise.reject(named("RateLimitError")) });
-	await assert.rejects(neither.host.create(request(), { timeoutMs: 5_000 }), (error) => {
-		assert.equal(neither.host.errorCode(error), "vendor", `${error.name}: ${error.message}`);
-		assert.match(error.message, /could not be deleted \(APIConnectionError\)/);
+	assert.deepEqual(cleanup(timed.rec), ["setDeleteAfter", "delete"]);
+	assert.equal(timed.rec.calls.find(([name]) => name === "setDeleteAfter")[1], "m-1");
+	// boxd reads the new machine not found for a moment: the timer is asked again until it takes.
+	let reads = 0;
+	const late = found({ setDeleteAfter: () => (++reads <= 2 ? Promise.reject(named("NotFoundError")) : null) });
+	await assert.rejects(late.host.create(request(), { timeoutMs: 5_000 }), (error) => late.host.errorCode(error) === "limit" && /delete timer was set/.test(error.message));
+	assert.deepEqual(cleanup(late.rec), ["setDeleteAfter", "setDeleteAfter", "setDeleteAfter", "delete"]);
+	// Not found by its id for the whole wait (the create's bound, at least 2 s): gone, the step's code stands.
+	const gone = found({ setDeleteAfter: () => Promise.reject(named("NotFoundError")) });
+	const started = Date.now();
+	await assert.rejects(gone.host.create(request(), { timeoutMs: 1_200 }), (error) => gone.host.errorCode(error) === "limit" && /boxd read it not found by its id until the wait ended/.test(error.message));
+	assert.ok(Date.now() - started >= 1_900, "waited past boxd's not found");
+	assert.ok(cleanup(gone.rec).filter((name) => name === "setDeleteAfter").length > 1, "asked again");
+	// boxd refuses the timer: nothing ends it, so the adapter's sweep by name is the last resort.
+	const refused = found({ setDeleteAfter: () => Promise.reject(named("RateLimitError")) });
+	await assert.rejects(refused.host.create(request(), { timeoutMs: 5_000 }), (error) => {
+		assert.equal(refused.host.errorCode(error), "vendor", `${error.name}: ${error.message}`);
+		assert.match(error.message, /RateLimitError/);
 		assert.match(error.message, /no delete timer/);
 		return true;
 	});
-	assert.deepEqual(neither.rec.calls.filter(([name]) => name === "delete"), [["delete", "m-1"]]);
-	// Its timer set already, a later refused step keeps its own code whatever the delete answers, and asks no timer again.
-	const later = found({ setEgressAllow: () => Promise.reject(named("RateLimitError")) });
+	assert.deepEqual(cleanup(refused.rec), ["setDeleteAfter", "delete"]);
+	// The timer set by the create's own step: a later refused step keeps its code, and asks no timer again.
+	const later = found({ waitUntilReady: () => undefined, setEgressAllow: () => Promise.reject(named("RateLimitError")) });
 	await assert.rejects(later.host.create(request(), { timeoutMs: 5_000 }), (error) => later.host.errorCode(error) === "limit" && /could not be deleted \(APIConnectionError\)$/.test(error.message));
-	assert.equal(later.rec.calls.filter(([name]) => name === "setDeleteAfter").length, 1);
-	// A delete that worked keeps the step's code: the machine is gone.
-	const deleted = found({ waitUntilReady: () => Promise.reject(named("RateLimitError")), delete: () => undefined });
-	await assert.rejects(deleted.host.create(request(), { timeoutMs: 5_000 }), (error) => deleted.host.errorCode(error) === "limit" && /m-1 it made was deleted$/.test(error.message));
+	assert.deepEqual(cleanup(later.rec), ["setDeleteAfter", "delete"]);
 });
 
 test("a create that throws not found and lists no machine of its name for its whole bound is a timeout, left to the adapter's sweep by name", async () => {
