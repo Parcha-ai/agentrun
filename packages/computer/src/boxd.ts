@@ -265,10 +265,20 @@ class BoxdHost implements MachineHost {
 		} catch (error) {
 			if (mayHaveMade(codeOfError(this, error))) throw error;
 			const unmade = await this.#unmade(made.id, error);
-			// A found machine with no delete timer yet that could not be deleted has nothing to end it: a refusal's code
-			// would tell the adapter the create made nothing, so it is a vendor failure, which the adapter sweeps by name.
-			if (!timer && !unmade.deleted) throw new HostError("vendor", `${unmade.error instanceof Error ? unmade.error.message : String(unmade.error)}, and it has no delete timer yet: left to the sweep by its name`);
-			throw unmade.error;
+			if (timer || unmade.deleted) throw unmade.error;
+			// A found machine with no delete timer yet that could not be deleted: its timer, set by its id, ends it. The
+			// delete's reply may have been lost after boxd deleted it, and a sweep by name could then delete another create's
+			// replacement of the request, so the sweep is the last resort, for a machine boxd answers neither call for.
+			let untimed: unknown;
+			try {
+				await this.machines.setDeleteAfter(made.id, deleteAfter());
+			} catch (failed) {
+				untimed = failed ?? new Error("setDeleteAfter failed");
+			}
+			if (untimed === undefined) throw withWords(unmade.error, "; its delete timer was set at the backstop by its id");
+			if (codeOf(untimed) === "not_found") throw withWords(unmade.error, "; boxd reads it gone by its id");
+			const words = unmade.error instanceof Error ? unmade.error.message : String(unmade.error);
+			throw new HostError("vendor", `${words}, and it has no delete timer: its timer could not be set either (${untimed instanceof Error ? untimed.message : String(untimed)}), so it is left to the sweep by its name`);
 		}
 		return { id: made.id };
 	}
