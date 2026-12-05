@@ -238,7 +238,7 @@ importers:
         specifier: 1.5.2
         version: 1.5.2
       '@parcha/agentrun-serve':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../serve
 
   packages/client:
@@ -254,7 +254,7 @@ importers:
         version: 3.0.1(ajv@8.18.0)
     devDependencies:
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
 
   packages/computer:
@@ -282,16 +282,16 @@ importers:
         version: 8.18.0
     devDependencies:
       '@parcha/agentrun-computer':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../computer
       '@parcha/agentrun-serve':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../serve
 
   packages/decisions:
     dependencies:
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
 
   packages/dsl:
@@ -307,10 +307,10 @@ importers:
   packages/eve:
     dependencies:
       '@parcha/agentrun-client':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../client
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
       ajv:
         specifier: 8.18.0
@@ -335,7 +335,7 @@ importers:
   packages/jev:
     dependencies:
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
       '@typesafe-ai/sdk':
         specifier: 0.7.0
@@ -375,7 +375,7 @@ importers:
   packages/run-adapters:
     dependencies:
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
       ajv:
         specifier: 8.18.0
@@ -390,7 +390,7 @@ importers:
         specifier: 2.7.0
         version: 2.7.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.6)
       '@parcha/agentrun-kernel':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../run-adapters
       zod:
         specifier: 4.6.6
@@ -402,7 +402,7 @@ importers:
         specifier: ^1.29.0
         version: 1.32.2(zod@4.6.6)
       '@parcha/agentrun-kernel':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../run-adapters
       yaml:
         specifier: 2.9.0
@@ -412,20 +412,20 @@ importers:
         specifier: 0.3.286
         version: 0.3.286(@anthropic-ai/sdk@0.129.0(zod@4.6.6))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(zod@4.6.6)
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
 
   packages/run-adapters-codex:
     dependencies:
       '@parcha/agentrun-kernel':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../run-adapters
     devDependencies:
       '@openai/codex':
         specifier: 0.164.0
         version: 0.164.0
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
 
   packages/serve:
@@ -467,37 +467,37 @@ importers:
         specifier: 3.1.1
         version: 3.1.1(@opentelemetry/api@1.10.0)
       '@parcha/agentrun-computer':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../computer
       '@parcha/agentrun-decisions':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../decisions
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
       '@parcha/agentrun-harness-acp':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../run-adapters-acp
       '@parcha/agentrun-harness-claude':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../run-adapters-claude-agent
       '@parcha/agentrun-harness-codex':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../run-adapters-codex
       '@parcha/agentrun-import':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../import
       '@parcha/agentrun-jev':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../jev
       '@parcha/agentrun-kernel':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../run-adapters
       '@parcha/agentrun-web':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../web
       '@parcha/pi-browser':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../pi-browser
       '@secretlint/core':
         specifier: 14.1.0
@@ -600,14 +600,14 @@ importers:
         specifier: 4.45.0
         version: 4.45.0(ai@7.0.176(zod@4.6.6))(zod@4.6.6)
       '@parcha/agentrun-client':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../client
       chat:
         specifier: 4.45.0
         version: 4.45.0(ai@7.0.176(zod@4.6.6))(zod@4.6.6)
     devDependencies:
       '@parcha/agentrun-serve':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../serve
 
   packages/web:
@@ -617,10 +617,10 @@ importers:
         version: 8.14.0
     devDependencies:
       '@parcha/agentrun-jev':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../jev
       '@parcha/pi-browser':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../pi-browser
 
   packages/workflow-ui:
@@ -629,7 +629,7 @@ importers:
         specifier: 2.2.10
         version: 2.2.10(@types/react@18.3.18)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       '@parcha/agentrun-dsl':
-        specifier: 0.1.0-beta.83
+        specifier: 0.1.0-beta.323
         version: link:../dsl
       class-variance-authority:
         specifier: 0.7.1
