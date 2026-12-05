@@ -180,6 +180,21 @@ describe("NodeForm, its edits", () => {
     expect(onDoc).toHaveBeenCalledTimes(1);
     expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
   });
+  it("offers a palette call's empty via as a picker to pick one from, never as JSON, and writes the transport picked", async () => {
+    const doc = insert(allKinds, "/root", "steps", 1, placeholderNode(allKinds, "call")).doc;
+    expect(at(doc, "/root/steps/1").via).toBe("");
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root/steps/1", { onDoc });
+    expect(fieldOf(host, "via").getAttribute("data-input")).toBe("enum");
+    expect(fieldOf(host, "via").querySelector("textarea")).toBeNull();
+    const via = picker(fieldOf(host, "via"), "Via")!;
+    expect(wordsOf(via)).toBe("Pick one");
+    expect((await optionsOf(via)).map((option) => option.value)).toEqual(["tool", "executor", "shell"]);
+    await pick(via, "tool");
+    const expected = setField(doc, "/root/steps/1", "via", "tool");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    expect(wordsOf(picker(fieldOf(host, "via"), "Via"))).toBe("tool");
+  });
   it("writes a boolean field from its switch", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/5", { onDoc });
