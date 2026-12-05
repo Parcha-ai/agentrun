@@ -3090,12 +3090,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (key !== undefined && req) keyUsed.set(req, key);
     return started || key !== undefined;
   };
-  /** A ready upload's bytes (file-content.ts), for a server token alone: a key made in the console and the console's page
-   *  session (whose cookie answerPage made the token's Bearer) are refused there, and a credential that opens nothing is
-   *  logged as any route's is. */
+  /** A ready upload's bytes (file-content.ts), for the host's server token alone (byHost): a key made in the console, the
+   *  console's page session (whose cookie answerPage made the token's Bearer) and a server token sent for a person
+   *  (AgentRun-Caller) are refused there, and a credential that opens nothing is logged as any route's is. */
   const fileContent = (req: IncomingMessage, res: ServerResponse, raw: string): Promise<void> => {
     const header = req.headers.authorization;
-    const opener: ContentOpener = byOwnerSession(req) || byConsoleSession(req) ? "session" : startToken(header, req) ? "token" : header === undefined ? "none" : bearer(header, req) ? "key" : "wrong";
+    const opener: ContentOpener = byOwnerSession(req) || byConsoleSession(req) ? "session" : startToken(header, req) ? (byHost(req) ? "token" : "person") : header === undefined ? "none" : bearer(header, req) ? "key" : "wrong";
     if (opener === "none" || opener === "wrong") authFailed(raw, opener === "none" ? "no_credential" : "wrong_token");
     return answerFileContent(req, res, raw, opener, uploadsHere);
   };

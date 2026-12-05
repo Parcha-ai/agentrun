@@ -1,7 +1,8 @@
 // A ready upload's bytes (GET /v2/files/{file_id}/content): what the backend in front of this server reads, with a server
 // token, to check the files a run names before it admits the run. It is a pre-route (pre-routes.ts), unpublished: no
-// client of the served document calls it, and a key made in the console or the console's page session is refused here,
-// so a proxy that serves its users the document's operations alone never hands it on. A client reads what a run wrote
+// client of the served document calls it, and a key made in the console, the console's page session and a server token
+// sent for a person (AgentRun-Caller) are refused here, so the host's own token alone reads the bytes, and a proxy that
+// serves its users the document's operations never hands them on. A client reads what a run wrote
 // under /runs/{run_id}/files.
 //
 // The file is the caller's as GET /v2/files/{file_id} reads it: in a request's workspace (workspace-scope.ts) only that
@@ -16,9 +17,10 @@ import type { UploadStore } from "./uploads.js";
 /** Its path as sent, its file id the one group. */
 export const FILE_CONTENT = /^\/v2\/files\/([^/]+)\/content$/;
 
-/** What opened the request: a server token (AGENTRUN_TOKENS); the console's page session or a key made in the console
- *  (each opens what a token opens elsewhere, never this); a credential this server does not take; or none. */
-export type ContentOpener = "token" | "session" | "key" | "wrong" | "none";
+/** What opened the request: the host's server token (AGENTRUN_TOKENS, naming no person); the same token sent for a
+ *  person (AgentRun-Caller), the console's page session or a key made in the console (each opens what a token opens
+ *  elsewhere, never this); a credential this server does not take; or none. */
+export type ContentOpener = "token" | "person" | "session" | "key" | "wrong" | "none";
 
 /** Answers GET (and HEAD) on `raw` (FILE_CONTENT's path) for `opener`, from the uploads `uploads` finds now. */
 export async function answerFileContent(req: IncomingMessage, res: ServerResponse, raw: string, opener: ContentOpener, uploads: () => Promise<UploadStore>): Promise<void> {
@@ -26,6 +28,7 @@ export async function answerFileContent(req: IncomingMessage, res: ServerRespons
   if (method !== "GET" && method !== "HEAD") throw new ApiError("method_not_allowed", `${method} is not a method of ${raw}`, {}, { allow: "GET, HEAD" });
   if (opener === "none" || opener === "wrong") throw new ApiError("unauthenticated", "this address needs Authorization: Bearer <a server token (AGENTRUN_TOKENS)>", {}, { "www-authenticate": "Bearer" });
   if (opener === "key" || opener === "session") throw new ApiError("forbidden", "a file's bytes are read here with a server token (AGENTRUN_TOKENS) alone, never a key made in the console or the console's session");
+  if (opener === "person") throw new ApiError("forbidden", "a file's bytes are read here by the host's server token alone, never one sent for a person (AgentRun-Caller)");
   const id = FILE_CONTENT.exec(raw)?.[1] ?? "";
   const kept = await uploads();
   const file = await kept.get(id);

@@ -1,7 +1,8 @@
 // A ready upload's bytes (file-content.ts, GET /v2/files/{file_id}/content): read with a server token alone, in the
 // request's workspace as GET /v2/files/{file_id} reads the file, streamed and never past its size_bytes. A key made in
-// the console is 403 there, no credential 401; a pending file, another workspace's and an unknown id are one 404. Mode 1
-// (uploads.ts) and Mode 2 (uploads-archil.ts) stream the same bytes.
+// the console or a server token sent for a person (AgentRun-Caller) is 403 there, no credential 401; a pending file,
+// another workspace's and an unknown id are one 404. Mode 1 (uploads.ts) and Mode 2 (uploads-archil.ts) stream the same
+// bytes.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { appendFile } from "node:fs/promises";
@@ -109,6 +110,25 @@ test("a key made in the console and the owner's session are 403 there: a server 
   }
   const token = await read(server, "GET", path, { token: server.token });
   assert.deepEqual([token.status, token.bytes], [200, bytes]);
+});
+
+test("a server token sent for a person (AgentRun-Caller) is 403 there, in a workspace and out of one: the host's token alone, naming nobody, reads the bytes", { timeout: 120_000 }, async (t) => {
+  const server = await scopedServer(t);
+  const bytes = randomBytes(4_096);
+  const file = await sent(server, W1, "docs/brief.md", bytes);
+  const path = `/v2/files/${file.file_id}/content`;
+  const person = { "agentrun-caller": "person-42" };
+
+  for (const [what, options] of [["the operator's token, unscoped", { token: OPERATOR }], ["a workspace token in its workspace", { workspace: W1 }]]) {
+    for (const method of ["GET", "HEAD"]) {
+      const forPerson = await read(server, method, path, { ...options, headers: person });
+      assert.equal(forPerson.status, 403, `${what}, ${method} for a person: ${forPerson.json ? JSON.stringify(forPerson.json) : `${forPerson.bytes.length} bytes`}`);
+      if (method === "GET") assert.equal(forPerson.json?.error?.code, "forbidden", what);
+      assert.notDeepEqual(forPerson.bytes, bytes, `${what}: no byte of the file`);
+    }
+    const host = await read(server, "GET", path, options);
+    assert.deepEqual([host.status, host.bytes], [200, bytes], `${what}, naming nobody`);
+  }
 });
 
 test("the API-only gates serve a GET of the address, in a workspace and out of one, and no other method", () => {

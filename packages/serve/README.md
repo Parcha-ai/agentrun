@@ -5144,8 +5144,9 @@ A backend in front of the server reads a ready file's bytes at `GET /v2/files/{i
 (`AGENTRUN_TOKENS`), to check the files a run names before it admits the run (`capabilities.features.files.content`).
 The answer is `application/octet-stream`, streamed and never past the file's `size_bytes` (its Content-Length); the file
 is read as `GET /v2/files/{id}` reads it, a request's workspace's own alone, and a pending, unknown or other workspace's
-file is `404`. A key made in the console and the console's session are `403` there. It is not an operation of the served
-document: no client calls it, and a proxy serving the document's operations never hands it on.
+file is `404`. A key made in the console, the console's session and a server token sent for a person (`AgentRun-Caller`)
+are `403` there: the host's own token alone reads the bytes. It is not an operation of the served document: no client
+calls it, and a proxy serving the document's operations never hands it on.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
