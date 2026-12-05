@@ -11,4 +11,9 @@ tags: [kyb, documents, jev, decision-workflow, batch]
 workflow: batch.workflow.json
 secrets: [TYPESAFE_API_KEY]
 budget: { per_run_usd: 2.00 }
+samples:
+  - name: mixed
+    title: A small batch, three clean documents and one with its filing date whited out
+    files: [samples/coi-bramblewick-tidal-instruments.pdf, samples/ein-quarry-lantern-software.pdf, samples/bank-osterby-orchard-supply.pdf, samples/coi-ashgrove-vireo-labs.pdf]
+    input: { documents: [inputs/coi-bramblewick-tidal-instruments.pdf, inputs/ein-quarry-lantern-software.pdf, inputs/bank-osterby-orchard-supply.pdf, inputs/coi-ashgrove-vireo-labs.pdf], as_of: "2026-10-30" }
 ---
