@@ -46,8 +46,10 @@ failures, skips, p50/p95), `OUT/screens/*.txt` for the grader (GRADER.md), and `
 
 A kind is a plain object. `pane` is the run's `pane` value. `attach` is the `/v2/runs/{id}/attach/{attach}` segment.
 `harness` is the agent's harness, `word` is the CLI command (`agentrun <word>`), `model(o)` returns the model flag,
-`tools` gives the tool names the model sees, `journal` (terminal kinds) the names the server journals them under
-(`sandbox.read|write|edit|bash`, `Bash`, `shell`, `agentrun.web_fetch`), and `tui` holds the CLI's screen markers and leave keys. `caps` lists what
+`tools` gives the tool names the model sees (a terminal kind's file tools are the session's files server's,
+`agentrun_files`: Claude Code shows `mcp__agentrun_files__read`, agy `McpAgentrunFilesRead`), `journal` the names the
+server journals a kind's sandbox calls under, or the reason it journals none (a terminal pane's sandbox calls are its
+CLI's own: only the agentrun server's, such as `agentrun.web_fetch`, reach the run's journal), and `tui` holds the CLI's screen markers and leave keys. `caps` lists what
 the harness can drive (true, or the reason it can't). `open(client, runId, {hello, log})` returns a session with:
 
 | Method | pi | codex | claude / agy |
