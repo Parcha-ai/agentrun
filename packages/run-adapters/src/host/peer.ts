@@ -22,7 +22,7 @@
 // A socket of another user is admitted on its key alone: its holders can't be read from here (the open files of another
 // user's process are closed to this one), and that user can't read the harness's environment either.
 import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { open, readdir, readFile, readlink } from "node:fs/promises";
 import { endianness } from "node:os";
 
 /** A process, pinned: its pid and its start time (in clock ticks since boot, /proc/<pid>/stat field 22), which a later
@@ -56,16 +56,26 @@ export async function pinOf(pid: number): Promise<ProcessPin | undefined> {
   return stat ? { pid, start: stat.start } : undefined;
 }
 
-/** Whether this host has the /proc files the check reads. */
+/** Whether this host has the /proc files the check reads: each opens and reads. Only the head of the TCP table is read:
+ *  the kernel writes the table as it is read, a row per socket of the namespace, and on a host of many thousands of
+ *  sockets writing all of it to learn that it reads costs tens of milliseconds at every session's start. */
 export async function peerCheckable(): Promise<boolean> {
   try {
-    await readFile("/proc/self/net/tcp", "utf8");
+    const table = await open("/proc/self/net/tcp", "r");
+    try {
+      await table.read(Buffer.alloc(TABLE_HEAD), 0, TABLE_HEAD, 0);
+    } finally {
+      await table.close();
+    }
     await readFile("/proc/self/stat", "utf8");
     return true;
   } catch {
     return false;
   }
 }
+
+/** The bytes of the TCP table peerCheckable reads: its header line and a little more. */
+const TABLE_HEAD = 256;
 
 /** One end of a TCP connection: its address as Node gives it (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) and its port. */
 export interface Endpoint {

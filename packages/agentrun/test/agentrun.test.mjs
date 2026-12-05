@@ -164,9 +164,11 @@ test("the server is this package's dependency at the exact version of the server
   const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8"));
   const lock = npmTree(new URL("../../..", import.meta.url).pathname);
   const pins = launcherPins(serve, lock);
-  // pi-ai is the server's peer at "*": the one pin today, at the version the repository tests on.
-  assert.deepEqual(Object.keys(pins), ["@earendil-works/pi-ai"]);
-  assert.equal(pins["@earendil-works/pi-ai"], lock["node_modules/@earendil-works/pi-ai"].version);
+  // pi-ai is the server's peer at "*", and pi-coding-agent and pi-tui draw `agentrun pi`'s TUI: each at the version the
+  // repository tests on, pi-coding-agent's the server's own.
+  assert.deepEqual(Object.keys(pins), ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"]);
+  for (const name of Object.keys(pins)) assert.equal(pins[name], lock[`node_modules/${name}`].version, name);
+  assert.equal(pins["@earendil-works/pi-coding-agent"], serve.dependencies["@earendil-works/pi-coding-agent"]);
   assert.deepEqual(MANIFEST.dependencies, { "@parcha/agentrun-serve": SERVE_VERSION, ...pins });
   assert.ok(existsSync(new URL("../../serve/launcher/agentrun-serve", import.meta.url)), "the server ships the launcher this runs");
   const installed = () => join("/opt", "app", "node_modules", "@parcha", "agentrun-serve", "package.json");
@@ -958,7 +960,10 @@ test("the setup skill confirms Cloud funding for the selected workspace before d
   assert.ok(loginAt > 0, "Cloud setup includes device authorization");
   const beforeLogin = setup.slice(0, loginAt);
   assert.match(beforeLogin, /Draft a new agent as soon as you know its task.*before uploading or creating an agent/);
-  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit.*Partner credits/);
+  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit/);
+  assert.match(beforeLogin, /funded or has no available credit.*\[Credits\]\(https:\/\/console\.agentrun\.ai\/settings\?section=credits\), where they can claim/, "credits are claimed on the Console's Credits page");
+  assert.match(beforeLogin, /\[Billing\]\(https:\/\/console\.agentrun\.ai\/settings\?section=billing\) to add funds/, "funds are added on Billing");
+  assert.doesNotMatch(setupSkill(), /section=billing#partner-credits/, "Billing no longer lists partner credits");
   assert.match(beforeLogin, /until the Console confirms the funding or credit claim and shows available credit/);
   assert.match(beforeLogin, /use the question tool to confirm completion and wait for the answer/);
   assert.match(beforeLogin, /Do not generate a device code while the person is signing in, claiming credits or adding funds/);

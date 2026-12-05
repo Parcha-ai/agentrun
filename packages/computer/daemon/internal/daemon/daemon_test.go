@@ -746,9 +746,9 @@ func TestInitWithAnEgressSocketRelaysItsLoopbackToItAndSaysWhere(t *testing.T) {
 		Stdout   []byte `json:"stdout"`
 	}
 	c := dial(t, in.socket)
-	c.ok("exec.run", map[string]any{"argv": []string{"sh", "-c", "echo $HTTP_PROXY $HTTPS_PROXY $http_proxy $https_proxy $NO_PROXY $no_proxy"}, "timeoutMs": patience.Milliseconds()}, &ran)
+	c.ok("exec.run", map[string]any{"argv": []string{"sh", "-c", "echo $HTTP_PROXY $HTTPS_PROXY $http_proxy $https_proxy $NO_PROXY $no_proxy $NODE_USE_ENV_PROXY"}, "timeoutMs": patience.Milliseconds()}, &ran)
 	proxy := "http://" + address
-	want := strings.Join([]string{proxy, proxy, proxy, proxy, "localhost,127.0.0.1,::1", "localhost,127.0.0.1,::1"}, " ") + "\n"
+	want := strings.Join([]string{proxy, proxy, proxy, proxy, "localhost,127.0.0.1,::1", "localhost,127.0.0.1,::1", "1"}, " ") + "\n"
 	if ran.ExitCode == nil || *ran.ExitCode != 0 || string(ran.Stdout) != want {
 		t.Fatalf("a program's proxy variables: %+v %q; want %q", ran, ran.Stdout, want)
 	}
@@ -776,7 +776,7 @@ func TestInitWithNoEgressSocketGivesItsProgramsNoProxyVariables(t *testing.T) {
 	var ran struct {
 		Stdout []byte `json:"stdout"`
 	}
-	dial(t, in.socket).ok("exec.run", map[string]any{"argv": []string{"sh", "-c", "echo x$HTTP_PROXY$HTTPS_PROXY$NO_PROXY"}, "timeoutMs": patience.Milliseconds()}, &ran)
+	dial(t, in.socket).ok("exec.run", map[string]any{"argv": []string{"sh", "-c", "echo x$HTTP_PROXY$HTTPS_PROXY$NO_PROXY$NODE_USE_ENV_PROXY"}, "timeoutMs": patience.Milliseconds()}, &ran)
 	if string(ran.Stdout) != "x\n" {
 		t.Fatalf("a program of an init with no relay has proxy variables: %q", ran.Stdout)
 	}

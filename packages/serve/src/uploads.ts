@@ -15,6 +15,7 @@ import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
 import { INPUTS_DIR } from "./inputs-dir.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export { INPUTS_DIR };
 
@@ -53,7 +54,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
  *  sent in one call, as its bytes arrive, under the root; a PUT's bytes, in its file's folder. */
 const INCOMING_TEMP = /^\.incoming\.\d+\.[0-9a-f]{12}\.tmp$/;
 const BYTES_TEMP = /^bytes\.\d+\.[0-9a-f]{12}\.tmp$/;
-const FIELDS = ["path", "size_bytes", "content_type", "sha256"];
+const FIELDS = BODY_FIELDS.createFile;
 /** What a file sent in one call takes in the query: its path, and when given its type and the hash its bytes must have. */
 const QUERY = ["path", "content_type", "sha256"];
 /** A request's types that say only "bytes", never the file's own: curl's `--data-binary` default and octet-stream. */
@@ -532,14 +533,21 @@ export async function readyFilesOf(ids: readonly unknown[], get: (id: string) =>
   return files;
 }
 
+/** When a file's failed copy is made again (copyFilesInto `again`): `after(error, tries)` is the pause before the next
+ *  try, or undefined for a failure that is not tried again; no try starts at or after `deadlineAt`. */
+export type CopyAgain = { readonly after: (error: unknown, tries: number) => number | undefined; readonly deadlineAt: number };
+
 /** Copies `files` into the workspace's `inputs/` (Uploads.copyInto), each at its `path` with its folders: a name taken
  *  already (the same path twice, a file where another's folder goes, or what the folder held before) gets the next free
  *  suffix (`notes-2.txt`, `docs-2/`), the same for the same files in the same order, every name chosen before the first
  *  byte is written. Each copy is a new file written whole by the Workspace. `read`: a file's bytes. `concurrency`: how
  *  many files are read and written at once (default 1, one after another); `turn`: each file's read and write runs
  *  inside it, as a limit shared with other copies (slots) takes them; `signal`: stops the copy before its next file,
- *  rejecting with the signal's reason. */
-export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal } = {}): Promise<void> {
+ *  rejecting with the signal's reason; `again`: a file whose copy failed as `again.after` says is copied again, whole,
+ *  after that pause, in a turn of its own (the wait holds none), until it lands, fails otherwise, its next try would
+ *  start at or after `again.deadlineAt`, or the signal or another file's failure has stopped the copy (a write
+ *  replaces, so a later one lands the same bytes). */
+export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain } = {}): Promise<void> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace);
   // inputs/message.md is the run's message's (MESSAGE_FILE), never an upload's.
@@ -555,18 +563,47 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
   let next = 0;
   // One file that fails stops the others before their next file: nothing more is written once the copy has failed.
   let failed = false;
+  /** Ends a pause before a second write (again) at once when the copy fails or its signal aborts. */
+  let stop = (): void => undefined;
+  const stopped = new Promise<void>((resolve) => (stop = resolve));
+  const pauseFor = async (ms: number): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => stop();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([new Promise<void>((resolve) => (timer = setTimeout(resolve, ms))), stopped]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  };
   const worker = async (): Promise<void> => {
     while (!failed && next < targets.length) {
       const { file, to } = targets[next++]!;
       try {
-        // Checked once the turn is had too: a file that waited for one past the deadline is not started.
-        signal?.throwIfAborted();
-        await turn(async () => {
+        for (let tries = 1; ; tries++) {
+          // Checked once the turn is had too: a file that waited for one past the deadline is not started.
           signal?.throwIfAborted();
-          await workspace.write(to, await read(file));
-        });
+          try {
+            // Read inside the turn each try: a file waiting for its next try holds no turn, and so none of its bytes.
+            await turn(async () => {
+              signal?.throwIfAborted();
+              await workspace.write(to, await read(file));
+            });
+            break;
+          } catch (error) {
+            // Not tried again once another file has failed the copy (the run will not start on it), nor when the next
+            // try would start past the deadline: the start is refused now, in this failure's words.
+            const wait = again?.after(error, tries);
+            if (wait === undefined || failed || signal?.aborted || Date.now() + wait >= again!.deadlineAt) throw error;
+            await pauseFor(wait);
+            signal?.throwIfAborted();
+            if (failed) throw error;
+          }
+        }
       } catch (error) {
         failed = true;
+        stop();
         throw error;
       }
     }

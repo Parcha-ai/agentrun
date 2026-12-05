@@ -1,12 +1,15 @@
 // Serve knows no computer vendor: what a provider takes (its keys and the options they fill, its settings, a ledger, a
-// local host, prepareImage) comes from its descriptor, never from its id. Every provider id literal in serve/src is
-// held to scripts/check-vendor-ids.mjs's BASELINE: the old stacks CP-4 and DEL-03 remove, and named false positives,
-// counted per file and id. A file that gains one fails, naming its lines; one that loses some asks for its baseline to
-// be lowered.
+// local host, prepareImage) comes from its descriptor, never from its id. Every provider id literal in serve/src (but
+// one that is also a mount kind: archil) is held to scripts/check-vendor-ids.mjs's BASELINE: the old stacks CP-4 and
+// DEL-03 remove, and named false positives, counted per file and id. A file that gains one fails, naming its lines; one
+// that loses some asks for its baseline to be lowered.
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { DESCRIPTORS } from "@parcha/agentrun-computer";
-import { BASELINE, baselineProblems, scan, SRC, vendorIdLiterals } from "../scripts/check-vendor-ids.mjs";
+import { BASELINE, baselineProblems, countedIds, scan, SRC, vendorIdLiterals } from "../scripts/check-vendor-ids.mjs";
 
 const IDS = DESCRIPTORS.map((descriptor) => descriptor.id);
 
@@ -41,6 +44,17 @@ test("the scan reads source, not text: a string or an object key that is an id c
 		scan(source, "fixture.ts", IDS).map(({ line, id }) => `${line}:${id}`),
 		["2:docker", "3:modal", "3:phone-harness", "8:e2b", "9:orgo"],
 	);
+});
+
+test('an id that is also a mount kind is not counted, and Archil\'s "archil" (the run folder\'s Archil mount kind too) is the only one', async () => {
+	assert.deepEqual(IDS.filter((id) => !countedIds(IDS).includes(id)), ["archil"]);
+	const dir = await mkdtemp(join(tmpdir(), "vendor-ids-"));
+	try {
+		await writeFile(join(dir, "folder.ts"), 'const kind = "archil";\nconst vendor = "e2b";\n');
+		assert.deepEqual((await vendorIdLiterals(dir, IDS)).map(({ line, id }) => `${line}:${id}`), ["2:e2b"]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 });
 
 test("baselineProblems: more than the baseline fails naming the lines; fewer asks for the baseline to be lowered; a file not in it may name none", () => {

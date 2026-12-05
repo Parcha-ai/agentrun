@@ -4,6 +4,9 @@
 //   <data>/disk/agents/<agent>/runs/<run>/work   a run's folder (runFolder; runKey on a disk): its Workspace's root
 //   <data>/disk/agents/<agent>/home              an agent's home (agentHomeFolder; homeKey): the files its owner keeps
 //                                                for it
+//   <data>/disk/agents/<agent>/workspace         an agent's workspace (agentWorkspaceFolder; agentWorkspaceKey), EXPERIMENTAL:
+//                                                the folder every pane of the agent mounts in place of its run's
+//                                                (runner/pane-loop.ts), its repository's checkout at its root
 // and on this machine alone:
 //   <data>/scratch/<agent>/<run>                 a run's scratch folder (scratchFolder): never on the disk above, so in
 //                                                no Workspace: a harness's working directory, and its private files
@@ -70,6 +73,14 @@ export const homeKey = (agentId: string): string => `agents/${agentDirName(agent
 /** Agent `agentId`'s home, the root of its home Workspace: `<data>/disk/agents/<agent>/home`. */
 export const agentHomeFolder = (dataDir: string, agentId: string): string => join(dataDir, DISK_DIR, homeKey(agentId));
 
+/** EXPERIMENTAL (runner/pane-loop.ts): agent `agentId`'s workspace as a key from a disk's root,
+ *  `agents/<agent>/workspace`: the one folder each pane of the agent mounts in place of its run's, so the agent's work
+ *  (its repository's checkout) outlives each run. */
+export const agentWorkspaceKey = (agentId: string): string => `agents/${agentDirName(agentId)}/workspace`;
+
+/** Agent `agentId`'s workspace on this machine: `<data>/disk/agents/<agent>/workspace`. */
+export const agentWorkspaceFolder = (dataDir: string, agentId: string): string => join(dataDir, DISK_DIR, agentWorkspaceKey(agentId));
+
 /** Immutable source bundles, private to the server and outside every run's tool root. */
 export const sourceSnapshotsKey = (agentId: string): string => `agents/${agentDirName(agentId)}/source-snapshots`;
 export const sourceSnapshotsFolder = (dataDir: string, agentId: string): string => join(dataDir, DISK_DIR, sourceSnapshotsKey(agentId));
@@ -78,9 +89,12 @@ export const sourceSnapshotsFolder = (dataDir: string, agentId: string): string 
 export const sourceRunControlKey = (agentId: string, runId: string): string => `agents/${agentDirName(agentId)}/runs/${checkId(runId, "run")}/source-control`;
 export const sourceRunControlFolder = (dataDir: string, agentId: string, runId: string): string => join(dataDir, DISK_DIR, sourceRunControlKey(agentId, runId));
 
+/** The start of the name of a run's own folder under a machine's temporary folder (runTempFolder); the run's id follows. */
+export const RUN_TEMP_PREFIX = "agentrun-workflow-";
+
 /** Run `runId`'s own folder under `root`, a machine's temporary folder: a workflow run's work folder where its server keeps
- *  no run folder on this machine (runner/workflow-spec.ts tempWorkFolderOf). */
-export const runTempFolder = (root: string, runId: string): string => join(root, `agentrun-workflow-${checkId(runId, "run")}`);
+ *  no run folder on this machine (runner/workflow-spec.ts tempWorkFolderOf; runner/workflow-temp.ts removes it). */
+export const runTempFolder = (root: string, runId: string): string => join(root, `${RUN_TEMP_PREFIX}${checkId(runId, "run")}`);
 
 /** Run `runId`'s scratch folder on this machine: `<data>/scratch/<agent>/<run>`. Outside the disk, so no Workspace
  *  holds it, in either mode. */

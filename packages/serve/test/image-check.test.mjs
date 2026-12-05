@@ -114,9 +114,12 @@ test("the Dockerfile removes the CLIs from the dependencies the image takes, and
   assert.ok(build.indexOf("rm -rf node_modules/@anthropic-ai/claude-agent-sdk ") > build.indexOf("node scripts/build-workspaces.mjs"), "the build stage removes them after the workspace's build");
   assert.match(final, /^COPY --from=runtime-deps --chown=root:root \/src\/node_modules \/opt\/agentrun\/node_modules$/m, "the image's node_modules is the runtime's dependencies");
   assert.doesNotMatch(final, /^COPY --from=(?!runtime-deps )\S+ [^\n]*node_modules/m, "and no other stage's");
-  const copies = [...final.matchAll(/^COPY [^\n]* \/opt\/agentrun\S*$/gm)].map((copy) => copy.index);
+  // Under /opt/agentrun: the tree itself or a path in it, never a sibling such as /opt/agentrun-codex (the pane's baked
+  // Codex, outside the tree the check reads).
+  const copies = [...final.matchAll(/^COPY [^\n]* \/opt\/agentrun(?:\/\S*)?$/gm)].map((copy) => copy.index);
   const run = final.indexOf("RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun");
   assert.equal(copies.length, 3, "the final stage puts three things under /opt/agentrun: the runtime's node_modules, the layout's packages and the one repository script they import");
   assert.ok(run > Math.max(...copies), "the final stage runs the image check after everything under /opt/agentrun is in");
+  assert.doesNotMatch(final, /^COPY [^\n]* \/opt\/agentrun\/\S*codex\S*$/m, "the pane's baked Codex goes beside the tree, not in it");
   assert.ok(run < final.indexOf("USER node"), "the check runs before the image drops to the node user");
 });

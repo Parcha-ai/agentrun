@@ -1,0 +1,3082 @@
+{
+  "parallel search, unmetered": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3429,
+        "chars": 3425
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          }
+        ]
+      }
+    },
+    "booked": null,
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"}]}\nCite the URL of each result you rely on."
+  },
+  "parallel search, booked": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3429,
+        "chars": 3425
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"}]}\nCite the URL of each result you rely on."
+  },
+  "parallel search, settle failed": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3429,
+        "chars": 3425
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search; its settle failed, so the hold stands (Parallel's list price for a fast search)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"}]}\nCite the URL of each result you rely on."
+  },
+  "parallel search, refused by the cap": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "the cap does not hold Parallel's search",
+          "failure": {
+            "class": "refused",
+            "code": "CAP_REFUSED",
+            "message": "the cap does not hold Parallel's search"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 51,
+        "chars": 51
+      },
+      "cost": {
+        "usd": 0,
+        "lines": []
+      }
+    },
+    "booked": [],
+    "text": "{\"error\":\"the cap does not hold Parallel's search\"}"
+  },
+  "parallel search, 400": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search answered 400",
+          "failure": {
+            "class": "error",
+            "code": "HTTP_400",
+            "message": "Parallel's search answered 400"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 42,
+        "chars": 42
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0,
+            "basis": "not billed (Parallel answered 400, which it does not bill)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search answered 400\"}"
+  },
+  "parallel search, 408": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search answered 408",
+          "failure": {
+            "class": "error",
+            "code": "HTTP_408",
+            "message": "Parallel's search answered 408"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 42,
+        "chars": 42
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search answered 408\"}"
+  },
+  "parallel search, 503": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search answered 503",
+          "failure": {
+            "class": "infra",
+            "code": "HTTP_503",
+            "message": "Parallel's search answered 503"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 42,
+        "chars": 42
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search answered 503\"}"
+  },
+  "parallel search, 503, settle failed": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search answered 503",
+          "failure": {
+            "class": "infra",
+            "code": "HTTP_503",
+            "message": "Parallel's search answered 503"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 42,
+        "chars": 42
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search; its settle failed, so the hold stands (Parallel's list price for a fast search)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search answered 503\"}"
+  },
+  "parallel search, reset after it left": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search failed: fetch failed",
+          "failure": {
+            "class": "infra",
+            "code": "CONNECT",
+            "message": "Parallel's search failed: fetch failed"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 50,
+        "chars": 50
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search failed: fetch failed\"}"
+  },
+  "parallel search, never left": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search failed: fetch failed",
+          "failure": {
+            "class": "infra",
+            "code": "CONNECT",
+            "message": "Parallel's search failed: fetch failed"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 50,
+        "chars": 50
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0,
+            "basis": "not billed (not sent: ENOTFOUND)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search failed: fetch failed\"}"
+  },
+  "parallel search, never left, unmetered": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search failed: fetch failed",
+          "failure": {
+            "class": "infra",
+            "code": "CONNECT",
+            "message": "Parallel's search failed: fetch failed"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 50,
+        "chars": 50
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0,
+            "basis": "not billed (not sent: ENOTFOUND)"
+          }
+        ]
+      }
+    },
+    "booked": null,
+    "text": "{\"error\":\"Parallel's search failed: fetch failed\"}"
+  },
+  "parallel search, never left, settle failed": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search failed: fetch failed",
+          "failure": {
+            "class": "infra",
+            "code": "CONNECT",
+            "message": "Parallel's search failed: fetch failed"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 50,
+        "chars": 50
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search; its settle failed, so the hold stands, not $0 (not sent: ECONNREFUSED)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search failed: fetch failed\"}"
+  },
+  "parallel search, stopped at its hold": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "Parallel's search was stopped",
+          "failure": {
+            "class": "infra",
+            "code": "STOPPED",
+            "message": "Parallel's search was stopped"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 41,
+        "chars": 41
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0,
+            "basis": "not billed (not sent: stopped)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0
+      }
+    ],
+    "text": "{\"error\":\"Parallel's search was stopped\"}"
+  },
+  "parallel fetch, booked": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 258,
+        "chars": 258
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's extract",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Read by Parallel\",\"text\":\"# Read by Parallel\\n\\nThe page at http://public.example/, with [a link](https://other.example/y#top) and [another](/relative).\",\"chars\":124,\"links\":[],\"via\":\"parallel\"}"
+  },
+  "parallel fetch, unmetered": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 258,
+        "chars": 258
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL"
+          }
+        ]
+      }
+    },
+    "booked": null,
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Read by Parallel\",\"text\":\"# Read by Parallel\\n\\nThe page at http://public.example/, with [a link](https://other.example/y#top) and [another](/relative).\",\"chars\":124,\"links\":[],\"via\":\"parallel\"}"
+  },
+  "parallel fetch, settle failed": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 258,
+        "chars": 258
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL; its settle failed, so the hold stands (Parallel's list price for one URL)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's extract",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Read by Parallel\",\"text\":\"# Read by Parallel\\n\\nThe page at http://public.example/, with [a link](https://other.example/y#top) and [another](/relative).\",\"chars\":124,\"links\":[],\"via\":\"parallel\"}"
+  },
+  "parallel fetch, 502": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "answered 502",
+          "failure": {
+            "class": "infra",
+            "code": "HTTP_502",
+            "message": "answered 502"
+          }
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 278,
+        "chars": 278
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Parallel's extract",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"parallel\":\"answered 502\"}\nParallel gave no page (answered 502); no provider after it read the page."
+  },
+  "parallel fetch, refused by the cap": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": null,
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "error",
+          "error": "the cap does not hold Parallel's extract",
+          "failure": {
+            "class": "refused",
+            "code": "CAP_REFUSED",
+            "message": "the cap does not hold Parallel's extract"
+          }
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 334,
+        "chars": 334
+      },
+      "cost": {
+        "usd": 0,
+        "lines": []
+      }
+    },
+    "booked": [],
+    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"parallel\":\"the cap does not hold Parallel's extract\"}\nParallel gave no page (the cap does not hold Parallel's extract); no provider after it read the page."
+  },
+  "exa search, list price, a lower cost reported": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "exa",
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 338,
+        "chars": 338
+      },
+      "cost": {
+        "usd": 0.007,
+        "lines": [
+          {
+            "name": "Exa's search",
+            "by": "exa",
+            "usd": 0.007,
+            "basis": "Exa's list price for a auto search of 3 results"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's search",
+        "by": "exa",
+        "hold": 0.007,
+        "settled": 0.007
+      }
+    ],
+    "text": "{\"provider\":\"exa\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\",\"published\":\"2025-01-02\"},{\"url\":\"https://news.example/2\",\"title\":\"Widgets news\",\"snippet\":\"Widgets moved.\"}]}\nCite the URL of each result you rely on."
+  },
+  "exa search, unmetered": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "exa",
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 338,
+        "chars": 338
+      },
+      "cost": {
+        "usd": 0.007,
+        "lines": [
+          {
+            "name": "Exa's search",
+            "by": "exa",
+            "usd": 0.007,
+            "basis": "Exa's list price for a auto search of 3 results"
+          }
+        ]
+      }
+    },
+    "booked": null,
+    "text": "{\"provider\":\"exa\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\",\"published\":\"2025-01-02\"},{\"url\":\"https://news.example/2\",\"title\":\"Widgets news\",\"snippet\":\"Widgets moved.\"}]}\nCite the URL of each result you rely on."
+  },
+  "exa search, list price, a lower cost reported, settle failed": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "exa",
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 338,
+        "chars": 338
+      },
+      "cost": {
+        "usd": 0.007,
+        "lines": [
+          {
+            "name": "Exa's search",
+            "by": "exa",
+            "usd": 0.007,
+            "basis": "Exa's list price for a auto search of 3 results"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's search",
+        "by": "exa",
+        "hold": 0.007,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"provider\":\"exa\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\",\"published\":\"2025-01-02\"},{\"url\":\"https://news.example/2\",\"title\":\"Widgets news\",\"snippet\":\"Widgets moved.\"}]}\nCite the URL of each result you rely on."
+  },
+  "exa search, list price, a cost past it reported": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "exa",
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 338,
+        "chars": 338
+      },
+      "cost": {
+        "usd": 0.007,
+        "lines": [
+          {
+            "name": "Exa's search",
+            "by": "exa",
+            "usd": 0.007,
+            "basis": "Exa's list price for a auto search of 3 results"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's search",
+        "by": "exa",
+        "hold": 0.007,
+        "settled": 0.007
+      }
+    ],
+    "text": "{\"provider\":\"exa\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\",\"published\":\"2025-01-02\"},{\"url\":\"https://news.example/2\",\"title\":\"Widgets news\",\"snippet\":\"Widgets moved.\"}]}\nCite the URL of each result you rely on."
+  },
+  "exa search, no cost reported": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "exa",
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 338,
+        "chars": 338
+      },
+      "cost": {
+        "usd": 0.007,
+        "lines": [
+          {
+            "name": "Exa's search",
+            "by": "exa",
+            "usd": 0.007,
+            "basis": "Exa's list price for a auto search of 3 results"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's search",
+        "by": "exa",
+        "hold": 0.007,
+        "settled": 0.007
+      }
+    ],
+    "text": "{\"provider\":\"exa\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\",\"published\":\"2025-01-02\"},{\"url\":\"https://news.example/2\",\"title\":\"Widgets news\",\"snippet\":\"Widgets moved.\"}]}\nCite the URL of each result you rely on."
+  },
+  "exa search, 400": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "error",
+          "error": "Exa's search answered 400 (INVALID_REQUEST_BODY)",
+          "failure": {
+            "class": "error",
+            "code": "INVALID_REQUEST_BODY",
+            "message": "Exa's search answered 400 (INVALID_REQUEST_BODY)"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 60,
+        "chars": 60
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Exa's search",
+            "by": "exa",
+            "usd": 0,
+            "basis": "not billed (Exa answered 400, which it does not bill)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's search",
+        "by": "exa",
+        "hold": 0.007,
+        "settled": 0
+      }
+    ],
+    "text": "{\"error\":\"Exa's search answered 400 (INVALID_REQUEST_BODY)\"}"
+  },
+  "exa search, 500": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": null,
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "error",
+          "error": "Exa's search answered 500",
+          "failure": {
+            "class": "infra",
+            "code": "HTTP_500",
+            "message": "Exa's search answered 500"
+          },
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 37,
+        "chars": 37
+      },
+      "cost": {
+        "usd": 0.007,
+        "lines": [
+          {
+            "name": "Exa's search",
+            "by": "exa",
+            "usd": 0.007,
+            "basis": "Exa's list price for a auto search of 3 results"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's search",
+        "by": "exa",
+        "hold": 0.007,
+        "settled": 0.007
+      }
+    ],
+    "text": "{\"error\":\"Exa's search answered 500\"}"
+  },
+  "exa fetch, booked": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "exa",
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 129,
+        "chars": 129
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Exa's contents",
+            "by": "exa",
+            "usd": 0.001,
+            "basis": "Exa's list price for one page's text"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's contents",
+        "by": "exa",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Read by Exa\",\"text\":\"The page.\",\"chars\":9,\"links\":[],\"via\":\"exa\"}"
+  },
+  "exa fetch, never left, settle failed": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": null,
+      "tries": [
+        {
+          "provider": "exa",
+          "outcome": "error",
+          "error": "Exa's fetch failed to connect",
+          "failure": {
+            "class": "infra",
+            "code": "CONNECT",
+            "message": "Exa's fetch failed to connect"
+          }
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 302,
+        "chars": 302
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Exa's contents",
+            "by": "exa",
+            "usd": 0.001,
+            "basis": "Exa's list price for one page's text; its settle failed, so the hold stands, not $0 (not sent: ENOTFOUND)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Exa's contents",
+        "by": "exa",
+        "hold": 0.001,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"exa\":\"Exa's fetch failed to connect\"}\nExa gave no page (Exa's fetch failed to connect); no provider after it read the page."
+  },
+  "firecrawl fetch, booked": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.00297,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.00297,
+            "basis": "Firecrawl reported 3 credits (hold 200 credits), at the key's plan price"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0.198,
+        "settled": 0.00297
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, held above its fee": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.00297,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.00297,
+            "basis": "Firecrawl reported 3 credits (hold 200 credits), at the key's plan price"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 1,
+        "settled": 0.00297
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, held above its fee, settle failed": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.198,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.198,
+            "basis": "Firecrawl's most for a scrape: 200 credits at the key's plan price; its settle failed, so the hold stands (Firecrawl reported 3 credits (hold 200 credits), at the key's plan price)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 1,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, held at less": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.00297,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.00297,
+            "basis": "Firecrawl reported 3 credits (hold 50 credits), at the key's plan price"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0.05,
+        "settled": 0.00297
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, held at less, settle failed": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.05,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.05,
+            "basis": "Firecrawl's most for a scrape: 200 credits at the key's plan price, held at the $0.05 the cap had left; its settle failed, so the hold stands (Firecrawl reported 3 credits (hold 50 credits), at the key's plan price)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0.05,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, held at less, no credits reported": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.09999,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.09999,
+            "basis": "the hold, 101 credits; Firecrawl reported no credit count"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0.1,
+        "settled": 0.09999
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, a hold that buys none": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": null,
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "error",
+          "error": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099",
+          "failure": {
+            "class": "refused",
+            "code": "CAP_REFUSED",
+            "message": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099"
+          }
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 494,
+        "chars": 494
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0,
+            "basis": "not billed (not sent: its hold, $0, buys none of it)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0,
+        "settled": 0
+      }
+    ],
+    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"firecrawl\":\"the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099\"}\nFirecrawl gave no page (the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099); no provider after it read the page."
+  },
+  "firecrawl fetch, a hold that buys none, settle failed": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": null,
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "error",
+          "error": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099",
+          "failure": {
+            "class": "refused",
+            "code": "CAP_REFUSED",
+            "message": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099"
+          }
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 494,
+        "chars": 494
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0,
+            "basis": "Firecrawl's most for a scrape: 200 credits at the key's plan price, held at the $0 the cap had left; its settle failed, so the hold stands, not $0 (not sent: its hold, $0, buys none of it)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"firecrawl\":\"the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099\"}\nFirecrawl gave no page (the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099); no provider after it read the page."
+  },
+  "firecrawl fetch, owner paid": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0,
+            "basis": "Firecrawl reported 3 credits, paid on the run owner's Firecrawl account"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0,
+        "settled": 0
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl search, booked": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 236,
+        "chars": 236
+      },
+      "cost": {
+        "usd": 0.00198,
+        "lines": [
+          {
+            "name": "Firecrawl's search",
+            "by": "firecrawl",
+            "usd": 0.00198,
+            "basis": "Firecrawl reported 2 credits (hold 2 credits), at the key's plan price"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's search",
+        "by": "firecrawl",
+        "hold": 0.00198,
+        "settled": 0.00198
+      }
+    ],
+    "text": "{\"provider\":\"firecrawl\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\"}]}\nCite the URL of each result you rely on."
+  },
+  "sift, booked": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": true,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0.0001,
+          "basis": "estimate"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "fe08f12c88d595ac3c1eed57d0d6d3803ee873f70401eb00475b47dba5e3d6a9"
+        ],
+        "scored": [
+          {
+            "id": "https://registry.example/widgets",
+            "score": 0.9
+          },
+          {
+            "id": "https://result.example/2",
+            "score": 0.05
+          },
+          {
+            "id": "https://result.example/3",
+            "score": 0.2
+          },
+          {
+            "id": "https://result.example/4",
+            "score": 0.21
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3695,
+        "chars": 3691
+      },
+      "cost": {
+        "usd": 0.0011,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0001,
+            "basis": "fake's cost as estimated (it reported none)"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0.0001
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\",\"relevance\":0.9},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\",\"relevance\":0.21},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\",\"relevance\":0.2},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\",\"relevance\":0.05}],\"sift\":\"fake ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)\"}\nCite the URL of each result you rely on."
+  },
+  "sift, unmetered": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": true,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0.0001,
+          "basis": "estimate"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "fe08f12c88d595ac3c1eed57d0d6d3803ee873f70401eb00475b47dba5e3d6a9"
+        ],
+        "scored": [
+          {
+            "id": "https://registry.example/widgets",
+            "score": 0.9
+          },
+          {
+            "id": "https://result.example/2",
+            "score": 0.05
+          },
+          {
+            "id": "https://result.example/3",
+            "score": 0.2
+          },
+          {
+            "id": "https://result.example/4",
+            "score": 0.21
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3695,
+        "chars": 3691
+      },
+      "cost": {
+        "usd": 0.0011,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0001,
+            "basis": "fake's cost as estimated (it reported none)"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": null,
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\",\"relevance\":0.9},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\",\"relevance\":0.21},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\",\"relevance\":0.2},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\",\"relevance\":0.05}],\"sift\":\"fake ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)\"}\nCite the URL of each result you rely on."
+  },
+  "sift, settle failed": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": true,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0.0001,
+          "basis": "estimate"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "fe08f12c88d595ac3c1eed57d0d6d3803ee873f70401eb00475b47dba5e3d6a9"
+        ],
+        "scored": [
+          {
+            "id": "https://registry.example/widgets",
+            "score": 0.9
+          },
+          {
+            "id": "https://result.example/2",
+            "score": 0.05
+          },
+          {
+            "id": "https://result.example/3",
+            "score": 0.2
+          },
+          {
+            "id": "https://result.example/4",
+            "score": 0.21
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3695,
+        "chars": 3691
+      },
+      "cost": {
+        "usd": 0.0012,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the most a request of 4825 bytes may cost at fake's price; its settle failed, so the hold stands, not $0.0001 (fake's cost as estimated (it reported none))"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\",\"relevance\":0.9},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\",\"relevance\":0.21},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\",\"relevance\":0.2},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\",\"relevance\":0.05}],\"sift\":\"fake ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)\"}\nCite the URL of each result you rely on."
+  },
+  "sift, cost past its hold": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": true,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0.5,
+          "basis": "reported"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "fe08f12c88d595ac3c1eed57d0d6d3803ee873f70401eb00475b47dba5e3d6a9"
+        ],
+        "scored": [
+          {
+            "id": "https://registry.example/widgets",
+            "score": 0.9
+          },
+          {
+            "id": "https://result.example/2",
+            "score": 0.05
+          },
+          {
+            "id": "https://result.example/3",
+            "score": 0.2
+          },
+          {
+            "id": "https://result.example/4",
+            "score": 0.21
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3695,
+        "chars": 3691
+      },
+      "cost": {
+        "usd": 0.0012,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the hold; the cost fake reported was $0.5"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0.0002
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\",\"relevance\":0.9},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\",\"relevance\":0.21},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\",\"relevance\":0.2},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\",\"relevance\":0.05}],\"sift\":\"fake ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)\"}\nCite the URL of each result you rely on."
+  },
+  "sift, no cost reported": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": true,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": null,
+          "basis": "unknown"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "fe08f12c88d595ac3c1eed57d0d6d3803ee873f70401eb00475b47dba5e3d6a9"
+        ],
+        "scored": [
+          {
+            "id": "https://registry.example/widgets",
+            "score": 0.9
+          },
+          {
+            "id": "https://result.example/2",
+            "score": 0.05
+          },
+          {
+            "id": "https://result.example/3",
+            "score": 0.2
+          },
+          {
+            "id": "https://result.example/4",
+            "score": 0.21
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3695,
+        "chars": 3691
+      },
+      "cost": {
+        "usd": 0.0012,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the most a request of 4825 bytes may cost at fake's price"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0.0002
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\",\"relevance\":0.9},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\",\"relevance\":0.21},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\",\"relevance\":0.2},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\",\"relevance\":0.05}],\"sift\":\"fake ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)\"}\nCite the URL of each result you rely on."
+  },
+  "sift, no cost reported, settle failed": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": true,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": null,
+          "basis": "unknown"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "fe08f12c88d595ac3c1eed57d0d6d3803ee873f70401eb00475b47dba5e3d6a9"
+        ],
+        "scored": [
+          {
+            "id": "https://registry.example/widgets",
+            "score": 0.9
+          },
+          {
+            "id": "https://result.example/2",
+            "score": 0.05
+          },
+          {
+            "id": "https://result.example/3",
+            "score": 0.2
+          },
+          {
+            "id": "https://result.example/4",
+            "score": 0.21
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3695,
+        "chars": 3691
+      },
+      "cost": {
+        "usd": 0.0012,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the most a request of 4825 bytes may cost at fake's price; its settle failed, so the hold stands, not $0.0002 (the most a request of 4825 bytes may cost at fake's price)"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\",\"relevance\":0.9},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\",\"relevance\":0.21},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\",\"relevance\":0.2},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\",\"relevance\":0.05}],\"sift\":\"fake ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)\"}\nCite the URL of each result you rely on."
+  },
+  "sift, unbilled": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": false,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": null,
+        "temperature_sent": null,
+        "temperature_applied": "unknown",
+        "tokens": null,
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0,
+          "basis": "none"
+        },
+        "requests": 1,
+        "questions_sha256": [],
+        "error": {
+          "code": "invalid_request",
+          "message": "decide failed: invalid_request"
+        },
+        "scored": []
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3590,
+        "chars": 3586
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0,
+            "basis": "not billed (invalid_request)"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}],\"sift\":\"not run (invalid_request); these results are unsifted\"}\nCite the URL of each result you rely on."
+  },
+  "sift, unbilled, settle failed": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": false,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": null,
+        "temperature_sent": null,
+        "temperature_applied": "unknown",
+        "tokens": null,
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0,
+          "basis": "none"
+        },
+        "requests": 1,
+        "questions_sha256": [],
+        "error": {
+          "code": "invalid_request",
+          "message": "decide failed: invalid_request"
+        },
+        "scored": []
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3590,
+        "chars": 3586
+      },
+      "cost": {
+        "usd": 0.0012,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the most a request of 4825 bytes may cost at fake's price; its settle failed, so the hold stands, not $0 (not billed (invalid_request))"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}],\"sift\":\"not run (invalid_request); these results are unsifted\"}\nCite the URL of each result you rely on."
+  },
+  "sift, failed after it left": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": false,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": null,
+        "temperature_sent": null,
+        "temperature_applied": "unknown",
+        "tokens": null,
+        "latency_ms": 0,
+        "cost": {
+          "usd": null,
+          "basis": "unknown"
+        },
+        "requests": 1,
+        "questions_sha256": [],
+        "error": {
+          "code": "upstream",
+          "message": "decide failed: upstream"
+        },
+        "scored": []
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3583,
+        "chars": 3579
+      },
+      "cost": {
+        "usd": 0.0012,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the most a request of 4825 bytes may cost at fake's price"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0.0002
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}],\"sift\":\"not run (upstream); these results are unsifted\"}\nCite the URL of each result you rely on."
+  },
+  "sift, refused by the cap": {
+    "receipt": {
+      "op": "search",
+      "asked": "widgets delaware",
+      "queries": [
+        "widgets delaware"
+      ],
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok",
+          "ms": 0
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "search",
+        "ran": false,
+        "items": {
+          "in": 4,
+          "kept": 4
+        },
+        "dropped": [],
+        "model": null,
+        "temperature_sent": null,
+        "temperature_applied": "unknown",
+        "tokens": null,
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0,
+          "basis": "none"
+        },
+        "requests": 0,
+        "questions_sha256": [],
+        "error": {
+          "code": "pay_refused",
+          "message": "the cap does not hold fake's decision"
+        },
+        "scored": []
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 3586,
+        "chars": 3582
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's search",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for a fast search"
+          }
+        ]
+      },
+      "unsifted": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}]}\nCite the URL of each result you rely on."
+    },
+    "booked": [
+      {
+        "name": "Parallel's search",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      }
+    ],
+    "text": "{\"provider\":\"parallel\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/widgets\",\"title\":\"\",\"snippet\":\"See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…\",\"published\":\"2026-10-01\"},{\"url\":\"https://result.example/2\",\"title\":\"Result 2 for widgets delaware\",\"snippet\":\"Excerpt 2.\"},{\"url\":\"https://result.example/3\",\"title\":\"Result 3 for widgets delaware\",\"snippet\":\"Excerpt 3.\"},{\"url\":\"https://result.example/4\",\"title\":\"Result 4 for widgets delaware\",\"snippet\":\"Excerpt 4.\"}],\"sift\":\"not run (pay_refused); these results are unsifted\"}\nCite the URL of each result you rely on."
+  },
+  "fetch step and page guard, booked": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "fetch",
+        "ran": true,
+        "items": {
+          "in": 3,
+          "kept": 3
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0.0001,
+          "basis": "estimate"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "f6cff40e190ec1c13bc97db07aa69eb5682b8190a494e137ac903b7c561240ca"
+        ],
+        "scored": [
+          {
+            "id": "p1",
+            "score": 0.9,
+            "at": [
+              0,
+              592
+            ]
+          },
+          {
+            "id": "p2",
+            "score": 0.01,
+            "at": [
+              592,
+              1184
+            ]
+          },
+          {
+            "id": "p3",
+            "score": 0.7,
+            "at": [
+              1184,
+              1774
+            ]
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged",
+        "error": {
+          "code": "invalid_response",
+          "message": "fake gave no choice answer for wall"
+        }
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 2224,
+        "chars": 2224
+      },
+      "cost": {
+        "usd": 0.0012,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0001,
+            "basis": "fake's cost as estimated (it reported none)"
+          },
+          {
+            "name": "fake's page guard",
+            "by": "fake",
+            "usd": 0.0001,
+            "basis": "fake's cost as estimated (it reported none)"
+          }
+        ]
+      },
+      "unsifted": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"chars\":1774,\"links\":[],\"via\":\"parallel\"}"
+    },
+    "booked": [
+      {
+        "name": "Parallel's extract",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's page guard",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0.0001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0.0001
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"original_chars\":1774,\"found\":[{\"offset\":0,\"relevance\":0.9,\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\n\"},{\"offset\":592,\"relevance\":0.01,\"text\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\n\"},{\"offset\":1184,\"relevance\":0.7,\"text\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}],\"via\":\"parallel\",\"sift\":\"fake showed the 3 of 3 chunks of the page most likely to hold what your objective asks for (relevance 0 to 1), in page order; to read on from one, call web_fetch with its offset and no objective\"}"
+  },
+  "fetch step and page guard, settle failed": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "fetch",
+        "ran": true,
+        "items": {
+          "in": 3,
+          "kept": 3
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0.0001,
+          "basis": "estimate"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "f6cff40e190ec1c13bc97db07aa69eb5682b8190a494e137ac903b7c561240ca"
+        ],
+        "scored": [
+          {
+            "id": "p1",
+            "score": 0.9,
+            "at": [
+              0,
+              592
+            ]
+          },
+          {
+            "id": "p2",
+            "score": 0.01,
+            "at": [
+              592,
+              1184
+            ]
+          },
+          {
+            "id": "p3",
+            "score": 0.7,
+            "at": [
+              1184,
+              1774
+            ]
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged",
+        "error": {
+          "code": "invalid_response",
+          "message": "fake gave no choice answer for wall"
+        }
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 2224,
+        "chars": 2224
+      },
+      "cost": {
+        "usd": 0.0014,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the most a request of 2758 bytes may cost at fake's price; its settle failed, so the hold stands, not $0.0001 (fake's cost as estimated (it reported none))"
+          },
+          {
+            "name": "fake's page guard",
+            "by": "fake",
+            "usd": 0.0002,
+            "basis": "the most a request of 3412 bytes may cost at fake's price; its settle failed, so the hold stands, not $0.0001 (fake's cost as estimated (it reported none))"
+          }
+        ]
+      },
+      "unsifted": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"chars\":1774,\"links\":[],\"via\":\"parallel\"}"
+    },
+    "booked": [
+      {
+        "name": "Parallel's extract",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's page guard",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": "failed"
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"original_chars\":1774,\"found\":[{\"offset\":0,\"relevance\":0.9,\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\n\"},{\"offset\":592,\"relevance\":0.01,\"text\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\n\"},{\"offset\":1184,\"relevance\":0.7,\"text\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}],\"via\":\"parallel\",\"sift\":\"fake showed the 3 of 3 chunks of the page most likely to hold what your objective asks for (relevance 0 to 1), in page order; to read on from one, call web_fetch with its offset and no objective\"}"
+  },
+  "fetch step and page guard, unbilled": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "fetch",
+        "ran": false,
+        "items": {
+          "in": 3,
+          "kept": 3
+        },
+        "dropped": [],
+        "model": null,
+        "temperature_sent": null,
+        "temperature_applied": "unknown",
+        "tokens": null,
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0,
+          "basis": "none"
+        },
+        "requests": 1,
+        "questions_sha256": [],
+        "error": {
+          "code": "rate_limited",
+          "message": "decide failed: rate_limited"
+        },
+        "scored": []
+      },
+      "wall": {
+        "verdict": "unjudged",
+        "error": {
+          "code": "rate_limited",
+          "message": "decide failed: rate_limited"
+        }
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 1973,
+        "chars": 1973
+      },
+      "cost": {
+        "usd": 0.001,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0,
+            "basis": "not billed (rate_limited)"
+          },
+          {
+            "name": "fake's page guard",
+            "by": "fake",
+            "usd": 0,
+            "basis": "not billed (rate_limited)"
+          }
+        ]
+      },
+      "unsifted": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"chars\":1774,\"links\":[],\"via\":\"parallel\"}"
+    },
+    "booked": [
+      {
+        "name": "Parallel's extract",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's page guard",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"chars\":1774,\"links\":[],\"via\":\"parallel\",\"sift\":\"objective not applied (rate_limited); this part is in page order\"}"
+  },
+  "fetch step, looking for": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "parallel",
+      "tries": [
+        {
+          "provider": "parallel",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": {
+        "provider": "fake",
+        "op": "fetch",
+        "ran": true,
+        "items": {
+          "in": 3,
+          "kept": 3
+        },
+        "dropped": [],
+        "model": "fake-1",
+        "temperature_sent": null,
+        "temperature_applied": false,
+        "tokens": {
+          "in": 100,
+          "out": 4,
+          "basis": "reported"
+        },
+        "latency_ms": 0,
+        "cost": {
+          "usd": 0.0001,
+          "basis": "estimate"
+        },
+        "requests": 1,
+        "questions_sha256": [
+          "f6cff40e190ec1c13bc97db07aa69eb5682b8190a494e137ac903b7c561240ca"
+        ],
+        "scored": [
+          {
+            "id": "p1",
+            "score": 0.9,
+            "at": [
+              0,
+              592
+            ]
+          },
+          {
+            "id": "p2",
+            "score": 0.01,
+            "at": [
+              592,
+              1184
+            ]
+          },
+          {
+            "id": "p3",
+            "score": 0.7,
+            "at": [
+              1184,
+              1774
+            ]
+          }
+        ]
+      },
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 2224,
+        "chars": 2224
+      },
+      "cost": {
+        "usd": 0.0011,
+        "lines": [
+          {
+            "name": "Parallel's extract",
+            "by": "parallel",
+            "usd": 0.001,
+            "basis": "Parallel's list price for one URL"
+          },
+          {
+            "name": "fake's decision",
+            "by": "fake",
+            "usd": 0.0001,
+            "basis": "fake's cost as estimated (it reported none)"
+          }
+        ]
+      },
+      "unsifted": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"chars\":1774,\"links\":[],\"via\":\"parallel\"}"
+    },
+    "booked": [
+      {
+        "name": "Parallel's extract",
+        "by": "parallel",
+        "hold": 0.001,
+        "settled": 0.001
+      },
+      {
+        "name": "fake's decision",
+        "by": "fake",
+        "hold": 0.0002,
+        "settled": 0.0001
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"Long\",\"original_chars\":1774,\"found\":[{\"offset\":0,\"relevance\":0.9,\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\n\"},{\"offset\":592,\"relevance\":0.01,\"text\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n\\n\"},{\"offset\":1184,\"relevance\":0.7,\"text\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}],\"via\":\"parallel\",\"sift\":\"fake showed the 3 of 3 chunks of the page most likely to hold what your objective asks for (relevance 0 to 1), in page order; to read on from one, call web_fetch with its offset and no objective\"}"
+  },
+  "unpriced, absorbed": {
+    "status": 200,
+    "booked": [
+      {
+        "name": "Exa's /research/v1",
+        "by": "exa",
+        "hold": 0,
+        "settled": 0
+      }
+    ]
+  },
+  "unpriced, not absorbed": {
+    "said": "PaidRefused: Exa's /research/v1 was not sent: it has no price here",
+    "booked": []
+  },
+  "unpriced, unmetered": {
+    "said": "PaidRefused: Exa's /research/v1 was not sent: it has no price here"
+  }
+}

@@ -1,5 +1,6 @@
-// Loaded with --import before a README example runs (readme.test.mjs): `@parcha/agentrun-web` is this package's build,
-// any other `@parcha/` package resolves as it does from this package, and no socket or name lookup leaves the machine.
+// Loaded with --import before a README sample runs (readme-samples.test.mjs): `@parcha/agentrun-web` is this package's
+// build, any other `@parcha/` package resolves as it does from this package, and no socket or name lookup leaves the
+// machine.
 import dns from "node:dns";
 import { register, syncBuiltinESMExports } from "node:module";
 import net from "node:net";

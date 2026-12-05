@@ -130,7 +130,7 @@ test("on a server that is not API-only the token's listing stays 403 whatever na
   assert.equal(s.composio.calls.length, 0, "Composio was never called for the token");
   const owners = await s.server.api("POST", TOOLKITS_PATH.slice(3), { api_key_env: KEY_ENV });
   assert.equal(owners.status, 200, JSON.stringify(owners.body));
-  assert.deepEqual(owners.body, LISTED);
+  assert.deepEqual(owners.body, { ...LISTED, connected: [] }, "the owner's session is answered the project's connected accounts too (none here); a token never is");
   const ownersTools = await s.server.api("POST", TOOLS_PATH.slice(3), { api_key_env: KEY_ENV, toolkit: "github" });
   assert.equal(ownersTools.status, 200, JSON.stringify(ownersTools.body));
 });

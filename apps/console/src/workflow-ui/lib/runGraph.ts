@@ -153,8 +153,10 @@ export function itemStates(g: RunGraph, map: string, index: number): Record<stri
     reached = k;
     if (ds.some((d) => d.status === "failed") || es.some((e) => e.status === "failed")) out[p] = "failed";
     else if (ds.some((d) => d.status === "cancelled")) out[p] = "review";
-    else if (es.some((e) => !e.endedAt)) out[p] = es.some((e) => e.status === "stopped") ? "stopped" : "working";
-    else out[p] = "done";
+    // A call in flight is working. One the run cut is stopped, whether its end was logged (a cut's end says stopped) or
+    // not; a later attempt that answered is done.
+    else if (es.some((e) => !e.endedAt && e.status !== "stopped")) out[p] = "working";
+    else out[p] = es.at(-1)?.status === "stopped" ? "stopped" : "done";
   });
   const s = markOf(item.status) ?? "pending";
   let next = !Object.values(out).includes("working");

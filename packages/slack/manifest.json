@@ -1,0 +1,60 @@
+{
+  "_metadata": {
+    "major_version": 2,
+    "minor_version": 1
+  },
+  "display_information": {
+    "name": "AgentRun",
+    "description": "Mention it to start an agent run; reply in the thread to steer it.",
+    "long_description": "Puts an agent from your AgentRun, the open-source platform for running agents, in Slack. Mention the bot in a channel to start a run: its progress streams into the thread, and replies in the thread steer the same run. Approvals open in the AgentRun console."
+  },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": {
+      "display_name": "AgentRun",
+      "always_online": true
+    },
+    "agent_view": {
+      "agent_description": "Runs an agent from your AgentRun. Mention it with what you want done; reply in its thread to steer the run.",
+      "suggested_prompts": [
+        {
+          "title": "What can you do?",
+          "message": "What can you do, and which tools do you have?"
+        }
+      ]
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "app_mentions:read",
+        "channels:history",
+        "groups:history",
+        "im:history",
+        "chat:write",
+        "users:read",
+        "assistant:write"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "bot_events": [
+        "app_mention",
+        "message.channels",
+        "message.groups",
+        "message.im"
+      ]
+    },
+    "interactivity": {
+      "is_enabled": false
+    },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false
+  }
+}

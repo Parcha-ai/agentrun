@@ -40,6 +40,11 @@
 //   (styles "goose" and "goose-1.59": each tool_call names its tool in _meta.goose.toolCall.toolName, as Goose 1.59.2
 //   does: `<server>__<tool>` for ours, a native step's `toolName` or `developer__<kind>` for the agent's own; a native
 //   step whose `toolName` the permission file always allows runs unasked, as Goose's would;)
+//   (a `modelRequest` step, {api, model, maxTokens, tools}: one request of the agent's own model through the session's
+//   model proxy, on the variables a proxy-billed recipe's agent is handed: api "anthropic" a Messages request as Goose
+//   sends one (ANTHROPIC_HOST, ANTHROPIC_API_KEY), "gemini" a turn request as agy sends one, offering the session's
+//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); its answer read whole and dropped,
+//   and its status said, with the start of a refusal's words; the step's turn goes on;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
 //   writeAuth: at session/new and session/load, write $HOME/.config/cursor/auth.json holding the sha256 of the
@@ -190,7 +195,7 @@ function writeAuth() {
   }
   said({ type: "auth", file, keySha, saved: true });
 }
-const steps = (history) => history.filter((h) => h.kind === "call" || h.kind === "native" || h.kind === "say").length;
+const steps = (history) => history.filter((h) => h.kind === "call" || h.kind === "native" || h.kind === "say" || h.kind === "modelRequest").length;
 /** How many times script step `index` was taken before, across this agent's processes (config.tally, a file each take
  *  appends its index to); this take is added. */
 function tally(index) {
@@ -307,6 +312,29 @@ async function permitted(client, session, update) {
   return chosen?.kind === "allow_once" || chosen?.kind === "allow_always";
 }
 
+/** One request of the agent's own model through the session's model proxy (a `modelRequest` step): its answer's status,
+ *  and the start of what a refusal said. */
+async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
+  const [url, headers, body] = api === "gemini"
+    ? [
+        `${process.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        { "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
+        {
+          contents: [{ role: "user", parts: [{ text: "Write the report." }] }],
+          generationConfig: { maxOutputTokens: maxTokens },
+          tools: [{ functionDeclarations: tools.map((name) => ({ name: `mcp_agentrun_${name}`, description: `${name}.`, parameters: { type: "OBJECT", properties: {} } })) }],
+        },
+      ]
+    : [
+        `${process.env.ANTHROPIC_HOST}/v1/messages`,
+        { "x-api-key": process.env.ANTHROPIC_API_KEY ?? "", "anthropic-version": "2023-06-01" },
+        { model, max_tokens: maxTokens, messages: [{ role: "user", content: "Write the report." }], stream: true },
+      ];
+  const response = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const answer = await response.text();
+  return response.ok ? { status: response.status } : { status: response.status, refused: answer.slice(0, 300) };
+}
+
 async function takeTurn(client, session, prompt, signal) {
   const blocks = text(prompt);
   const said_ = blocks.at(-1) ?? "";
@@ -323,6 +351,13 @@ async function takeTurn(client, session, prompt, signal) {
     const s = script[step];
     if (!s) return { stopReason: "end_turn" };
     step++;
+    if ("modelRequest" in s) {
+      const answer = await askModel(s.modelRequest);
+      session.history.push({ kind: "modelRequest", status: answer.status });
+      save(session);
+      said({ type: "modelRequest", api: s.modelRequest.api, ...answer });
+      continue;
+    }
     if ("call" in s) {
       const id = `call_${step - 1}`;
       const args = s.args ?? {};

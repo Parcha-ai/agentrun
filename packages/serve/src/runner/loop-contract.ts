@@ -35,6 +35,11 @@ export const cutNote = (tokens?: number): string =>
 export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
 
+/** That the answer a run would end on was cut at the output its cap limited it to (loop.ts cutOf `cap`), read from the
+ *  answer's stop, never from words: kept on its failed end (EndData.stop) and served as its error's `details.reason`,
+ *  beside the cap's words (cutByCap) and the code run_failed. */
+export const CAP_CUT = "cap_cut";
+
 /** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
  *  says it). */
 export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;

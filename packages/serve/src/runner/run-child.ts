@@ -12,7 +12,7 @@ import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
-import { heldRedactor, processSecretRedactor } from "./redact.js";
+import { runProcessRedactor } from "./redact.js";
 import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
 import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
@@ -46,6 +46,9 @@ const channel = new Channel(socket, {
   // Each call carries the ledger of the tool call it is made in: what the runner does for it (an MCP tool's call, a
   // computer's) books on the run's one ledger, as it would in the run's own process.
   context: carriedLedger,
+  // A handed object the runner calls back while it serves one of this process's calls (a computer client given to a
+  // Workspace) runs in that call's context: its own calls are still the tool call's.
+  reenters: true,
 });
 // A keyless hold the run meets is the server's (web-holds.ts): handed to the runner, whose server keeps it. An end JSON
 // cannot carry (none named) goes as null.
@@ -104,6 +107,9 @@ channel.expose("loop", async (method, args) => {
       const importedAt = Math.round(performance.timeOrigin + importedMs);
       deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
       let read: (() => HeldState | undefined) | undefined;
+      // Every secret this process holds, and the run's own tool keys carried as its runner carries them, read from what its
+      // pipe handed it: its native journals cut them before they name a record.
+      const own = runProcessRedactor(init.claim.runId);
       const loopDeps: LoopDeps = {
         journal: () => journal,
         flush: () => channel.call("runner", "flush", []) as Promise<void>,
@@ -117,11 +123,14 @@ channel.expose("loop", async (method, args) => {
         // sweeps nothing then).
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
         live: (reader) => void (read = reader),
-        redact: heldRedactor(processSecretRedactor()),
+        redact: own.redact,
         ...(init.releaseBoundMs === undefined ? {} : { releaseBoundMs: init.releaseBoundMs }),
         ...(init.releaseMarginMs === undefined ? {} : { releaseMarginMs: init.releaseMarginMs }),
         releaseBy: () => releaseBy,
       };
+      // A carried name it was not handed fails closed (carriedRecordCut refuses every native journal write of the run);
+      // said here, by name only.
+      if (own.unhanded.length) deps.log?.(`run ${init.claim.runId}: its process was not handed ${own.unhanded.join(", ")}, which the run carries: no native journal record of it is written`);
       // Its runner counted the harness's key rows before it made this process (staysInRunner): never again here.
       loop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
       made(loop);

@@ -63,6 +63,11 @@ test("an Anthropic model's route goes to Anthropic itself, its key read by name,
   assert.equal(route.fetch, undefined, "the network, Anthropic's own API");
   assert.equal(await route.provider.credential(), KEY, "its key, read by name when a request goes");
   assert.ok(route.price("claude-sonnet-5-5", usage(1_000, 100)) > 0, "priced from the catalog");
+  // The model's own settings, from the catalog, beside `like` (which here says only what it takes as input): a pi pane's
+  // session reads them (pi-attach.ts piModels).
+  assert.equal(route.reasoning, true, "Claude Sonnet 5.5 reasons, as the catalog says");
+  assert.ok(route.contextWindow > 0 && route.outputCeiling > 0, `its window and ceiling: ${route.contextWindow}, ${route.outputCeiling}`);
+  assert.equal(route.like?.reasoning, undefined, "the headless session's model is as before");
 });
 
 test("under --faux the route answers a Messages request through its fetch from the faux model, and never the network", async () => {

@@ -923,6 +923,12 @@ const GATEWAY_WINDOW = 128_000;
  *  routes state no window. Raising any of those is a decision of its own. */
 const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][12]-/]]);
 
+/** Whether `vendor`'s model `own` (its id less any vendor segment) is one RAISED_WINDOWS names: it takes its catalog window,
+ *  under its first price tier, on the gateway and on the route's own translation (model-route.ts translatedWindow). */
+export function windowRaised(vendor: string | undefined, own: string): boolean {
+  return vendor !== undefined && RAISED_WINDOWS.get(vendor)?.test(own) === true;
+}
+
 /** A gateway model's context window in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
  *  version form, from its vendor's entry, for a model RAISED_WINDOWS names: its vendor the id's segment before it, else
  *  `named`, else the one there. Never past the input where the entry's price first rises: gpt-6.1-sol's 272k is that
@@ -933,8 +939,7 @@ export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, i
   const own = segments.at(-1)!;
   const said = segments.length > 1 ? segments.at(-2) : named === MODEL_PROVIDER ? undefined : named;
   const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
-  const models = vendor === undefined ? undefined : RAISED_WINDOWS.get(vendor);
-  if (!models?.test(own)) return undefined;
+  if (!windowRaised(vendor, own)) return undefined;
   const entry = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
   if (!entry?.contextWindow) return undefined;
   const tiers = (entry.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
