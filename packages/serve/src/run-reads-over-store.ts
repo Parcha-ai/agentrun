@@ -404,7 +404,9 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     let flight = builds.get(key);
     if (!flight) builds.set(key, (flight = {}));
     const under = flight.current;
-    if (!under) return begin(key, flight, store, runId, calls);
+    // Between one build's end and the start of the one waiting for it, a reader joins that one: it begins after this
+    // reader's view was read, and never beside another.
+    if (!under) return flight.next ?? begin(key, flight, store, runId, calls);
     if (under.from > viewed) return under.rows;
     const waiting = flight;
     return (waiting.next ??= under.rows.then(() => undefined, () => undefined).then(() => {
@@ -425,7 +427,6 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     const rows = await rowsOf(key, store, runId, calls, ++ticks);
     const status = String(view.status);
     const state = String(view.state);
-    const log = logOf(key);
     // Final when the run is terminal and settled (the view says so with poll_after_ms 0, as the old final did).
     const final = view.poll_after_ms === 0;
     // What it waits on now, while it is live: a request sent or answered is a change, as a row is.
@@ -435,6 +436,9 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // lapses or comes back, as a run read would tell. Only while queued, the one status that hides it: the pages of a run
     // that shows add no change at its claim's release, which a page reader (the console, follow) would read as nothing new.
     const held = status === "queued" ? (view.claim ? ":held" : ":unheld") : "";
+    // The log is taken after the last await, so it is synced, paged and bounded in one go: one taken before a read let
+    // go meanwhile (bound, for another run) would page a log no later read finds.
+    const log = logOf(key);
     // The run's rows as they stand now, then its status and what it waits on: a change to any is one more change the page carries.
     log.sync(rows);
     log.setState(`${status}:${state}${held}${waiting.key ? `:${waiting.key}` : ""}`);

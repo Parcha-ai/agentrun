@@ -120,3 +120,55 @@ test("a cursor from before a log was made resets, even from this process", () =>
   assert.equal(later.page(cursor, 10).reset, true);
   assert.equal(later.page(later.page(0, 10).next_after, 10).reset, false);
 });
+
+test("a reader whose view lands between one build's end and the start of the next joins that next build, never a third beside it", async () => {
+  for (let delay = 0; delay < 24; delay++) {
+    const { reader, counts, release } = gated(() => [row("e1", "a")]);
+    // A build under way, and a reader whose view was read before it began, waiting for the next one.
+    const first = reader.page({}, "run-1", 0, 0, 100);
+    while (counts.began < 1) await new Promise((resolve) => setImmediate(resolve));
+    const second = reader.page({}, "run-1", 0, 0, 100);
+    await Promise.resolve();
+    // A third reader whose view resolves `delay` microtasks after the first build ends.
+    await release();
+    let ticks = delay;
+    while (ticks-- > 0) await Promise.resolve();
+    const third = reader.page({}, "run-1", 0, 0, 100);
+    let settled = false;
+    const all = Promise.all([first, second, third]).finally(() => (settled = true));
+    while (!settled) {
+      if (counts.open > 0) await release();
+      else await new Promise((resolve) => setImmediate(resolve));
+    }
+    await all;
+    assert.equal(counts.most, 1, `two builds at once with the third reader ${delay} microtasks after the first build ended`);
+  }
+});
+
+test("a page that waits on its run's requests in flight while another run's read lets its log go still hands a cursor the next page keeps", async () => {
+  const big = "x".repeat(4_000);
+  let hold;
+  const reader = runTimelines({
+    context: BACKGROUND_CONTEXT,
+    logsBudget: 10_000,
+    runView: async () => working,
+    timelineRows: async (_store, runId) => [row(`${runId}-1`, big), row(`${runId}-2`, big)],
+    inFlight: async (_store, runId) => {
+      if (runId === "run-a" && hold) await hold;
+      return [];
+    },
+  });
+  // run-a's log is made, then its next page waits on its in-flight read while run-b's read lets run-a's log go.
+  const made = await reader.page({}, "run-a", 0, 0, 100);
+  let free;
+  hold = new Promise((resolve) => (free = resolve));
+  const waiting = reader.page({}, "run-a", made.next_after, 0, 100);
+  await new Promise((resolve) => setImmediate(resolve));
+  await reader.page({}, "run-b", 0, 0, 100);
+  free();
+  hold = undefined;
+  const page = await waiting;
+  const next = await reader.page({}, "run-a", page.next_after, 0, 100);
+  assert.equal(next.reset, false, "the cursor the waiting page handed is the kept log's");
+  assert.equal(next.unchanged, true);
+});
