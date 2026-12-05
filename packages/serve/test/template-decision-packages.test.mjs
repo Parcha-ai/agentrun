@@ -14,7 +14,6 @@ import { scratch, serve, withEnv } from "./support.mjs";
 
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
 const FAUX_SYSTEM_ONE = new URL("../../decisions/dist/testing/faux-system-one.js", import.meta.url).pathname;
-const FAUX_TABLE = new URL("./fixtures/faux-decision-table.mjs", import.meta.url).pathname;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** A fake's key: random, never a word, and never sent anywhere (each provider's fetch is a fake). */
 const standIn = () => randomBytes(24).toString("base64url");
@@ -41,6 +40,43 @@ function upload(server, path, bytes) {
 
 /** Each `inputs/<file>` an input names, in order. */
 const attachedIn = (input) => JSON.stringify(input).match(/"inputs\/[^"]+"/g)?.map((quoted) => JSON.parse(quoted).slice("inputs/".length)) ?? [];
+
+/** A faux System One whose answers a test chooses, written into `dir` (its module path): the engine's faux answers each
+ *  call, then each answer is replaced from the table in `table` (JSON), `{ "<marker>": { "<question id>": <yes-probability>
+ *  | { "choice": "<option>", "confidence": <n> } } }`, for the first marker the call's state holds (a document's file
+ *  name). A question the row leaves out keeps the faux's hashed answer. A route's question is `branch`, a pick's `pick`.
+ *  A call with images sends a multipart Blob, which reads again after the faux has read it. */
+function fauxTable(dir, table) {
+  writeFileSync(join(dir, "table.json"), JSON.stringify(table));
+  writeFileSync(join(dir, "faux-table.mjs"), `import { readFileSync } from "node:fs";
+import fauxSystemOne from ${JSON.stringify(new URL("../../decisions/dist/testing/faux-system-one.js", import.meta.url).href)};
+const table = JSON.parse(readFileSync(${JSON.stringify(join(dir, "table.json"))}, "utf8"));
+async function requestOf(init) {
+  const type = new Headers(init.headers).get("content-type") ?? "";
+  if (init.body instanceof FormData || init.body instanceof Blob || type.startsWith("multipart/form-data")) {
+    const form = init.body instanceof FormData ? init.body : await new Response(init.body, { headers: { "content-type": type } }).formData();
+    const part = form.get("request");
+    return JSON.parse(typeof part === "string" ? part : await part.text());
+  }
+  return JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body));
+}
+export default async (url, init = {}) => {
+  const answered = await fauxSystemOne(url, init);
+  if (!String(url).endsWith("/v1/systemone") || !answered.ok) return answered;
+  const state = JSON.stringify((await requestOf(init)).state ?? null);
+  const row = Object.entries(table).find(([marker]) => state.includes(marker))?.[1] ?? {};
+  const body = await answered.json();
+  for (const [id, chosen] of Object.entries(row)) {
+    const answer = body.answers?.[id];
+    if (!answer) continue;
+    const options = Object.keys(answer.probabilities ?? {});
+    body.answers[id] = typeof chosen === "number" ? { type: "noul", noul: chosen } : { ...answer, choice: chosen.choice, confidence: chosen.confidence, probabilities: Object.fromEntries(options.map((o) => [o, o === chosen.choice ? chosen.confidence : (1 - chosen.confidence) / Math.max(1, options.length - 1)])) };
+  }
+  return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+};
+`);
+  return join(dir, "faux-table.mjs");
+}
 
 /** A run of `agentId` on `input`, each document it names drawn into `docs`, uploaded and attached: the run once it ends. */
 async function runOf(server, agentId, input, docs, title) {
@@ -79,21 +115,22 @@ test("every bundled decision-workflow package applies with its defaults, and its
   }
 });
 
-// certificate-check's rules, each outcome chosen: Jev's answers come from a table keyed on the file name its state holds.
+// certificate-check's rules, each outcome chosen: Jev's answers come from a table keyed on the file name its state holds
+// (fauxTable).
 // Every check clear is valid by the thresholds; one clear failure is invalid with its reason; an unsure seal (0.5, between
 // its fail line 0.25 and pass line 0.7) takes the second look, which accepts at 0.9 confidence and, at 0.6, under the 0.75
 // gate, sends the page to a person.
 test("certificate-check: clear pages pass or fail on the thresholds, and an unsure one is accepted on a confident second look or goes to a person", { timeout: 240_000 }, async (t) => {
   const dir = await scratch(t);
   const clear = { is_certificate: 0.95, looks_altered: 0.1, seal_present: 0.9, signature_present: 0.9, name_consistent: 0.9, date_not_future: 0.9 };
-  writeFileSync(join(dir, "table.json"), JSON.stringify({
+  const fauxJev = fauxTable(dir, {
     "cert-pass.pdf": clear,
     "cert-fail.pdf": { ...clear, signature_present: 0.1 },
     "cert-second-look.pdf": { ...clear, seal_present: 0.5, branch: { choice: "valid", confidence: 0.9 } },
     "cert-review.pdf": { ...clear, seal_present: 0.5, branch: { choice: "valid", confidence: 0.6 } },
-  }));
-  withEnv(t, { TYPESAFE_API_KEY: standIn(), AGENTRUN_FAUX_DECISION_TABLE: join(dir, "table.json"), AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "0" }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
-  const server = await serve(t, { fauxJev: FAUX_TABLE });
+  });
+  withEnv(t, { TYPESAFE_API_KEY: standIn(), AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "0" }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
+  const server = await serve(t, { fauxJev });
   const applied = await server.api("POST", "/templates/certificate-check/apply", { parameters: {} });
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   const decided = async (file) => {
