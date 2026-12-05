@@ -1590,16 +1590,17 @@ for (const [how, instructions, ends, rule] of [
   });
 }
 
-test("a capped pane's codex request that reasons, dropped a second in, counts the reasoning any model can stream in that second (the proxy's own speed), not its whole budget: priced by what it can have streamed, below its hold, never at most", { timeout: 120_000 }, async (t) => {
-  // The answer starts and is held open until the CLI drops it a second in. Its request asks no effort, so its reasoning
+test("a capped pane's codex request that reasons, dropped 300 ms in, counts the reasoning any model can stream in that time (the proxy's own speed), not its whole budget: priced by what it can have streamed, below its hold, never at most", { timeout: 120_000 }, async (t) => {
+  // The answer starts and is held open until the CLI drops it 300 ms in. Its request asks no effort, so its reasoning
   // budget is its whole output bound (this route's 4,096 tokens), which its hold counts; no speed is stated for its model.
+  // At 3,000 a second with the stop's 1,024-token allowance, the hold fills only after a second: room for a slow machine.
   // The kernel's tests show the bound's size on a 128,000-token budget; this one, that a pane's stop is priced by it.
   const answer = (res, n) => {
     if (n !== 1) return false;
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
   };
-  const instructions = "Code. [fake: the first request dropped after 1000 ms]";
+  const instructions = "Code. [fake: the first request dropped after 300 ms]";
   const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 2 } });
   const said = () => logged.join("\n");
   const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;

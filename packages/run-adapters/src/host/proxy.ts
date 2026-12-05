@@ -2603,7 +2603,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // Only for a streamed answer: a whole JSON body's content is not counted from it (contentBytesOf reads events), so
       // one cut or with no usage keeps its budget and its hold.
       const bounded = openMs !== undefined && wholeBody !== true;
-      const unseenCounted = bounded ? Math.min(unseen, Math.ceil((rate * openMs) / 1000)) : unseen;
+      // A millisecond more than the clock read: it counts whole milliseconds, so a stop that reads 0 ms open was open up
+      // to one, and the bound stays the most it can have streamed.
+      const unseenCounted = bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
       // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
       // part, bounded as above.
       const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}) } : {};
