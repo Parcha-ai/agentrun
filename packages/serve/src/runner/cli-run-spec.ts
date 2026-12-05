@@ -15,7 +15,7 @@
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
 import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
 import { constants } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { basename, dirname, join } from "node:path";
@@ -1108,6 +1108,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // answers what pi's does; the loop then cuts the CLI's turn at the question (adapter-loop.ts, turn-ending host tools),
   // so the run parks on the person or waits for them in its claim exactly as a pi run does.
   const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPerson as never, ctx) : undefined;
+  /** The corrections this claim gives the run (none: none learned, or the host did not keep them). */
+  const given = seeded(served)?.section;
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
@@ -1117,8 +1119,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     tools: inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted),
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
-    // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused.
-    ...(seeded(undefined)?.section ? { systemEachClaim: true } : {}),
+    // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused. The
+    // corrections this claim gives, by digest (`withdrawable`): a harness whose thread keeps the instructions it started
+    // with (Codex, an ACP agent with no system prompt) starts a new thread when one it started with is missing here.
+    ...(seeded(undefined)?.section ? { systemEachClaim: true, withdrawable: given ? [createHash("sha256").update(given).digest("hex")] : [] } : {}),
     ...(thinking ? { thinking } : {}),
     // The run's model's window, from its catalog: the CLI adapter holds each tool result to its share (and Codex and
     // OpenCode are told it in place of their 272,000 guess).

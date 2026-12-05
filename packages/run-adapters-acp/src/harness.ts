@@ -18,7 +18,7 @@ import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } 
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
-import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
+import { type GateAnswer, type GateCall, withdrawnSince } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import type { ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -35,6 +35,8 @@ import { agentWay, argvOf, childrenListed, ownProcesses, strayOf } from "./host/
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
+/** The run's log line when a resume starts a new agent session because instructions the last one started with were withdrawn. */
+export const SESSION_RESTARTED = "This turn starts a new session of the agent, given the conversation so far as a note: part of the instructions the earlier session started with was withdrawn since, and the agent holds those in its history.";
 /** One record per session/prompt sent (written just before it): the turns a plan-billed run counts. */
 export const PROMPT_STREAM = "acp.prompt";
 /** Our tools' calls as the MCP server took them (`seen`, before the gate) and as they ended (`answered`). */
@@ -90,6 +92,11 @@ export interface AcpHarnessOptions {
   tools: HostTool[];
   /** The session's instructions. */
   instructions?: string;
+  /** This launch's withdrawable digests (SessionSpec.withdrawable). An agent with no system prompt of its own holds the
+   *  instructions in its history from the first prompt, and a load does not give them again. So a session that started
+   *  with a digest missing here is not loaded: a new session starts with the conversation so far, and the run is told so
+   *  (a `notice`). An agent with a system prompt is given this launch's at every load: nothing changes for it. */
+  withdrawable?: readonly string[];
   /** The session's own directory: its private HOME, tmp and (with no `cwd`) work directory are made in it. */
   dir: string;
   /** The workspace the agent runs in (absolute), or `<dir>/work`. */
@@ -956,7 +963,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const last = journalRecords<{ sessionId?: unknown }>(ctx.state(), SESSION_STREAM).map((r) => r.data?.sessionId).filter((id): id is string => typeof id === "string").at(-1);
       /** What session/load or session/new answered: the models it lists, for one. */
       let opening: unknown;
-      if (recipe.declares.load && last) {
+      // The digests the session to load started with: on its first record, when it had any.
+      const startedWith = journalRecords<{ sessionId?: unknown; withdrawable?: unknown }>(ctx.state(), SESSION_STREAM).find((r) => r.data?.sessionId === last)?.data?.withdrawable;
+      const restart = recipe.declares.load === true && !systemPrompt && last !== undefined && withdrawnSince(Array.isArray(startedWith) ? startedWith.filter((d): d is string => typeof d === "string") : undefined, options.withdrawable);
+      if (restart) ctx.live({ type: "notice", text: SESSION_RESTARTED });
+      if (recipe.declares.load && last && !restart) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         rt.loading = true;
         try {
@@ -989,7 +1000,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
-        journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(instructions && !systemPrompt ? { prompted: true } : {}) });
+        journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(instructions && !systemPrompt ? { prompted: true } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) });
         mirrorInto(rt, journal);
         await journal.flush();
         if (instructions && !systemPrompt) {
