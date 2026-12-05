@@ -3475,8 +3475,8 @@ What Groundbox refuses or this host works around:
 - Groundbox's own image keeps toolchains under `/opt` (corepack's pnpm under
   `/opt/corepack/v1/pnpm/<version>/dist/node_modules/...`, and `/opt/hostedtoolcache`). The isolation probe once
   stopped 8 levels below each root, so `isolation.vendor-agent` couldn't prove the socket fence there, which is why the
-  box image is the default. The probe now walks to any depth within its 50,000-entry budget per root; whether this
-  image's `/opt` fits that budget has not been run since.
+  box image is the default. The probe now walks to any depth within a 12 s budget per root, the roots at once; whether
+  this image's `/opt` fits that budget has not been run since.
 - A refused WebSocket upgrade hides its status from the client, so when a stream does not open the host reads the
   sandbox to say why (`not_found` for one that is gone).
 - Sizes are whole CPUs (1 to 16) and whole GB of memory (at most 4 a CPU); `check()` refuses any other. A team's plan

@@ -212,17 +212,19 @@ func TestConnectableSocketsSaysWhichRootItCouldNotSearchWholeAndGivesEachRootIts
 func TestConnectableSocketsWalksTheRootsAtOnce(t *testing.T) {
 	first, second := shortDir(t), shortDir(t)
 	begun := make(chan struct{})
-	var once sync.Once
+	var secondBegins, firstWaits sync.Once
 	clock := func(path string) time.Time {
 		switch {
 		case path == second:
-			once.Do(func() { close(begun) })
+			secondBegins.Do(func() { close(begun) })
 		case path == first:
-			select {
-			case <-begun:
-			case <-time.After(10 * time.Second):
-				t.Errorf("the walk of %s did not begin while %s's had begun: the roots were walked one after the other", second, first)
-			}
+			firstWaits.Do(func() {
+				select {
+				case <-begun:
+				case <-time.After(10 * time.Second):
+					t.Errorf("the walk of %s did not begin while %s's had begun: the roots were walked one after the other", second, first)
+				}
+			})
 		}
 		return time.Now()
 	}
