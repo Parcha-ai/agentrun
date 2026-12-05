@@ -71,6 +71,20 @@ test("creates of an unchanged, settled daemon read it once: the first opens the 
 	assert.equal(opens.length, 1, "the file was opened once for three creates");
 });
 
+test("a create or a bake with no daemon at daemonPath is no_daemon, naming the file and how this checkout builds it, and asks the host nothing", async () => {
+	const path = join(dir, "computerd-never-built");
+	const fake = fakeHost();
+	const provider = new HostedProvider(fake.host, { daemonPath: path, timeouts: TIMEOUTS });
+	const words = `no daemon binary at ${path}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``;
+	const created = await provider.create(SPEC, { requestId: "daemon-read-never-built" });
+	assert.equal(created.ok, false);
+	assert.deepEqual([created.error.code, created.error.message], ["no_daemon", words]);
+	const baked = await provider.bakeImage("img");
+	assert.equal(baked.ok, false);
+	assert.deepEqual([baked.error.code, baked.error.message], ["no_daemon", words]);
+	assert.deepEqual(fake.calls, []);
+});
+
 test("a daemon rewritten in place before each create, the same size and its mtime put back each time, is never served stale", async () => {
 	const path = join(dir, "computerd-churned");
 	const fake = fakeHost();
