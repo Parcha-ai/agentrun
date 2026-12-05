@@ -59,6 +59,16 @@ describe("runMarks", () => {
     expect(going.status![MAP]).toBe("working");
     expect(going.items![MAP].some((it) => it.status === "working")).toBe(true);
   });
+  it("holds as soon as a pause is answered and lets go as soon as a resume is, whatever the run's status still says", () => {
+    const asked = batchRunAt(BATCH_MID);
+    asked.run = { ...asked.run, status: "working", paused: true };
+    expect(runMarks(asked, null).items![MAP].some((it) => it.status === "held")).toBe(true);
+    const resumed = batchRunAt(BATCH_MID);
+    resumed.run = { ...resumed.run, status: "paused", paused: false };
+    const m = runMarks(resumed, null);
+    expect(m.status![MAP]).toBe("working");
+    expect(m.items![MAP].some((it) => it.status === "held")).toBe(false);
+  });
   it("holds a selected in-flight item's body too, not only the rest of the graph", () => {
     const g = batchPausedRun();
     const working = g.nodes[MAP].items!.find((it) => it.status === "working")!;
