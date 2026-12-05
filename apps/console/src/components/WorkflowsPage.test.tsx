@@ -188,6 +188,85 @@ describe("Workflows, a new one", () => {
     expect(page.host.textContent).toContain("An agent named Vendor check exists.");
   });
 
+  it("from a learned workflow: opens its copy as pasted JSON, lists each value the server redacted by path, and holds Create until each is set", async () => {
+    // As GET .../learning/files/{file} serves a draft that held one of the host's secrets: each cut "[redacted]" in place.
+    const learned = { ...WF, name: "vendor", root: { node: "chain", steps: [{ ...WF.root.steps[0], state: { company: "{company}", key: "[redacted]", "[redacted]": "[redacted]" }, instructions: "Sign in as [redacted], then check." }] } };
+    const { v2, writes } = server((c) => {
+      if (c.method === "GET" && c.path === "/v2/agents/kyb-check/learning/files/workflows%2Fvendor%2Fworkflow.json") return new Response(JSON.stringify(learned, null, 2), { headers: { "content-type": "application/json", etag: '"wf-v1"' } });
+      if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+      if (c.method === "POST" && c.path === "/v2/agents") return made(c);
+      return undefined;
+    });
+    const go = vi.fn();
+    const page = await mount({ v2, go, workflow: null, learned: { agent: "kyb-check", file: "workflows/vendor/workflow.json" } });
+    const text = page.field<HTMLTextAreaElement>("#workflow-json")!;
+    expect(JSON.parse(text.value)).toEqual(learned);
+    expect(page.field<HTMLInputElement>("#workflow-name")!.value).toBe("vendor");
+    const redacted = () => [...page.host.querySelectorAll('[aria-label="Redacted values"] li')].map((li) => li.textContent);
+    expect(redacted()).toEqual([
+      "/root/steps/0/state/key this value was redacted in the learned copy; set it before saving",
+      "/root/steps/0/state/[redacted] this value was redacted in the learned copy; set it before saving",
+      "/root/steps/0/instructions this value was redacted in the learned copy; set it before saving",
+    ]);
+    expect(page.button(/^Create workflow$/)!.disabled).toBe(true);
+    await page.type(text, text.value.replace('"key": "[redacted]"', '"key": "{key}"').replace(/,\s*"\[redacted\]": "\[redacted\]"/, ""));
+    expect(redacted()).toEqual(["/root/steps/0/instructions this value was redacted in the learned copy; set it before saving"]);
+    expect(page.button(/^Create workflow$/)!.disabled).toBe(true);
+    await page.type(text, text.value.replace("Sign in as [redacted], then check.", "Check."));
+    expect(redacted()).toEqual([]);
+    await page.click(/^Create workflow$/);
+    expect(writes().map((c) => c.path)).toEqual(["/v2/workflows/validate", "/v2/agents"]);
+    expect((writes()[1]!.body as { definition: { workflow: unknown } }).definition.workflow).toEqual({ ...learned, root: { node: "chain", steps: [{ ...learned.root.steps[0], state: { company: "{company}", key: "{key}" }, instructions: "Check." }] } });
+    expect(go).toHaveBeenCalledWith("#/workflows/vendor-check/edit");
+  });
+
+  it("from a learned workflow the server redacted whole: says so, and Create stays off", async () => {
+    const { v2 } = server((c) => (c.method === "GET" && c.path.includes("/learning/files/") ? new Response("[redacted]", { headers: { "content-type": "application/json", etag: '"wf-v1"' } }) : undefined));
+    const page = await mount({ v2, go: vi.fn(), workflow: null, learned: { agent: "kyb-check", file: "workflows/kyb/workflow.json" } });
+    expect(page.host.textContent).toContain("The server redacted this whole workflow");
+    expect(page.button(/^Create workflow$/)!.disabled).toBe(true);
+  });
+
+  it("from a learned workflow that cannot be read: says so, and Try again reads it again", async () => {
+    let reads = 0;
+    const { v2 } = server((c) => {
+      if (c.method !== "GET" || !c.path.includes("/learning/files/")) return undefined;
+      reads += 1;
+      return reads === 1 ? refusal(500, "internal", "the store is down") : new Response(JSON.stringify(WF), { headers: { "content-type": "application/json", etag: '"wf-v1"' } });
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: null, learned: { agent: "kyb-check", file: "workflows/kyb/workflow.json" } });
+    expect(page.host.textContent).toContain("The learned workflow could not be read");
+    await page.click(/^Try again$/);
+    expect(JSON.parse(page.field<HTMLTextAreaElement>("#workflow-json")!.value)).toEqual(WF);
+  });
+
+  it("from a learned workflow that cannot be read: once JSON is typed in its place, offers no Try again that would replace it", async () => {
+    const { v2 } = server((c) => (c.method === "GET" && c.path.includes("/learning/files/") ? refusal(500, "internal", "the store is down") : undefined));
+    const page = await mount({ v2, go: vi.fn(), workflow: null, learned: { agent: "kyb-check", file: "workflows/kyb/workflow.json" } });
+    expect(page.button(/^Try again$/)).toBeDefined();
+    const text = page.field<HTMLTextAreaElement>("#workflow-json")!;
+    await page.type(text, JSON.stringify(WF, null, 2));
+    expect(page.host.textContent).toContain("The learned workflow could not be read");
+    expect(page.button(/^Try again$/)).toBeUndefined();
+    expect(JSON.parse(text.value)).toEqual(WF);
+  });
+
+  it("from a learned workflow with a key the server redacted and a clean value: lists the key, and holds Create until it is renamed", async () => {
+    const learned = { ...WF, name: "vendor", root: { node: "chain", steps: [{ ...WF.root.steps[0], state: { company: "{company}", "[redacted]": "{company}" } }] } };
+    const { v2 } = server((c) => {
+      if (c.method === "GET" && c.path.includes("/learning/files/")) return new Response(JSON.stringify(learned, null, 2), { headers: { "content-type": "application/json", etag: '"wf-v1"' } });
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: null, learned: { agent: "kyb-check", file: "workflows/vendor/workflow.json" } });
+    const redacted = () => [...page.host.querySelectorAll('[aria-label="Redacted values"] li')].map((li) => li.textContent);
+    expect(redacted()).toEqual(["/root/steps/0/state/[redacted] this value was redacted in the learned copy; set it before saving"]);
+    expect(page.button(/^Create workflow$/)!.disabled).toBe(true);
+    const text = page.field<HTMLTextAreaElement>("#workflow-json")!;
+    await page.type(text, text.value.replace('"[redacted]": "{company}"', '"name": "{company}"'));
+    expect(redacted()).toEqual([]);
+    expect(page.button(/^Create workflow$/)!.disabled).toBe(false);
+  });
+
   it("refuses pasted text that is not JSON, inline, and sends nothing", async () => {
     const { v2, writes } = server(() => undefined);
     const go = vi.fn();
@@ -395,10 +474,32 @@ describe("Workflows, the editor", () => {
     expect(link?.getAttribute("href")).toBe("#/agents/kyb-check/settings");
   });
 
-  it("puts what the host passes as the node panel beside the editor", async () => {
-    const { v2 } = editorServer();
-    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check", nodePanel: ({ workflow }) => createElement("p", null, `panel for ${(workflow as { name: string }).name}`) });
-    expect(page.host.querySelector('aside[data-slot="node-form"]')?.textContent).toBe("panel for kyb");
+  it("hands the server's capabilities on to the node form: a selected node's tools are picked from those it may name", async () => {
+    const capabilities = { tools: [{ name: "web_fetch", available: true, summary: "Fetch a page." }], workflows: { node_tools: ["read", "web_fetch"] } };
+    const toolsOf = () => page.host.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
+    const select = async () => { const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]'); expect(node, "the node check").toBeTruthy(); await act(async () => { node!.click(); }); await settle(); };
+    let page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check", capabilities });
+    await select();
+    expect(toolsOf(), "the form's tools field").toBeTruthy();
+    expect(toolsOf()!.getAttribute("data-choice")).toBe("many");
+    expect(toolsOf()?.textContent).toContain("web_fetch");
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
+    await select();
+    expect(toolsOf()).toBeTruthy();
+    expect(toolsOf()!.hasAttribute("data-choice")).toBe(false);
+  });
+
+  it("shows the selected node's form once, inside the editor, and no panel of its own beside it", async () => {
+    const page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
+    const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]');
+    expect(node, "the node check").toBeTruthy();
+    await act(async () => { node!.click(); });
+    await settle();
+    expect(page.host.querySelectorAll('[aria-label="Node properties"]')).toHaveLength(1);
+    expect(page.host.querySelectorAll("[data-node-form]")).toHaveLength(1);
+    expect(page.host.querySelector("[data-slot]")).toBeNull();
   });
 
   it("Run sends the example input and the attached files, then opens the run's live page", async () => {

@@ -32,7 +32,7 @@ import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
-import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
@@ -40,12 +40,13 @@ import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
-import { cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
+import { CARRIED_NAMES_ENV, carriedNamesOf, cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
+import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
@@ -57,6 +58,7 @@ import { childLearningOf } from "./child-learning.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import type { Workspace } from "../workspace/workspace.js";
@@ -854,7 +856,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
-  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log);
+  const ledger = runnerLedger(deps.store, claim, launch.maxCostUsd, log, rateOfLimits(launch.limits));
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
   const sealKey = deps.sealKey;
@@ -1260,7 +1262,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made), workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1480,6 +1482,8 @@ export type ClaimPlace = { readonly stays: true } | { readonly stays: false; rea
 export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
   // A harness this runner does not offer (harness-allow.ts): refused before its process or folder is made.
   await refuseHarnessOff(deps, harness);
+  // A pane's process is its CLI's harness, whatever the agent's is: that one must be offered too.
+  if (launch.pane !== undefined) await refuseHarnessOff(deps, paneHarnessOf(launch.pane));
   // A recipe's harness reads its install, its check's note and its owner's sign-in, each the server user's alone: never
   // opened to a slot's user (the sign-in least of all), so where each run is a user of its own it is refused here. And a
   // plan-billed one's run that no person started (a schedule's, a trigger's) never runs on its owner's sign-in: only on
@@ -1815,6 +1819,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           return value === undefined ? [] : [[name, value] as const];
         });
         const keys = encode(handedKeys);
+        // Which of those the run carries (claimSecrets carried them into this runner's cut): their names alone, so the run's
+        // process carries the same values into its own (redact.ts carryNamed) and its native journals cut them before they
+        // name a record, as this runner cuts them from every commit.
+        const carriedNames = carriedNamesOf(cut, claim.runId, handedKeys);
         // Its keys' reads as one step: the ceilings' plane, the sealed keys, its own model key, the gateway's. A count alone.
         mark("claim.secrets", at, { count: handedKeys.length });
         at = stepNow();
@@ -1891,7 +1899,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           }
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}) });
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}) });
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;

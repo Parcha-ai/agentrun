@@ -98,6 +98,9 @@ export interface AnthropicPolicyOptions {
   toolSearch?: boolean;
   /** How the provider takes its credential. Default `x-api-key` (Anthropic's API). */
   auth?: "x-api-key" | "bearer";
+  /** `anthropic-beta` values admitted beside CLAUDE_BETAS: what the same pinned CLI sends in a mode the headless session
+   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`). Default none. */
+  betas?: readonly string[];
   /** Told when a request on the session's main model carries no thinking and no effort: the model would answer without
    *  reasoning, which a session never asks for (the small model's background calls are not told). */
   onThinkingDisabled?: (request: { model: string }) => void;
@@ -520,7 +523,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     authHeaders: (credential): Record<string, string> => (options.auth === "bearer" ? { authorization: `Bearer ${credential}` } : { "x-api-key": credential }),
     header: (name, value) => {
       if (name !== "anthropic-beta") return value;
-      const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
+      const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !options.betas?.includes(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
       if (unknown.length) refuse(403, "an anthropic-beta value is not one the pinned CLI sends");
       return value;
     },

@@ -112,17 +112,17 @@ test("a due firing waits on its run's turn end with no try counted; pending list
   assert.equal(await store.triggers.soonest(), T0 + 60_000);
 });
 
-test("active runs: the trigger's started firings whose run has not ended", async (t) => {
+test("what holds the room: the runs its started firings name that have not ended, each with its firing's key", async (t) => {
   const { store } = await withTrigger(t);
   for (const n of [1, 2, 3]) {
     await store.triggers.record("trg-1", [due(`fir-${n}`)]);
     await store.triggers.fire({ triggerId: "trg-1", key: `fir-${n}` }, { id: `run-${n}`, agentId: "agent-1", revisionId: "rev-1" });
   }
-  assert.equal((await store.triggers.activeKeys("trg-1", Date.now())).length, 3);
+  assert.equal((await store.triggers.roomTaken("trg-1", Date.now())).length, 3);
   const claim = await store.claim("run-2", "runner-a", { leaseMs: 60_000 });
   await store.runs.update(claim, { state: "ended" });
-  assert.equal((await store.triggers.activeKeys("trg-1", Date.now())).length, 2, "an ended run is not active");
-  assert.deepEqual((await store.triggers.activeKeys("trg-1", Date.now())).sort(), ["fir-1", "fir-3"], "the keys of the firings counted");
+  assert.equal((await store.triggers.roomTaken("trg-1", Date.now())).length, 2, "an ended run is not active");
+  assert.deepEqual((await store.triggers.roomTaken("trg-1", Date.now())).sort((a, b) => a.id.localeCompare(b.id)), [{ id: "run-1", keys: ["fir-1"] }, { id: "run-3", keys: ["fir-3"] }], "each run with the key of the firing that started it");
   assert.equal((await store.triggers.firing("trg-1", "fir-1")).status, "started", "fire moved the due firing to started");
 });
 
@@ -210,8 +210,7 @@ test("a settle with holdsAt is written only while the firing holds its trigger's
 
   const pushed = await pushOut("fir-held", startBy);
   assert.deepEqual([pushed?.firing.status, pushed?.firing.startBy, pushed?.firing.reason, pushed?.firing.attrs], ["sent", startBy + 60_000, "handed", { event: "push" }], "at its start_by it still holds: its start_by pushed out, its reason and attrs kept");
-  assert.equal((await store.triggers.activeKeys("trg-1", startBy + 30_000)).length, 1, "it holds the room through the new start_by");
-  assert.deepEqual(await store.triggers.activeKeys("trg-1", startBy + 30_000), ["fir-held"], "a held firing's key is among them");
+  assert.deepEqual(await store.triggers.roomTaken("trg-1", startBy + 30_000), [{ id: "fir-held", keys: ["fir-held"] }], "it holds the room through the new start_by, by its key");
 
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1", origin: { key: "fir-held" } });
   await store.triggers.settle("trg-1", "fir-held", { status: "started", runId: "run-1" });

@@ -22,7 +22,7 @@ async function searchFailing(code) {
   const store = memorySessionStore();
   const paid = await claimOn(store);
   const w = createWeb({ order: { search: ["exa"], fetch: ["exa"] }, keys: { exa: "exa-key-canary-ledger" }, send: { exa: async () => { throw fetchFailed(code); } }, pay: paidRequest });
-  const found = await bookedIn({ call: "c1", paid }, () => w.search("widgets"));
+  const found = await bookedIn({ call: "c1", paid }, () => w.search({ objective: "widgets" }));
   const requests = (await store.read(cap.TOOL_SESSION)).filter((r) => r.kind === "runner.request").map((r) => r.data);
   return { found, paid, store, requests };
 }

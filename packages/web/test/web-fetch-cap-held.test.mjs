@@ -3,7 +3,7 @@
 // silent fallback.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Pages } from "../dist/index.js";
+import { Pages } from "../dist/server.js";
 import { network } from "./fixtures/fake-network.mjs";
 import { webFetch } from "./support.mjs";
 

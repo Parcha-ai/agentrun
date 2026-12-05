@@ -45,11 +45,17 @@ async function siblings(t, parkSiblingsMs, { late = false, gated = false } = {})
   let startSlow = () => {};
   const slowMayStart = gated ? new Promise((resolve) => (startSlow = resolve)) : Promise.resolve();
   t.after(() => startSlow());
+  // slow's run begun: past its gate and its stored intent, so a park that comes after it waits for it. note's gate waits
+  // for this before it answers, so note never parks while slow is still in its own gate or its intent's write (a slow
+  // store can hold either past note's ask), which would seal the claim with slow unstarted and leave nothing to wait for.
+  let entered = () => {};
+  const slowEntered = new Promise((resolve) => (entered = resolve));
   const slow = { starts: 0, cutAt: undefined };
   const tools = {
     slow: {
       name: "slow", replaySafe: false, ask: false,
       run: async (_args, signal) => {
+        entered();
         await slowMayStart;
         slow.starts += 1;
         started(Date.now());
@@ -77,7 +83,15 @@ async function siblings(t, parkSiblingsMs, { late = false, gated = false } = {})
   const base = piAdapterSpec({ script, tools, hooks: quiet }, { requests });
   const inner = createAdapterLoop(async (claim, run) => {
     const spec = await base(claim, run);
-    return { ...spec, parkSiblingsMs, gate: async (call, how) => (call.tool === "late" ? (await lateAllowed, "allow") : spec.gate(call, how)) };
+    return {
+      ...spec,
+      parkSiblingsMs,
+      gate: async (call, how) => {
+        if (call.tool === "late") return (await lateAllowed, "allow");
+        if (call.tool === "note") await within(slowEntered, "slow's run began before note was asked", 15_000);
+        return spec.gate(call, how);
+      },
+    };
   });
   // The first claim's signal and its start(), settled: the claim that parks and waits.
   const claims = [];

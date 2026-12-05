@@ -2,7 +2,7 @@ import * as React from "react";
 import { cn } from "../lib/cn";
 
 // A copy of the console's field (components/ui/field.tsx), reduced to what the workflow views use, so they import nothing
-// of the console's: the Field round a control, the one-line Input and the Textarea. A change there that these share goes
+// of the console's: the Field round a control, the one-line Input, the Textarea and the Checkbox. A change there that these share goes
 // here too; src/workflowNodeForm.test.tsx holds their markup to the console's.
 
 /** What a Field tells the control inside it: its id (the label points at it), what describes it, and whether it is
@@ -75,3 +75,12 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
   <textarea ref={ref} {...props} {...useWiring(props)} className={cn(bare ? bareFieldClass : cn(fieldClass, "py-2.5"), className)} />
 ));
 Textarea.displayName = "Textarea";
+
+/** A checkbox with its words: the label is the click target, the note says what ticking it does. */
+export const Checkbox = React.forwardRef<HTMLInputElement, Omit<React.InputHTMLAttributes<HTMLInputElement>, "type"> & { label: React.ReactNode; note?: React.ReactNode }>(({ label, note, className, disabled, ...props }, ref) => (
+  <label className={cn("flex items-start gap-2.5 text-body", disabled ? "cursor-not-allowed opacity-45" : "cursor-pointer", className)}>
+    <input ref={ref} type="checkbox" disabled={disabled} {...props} {...useWiring(props)} className="mt-0.5 size-4 shrink-0 accent-primary" />
+    <span className="min-w-0"><span className="block">{label}</span>{note && <span className="mt-0.5 block text-small text-muted-foreground">{note}</span>}</span>
+  </label>
+));
+Checkbox.displayName = "Checkbox";

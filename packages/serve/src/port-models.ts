@@ -50,6 +50,9 @@ export type SessionLike = Partial<Pick<Model<Api>, "reasoning" | "cost" | "conte
  *  proxy coordinates, while the host's model client also keeps its reasoning, limits and translation settings. */
 export type SessionModelPort = SessionPort & { readonly like?: SessionLike };
 
+/** The context window pi's session takes for a model whose route names none. */
+export const STAND_IN_WINDOW = 200_000;
+
 /** The one model of a session's route as pi-ai lists it, for the port's requests and for pi's own (runner adapters/pi.ts):
  *  `model` in `api` at the proxy `url` (sessionBaseUrl), under `provider`, with `headers` (the session key as the proxy
  *  reads one, a bearer token), its reasoning, limits, price, input and input limits from `like` (the catalog's entry),
@@ -69,7 +72,7 @@ export function sessionModel(api: SessionPort["api"], url: string, model: string
     input: like?.input ? [...like.input] : ["text", "image"],
     ...(like?.inputLimits ? { inputLimits: like.inputLimits } : {}),
     cost: like?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: like?.contextWindow ?? 200_000, maxTokens: like?.maxTokens ?? 32_000,
+    contextWindow: like?.contextWindow ?? STAND_IN_WINDOW, maxTokens: like?.maxTokens ?? 32_000,
     ...(api === "openai-responses" ? { compat: { supportsDeveloperRole: like?.developerRole === true } } : {}),
     ...(api === "anthropic-messages" && (like?.adaptiveThinking || like?.translatedChatCompletions || like?.unsignedThinking) ? { compat: { ...(like.adaptiveThinking || like.translatedChatCompletions ? { forceAdaptiveThinking: true } : {}), ...(like.translatedChatCompletions || like.unsignedThinking ? { allowEmptySignature: true } : {}) } } : {}),
   } as unknown as Model<Api>;

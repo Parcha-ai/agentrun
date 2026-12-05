@@ -250,6 +250,22 @@ test('cross-spawn GHSA-m6qr-m48x-3xhh (Windows, fixed in 7.1.0 as the other is) 
   assert.ok(spawnBlocked(otherDependent, { ...consumerInstalled, 'node_modules/@modelcontextprotocol/client': '2.4.0' }).includes('cross-spawn'), 'another dependent');
 });
 
+test('cross-spawn GHSA-w3gc-668g-rf8f (Windows, fixed in 7.1.1) is accepted under the same pin, alone or with the other two, and blocks under any other dependent', () => {
+  const report = crossSpawnReport();
+  const quote = advisory('GHSA-m6qr-m48x-3xhh', 'high');
+  const batch = advisory('GHSA-w3gc-668g-rf8f', 'high');
+  for (const via of [[batch], [spawnAdvisory, quote, batch]]) {
+    const { accepted, blocking } = auditBlockers(audit(crossSpawnReport({ 'cross-spawn': { ...report['cross-spawn'], via } })), beforeSpawnExpiry, AUDIT_EXCEPTIONS, consumerInstalled);
+    assert.deepEqual(blocking, [], via.map(advisoryOf => advisoryOf.url).join(' '));
+    assert.ok(accepted.some(entry => entry.package === 'cross-spawn'));
+  }
+  const otherDependent = crossSpawnReport({
+    'cross-spawn': { ...report['cross-spawn'], via: [batch], effects: [...report['cross-spawn'].effects, '@modelcontextprotocol/client'] },
+    '@modelcontextprotocol/client': pkg('@modelcontextprotocol/client', { via: ['cross-spawn'], effects: ['@parcha/agentrun-serve'] }),
+  });
+  assert.ok(spawnBlocked(otherDependent, { ...consumerInstalled, 'node_modules/@modelcontextprotocol/client': '2.4.0' }).includes('cross-spawn'), 'another dependent');
+});
+
 test('another critical or high advisory on cross-spawn blocks', () => {
   acceptsExactCase();
   const report = crossSpawnReport();
@@ -265,7 +281,7 @@ test('from 2026-12-15 the exception accepts nothing, and the gate names it: id, 
   const expiry = Date.parse('2026-12-15T00:00:00Z');
   assert.deepEqual(spawnBlocked(crossSpawnReport(), consumerInstalled, expiry), [...spawnChain].sort());
   assert.deepEqual(expiredExceptions(audit(crossSpawnReport()), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [
-    'The audit exception for cross-spawn GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, required by @earendil-works/pi-coding-agent@1.5.2 and @earendil-works/pi-mcp@1.5.2, expired on 2026-12-15: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.',
+    'The audit exception for cross-spawn GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, required by @earendil-works/pi-coding-agent@1.5.2 and @earendil-works/pi-mcp@1.5.2, expired on 2026-12-15: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.',
   ]);
   assert.deepEqual(expiredExceptions(audit({ 'brace-expansion': braceExpansion() }), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [], 'an expired exception is named only for a report it covers');
 });

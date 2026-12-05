@@ -41,6 +41,16 @@ export const HOST_RESULT_MAX_CHARS = 120_000;
 export const CONTENT_FILTERED = "content_filter: the model provider stopped this answer";
 
 /**
+ * The error codes a provider refuses an answer with on its safety policies, read the same way as a content-filter stop
+ * (CONTENT_FILTERED): OpenAI's `cyber_policy` and `bio_policy` (the two Codex 0.164's own client reads), on a Responses
+ * stream that ends `response.failed` (`response.error.code`) or on a 400's body (`error.code`). The provider's words with
+ * them tell the reader to apply for an access program of the provider's, so a run never ends in them. Every reader uses
+ * this list: a harness's model proxy (host/responses-end.ts) and a host that reads a run's end (agentrun-serve's
+ * content-filter.ts, from pi-ai's `<code>: <message>`).
+ */
+export const PROVIDER_REFUSAL_CODES: readonly string[] = Object.freeze(["cyber_policy", "bio_policy"]);
+
+/**
  * What a run on a person's ChatGPT plan ends with once the plan's limit is reached (its 429): the plan's own limit, never
  * the run's spend cap, so nothing here can raise it and nothing tries again. A harness's model proxy answers its client
  * these words (`ProviderPolicy.finalError`) and the harness halts the turn with them; a host shows them as they are.
@@ -154,6 +164,11 @@ export interface SessionWriter {
    *  effect's start and before the effect runs. A writer whose appends are durable already resolves at once. A wrapper
    *  passes it on (serialWriter): a writer without one is refused at the first effect that needs it. */
   sync(): Promise<void>;
+  /** The cut of a record's data before a native journal on this session names and writes it (NativeJournal): each string
+   *  in it as the store will keep it. A writer whose store cuts what it is handed (a run's own tool keys, cut from every
+   *  write of its journal) hands the same cut here, so a record kept as pieces is named by the text the store holds and
+   *  reads back under that name. Absent: records are written as they come. */
+  cut?(data: unknown): unknown;
 }
 
 /** What one session is. */

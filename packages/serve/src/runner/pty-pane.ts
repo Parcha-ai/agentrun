@@ -1,0 +1,223 @@
+// EXPERIMENTAL (a pane whose CLI draws its own terminal UI on the runner: Claude Code, claude-attach.ts, and any CLI
+// like it): what each such session is, whatever its CLI. A person's terminal attaches to the session's terminal host
+// (pty-host.ts) through the server (agent-attach.ts); each conversation is a terminal of the host, its CLI's process,
+// started when a person asks for it.
+//
+// Three places, as every pane: the CLI's loop here on the runner; every command and file in the agent's sandbox; the web
+// and the run's MCP tools on the server. The session's own parts, in the order they start and the reverse they stop in:
+//  - a private folder of the claim's (0700), removed at the stop;
+//  - the sandbox (sharedBox), got when a tool first needs it, let go when nothing has worked on the session's clock for
+//    its idle time, when its provider lost it, and at the stop;
+//  - the tool bridge (pane-bridge.ts) on loopback behind its own token, which runs each command and file operation in it;
+//  - the session's own MCP server of the sandbox's files (pane-mcp.ts, `sandbox`: pi's read, write and edit, and bash
+//    when the CLI's own shell is off), over the same bridge;
+//  - the run's model proxy (the kernel's startModelProxy) under the CLI's policy, which offers the model the CLI's tools
+//    that read nothing here and these servers' alone; the CLI holds its key, never a provider's;
+//  - the CLI's own setup (its home's files, its environment, the program each terminal runs: `configure`);
+//  - the terminal host, and the session handed over in the store for the server's attach route.
+// A failure at any step stops what started and throws.
+//
+// Each terminal's CLI runs in the pane's jail where it holds here (pane-jail.ts paneIsolation, asked once per session
+// and logged as pane_isolation), as Codex's app-server does: the terminal is made outside it (node-pty, this process's),
+// and the jail, started on it, keeps it for the CLI (the jail's terminal rule). The jail lets the CLI read what its
+// `jailed` names, write its home, its working folder and the private folder, and connect to the session's ports alone.
+// Where the host can't give the jail, the CLI runs without it. Either way its environment is the names its setup gives
+// alone: the terminal host adds nothing of the runner's.
+import { randomBytes } from "node:crypto";
+import { mkdir, rm } from "node:fs/promises";
+import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import type { AttachHandover } from "../agent-attach.js";
+import type { AttachCli } from "../attach-clis.js";
+import { activityClock, type ActivityClock } from "./activity-clock.js";
+import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
+import type { ModelRoute } from "./model-route.js";
+import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
+import { PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
+
+/** The session's own MCP server of the sandbox's files, as the CLI's MCP config names it: with an underscore, which no
+ *  saved MCP server's name may have (tool-names.ts MCP_SERVER_NAME), so an agent's own server never takes its place. */
+export const SANDBOX_MCP = "agentrun_files";
+
+/** The terminal's own names a CLI's environment gets beside its setup's, as the terminal host gives them. */
+const TERMINAL_ENV = { TERM: "xterm-256color", COLORTERM: "truecolor" } as const;
+
+/** What a PTY pane's session takes whatever its CLI: where it runs, its sandbox, its model and its hand-over. */
+export type PtyPaneCommon = {
+  readonly runId: string;
+  /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool needs one and the session has none.
+   *  `lost` is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the
+   *  next tool makes a new one. */
+  readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
+  /** A private folder of this claim's: the bridge's token, the CLI's MCP config and the like. Removed at the stop. */
+  readonly dir: string;
+  /** The run's model route: what its proxy forwards to (its provider's wire is the CLI's policy's to know). */
+  readonly route: Pick<ModelRoute, "model" | "price" | "fetch"> & { readonly provider: Omit<ModelRoute["provider"], "api"> };
+  readonly hooks: ModelProxyHooks;
+  readonly live?: { readonly host: string; readonly bind: string };
+  readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
+  /** The session's activity clock, shared with the caller's own uses (its model requests): a tool in the sandbox is
+   *  work, a terminal connected an attach. Default: a clock of its own. */
+  readonly clock?: ActivityClock;
+  readonly boxIdleMs?: number;
+  readonly redact?: (text: string) => string;
+  readonly log?: (line: string) => void;
+  /** For tests: the pane's jail program (else the image's, PANE_JAIL), and the terminal host's spawn. */
+  readonly jail?: string;
+  readonly spawn?: Parameters<typeof startPtyHost>[0]["spawn"];
+};
+
+/** The parts a CLI's setup is given: the bridge (its environment names it to a client), the sandbox MCP server, and the
+ *  model proxy with the key the CLI sends it. */
+export type PtyPaneParts = {
+  readonly bridge: PaneBridge;
+  readonly sandbox: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[] };
+  readonly proxy: { readonly url: string; readonly key: string };
+};
+
+/** What the pane's jail lets a CLI reach beside the session's own ports: `probe` the program it asks its version of
+ *  (the CLI's binary) with the PATH it starts with; `read` its install and what it runs (a shell, its libraries);
+ *  `write` its home and its working folder (the private folder is always writable); `connect` ports of its own (the
+ *  pane's MCP server's); `proc` its words when it can't run without reading its own /proc/self (a glibc program's
+ *  stack bounds). */
+export type PtyPaneJailed = {
+  readonly probe: string;
+  readonly proc?: string;
+  /** Its words when the jail can't hold it at any tier (agy's language server listens on loopback, and the jail takes no
+   *  listening socket): it runs without the jail then, saying why, wherever the jail holds. */
+  readonly unjailed?: string;
+  readonly path: string;
+  readonly read: readonly string[];
+  readonly write: readonly string[];
+  readonly connect?: readonly number[];
+};
+
+export type PtyPaneOptions = PtyPaneCommon & {
+  readonly cli: AttachCli;
+  /** The words each log line starts with ("claude-attach"). */
+  readonly tag: string;
+  /** A command's text as the sandbox runs it (the CLI's working directory linked there first). */
+  readonly command?: (command: string) => string;
+  /** The sandbox MCP server's bash too: for a CLI whose own shell is off. */
+  readonly bash?: boolean;
+  /** Where the sandbox MCP server's tools resolve a path the CLI names under its own working directory (pane-mcp.ts). */
+  readonly cwd?: string;
+  readonly jailed: PtyPaneJailed;
+  /** The model proxy's policy, given the sandbox MCP server's tools. */
+  readonly policy: (sandboxTools: readonly string[]) => ProviderPolicy | Promise<ProviderPolicy>;
+  /** The CLI's own setup, once the parts are up: answers the program a terminal runs for each ask. */
+  readonly configure: (parts: PtyPaneParts) => Promise<(ask: PtyAsk) => Promise<PtyProgram>>;
+};
+
+/** The isolation a CLI runs under, from the jail's: a CLI that reads /proc runs in the jail only where the pane has a
+ *  uid of its own (tier A), which keeps every other process's /proc (the server's environment) from it. The jail's file
+ *  layer can't give /proc/self alone (it would name the jail's own), and under tier B alone /proc is never a pane's:
+ *  there it runs without the jail, saying why. */
+export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc" | "unjailed">): PaneIsolation {
+  if (jailed.unjailed && isolation.tier !== "none") return { tier: "none", why: `${jailed.unjailed}; the jail here would give tier ${isolation.tier}` };
+  if (!jailed.proc || isolation.tier !== "B") return isolation;
+  return { tier: "none", why: `${jailed.proc}, and a pane reads /proc only with a uid of its own (tier A); this host gives tier B alone` };
+}
+
+/** What a CLI reaches in the jail: its own reads (and /proc where it needs it, only ever under tier A), writes and
+ *  ports. */
+export function ptyReach(jailed: PtyPaneJailed, isolation: PaneIsolation, own: { readonly write: readonly string[]; readonly connect: readonly number[] }): { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[] } {
+  return {
+    read: [...jailed.read, ...(jailed.proc && isolation.tier !== "none" && isolation.tier !== "B" ? ["/proc"] : [])],
+    write: [...jailed.write, ...own.write],
+    connect: [...own.connect, ...(jailed.connect ?? [])],
+  };
+}
+
+export type PtyPane = { stop(): Promise<void>; readonly ended: Promise<string>; readonly host: PtyHost; readonly isolation: PaneIsolation };
+
+/** `program` as a terminal runs it under `isolation`: in the jail (its arguments, every environment name kept by name,
+ *  the terminal's names among them), or as it is. */
+export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail: string, reach: { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[] }): PtyProgram {
+  const env = { ...TERMINAL_ENV, ...program.env };
+  if (isolation.tier === "none") return { ...program, env };
+  return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }), cwd: program.cwd, env };
+}
+
+export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
+  const { log, tag } = opts;
+  const redact = opts.redact ?? ((text: string) => text);
+  const say = log && ((line: string) => log(`${tag}: ${line}`));
+  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const stops: (() => Promise<void>)[] = [];
+  const stopAll = async () => {
+    for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
+  };
+  let stopped: Promise<void> | undefined;
+  const stopOnce = () => (stopped ??= (async () => {
+    await stopAll();
+    say?.("stopped");
+  })());
+  try {
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
+    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+    // Asked first: a jail that fails its probe fails the pane before anything else starts.
+    const jail = opts.jail ?? PANE_JAIL;
+    const isolation = ptyIsolation(await paneIsolation(jail, { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])] }), opts.jailed);
+    say?.(paneIsolationLine(isolation));
+
+    // Let go on the session's one clock, as Codex's and pi's are: never while a tool or a model turn runs. A sandbox its
+    // provider lost is let go (only while it is still the current one), so the next tool makes a new one.
+    const clock = opts.clock ?? activityClock();
+    const box = sharedBox<CodexBox>(async () => {
+      let self: (CodexBox & { release(): Promise<void> }) | undefined;
+      const made = await opts.makeBox((words) => {
+        if (self) void box.drop(`it was lost: ${words}`, self);
+      });
+      self = made;
+      return made;
+    }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, say);
+    stops.push(() => box.drop("the session stopped"));
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}) });
+    stops.push(() => bridge.close());
+    const { startPaneMcp } = await import("./pane-mcp.js");
+    const files = await startPaneMcp({ sandbox: { env: bridge.env, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.bash ? { bash: true } : {}) }, journal: async () => undefined, redact, ...(say ? { log: say } : {}) });
+    stops.push(() => files.close());
+
+    const key = randomBytes(32).toString("base64url");
+    const proxy = await startModelProxy(
+      {
+        policy: await opts.policy(files.tools),
+        hooks: opts.hooks,
+        model: opts.route.model,
+        origin: opts.route.provider.origin,
+        credential: async () => (await opts.route.provider.credential()) ?? "",
+        ...(opts.route.provider.refused ? { credentialRefused: opts.route.provider.refused } : {}),
+        ...(opts.route.price ? { price: opts.route.price as never } : {}),
+        ...(opts.route.fetch ? { fetch: opts.route.fetch } : {}),
+        ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
+        redact,
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`${tag} model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+      },
+      key,
+    );
+    stops.push(() => proxy.close());
+
+    const program = await opts.configure({ bridge, sandbox: { name: SANDBOX_MCP, url: files.url, token: files.token, tools: files.tools }, proxy: { url: proxy.url, key } });
+    const reach = ptyReach(opts.jailed, isolation, { write: [opts.dir], connect: [portOf(proxy.url), portOf(bridge.url), portOf(files.url)] });
+    const host = await startPtyHost({
+      program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach),
+      ...(opts.live ? { bind: opts.live.bind } : {}),
+      touch: clock.attach,
+      ...(log ? { log: (line: string) => log(`${tag} ${redact(line)}`) } : {}),
+      ...(opts.spawn ? { spawn: opts.spawn } : {}),
+    });
+    stops.push(() => host.stop());
+
+    const handed = await opts.hand.put({ cli: opts.cli, port: host.port, token: host.token, ...(opts.live ? { host: opts.live.host } : {}) });
+    if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
+    stops.push(() => opts.hand.drop());
+    say?.(`the terminal host for run ${opts.runId} on port ${host.port}`);
+    // A pane of terminals ends with its claim alone: a conversation's CLI that ends is that terminal's, and the next attach
+    // starts another.
+    return { stop: stopOnce, ended: new Promise<string>(() => undefined), host, isolation };
+  } catch (error) {
+    await stopAll();
+    throw error;
+  }
+}

@@ -79,9 +79,11 @@ export type ShareShort = { readonly message: string; readonly modelUsd: number; 
  * one measured), the agent's prompt and the run's `input`, counted with o200k_base where its model's tokenizer is that
  * and otherwise by their UTF-8 bytes (the cap's own bound for such a model, port.ts inputBound), and the tool prompt its
  * provider adds. It is a floor of what the cap measures, so a run refused here is one the cap would refuse.
+ * On a run with rates (`rateOf`, its limits' rateOfLimits), `modelUsd` is the host's dollars, and the request is priced at
+ * its model's provider's rate, as the cap prices it.
  * Never throws: a model or route that cannot be priced here says nothing (the run's other checks name it).
  */
-export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = ""): Promise<ShareShort | undefined> {
+export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = "", rateOf?: (provider: string | undefined) => number): Promise<ShareShort | undefined> {
   try {
     const first = await firstRequestOf(env, harness, revision);
     const share = first?.policy.outputShare;
@@ -91,7 +93,7 @@ export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revi
     const prompt = (o200kModel(capModel.id) ? await o200kTokens(text) : Buffer.byteLength(text, "utf8")) + providerInputOverhead(capModel.api, { tools: true, images: [], model: capModel.id });
     // Its model at the share's own ceiling (kernel/cap port.ts sharedOutput), so the least is never clamped below it.
     const model = capModel.outputCeiling !== null && capModel.outputCeiling < share.most ? { ...capModel, outputCeiling: share.most } : capModel;
-    const needUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: share.least, outputTokensLeast: share.least })?.leastUsd;
+    const needUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: share.least, outputTokensLeast: share.least, ...(rateOf ? { rate: rateOf(capModel.chargedBy) } : {}) })?.leastUsd;
     if (needUsd === undefined || modelUsd >= needUsd) return undefined;
     const tokens = share.least.toLocaleString("en-US");
     const leastUsd = Math.ceil(needUsd * 100) / 100;

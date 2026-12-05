@@ -41,6 +41,7 @@ import { BROWSER_CHARGED, browserChargeRef, unheldBrowserTag } from "./cap.js";
 import { launchOf } from "./handed-values.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
+import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
 import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
@@ -694,29 +695,49 @@ export function infraUsdOf(lines: readonly RunUsageLine[]): number | null {
  *  out (reflectRanges), so each end's lines hold the last end's and what the follow-up added. Its state, launch, learning rounds and journal are read in one snapshot
  *  of the store (one moment): a follow-up that reopens the run between two reads can't put its requests under its end. */
 export async function runUsageOverStore(store: Store, runId: string): Promise<RunUsage | undefined> {
-  return store.snapshot(async (snapshot) => {
-    const run = await snapshot.runs.get(runId);
-    if (!run) return undefined;
-    const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
-    const none = (reason: UsageReason): RunUsage => ({ run_id: runId, ended_at: reason === "running" ? null : ended, currency: "USD", total: null, lines: null, browser_sessions: null, computer_intervals: null, infra_usd: null, reason });
-    if (!FINAL_STATES.includes(run.state)) return none("running");
-    const launch = await launchOf(snapshot, runId);
-    if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
-    const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
-    if (unbookedCli(records.entries as never)) return none("not_booked");
-    const turns = reflectRanges(records.submissions ?? [], records.entries);
-    const entries = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
-    // A workflow's decision receipts, read only when it made a decision: the model and provider each was answered on.
-    const receipts = booksDecisions(entries) ? new Map((await decisionsOverStore(snapshot, runId, BACKGROUND_CONTEXT)).map((receipt) => [receiptIdOf(receipt), receipt])) : undefined;
-    // Its computers in the same snapshot, an open one's time counted up to now; a store that keeps none (a test's) reads
-    // as none made.
-    const rows = snapshot.computerIntervals ? await snapshot.computerIntervals.forRun(runId) : [];
-    // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
-    const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
-    const { lines, total } = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[]);
-    const computers = computerIntervalsOf(rows, attempts);
-    return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
-  });
+  // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's lines are priced with no
+  // transaction open.
+  return outsideSnapshot(store, (snapshot) => usageReadsAhead(snapshot, runId), (snapshot) => usageIn(snapshot, runId), readAheadSaid("usage", runId));
+}
+
+/** The reads usageIn makes of run `runId`, made in its snapshot ahead of the build: its row, its launch, its journal, its
+ *  decisions, its computers and its claims' attempts. Reads alone: nothing is priced here. */
+async function usageReadsAhead(store: Store, runId: string): Promise<void> {
+  const run = await store.runs.get(runId);
+  if (!run || !FINAL_STATES.includes(run.state)) return;
+  const launch = await launchOf(store, runId);
+  if (run.importedFrom || launch?.native || launch?.sdk) return;
+  await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
+  await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
+  if (store.computerIntervals) await store.computerIntervals.forRun(runId);
+  if (store.runAttempts) await store.runAttempts.forRun(runId);
+}
+
+/** Run `runId`'s usage over `snapshot`'s reads (runUsageOverStore). */
+async function usageIn(snapshot: Store, runId: string): Promise<RunUsage | undefined> {
+  const run = await snapshot.runs.get(runId);
+  if (!run) return undefined;
+  const ended = FINAL_STATES.includes(run.state) && run.endedAt !== null ? new Date(run.endedAt).toISOString() : null;
+  const none = (reason: UsageReason): RunUsage => ({ run_id: runId, ended_at: reason === "running" ? null : ended, currency: "USD", total: null, lines: null, browser_sessions: null, computer_intervals: null, infra_usd: null, reason });
+  if (!FINAL_STATES.includes(run.state)) return none("running");
+  const launch = await launchOf(snapshot, runId);
+  if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
+  const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
+  if (unbookedCli(records.entries as never)) return none("not_booked");
+  const turns = reflectRanges(records.submissions ?? [], records.entries);
+  const entries = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
+  // A workflow's decision receipts, read only when it made a decision: the model and provider each was answered on.
+  const receipts = booksDecisions(entries) ? new Map((await decisionsOverStore(snapshot, runId, BACKGROUND_CONTEXT)).map((receipt) => [receiptIdOf(receipt), receipt])) : undefined;
+  // Its computers in the same snapshot, an open one's time counted up to now; a store that keeps none (a test's) reads
+  // as none made.
+  const rows = snapshot.computerIntervals ? await snapshot.computerIntervals.forRun(runId) : [];
+  // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
+  const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
+  buildsOutside.seen?.("usage");
+  const { lines, total } = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[]);
+  const computers = computerIntervalsOf(rows, attempts);
+  return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
 }
 
 /** A purged run's usage as GET /runs/{run_id}/usage answers it (runusage/8): the answer its purge kept (keptRunUsage),

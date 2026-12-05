@@ -14,7 +14,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { billedStatus, parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);
@@ -40,9 +40,9 @@ async function paidRun(t, status) {
     replaySafe: false,
     run: async () => {
       try {
-        const response = await paidRequest(parallelSearchFee(10), async () => new Response("{}", { status }));
-        answers.push(response.status);
-        return `searched (${response.status})`;
+        await paidRequest(parallelSearchFee(10), async () => ({ billed: billedStatus(status) }));
+        answers.push(status);
+        return `searched (${status})`;
       } catch (error) {
         answers.push(String(error?.message ?? error));
         throw error;

@@ -25,7 +25,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { fillerTools, MAX_RESTARTS, suiteTools } = await import("../dist/runner/conformance/harness.js");
 const { deniedText } = await import("../dist/refusal-words.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(async () => {
@@ -295,7 +295,7 @@ async function paidRun(t, script, harness = HARNESSES[0]) {
   await server.agents.create({ id: "agent-1", name: "Paid" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   let sent = 0;
-  const search = { name: "search", replaySafe: false, run: async () => `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, new Response("{}", { status: 200 })))).status})` };
+  const search = { name: "search", replaySafe: false, run: async () => `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, { billed: true }))).kind})` };
   const asked = [];
   const spec = harness.specOf({ script, tools: { search, ...fillerTools() }, hooks: quiet });
   const loop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), runCap: { capUsd: () => undefined, modelOf: () => undefined, judged: (request) => void asked.push(request.spentUsd) } }), { restartLimit: MAX_RESTARTS });
@@ -339,7 +339,7 @@ test("under a cap with room for one paid search, a script's second search is ref
       replaySafe: false,
       run: async () => {
         try {
-          const text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, new Response("{}", { status: 200 })))).status})`;
+          const text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, { billed: true }))).kind})`;
           said.push(text);
           return text;
         } catch (error) {

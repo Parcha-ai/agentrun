@@ -1,7 +1,8 @@
 // The machine host: what a vendor writes to put computers on its machines. A host has eleven members: its descriptor
 // and its facts, five calls about its own machines (create, get, list, delete, exec), and four optional hooks (upload,
 // errorCode, extend, check). An exec host whose exec output is slow may also have download, a file's way out. A host
-// whose machines dial the server (facts.connect "dial") has no exec, no upload and no download.
+// whose machines dial the server (facts.connect "dial") has no exec, no upload and no download. A host whose machines
+// park by pause (facts.parks) has pause and resume too: a run's park pauses its computer, and attach resumes it.
 // HostedProvider (./hosted/provider.ts) owns everything else a ComputerProvider does: the spec's check, the daemon's
 // upload, install and start, the stdio bridge, the read-back and the probe, labels (packed where the host declares it),
 // list and attach, the deadline and extend, the wait after a delete, the sweep of a lost create, the Archil mount, and
@@ -33,9 +34,10 @@ export interface MachineHost {
 	 * carries req.name where the vendor can find it again by listing: the vendor's native name, or a label. A native name
 	 * the vendor already has throws exists (a REST host's named call: hosted/rest.ts), and the adapter adopts the machine
 	 * the name lists, as a retry does. An answer that never comes is not a machine the adapter forgets: it lists by
-	 * req.labels and deletes what it finds.
+	 * req.labels and deletes what it finds. machine: the machine as the vendor's answer reads it, where the answer holds
+	 * it whole (Daytona's POST /sandbox): the adapter starts from it, with no get.
 	 */
-	create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }>;
+	create(req: MachineRequest, ctx: HostCall): Promise<{ id: string; machine?: Machine }>;
 	/**
 	 * One machine as the vendor reads it now; undefined once the vendor no longer has it (not found is that, or a
 	 * HostError not_found), and for a record the vendor keeps of a machine that is deleted and will not come back
@@ -86,6 +88,15 @@ export interface MachineHost {
 	 * dials the server instead.
 	 */
 	exec?(id: string, argv: readonly string[], ctx: HostCall): Promise<MachineProcess>;
+	/**
+	 * argv run to its end as root in one call, as exec would run it with no input: its exit code and its output whole.
+	 * Optional, beside exec, where the vendor has such a call and it is cheaper than exec's pieces (Daytona's
+	 * process/execute, one request where a session command is four). The adapter runs every command that takes no input
+	 * through it (./hosted/process.ts runToExit); stdin it never has. Never retried by the host: a command may start
+	 * something (init), and a second run is not the first's. A vendor that gives its output as one text gives it as
+	 * stdout, stderr empty.
+	 */
+	run?(id: string, argv: readonly string[], ctx: HostCall): Promise<{ exitCode: number; stdout: string; stderr: string }>;
 	/**
 	 * Puts bytes at path in the machine, as root. Optional: a vendor with no file API leaves it out, and the adapter
 	 * streams the file through exec's stdin as base64 text, which root decodes (`base64 -d`, in coreutils and busybox).
@@ -143,6 +154,14 @@ export interface MachineHost {
 	 */
 	check?(spec: Partial<ComputerSpec>): Refusal[];
 	/**
+	 * With facts.parks "pause": parks a running machine with its memory, so its processes are there at resume. The
+	 * vendor's attached connections close (the stdio bridge with them), and get reads it stopped until resume. A machine
+	 * not running throws in the vendor's words.
+	 */
+	pause?(id: string, ctx: HostCall): Promise<void>;
+	/** With facts.parks "pause": runs a paused machine again, its processes as they were; one running already is ok. */
+	resume?(id: string, ctx: HostCall): Promise<void>;
+	/**
 	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
 	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
 	 * Optional: a host without it installs the daemon in every machine.
@@ -150,9 +169,27 @@ export interface MachineHost {
 	readonly bake?: MachineBake;
 }
 
-/** An image a bake made or found: its ref, as create takes it, and when the vendor drops it, if it does. */
+/**
+ * An image the vendor builds (MachineBake.build), named name: FROM image, the spec's, pinned to what it is now; the
+ * daemon's bytes at its path in the computer (root's, 0755), held to sha256 as the build copies it; and the entrypoint,
+ * whose script each machine of it runs as it boots (./hosted/scripts.ts bakedStart: it idles), at entrypoint.path.
+ */
+export interface BakeBuild {
+	name: string;
+	image: string;
+	daemon: Uint8Array;
+	sha256: string;
+	entrypoint: { path: string; script: string };
+}
+
+/**
+ * An image a bake made or found: its ref, as create takes it, and when the vendor drops it, if it does. build: the
+ * vendor's id of this one build, where a ref holds one build after another (Daytona's snapshot id, under a name a new
+ * build reuses), so a refusal is of that build alone.
+ */
 export interface BakedImage {
 	image: string;
+	build?: string;
 	expiresAt?: Date;
 }
 
@@ -163,12 +200,19 @@ export interface BakedImage {
  * whole (it may delete what a bake left half made, so the next bake of the name is made). forget deletes one. scope is
  * the account the images are of (a hash, never a key): one account's image is never named by another's create.
  * images lists this account's images whose names start with a prefix, where the vendor keeps images until they are
- * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes).
+ * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes). build, in snapshot's place, has
+ * the vendor build the image itself (BakeBuild): no seed machine; a create of it starts as one of a snapshot does, with
+ * ready. A host may keep more of the vendor's on a bake's image (Daytona's warm pool) in build and find, and let it go in
+ * forget: only ever on the image of the name it was given. warm keeps that at this host's own settings on an image the
+ * process baked already: the bake is the process's, shared by every provider of its key, while each host's settings
+ * are its own, so the adapter calls warm once per provider for an image it did not bake itself.
  */
 export interface MachineBake {
 	readonly scope: string;
-	snapshot(id: string, name: string, ctx: HostCall): Promise<BakedImage>;
+	snapshot?(id: string, name: string, ctx: HostCall): Promise<BakedImage>;
+	build?(req: BakeBuild, ctx: HostCall): Promise<BakedImage>;
 	find?(name: string, ctx: HostCall): Promise<BakedImage | undefined>;
+	warm?(image: string, ctx: HostCall): Promise<void>;
 	forget(image: string, ctx: HostCall): Promise<void>;
 	images?(prefix: string, ctx: HostCall): Promise<ListedBake[]>;
 }
@@ -261,6 +305,8 @@ export interface Machine {
 	 * janitor still ends it; gone: being deleted, ended, or failed (why says how).
 	 */
 	state: "starting" | "running" | "stopped" | "gone";
+	/** With facts.parks "pause": a stopped machine that is paused (its memory and processes kept), which resume runs again. */
+	parked?: true;
 	/** With facts.lifetime "vendor": when the vendor's timer ends it. */
 	endsAt?: Date;
 	/**
@@ -349,4 +395,22 @@ export interface HostFacts {
 	 * exec.
 	 */
 	connect?: "dial";
+	/**
+	 * The vendor refuses a create whose name a machine already carries (Daytona's 409), so no two machines of one request
+	 * are ever made: create asks no listing before the vendor, and the convergence reads run beside the start, settled
+	 * before create answers.
+	 */
+	uniqueNames?: true;
+	/**
+	 * The bridge carries ready: a child's create from a baked image runs ready in the bridge's own command (ready && the
+	 * daemon's stdio, ready's words on stderr) rather than as a command before it, where each command is a round trip of
+	 * its own (Daytona's session commands). The same check, as root, before init, with this create's sha256 its argument.
+	 */
+	readyInBridge?: true;
+	/**
+	 * pause: the host's machines park by pause, which keeps their memory and processes, and come back by resume. One
+	 * stopped otherwise (by its vendor) never comes back: attach answers it gone. The host has pause and resume. Absent:
+	 * none.
+	 */
+	parks?: "pause";
 }

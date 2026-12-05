@@ -11,7 +11,8 @@
 // Known limits: a redirect within one host is followed unasked (the host sent it); a host's first pages are counted by
 // hostname, so each subdomain has its own; and the hosts and origins a run's Robots holds are bounded (ROBOTS_HOSTS_HELD),
 // the oldest going first.
-import { type GuardOptions, hostOf, type PublicFetch } from "@parcha/agentrun-web";
+import type { GuardOptions, PublicFetch } from "@parcha/agentrun-web";
+import { hostOf } from "@parcha/agentrun-web/server";
 
 /** How many new pages of one host a run fetches before robots.txt is asked about the next. */
 export const ROBOTS_FREE_PAGES = 10;
