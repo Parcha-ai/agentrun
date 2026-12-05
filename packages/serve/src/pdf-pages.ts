@@ -151,7 +151,7 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
       const scale = size.width >= size.height ? `${MAX_PAGE_PX}:-2` : `-2:${MAX_PAGE_PX}`;
       const scaled = join(scratch, `scaled${ext === ".png" ? ".png" : ".jpg"}`);
       await run("ffmpeg", ["-v", "error", "-y", "-i", file, "-vf", `scale=${scale}`, "-frames:v", "1", scaled], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
-        throw new Error(`pdf_pages: ${name} is ${size.width}x${size.height}, over ${MAX_PAGE_PX} px on a side, and ffmpeg did not scale it: ${error.message.split("\n")[0]}`);
+        throw new Error(`pdf_pages: ${name} is ${size.width}x${size.height}, over ${MAX_PAGE_PX} px on a side, and ffmpeg did not scale it: ${hostless(error, located, scratch)}`);
       });
       page = new Uint8Array(await readFile(scaled));
     }
@@ -159,7 +159,7 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
     return { name, pageCount: 1, dpi: null, pages: [{ page: 1, image: `pages/${stem}/${out}` }], text: "" };
   }
   const info = await run("pdfinfo", [file], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
-    throw new Error(`pdf_pages: ${name} is not a PDF poppler reads: ${error.message.split("\n")[0]}`);
+    throw new Error(`pdf_pages: ${name} is not a PDF poppler reads: ${hostless(error, located, scratch)}`);
   });
   const pageCount = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1] ?? 0);
   const last = Math.min(maxPages, Math.max(pageCount, 1));
@@ -170,16 +170,27 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   const used = points > 0 ? Math.max(1, Math.min(dpi, Math.floor(((MAX_PAGE_PX - 2) * 72) / points))) : dpi;
   // pdftoppm pads its page numbers to the document's page count: drawn apart, then named by page.
   const out = await mkdtemp(join(scratch, "draw-"));
-  await run("pdftoppm", ["-png", "-r", String(used), "-f", "1", "-l", String(last), file, join(out, "p")], { signal, maxBuffer: 1 << 20, env: helperEnv() });
+  await run("pdftoppm", ["-png", "-r", String(used), "-f", "1", "-l", String(last), file, join(out, "p")], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
+    throw error.name === "AbortError" ? error : new Error(`pdf_pages: pdftoppm did not draw ${name}: ${hostless(error, located, scratch)}`);
+  });
   const pngs = (await readdir(out)).filter((f) => /^p-\d+\.png$/.test(f)).map((f) => ({ f, page: Number(/(\d+)\.png$/.exec(f)![1]) })).sort((a, b) => a.page - b.page);
   const pages: PdfPages["pages"] = [];
   for (const { f, page } of pngs) {
     await where.work.write(`pages/${stem}/${used}/${page}.png`, await readFile(join(out, f)));
     pages.push({ page, image: `pages/${stem}/${used}/${page}.png` });
   }
-  const { stdout } = await run("pdftotext", ["-l", String(last), "-enc", "UTF-8", file, "-"], { signal, maxBuffer: 16 << 20, env: helperEnv() });
+  const { stdout } = await run("pdftotext", ["-l", String(last), "-enc", "UTF-8", file, "-"], { signal, maxBuffer: 16 << 20, env: helperEnv() }).catch((error: Error) => {
+    throw error.name === "AbortError" ? error : new Error(`pdf_pages: pdftotext did not read ${name}: ${hostless(error, located, scratch)}`);
+  });
   const text = stdout.length > TEXT_CAP ? `${stdout.slice(0, TEXT_CAP - 1)}…` : stdout;
   return { name, pageCount, dpi: used, pages, text };
+}
+
+/** A helper program's failure, its first line, with no place on this server in it: the document's bytes (a scratch copy, or
+ *  the documents' own file) named by its path in the run or the documents (inputs/x.pdf), and the scratch folder as
+ *  `scratch`. It reaches the run's output (a call's error, a map's unreadable row), which never names a host path. */
+function hostless(error: Error, { file, rel }: Located, scratch: string): string {
+  return String(error.message).split("\n")[0].split(file).join(rel).split(scratch).join("scratch");
 }
 
 /** At most `limit` bytes of `file` from its start, read once: a file that grows while it is read is never read past them.
