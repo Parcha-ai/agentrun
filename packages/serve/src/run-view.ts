@@ -421,6 +421,8 @@ export interface RunView {
    *  the run's row and claim. "live": a runner holds it; "parked": nothing used it, an attach wakes it; "waiting": for a
    *  runner's claim. */
   pane?: "live" | "parked" | "waiting";
+  /** A live pane whose session works now: a turn its loop told begun (runner/journal-kinds.ts PANE_TURN) and not yet ended. */
+  paneBusy?: boolean;
   meta: RunViewMeta;
 }
 
@@ -613,9 +615,10 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
-  // A pane's status is its session's: live, it works and waits on its person in their TUI; parked, it waits for them to
-  // attach; before a runner's claim, queued.
-  if (run.pane) return run.pane === "live" ? { status: "working", state: "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
+  // A pane's status is its session's: live, it works while a turn of its session does and is between turns (working, idle:
+  // its person's next message is a follow-up in their TUI) once it ends; parked, it waits for them to attach; before a
+  // runner's claim, queued.
+  if (run.pane) return run.pane === "live" ? { status: "working", state: run.paneBusy ? "working" : "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
   // A paused workflow run finishes what it has in flight and starts nothing new until it is resumed (pause.ts). A held run
   // read without its directory (a view built for a count) has no mark to read.
   // One paused at its cap waits for a raise (budget.ts): input_required and waiting, with or without its process.

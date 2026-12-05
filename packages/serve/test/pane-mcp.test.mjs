@@ -179,6 +179,35 @@ test("web_search and web_fetch: the server searches and reads for the pane (offe
   assert.deepEqual((await both.listTools()).tools.map((tool) => tool.name).sort(), ["open_pull_request", "push_branch"], "no web given: no web tools");
 });
 
+test("a web call is the session's work while it runs: the pane's clock holds it from its start to its end, past any settle time", { timeout: 120_000 }, async (t) => {
+  const { activityClock } = await import("../dist/runner/activity-clock.js");
+  const clock = activityClock();
+  const told = [];
+  clock.onWork((working) => told.push(working));
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const mcp = await startPaneMcp({
+    web: {
+      web_search: async () => ({ ok: true, text: "" }),
+      web_fetch: async () => (await held, { ok: true, text: "# Example Domain" }),
+    },
+    journal: async () => undefined,
+    work: clock.work,
+    redact: (text) => text,
+  });
+  t.after(() => mcp.close());
+  const client = await connect(t, mcp.url, `Bearer ${mcp.token}`);
+  const fetching = client.callTool({ name: "web_fetch", arguments: { url: "https://example.com/" } });
+  for (const end = Date.now() + 10_000; !clock.busy() && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(clock.busy(), true, "the call is work as it starts");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(clock.busy(), true, "still work while it runs");
+  release();
+  assert.equal((await fetching).content[0].text, "# Example Domain");
+  assert.equal(clock.busy(), false, "its end ends the work");
+  assert.deepEqual(told, [true, false]);
+});
+
 test("a pane's web_fetch is the run's own, its public-host guard included: a loopback page is refused on the server, never fetched", async () => {
   const { paneFetch } = await import("../dist/runner/pane-web.js");
   // Its own path: a host's probe of a new loopback listener (GET /) is no fetch.
