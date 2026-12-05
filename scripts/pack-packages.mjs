@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMain } from './is-main.mjs';
 import { npmExecFile } from './npm-command.mjs';
 
-export const PACKED_DIRECTORIES = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'eve', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
+export const PACKED_DIRECTORIES = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'eve', 'workflow-ui', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
 
 /** Packs `directory` (under `root`/packages) into `out` with npm under `env`: packDirectory of the package's folder. */
 export function packPackage(root, directory, out, env = process.env) {
