@@ -91,9 +91,9 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
                 }} />
             </Field>
             {choice === TYPED && (
-              // Text may run to several lines (an llm call's prompt): its box keeps line breaks, and Ctrl or Cmd with Enter
-              // writes it, as leaving it does.
-              <DraftText one={!kinds.includes("string") && kinds.length > 0} code label={`${name} argument, typed`} value={current === undefined ? "" : String(current)}
+              // Text may run to several lines (an llm call's prompt): Shift with Enter breaks the line, and Enter writes it,
+              // as leaving it does, without a line break it ends on (a path's stray one would name another file).
+              <DraftText one={!kinds.includes("string") && kinds.length > 0} enterSaves code label={`${name} argument, typed`} value={current === undefined ? "" : String(current)}
                 placeholder={kinds.includes("string") ? "Text, or {a name}" : kinds.join(" or ")}
                 onCommit={(text) => {
                   const read = readArg(name, arg, text);
