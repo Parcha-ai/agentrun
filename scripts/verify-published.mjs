@@ -177,6 +177,23 @@ export async function installRegistryConsumer(consumer, { requested, root, regis
   return lock;
 }
 
+/** The workflow views take react and react-dom 18 or 19 as peers, and chord, which the server packages' consumer installs as their
+ *  peer, takes React 19.3.0 exactly as an optional peer of its own: npm can't resolve both in one install, so the views get a
+ *  registry consumer of their own, with the DSL and the React the repository's lockfile holds (verify-packages keeps them apart
+ *  the same way). `packages`: the plan's; `rootLock`: npmTree(root). */
+export const BROWSER_PACKAGES = ['workflow-ui'];
+export function registryConsumers(packages, rootLock) {
+  const together = packages.filter(pkg => !BROWSER_PACKAGES.includes(pkg.directory));
+  const dsl = packages.find(pkg => pkg.directory === 'dsl');
+  const views = packages.filter(pkg => BROWSER_PACKAGES.includes(pkg.directory)).map(pkg => {
+    const react = rootLock['node_modules/react']?.version;
+    const reactDom = rootLock['node_modules/react-dom']?.version;
+    assert.ok(react && reactDom, `pnpm-lock.yaml installs no react and react-dom for ${pkg.name}'s registry consumer`);
+    return { name: pkg.name, installed: [pkg, dsl], requested: [`${pkg.name}@${pkg.version}`, `${dsl.name}@${dsl.version}`, `react@${react}`, `react-dom@${reactDom}`] };
+  });
+  return { together, views };
+}
+
 // A canary from main, published under npm's `canary` dist-tag: <core>-canary.<run>.g<sha7>, one suffix on every package of the plan.
 const CANARY = /^\d+\.\d+\.\d+(-canary\.\d+\.g[0-9a-f]{7,40})$/;
 
@@ -235,9 +252,10 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
         // The Pi packages are peers of @parcha/agentrun-serve (pi-ai, pi-durable, chord) and of pi-browser: a host supplies
         // them, so the consumer does, at the versions the repository's lockfile holds.
         const rootLock = npmTree(root);
+        const { together, views } = registryConsumers(plan.packages, rootLock);
         const peers = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-agent-core', '@earendil-works/pi-tui', '@earendil-works/pi-ai', '@earendil-works/pi-durable', '@earendil-works/chord', 'typebox'].map(name => { const version = rootLock[`node_modules/${name}`]?.version; assert.ok(version, `the lockfile holds no ${name}`); return `${name}@${version}`; });
-        const lock = await installRegistryConsumer(consumer, { requested: [...plan.packages.map(pkg => `${pkg.name}@${pkg.version}`), ...peers], root, registry: plan.registry });
-        for (const pkg of plan.packages) assert.equal(lock.packages[`node_modules/${pkg.name}`].integrity, pkg.integrity, 'Installed archive integrity mismatch');
+        const lock = await installRegistryConsumer(consumer, { requested: [...together.map(pkg => `${pkg.name}@${pkg.version}`), ...peers], root, registry: plan.registry });
+        for (const pkg of together) assert.equal(lock.packages[`node_modules/${pkg.name}`].integrity, pkg.integrity, 'Installed archive integrity mismatch');
         await writeFile(join(consumer, 'deny-network.mjs'), `import net from 'node:net'; import http from 'node:http'; import https from 'node:https'; import {syncBuiltinESMExports} from 'node:module';
     const deny=()=>{throw new Error('Networking prohibited in registry smoke tests');};
     globalThis.fetch=deny;net.Socket.prototype.connect=deny;http.request=deny;http.get=deny;https.request=deny;https.get=deny;syncBuiltinESMExports();\n`);
@@ -247,6 +265,16 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
     assert.equal(typeof createJevRunner,'function');assert.equal(typeof startServe,'function');
     for(const scenario of ['billing','technical','ambiguous']){const {result}=await runTriageDemo(scenario);assert.equal(result.status,scenario==='ambiguous'?'escalated':'complete');}\n`);
         await exec(process.execPath, ['--import', './deny-network.mjs', 'smoke.mjs'], { cwd: consumer, timeout: 30_000, maxBuffer: 1024 * 1024 });
+        for (const view of views) {
+          const viewsConsumer = await mkdtemp(join(tmpdir(), 'agentrun-registry-views-'));
+          try {
+            const viewsLock = await installRegistryConsumer(viewsConsumer, { requested: view.requested, root, registry: plan.registry });
+            for (const pkg of view.installed) assert.equal(viewsLock.packages[`node_modules/${pkg.name}`].integrity, pkg.integrity, `Installed archive integrity mismatch beside ${view.name}`);
+            await writeFile(join(viewsConsumer, 'smoke.mjs'), `import assert from 'node:assert/strict'; const views = await import('${view.name}');
+    assert.equal(typeof views.WorkflowGraph, 'function'); assert.equal(typeof views.RunGraphView, 'function');\n`);
+            await exec(process.execPath, ['smoke.mjs'], { cwd: viewsConsumer, timeout: 30_000, maxBuffer: 1024 * 1024 });
+          } finally { await rm(viewsConsumer, { recursive: true, force: true }); }
+        }
       } finally { await rm(consumer, { recursive: true, force: true }); }
     }
     Object.assign(receipt, { status: 'passed', tag: plan.tag, packages: results, cleanRegistryInstall: selected === 'all' });
