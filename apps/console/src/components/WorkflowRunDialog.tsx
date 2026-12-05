@@ -26,8 +26,9 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
   const fields = useMemo(() => pathFields(agent.definition.workflow), [agent.definition.workflow]);
   const [field, setField] = useState(fields.length === 1 ? fields[0]! : "");
   const sentPaths = attachments.items.flatMap((x) => (x.file && !x.removing ? [x.file.path ?? x.name] : []));
-  const pathsKey = sentPaths.join("\n");
-  const paths = useMemo(() => placedPaths(pathsKey ? pathsKey.split("\n") : []), [pathsKey]);
+  // A key that keeps every name whole (a name may hold a newline), so the paths change only when the files do.
+  const pathsKey = JSON.stringify(sentPaths);
+  const paths = useMemo(() => placedPaths(JSON.parse(pathsKey) as string[]), [pathsKey]);
   // The paths the input holds now, and in which field, so the next change takes them out before it puts the new ones in.
   const placed = useRef<{ field: string; paths: string[] }>({ field: "", paths: [] });
   const typed = useRef(text);

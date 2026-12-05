@@ -58,7 +58,8 @@ export function pathFields(workflow: unknown): string[] {
 /** `text`, a run's input as JSON, with `field` holding the attached files' paths: the paths it held before (`before`,
  *  put there by an earlier call) taken out, what else the person put in it kept, and `after` added at its end. `field`
  *  "" takes `before` out of nothing and adds nothing. Null when `text` is not a JSON object, so it is left as typed.
- *  Text whose value would not change comes back as it was, its own layout kept. */
+ *  Text whose value would not change, or no paths for a field that holds no list (absent, null), comes back as it was,
+ *  its own layout kept. */
 export function withPaths(text: string, field: string, before: readonly string[], after: readonly string[]): string | null {
   if (!field) return text;
   let input: unknown;
@@ -66,9 +67,10 @@ export function withPaths(text: string, field: string, before: readonly string[]
   if (input === null || typeof input !== "object" || Array.isArray(input)) return null;
   const obj = input as Record<string, unknown>;
   const was = obj[field];
+  // Nothing to put in a field that holds no list (absent, null): it stays as it was.
+  if (!Array.isArray(was) && after.length === 0) return text;
   const kept = Array.isArray(was) ? was.filter((x) => typeof x !== "string" || !before.includes(x)) : [];
   const next = [...kept, ...after];
   if (Array.isArray(was) && was.length === next.length && was.every((x, i) => x === next[i])) return text;
-  if (was === undefined && next.length === 0) return text;
   return JSON.stringify({ ...obj, [field]: next }, null, 2);
 }

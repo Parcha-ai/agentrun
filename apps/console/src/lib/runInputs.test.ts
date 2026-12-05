@@ -41,5 +41,8 @@ describe("withPaths", () => {
   it("makes the field when the input has none, and moves nothing for no field", () => {
     expect(JSON.parse(withPaths("{}", "documents", [], ["inputs/a.pdf"])!)).toEqual({ documents: ["inputs/a.pdf"] });
     expect(withPaths("{}", "", [], ["inputs/a.pdf"])).toBe("{}");
+    const empty = '{"documents": null}';
+    expect(withPaths(empty, "documents", [], [])).toBe(empty);
+    expect(withPaths(empty, "documents", ["inputs/a.pdf"], [])).toBe(empty);
   });
 });

@@ -85,6 +85,14 @@ describe("WorkflowRunDialog", () => {
     expect(JSON.parse(page.input().value)).toEqual({ documents: ["inputs/a.pdf"], tags: [] });
   });
 
+  it("leaves the example as it is until a file is sent, a null list included", async () => {
+    const page = open(workflowWith({ documents: { type: ["array", "null"], items: { type: "string" } } }, { documents: null }));
+    expect(page.input().value).toBe(JSON.stringify({ documents: null }, null, 2));
+    await page.attach("a\nb.pdf");
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ documents: ["inputs/a\nb.pdf"] });
+  });
+
   it("says where the files land when the input has no list of paths", async () => {
     const page = open(workflowWith({ company: { type: "string" } }, { company: "Acme" }));
     await page.attach("a.pdf");
