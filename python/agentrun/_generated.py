@@ -546,6 +546,7 @@ __all__ = [
     "GetRunLearningResponseObjectProblemsItem",
     "GetRunLearningResponseObjectUsed",
     "GetRunLearningResponseObjectUsedWorkflowsItem",
+    "GetRunLearningResponseObjectWithheldItem",
     "GetRunLearningResponseObjectWorkflowsItem",
     "GetRunResponse",
     "GetRunTraceResponse",
@@ -3641,7 +3642,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunSummaryWorkflow | None
     workflow_calls: list[RunSummaryWorkflowCallsItem] | None
-    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held"] | None
+    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
 
 
 RunStatus: TypeAlias = "Literal[\"queued\", \"working\", \"paused\", \"input_required\", \"completed\", \"failed\", \"cancelled\"]"
@@ -6212,7 +6213,7 @@ class Run(_RunRequired, total=False):
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
-    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held"] | None
+    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
 
 
 class _RunResultRequired(TypedDict):
@@ -8592,6 +8593,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     seed_failed: Literal["unreadable", "not_copied", "other_disk"] | None
     seed_waited: Literal["ended", "timed_out"] | None
     learned_chars: int
+    withheld: list[GetRunLearningResponseObjectWithheldItem]
     merged: str | None
     workflows: list[GetRunLearningResponseObjectWorkflowsItem]
     corrections: int
@@ -8605,6 +8607,11 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
 
 class GetRunLearningResponseObject(_GetRunLearningResponseObjectRequired, total=False):
     graded: GetRunLearningResponseObjectGraded
+
+
+class GetRunLearningResponseObjectWithheldItem(TypedDict):
+    item: str
+    why: Literal["refused", "unjudged"]
 
 
 class _GetRunLearningResponseObjectWorkflowsItemRequired(TypedDict):
@@ -13246,6 +13253,7 @@ OPERATIONS: dict[str, Operation] = {
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getTemplateSample": Operation(method="GET", path="/templates/{template}/samples/{file}", path_params=("template", "file"), multi_segment=(), query=(), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getTriggerFiring": Operation(method="GET", path="/triggers/{trigger_id}/firings/{firing_id}", path_params=("trigger_id", "firing_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceArchil": Operation(method="GET", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13783,6 +13791,14 @@ class LocalResource(Group):
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""
         return self._call("getSuggestion", (suggestion_id,), None, {"name": name}, timeout=timeout)
+
+    @overload
+    def get_template_sample(self, template: str, file: str, *, stream: Literal[False] = False, timeout: float | None = None) -> bytes: ...
+    @overload
+    def get_template_sample(self, template: str, file: str, *, stream: Literal[True], timeout: float | None = None) -> StreamedResponse: ...
+    def get_template_sample(self, template: str, file: str, *, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
+        """A file one of a template package's samples names (GET /templates/{template}/samples/{file})."""
+        return self._call("getTemplateSample", (template, file), None, None, timeout=timeout, stream=stream)
 
     def get_trigger_conversation(self, trigger_id: str, key: str, *, timeout: float | None = None) -> GetTriggerConversationResponse:
         """One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key})."""
