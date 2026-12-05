@@ -1,0 +1,42 @@
+/* @parcha/agentrun-workflow-ui/styles.css, as scripts/build.mjs builds it: the classes the views use, from the
+   console's Tailwind theme (tailwind-preset.mjs) with no reset of the host's own elements (no preflight), the graph's
+   rules (graph.css), and .caps. Every rule is scoped under .agentrun-wf, which the host puts on an element around the
+   views; the colours, sizes and fonts are the design system's tokens (--card, --foreground, --radius-action, ...),
+   which the host defines, as the AgentRun consoles do. */
+/* With no preflight, the base layer is only the variables Tailwind's own utilities compose (--tw-translate-x, the ring's
+   and the shadow's, ...). */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* What the views take from the console's base layer: Tailwind's border defaults (a `border` class draws a solid line in
+   the border colour, and an element draws none of its own) and the design system's square corners. */
+*, ::before, ::after { border-width: 0; border-style: solid; border-color: hsl(var(--border)); border-radius: var(--radius) !important; }
+
+/* Mono caps: buttons, tabs, chips and small labels. */
+.caps { @apply font-mono uppercase tracking-[0.06em]; }
+/* JetBrains Mono's ligatures draw "==" as one long bar: code and the graph read character by character. */
+.font-mono, .caps, svg.wf { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+
+/* The graph's own colours (who works a node: Jev, Parallel, OpenRouter, a tool, an exit), at the console's values, in
+   the light theme and under .dark. Unscoped and of no specificity (:where), so a host's own value for an element wins;
+   a host that sets them for its light theme sets its dark ones under its own .dark selector too, since the .dark
+   default here applies on the .dark element and would hide values it inherits from :root. */
+:where(:root) { --wf-jev: 322 58% 51%; --wf-parallel: 174 72% 33%; --wf-openrouter: 239 70% 60%; --wf-tool: 207 70% 41%; --wf-exit: 251 55% 53%; }
+:where(.dark) { --wf-jev: 318 73% 61%; --wf-parallel: 172 66% 50%; --wf-openrouter: 234 89% 74%; --wf-tool: 206 83% 65%; --wf-exit: 253 100% 81%; }
+
+/* What the views take from preflight for their own controls: a button draws no background of the browser's, and a
+   control takes its text's font and colour from where it sits, so the variants that set neither read in a host with
+   no reset. A class on the control still wins (it is more specific). */
+button, input, select, textarea { font-family: inherit; font-size: 100%; font-weight: inherit; line-height: inherit; letter-spacing: inherit; color: inherit; }
+button { background-color: transparent; background-image: none; }
+/* And its block defaults: a list draws no bullets or indent and the text blocks no margins of the browser's, so a list,
+   a definition list or a heading sits where its classes put it. Element selectors under the root class stay below a
+   utility class, so `ml-*`, `list-disc` and the like still win. */
+ul, ol, menu { list-style: none; margin: 0; padding: 0; }
+dl, dd, h1, h2, h3, h4, h5, h6, p, blockquote, figure, pre, hr { margin: 0; }
+
+/* The console's reduced motion: the graph's working nodes stop pulsing when the user asks for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

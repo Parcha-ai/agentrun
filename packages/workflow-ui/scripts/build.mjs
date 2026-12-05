@@ -8,6 +8,10 @@
 // declarations, which tsc writes with each specifier as the source has it, each relative specifier gets the `.js` of the
 // file it names (or `/index.js`) and each `@dsl/<subpath>` the published name. A subpath the DSL does not publish for a
 // browser fails the build, so the package never names an entry its consumers cannot import.
+//
+// And dist/styles.css: Tailwind (the console's theme, src/styles/tailwind-preset.mjs) over the views' class names with no
+// preflight, the graph's rules (src/styles/graph.css), and src/styles/index.css, every rule then scoped under ROOT_CLASS
+// so the sheet styles the views and nothing of the host's around them.
 //   node scripts/build.mjs
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -43,6 +47,26 @@ export function rewriteDeclaration(text, file) {
   });
 }
 
+/** The class a host puts on an element around the views: every rule of dist/styles.css applies under it alone. */
+export const ROOT_CLASS = 'agentrun-wf';
+/** A PostCSS plugin that scopes every rule under `.${root}`: a rule already under it, a keyframe and a `:where(...)` rule
+ *  of no specificity (the colour defaults, which a host's own values win over) stay as they are. */
+export const scopeUnder = root => ({
+  postcssPlugin: 'scope-under-root',
+  Rule(rule) {
+    if (rule.parent?.type === 'atrule' && /keyframes$/i.test(rule.parent.name)) return;
+    rule.selectors = rule.selectors.map(selector => selector.startsWith(`.${root}`) || selector.startsWith(':where(') ? selector : `.${root} ${selector}`);
+  },
+});
+
+/** dist/styles.css's text. */
+export async function buildStyles() {
+  const [{ default: postcss }, { default: tailwindcss }, { default: preset }] = await Promise.all([import('postcss'), import('tailwindcss'), import('../src/styles/tailwind-preset.mjs')]);
+  const source = ['index.css', 'graph.css'].map(name => readFileSync(join(root, 'src/styles', name), 'utf8')).join('\n');
+  const config = { ...preset, content: [join(root, 'src/**/*.{ts,tsx}')], corePlugins: { preflight: false, container: false } };
+  return (await postcss([tailwindcss(config), scopeUnder(ROOT_CLASS)]).process(source, { from: join(root, 'src/styles/index.css') })).css;
+}
+
 const declarations = dir => readdirSync(dir).flatMap(name => {
   const path = join(dir, name);
   return statSync(path).isDirectory() ? declarations(path) : path.endsWith('.d.ts') ? [path] : [];
@@ -66,4 +90,5 @@ if (import.meta.main) {
   });
   execFileSync(process.execPath, [createRequire(import.meta.url).resolve('typescript/bin/tsc'), '-p', join(root, 'tsconfig.json')], { stdio: 'inherit' });
   for (const file of declarations(dist)) writeFileSync(file, rewriteDeclaration(readFileSync(file, 'utf8'), file));
+  writeFileSync(join(dist, 'styles.css'), await buildStyles());
 }
