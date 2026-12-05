@@ -28,6 +28,9 @@ const TOKEN = `not-a-secret-${"budget-bearer-0123"}`;
  *  a call's share of one from the minute's start). */
 const T0 = Date.UTC(2026, 11, 2, 12, 0, 45);
 
+/** An admission as the tests compare it: how long it waited, and its refusal's words when refused (its `release` aside). */
+const shape = ({ waitedMs, refused }) => ({ waitedMs, ...(refused !== undefined ? { refused } : {}) });
+
 /** A fake clock and a sleep on it: a sleep moves the clock to when it ends (never back), at once. */
 function clock(start = T0) {
   const at = { now: start, slept: [] };
@@ -49,7 +52,7 @@ test("an MCP call over a minute's budget waits for the minute's room and goes; r
   const budgets = fetchBudgets({ now: time.read, sleep: time.sleep, run: { minute: 2, hour: 3 }, workspace: { minute: 100, hour: 100 }, log: (line) => lines.push(line) });
   const scope = { run: "r1" };
   const call = () => budgets.wait(scope, HOST, { mostMs: ADMIT_WAIT_MS });
-  assert.deepEqual([await call(), await call()], [{ waitedMs: 0 }, { waitedMs: 0 }]);
+  assert.deepEqual([shape(await call()), shape(await call())], [{ waitedMs: 0 }, { waitedMs: 0 }]);
   // The third is over the minute: it waits until the minute's room (45 s at T0) and is counted then.
   const third = await call();
   assert.equal(third.refused, undefined, JSON.stringify(third));
@@ -64,7 +67,7 @@ test("an MCP call over a minute's budget waits for the minute's room and goes; r
   // web_fetch's reads of the host are refused on the same counter, in web_fetch's words.
   assert.match(budgets.admit(scope, HOST) ?? "", /^this run reached web_fetch's limit of 3 new pages an hour from public\.example/);
   // Another host has its own room.
-  assert.deepEqual(await budgets.wait(scope, "other.example", { mostMs: ADMIT_WAIT_MS }), { waitedMs: 0 });
+  assert.deepEqual(shape(await budgets.wait(scope, "other.example", { mostMs: ADMIT_WAIT_MS })), { waitedMs: 0 });
   // Logged as an MCP call's budget, once a lift: waits, then refused; ids and figures only, never the host.
   const said = lines.filter((line) => line.includes(`event=${MCP_BUDGET_EVENT}`));
   assert.match(said[0] ?? "", /event=mcp_call_budget run=r1 scope=run window=minute limit=2 until=\S+ then=waits/);
@@ -73,7 +76,7 @@ test("an MCP call over a minute's budget waits for the minute's room and goes; r
 
   // A stop ends a wait: the call is never counted.
   const stopped = fetchBudgets({ now: time.read, sleep: time.sleep, run: { minute: 1, hour: 100 }, log: () => undefined });
-  assert.deepEqual(await stopped.wait({ run: "r2" }, HOST, { mostMs: ADMIT_WAIT_MS }), { waitedMs: 0 });
+  assert.deepEqual(shape(await stopped.wait({ run: "r2" }, HOST, { mostMs: ADMIT_WAIT_MS })), { waitedMs: 0 });
   const stop = new AbortController();
   stop.abort(new Error("stopped by its run"));
   await assert.rejects(stopped.wait({ run: "r2" }, HOST, { mostMs: ADMIT_WAIT_MS, signal: stop.signal }), /stopped by its run/);
@@ -100,7 +103,8 @@ test("a call that waited for room and was refused after all (its custody checked
   const budgets = fetchBudgets({ now: time.read, sleep: time.sleep, run: { minute: 2, hour: 3 }, workspace: { minute: 100, hour: 100 }, log: () => undefined });
   const scope = { run: "r1", workspace: "team:one" };
   const call = () => budgets.wait(scope, HOST, { mostMs: ADMIT_WAIT_MS });
-  assert.deepEqual([await call(), await call()], [{ waitedMs: 0 }, { waitedMs: 0 }], "a call that did not wait has nothing to give back");
+  const first = [await call(), await call()];
+  assert.deepEqual(first.map(({ waitedMs, refused }) => [waitedMs, refused]), [[0, undefined], [0, undefined]], "admitted at once");
   const waited = await call();
   assert.ok(waited.waitedMs > 0 && waited.refused === undefined, JSON.stringify(waited));
   waited.release();
@@ -127,7 +131,7 @@ test("on the runner, a run's web_fetch reads and its MCP calls to one host share
   // And the other way: two MCP calls, then web_fetch's read of the host is refused on the run's counter.
   forgetFetchBudgets({ now: time.read, sleep: time.sleep, run: { minute: 2, hour: 100 }, workspace: { minute: 100, hour: 100 }, log: () => undefined });
   const calls2 = runnerWait("run-2", workspace("team:one"));
-  assert.deepEqual([await calls2(HOST, { mostMs: ADMIT_WAIT_MS }), await calls2(HOST, { mostMs: ADMIT_WAIT_MS })], [{ waitedMs: 0 }, { waitedMs: 0 }]);
+  assert.deepEqual([shape(await calls2(HOST, { mostMs: ADMIT_WAIT_MS })), shape(await calls2(HOST, { mostMs: ADMIT_WAIT_MS }))], [{ waitedMs: 0 }, { waitedMs: 0 }]);
   assert.match((await runnerAdmit("run-2", workspace("team:one"))(HOST)) ?? "", /^this run reached web_fetch's limit of 2 new pages a minute from public\.example/);
 
   // The workspace's runs together: run A's two reads, then run B's MCP call in the same workspace waits; run C in another
@@ -136,9 +140,9 @@ test("on the runner, a run's web_fetch reads and its MCP calls to one host share
   const startedAt = time.now;
   const a = runnerAdmit("run-a", workspace("team:one"));
   assert.deepEqual([await a(HOST), await a(HOST)], [undefined, undefined]);
-  assert.deepEqual(await runnerWait("run-c", workspace("team:two"))(HOST, { mostMs: ADMIT_WAIT_MS }), { waitedMs: 0 }, "another workspace is not held");
-  assert.deepEqual(await runnerWait("run-d", async () => ({ name: "user:9", by: "group" }))(HOST, { mostMs: ADMIT_WAIT_MS }), { waitedMs: 0 }, "nor another account's group");
-  assert.deepEqual(await runnerWait("run-e", async () => null)(HOST, { mostMs: ADMIT_WAIT_MS }), { waitedMs: 0 }, "nor a run of neither");
+  assert.deepEqual(shape(await runnerWait("run-c", workspace("team:two"))(HOST, { mostMs: ADMIT_WAIT_MS })), { waitedMs: 0 }, "another workspace is not held");
+  assert.deepEqual(shape(await runnerWait("run-d", async () => ({ name: "user:9", by: "group" }))(HOST, { mostMs: ADMIT_WAIT_MS })), { waitedMs: 0 }, "nor another account's group");
+  assert.deepEqual(shape(await runnerWait("run-e", async () => null)(HOST, { mostMs: ADMIT_WAIT_MS })), { waitedMs: 0 }, "nor a run of neither");
   assert.equal(time.now, startedAt, "none of them waited");
   const b = await runnerWait("run-b", workspace("team:one"))(HOST, { mostMs: ADMIT_WAIT_MS });
   assert.ok(b.waitedMs > 0 && b.refused === undefined, `the workspace's other run waited for its room: ${JSON.stringify(b)}`);
@@ -229,6 +233,18 @@ test("through the gateway: a call over the minute waits and is sent, booked at i
   assert.match(textOf(over), /reached the limit of 3 requests an hour/);
   assert.equal(priced.sent(), 3);
   assert.equal(room.paid.spentUsd(), 0.03, "the refused call was charged nothing");
+});
+
+test("through the gateway: a call admitted to its host's room and then refused before it leaves (its approval not saved) gives its count back: the room is the next call's", async (t) => {
+  const { gateway, sent } = await gatewayOn(t, { run: { minute: 2, hour: 3 }, workspace: { minute: 100, hour: 100 } });
+  const refusedOnce = await gateway.call("fake", "add", { a: 1, b: 2 }, { signal: signal(), callId: "c1", sending: async () => "The call was not sent: its approval could not be saved." });
+  assert.equal(refusedOnce.isError, true);
+  assert.equal(sent(), 0, "nothing was sent");
+  // The hour's three: the refused call took none of them.
+  const went = [];
+  for (const id of ["c2", "c3", "c4"]) went.push(textOf(await gateway.call("fake", "add", { a: 1, b: 2 }, { signal: signal(), callId: id, sending: async () => undefined })));
+  assert.deepEqual(went, ["3", "3", "3"], "three calls go in the hour's three: the refused one gave its count back");
+  assert.equal(sent(), 3);
 });
 
 test("through the gateway: a scope that can't be read refuses the call unsent, in words; a call stopped while it waits is answered stopped, unsent", async (t) => {

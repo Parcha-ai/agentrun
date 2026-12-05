@@ -781,27 +781,36 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     let leaving = args;
     const call = async (mark: () => Promise<string | undefined> = sending ?? (async () => undefined)) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
+      // Gives back the count its host's room took, for a call admitted that never left.
+      let release: (() => void) | undefined;
       const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, keys ? keys.out(tool, leaving) : leaving, signal, async () => {
         // Its host's room first, so a call the budget refuses spends no approval; it is never booked.
         const admitted = await admittedTo(url, signal);
         if (admitted.refused !== undefined) return admitted.refused;
+        release = admitted.release;
         // One that waited is checked again, as before its wait, since its wait let the owner disconnect or replace a
         // github_app server's App, remove the server, or a credential end: refused then, unsent, its approval unspent,
         // and the count it took given back.
         if (admitted.waitedMs > 0) {
           const again = await unsendableNow(server, tool, signal);
           if (again) {
-            admitted.release?.();
+            release?.();
             return again;
           }
         }
         outcome.waitedMs = admitted.waitedMs;
+        // Refused here (its approval not given, or not saved): unsent, and the count it took given back.
         const refused = await mark();
         went = refused === undefined;
+        if (!went) release?.();
         return refused;
       }, outcome, keys?.back);
-      // The request's own address check refused it after the mark: it never left, so nothing is booked.
-      if (outcome.unsent) went = false;
+      // The request's own address check refused it after the mark: it never left, so nothing is booked and its count is
+      // given back.
+      if (outcome.unsent) {
+        went = false;
+        release?.();
+      }
       raw = outcome.raw;
       return result;
     };

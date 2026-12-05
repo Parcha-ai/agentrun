@@ -22,8 +22,8 @@
 // budget. A call is not a page that can be read again later: one over a budget waits for room (wait) when room comes
 // within the bound its gateway gives (over a minute's budget it does, but for a burst wider than a minute's room), and
 // is refused unsent when it does not (a spent hour).
-// A call that waited and is then refused before it leaves (its credential's custody, checked again after the wait) gives
-// its count back (BudgetWait.release).
+// A call admitted and then refused before it leaves (its credential's custody, checked again after a wait; its approval not
+// given or not saved; its address refused) gives its count back (BudgetWait.release).
 // Logged as `mcp_call_budget`, once a counter's lift, as web_fetch's are, and apart from them: neither event's line hides
 // the other's. A server's listing at a save, and a meter's own read of its prices, are never counted.
 import { setTimeout as sleepFor } from "node:timers/promises";
@@ -71,12 +71,12 @@ export type FetchBudgets = {
   /** An MCP call's admission: counted for `scope` once `host` has room, waiting for it (`sleep`) when it comes within
    *  `mostMs` of the call (over a minute's budget it does), refused at once when it does not (a spent hour). Answers how
    *  long it waited and, when it is refused, the words that say so; counted only when admitted. A stop (`signal`)
-   *  throws its reason. One admitted after a wait answers `release` too. */
+   *  throws its reason. One admitted answers `release` too. */
   wait(scope: FetchScope, host: string, options: { mostMs: number; signal?: AbortSignal }): Promise<BudgetWait>;
 };
 /** How an MCP call's wait (FetchBudgets.wait) ended: `waitedMs` waited, then admitted, or refused in `refused`'s words.
- *  `release`, on one admitted after a wait: gives its count back, once, for a call refused before it leaves after all
- *  (what its wait let change: its credential's custody, checked again). */
+ *  `release`, on one admitted: gives its count back, once, for a call refused before it leaves after all (its credential's
+ *  custody, checked again after a wait; its approval; its address). */
 export type BudgetWait = { readonly waitedMs: number; readonly refused?: string; readonly release?: () => void };
 /** A refusal as admit weighs it: whose budget, which window, its limit, and when a read fits again (epoch ms). */
 type Over = { whose: "run" | "workspace" | "group"; window: "minute" | "hour"; limit: number; lift: number };
@@ -209,9 +209,8 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
         signal?.throwIfAborted();
         const at = now();
         const weighed = weigh(scope, host, at, "holding", (seen, fields) => log(logLine(MCP_BUDGET_EVENT, { ...fields, then: seen.lift > deadline ? "refused" : "waits" })));
-        // Admitted. One that waited may be refused after all by what changed meanwhile (mcp-gateway.ts checks it again),
-        // and then gives its count back.
-        if (!("over" in weighed)) return at > began ? { waitedMs: at - began, release: giveBack(weighed.counted) } : { waitedMs: 0 };
+        // Admitted. It may be refused after all before it leaves (mcp-gateway.ts), and then gives its count back.
+        if (!("over" in weighed)) return { waitedMs: at - began, release: giveBack(weighed.counted) };
         const { over } = weighed;
         // Room that comes within the wait's bound is waited for: a minute's does (it is at most a minute and a call's
         // share of one away), a spent hour's seldom. Room past it refuses the call now, never after a wait that could not
