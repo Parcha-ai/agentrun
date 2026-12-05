@@ -615,14 +615,16 @@ jobs:
     # The run helper's and the script jail's own Go tests (packages/serve/runas and its jail/), the unprivileged ones and,
     # as root, the privileged ones, on real files. A job of its own beside image-custody, which they used to run before
     # its image build: they need Go and sudo, not the image. On an x64 and an arm64 runner: the jail's seccomp filter has a
-    # table per architecture, and Node runs WebAssembly in the jail on each. It runs when image-custody does
-    # (.github/actions/changed-paths).
+    # table per architecture, and Node runs WebAssembly in the jail on each. Then the server's codemode suites with every
+    # script jailed (AGENTRUN_SCRIPT_JAIL=required) on the jail built here, on the build job's output. It runs when
+    # image-custody does (.github/actions/changed-paths).
+    needs: [build]
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -639,11 +641,14 @@ jobs:
         with:
           go-version-file: packages/serve/runas/go.mod
           cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.paths.outputs.run == 'true'
       # The Node the image runs: the jail's test runs it under every layer, WebAssembly and all.
       - uses: actions/setup-node@v4
         if: steps.paths.outputs.run == 'true'
         with:
           node-version: '24.22.3'
+          cache: pnpm
       # Verbose, so the log names each test with its PASS, or its SKIP and why. The pane's tier B tests (Landlock's signal
       # scope, ABI 6: a hosted pane's one path) must run on the x64 runner, whose kernel has ABI 8: there a skip fails.
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
@@ -660,6 +665,49 @@ jobs:
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
         run: sudo env "PATH=$PATH" CGO_ENABLED=0 GOCACHE="$RUNNER_TEMP/go-root-cache" GOFLAGS=-buildvcs=false go test -count=1 -v -run Privileged ./...
+      - if: steps.paths.outputs.run == 'true'
+        run: npm install --global npm@11.21.0 --ignore-scripts
+      - if: steps.paths.outputs.run == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          name: build-24.22.3
+          path: ${{ runner.temp }}/build
+      - name: The build job's output, for this tree and this Node
+        if: steps.paths.outputs.run == 'true'
+        run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
+      - name: The jail, built as the image builds it
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve/runas
+        env:
+          CGO_ENABLED: '0'
+        run: go build -trimpath -o "$RUNNER_TEMP/agentrun-jail" ./jail
+      # Every codemode script in a jailed child, or none: the jail's own suite (test/script-jail.test.mjs: confinement,
+      # the idle child, the kill, a child that says what no host says) and the codemode suites, each script jailed. As the
+      # runner's user, never root.
+      - name: The codemode suites with every script jailed (packages/serve, AGENTRUN_SCRIPT_JAIL=required)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        env:
+          AGENTRUN_SCRIPT_JAIL: required
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TELEMETRY: '0'
+        run: >-
+          node --test --test-concurrency=4 --import=./test/fixtures/sqlite-guard-register.mjs
+          test/script-jail.test.mjs test/codemode-python.test.mjs test/meta-tools.test.mjs
+          test/codemode-computer.test.mjs test/codemode-computer-served.test.mjs
+      # The same from the bundle npm packs (scripts/pack-stage.mjs), the one the image runs: the script host is a file of
+      # its own there, importing no chunk, and a script in either language runs jailed on it.
+      - name: A codemode script jailed from the packed bundle (packages/serve)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        env:
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TELEMETRY: '0'
+        run: >-
+          node --test --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
+          test/pack-stage.test.mjs
 
   pane-jail:
     # A Codex pane's app-server under the real pane jail (agentrun-jail pane, built here from packages/serve/runas/jail),
@@ -755,6 +803,13 @@ jobs:
         run: >-
           docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci
           -c 'sleep 600 & exec /usr/local/bin/agentrun-jail probe --victim $!'
+      # A codemode script through the jail from the image's own layout (packages/serve/docker/script-jail-check.mjs):
+      # JavaScript runs in a confined child, and Python answers the opt-in words where the image has no Monty.
+      - name: A codemode script runs jailed in the image
+        if: steps.paths.outputs.run == 'true'
+        run: >-
+          docker run --rm --user node --security-opt no-new-privileges -e AGENTRUN_SCRIPT_JAIL=required
+          --entrypoint /usr/bin/tini agentrun-custody:ci -- node /opt/agentrun/packages/serve/docker/script-jail-check.mjs
       # A pane's CLI in the image (agentrun-jail pane, packages/serve/runas/jail/pane.go), in the two shapes a host gives
       # it. With the run helper's capabilities (no_new_privs off, as Render and a plain Docker host start the image) the
       # pane runs as a slot's uid (tier A), and pane-rows, its program, exits 0 only if every reach is blocked (the
