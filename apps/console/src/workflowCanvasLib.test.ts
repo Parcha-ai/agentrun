@@ -149,6 +149,13 @@ describe("the issues drawn on nodes", () => {
       "/root/steps/1": { severity: "error", messages: ['root.steps[1] (judge): schema "Judge": property "question": a question needs a description (its instructions)', "interpolates {nosuch.thing}"] },
       "/root/steps/2": { severity: "error", messages: ['root.steps[1] (judge): schema "Judge": property "question": a question needs a description (its instructions)'] },
     });
+    // A child workflow's own schema of the same name is another schema: the parent's issue is not on the child's judge,
+    // and the child's issue (under its invocation's `workflow`) is on the child's judge alone.
+    const child = { v: 2, name: "c", schemas: { Judge: { type: "object" } }, root: { node: "chain", steps: [judge] } };
+    const nested = { ...doc, root: { node: "chain", steps: [code("a"), judge, { node: "workflow", label: "w", as: "w", out: "Pulled", input: {}, workflow: child }] } };
+    const nestedPaths = workflowGraph(nested).nodes.map((n) => n.path);
+    expect(Object.keys(issueMarks([{ path: "/schemas/Judge", message: "parent", severity: "error" }], nestedPaths, nested))).toEqual(["/root/steps/1"]);
+    expect(Object.keys(issueMarks([{ path: "/root/steps/2/workflow/schemas/Judge", message: "child", severity: "error" }], nestedPaths, nested))).toEqual(["/root/steps/2/workflow/root/steps/0"]);
     // A schema no node names is on none; a schema's id is unescaped from its pointer.
     expect(issueMarks([{ path: "/schemas/Unused", message: "x", severity: "error" }], paths, doc)).toEqual({});
     const slashed = { ...doc, schemas: { "a/b": { type: "object" } }, root: { node: "chain", steps: [{ ...judge, out: "a/b" }] } };
