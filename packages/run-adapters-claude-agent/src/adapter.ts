@@ -541,6 +541,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // dropping the stream at 5 minutes to ask again without one. Any other route keeps the CLI's own limit.
         ...(options.streamIdleMs ? { streamIdleMs: options.streamIdleMs } : {}),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
+        ...(spec.systemEachClaim ? { systemSnapshot: false } : {}),
         ...(provider ? { credential: async () => provider.credential(), gatewayUrl: provider.origin } : { login: { at: login!, models: io.models } }),
         executable,
         sdk,

@@ -22,7 +22,7 @@ const CUSTOMER = [
   "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
   "getObservations", "getOpenapi", "getRevisionSkills", "getRun", "getRunExport", "getRunGraph", "getRunLearning",
   "getRunLearningDiff", "getRunTrace", "getRunUsage", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
-  "getTemplate", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWrapped",
+  "getTemplate", "getTemplateSample", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWrapped",
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
   "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
