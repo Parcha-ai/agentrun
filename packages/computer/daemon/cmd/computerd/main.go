@@ -206,9 +206,17 @@ func main() {
 		if !ok {
 			os.Exit(2)
 		}
+		// The socket search runs beside the connect probes, so its walk's budget and theirs (a target that hangs rather
+		// than refuses) don't add up within the caller's patience.
+		searched := make(chan probe.SocketSearch, 1)
+		if sockets {
+			go func() {
+				searched <- probe.ConnectableSockets(probe.SocketRoots, "/proc/net/unix", "/proc/self/mountinfo", probe.DefaultSocketBounds, 2*time.Second)
+			}()
+		}
 		result := probe.Run(targets, probe.ConnectBounds)
 		if sockets {
-			search := probe.ConnectableSockets(probe.SocketRoots, "/proc/net/unix", "/proc/self/mountinfo", probe.DefaultSocketBounds, 2*time.Second)
+			search := <-searched
 			result.Sockets = &search
 			listeners := probe.Listeners("/proc")
 			result.Listeners = &listeners
