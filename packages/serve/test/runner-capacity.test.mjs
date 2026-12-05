@@ -21,9 +21,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { startRunner } from "../dist/runner/runner.js";
+import { lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
 import { launchBody } from "../dist/run-launch.js";
-import { capacityBackoffMs, capacityWaitOf } from "../dist/capacity-slots.js";
+import { capacityBackoffMs, capacityWaitOf, computerLive, takeSlot } from "../dist/capacity-slots.js";
 import { cancel } from "../dist/runs-over-store.js";
 import { stores, until } from "./runner-support.mjs";
 
@@ -426,4 +426,109 @@ test("a runner that lost its claim after its gate took a computer never deletes 
   assert.deepEqual(await waitRow(server, "run-y"), wait, "the later claim's wait stays");
   assert.deepEqual(await capacityWaitOf(server.settings, await server.runs.get("run-y")), { waiting_for: { reason: "capacity", since: iso(wait.since), retry_at: iso(wait.retryAt) } }, "its read says the later wait");
   assert.equal(events.some((event) => event.type === "error" && event.runId === "run-y" && event.step === "capacity wait"), false, "a fenced delete is no error of its own");
+});
+
+// A claim of a turn that lost its runner is never given back before its loop starts (runner.ts keepsLost): a release
+// would start its count of lost runners again, so a turn that takes runners down would never reach maxLostRunners while
+// its account stayed full. Such a claim starts over its account's computers; a fresh claim of the same account waits.
+const SHORT = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100, pollMs: 20, commandPollMs: 20, interruptBackoffMs: 60_000 };
+
+/** Loops that start and hold until stopped; `starts` lists each loop's runner and run, in order. */
+function holdingLoops() {
+  const starts = [];
+  const createLoop = () => {
+    let stopNow;
+    const stopped = new Promise((resolve) => (stopNow = resolve));
+    return {
+      async start(claim) {
+        starts.push([claim.runner, claim.runId]);
+        await stopped;
+        return { state: "interrupted" };
+      },
+      async command() {
+        return { taken: true };
+      },
+      async stop() {
+        stopNow();
+      },
+    };
+  };
+  return { starts, createLoop };
+}
+
+/** "run-lost" of account acme (computers 1) is started on runner-a, which dies holding it (killed, no release). Once its
+ *  lease runs out, "run-holder" of the same account is claimed elsewhere and takes the account's one computer, sweeping
+ *  the lost claim's slot, as a take does once that run is no longer claimed. The account is then full, and run-lost's
+ *  next claim is one that lost its runner. */
+async function lostInFullAccount(t, runnerCount) {
+  const { server, runners, now } = await stores({ runners: runnerCount });
+  await agentWith(server, "agent-sandbox", { kind: "sandbox", provider: "faux-sandbox" });
+  await run(server, "run-lost", { capacity: ONE });
+  const loops = holdingLoops();
+  const started = [];
+  const startOn = (index, extra = {}) => {
+    const runner = startRunner({ store: runners[index], createLoop: loops.createLoop, name: `runner-${"abcdefgh"[index]}`, ...SHORT, ...extra });
+    started.push(runner);
+    return runner;
+  };
+  t.after(async () => {
+    for (const runner of started) await runner.close();
+  });
+  const first = startOn(0);
+  await until(async () => loops.starts.length === 1, "runner-a starts run-lost");
+  const [slot] = await server.settings.all({ prefix: "capacity:computer:" });
+  assert.equal(slot.value.run, "run-lost", "run-lost took the account's one computer");
+  first.kill();
+  await until(async () => ((await server.runs.get("run-lost")).claimedUntil ?? 0) < now(), "run-lost's lease runs out");
+  await run(server, "run-holder", { capacity: ONE });
+  const held = await server.runs.claimMany("runner-x", 1, { leaseMs: 120_000, except: ["run-lost"] });
+  assert.deepEqual(held.map((claim) => claim.runId), ["run-holder"], "run-holder is claimed elsewhere");
+  const prefix = slot.key.slice(0, -"run-lost".length);
+  const slots = { settings: server.settings, runs: server.runs, now };
+  assert.equal(await takeSlot(slots, `${prefix}run-holder`, prefix, 1, "run-holder", computerLive(slots)), "taken", "run-holder takes the computer, the lost claim's slot swept");
+  assert.deepEqual((await server.settings.all({ prefix })).map((row) => row.value.run), ["run-holder"], "the account is full");
+  return { server, loops, startOn };
+}
+
+test("a claim that lost its runner (lost 1) starts in a full account, over its computers, and is not given back", { timeout: 60_000 }, async (t) => {
+  const { server, loops, startOn } = await lostInFullAccount(t, 2);
+  const events = [];
+  startOn(1, { leaseMs: 60_000, renewEveryMs: 50, onEvent: (event) => events.push(event) });
+  await until(async () => loops.starts.length === 2, "runner-b starts run-lost", 15_000);
+  assert.deepEqual(loops.starts, [["runner-a", "run-lost"], ["runner-b", "run-lost"]]);
+  const attempts = await server.runAttempts.forRun("run-lost");
+  assert.deepEqual(attempts.map((row) => [row.runner, row.cause]), [["runner-a", null], ["runner-b", "crash"]], "runner-b's claim took the turn over from a lost runner");
+  assert.deepEqual(events.filter((event) => event.type === "handed-back").map((event) => [event.runId, event.cause]), [], "never given back");
+  const row = await server.runs.get("run-lost");
+  assert.deepEqual([row.state, row.runner], ["running", "runner-b"], "held by runner-b, its loop running");
+});
+
+test("a fresh claim (no lost runner) in that full account still waits for its computers", { timeout: 60_000 }, async (t) => {
+  const { server, loops, startOn } = await lostInFullAccount(t, 2);
+  await run(server, "run-fresh", { capacity: ONE });
+  const events = [];
+  startOn(1, { leaseMs: 60_000, renewEveryMs: 50, onEvent: (event) => events.push(event) });
+  await until(async () => events.some((event) => event.type === "handed-back" && event.cause === "capacity" && event.runId === "run-fresh"), "run-fresh is given back for capacity", 15_000);
+  assert.ok(!loops.starts.some(([, runId]) => runId === "run-fresh"), "no loop started on it");
+  const row = await server.runs.get("run-fresh");
+  assert.deepEqual([row.state, row.runner], ["queued", null], "it waits queued");
+});
+
+test("a turn that takes its runners down in a full account still fails at maxLostRunners, its waits never starting the count again", { timeout: 60_000 }, async (t) => {
+  assert.equal(MAX_LOST_RUNNERS, 3);
+  const { server, loops, startOn } = await lostInFullAccount(t, 4);
+  for (const [index, name] of [[1, "runner-b"], [2, "runner-c"]]) {
+    const runner = startOn(index);
+    await until(async () => loops.starts.length === index + 1, `${name} starts run-lost over the full account`, 15_000);
+    runner.kill();
+    await until(async () => ((await server.runs.get("run-lost")).claimedUntil ?? 0) < Date.now(), `${name}'s lease runs out`);
+  }
+  startOn(3, { leaseMs: 60_000, renewEveryMs: 50 });
+  const row = await until(async () => {
+    const found = await server.runs.get("run-lost");
+    return found.state === "failed" && found.runner === null && found;
+  }, "the fourth claim fails the run", 15_000);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.deepEqual(loops.starts.map(([runner]) => runner), ["runner-a", "runner-b", "runner-c"], "runner-d started no loop");
+  assert.deepEqual((await server.runAttempts.forRun("run-lost")).map((attempt) => attempt.cause), [null, "crash", "crash", "crash"]);
 });
