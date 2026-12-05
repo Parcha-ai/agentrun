@@ -138,7 +138,7 @@ func TestConnectableSocketsListsThoseThatAcceptByTheirRealPathAndTypeAndNoOther(
 		"0000000000000000: 00000002 00000000 00000000 0002 01 12348\n"+
 		"0000000000000000: 00000002 00000000 00010000 0001 01 12349 @pso-no-one-listens\n")
 
-	search := probe.ConnectableSockets([]string{dir}, netUnix, noMounts, probe.SocketBounds{Entries: 1000, Depth: 8}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{dir}, netUnix, noMounts, probe.SocketBounds{Entries: 1000}, 2*time.Second)
 	want := set("dgram "+dgram, "seqpacket "+seqpacket, "stream "+stream, "stream "+named, "stream "+abstract, "stream "+spaced)
 	if got := listed(search); got != want {
 		t.Fatalf("ConnectableSockets = %s; want %s (not the dead socket, the file, the link again or the abstract name no one listens on)", got, want)
@@ -161,10 +161,6 @@ func TestConnectableSocketsSaysWhichRootItCouldNotSearchWholeAndGivesEachRootIts
 			t.Fatal(err)
 		}
 	}
-	deep := shortDir(t)
-	if err := os.MkdirAll(filepath.Join(deep, "a", "b", "c"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	small := shortDir(t)
 	socket := filepath.Join(small, "s.sock")
 	l, err := net.Listen("unix", socket)
@@ -173,13 +169,13 @@ func TestConnectableSocketsSaysWhichRootItCouldNotSearchWholeAndGivesEachRootIts
 	}
 	defer l.Close()
 
-	search := probe.ConnectableSockets([]string{big, deep, small}, table(t, ""), noMounts, probe.SocketBounds{Entries: 10, Depth: 2}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{big, small}, table(t, ""), noMounts, probe.SocketBounds{Entries: 10}, 2*time.Second)
 	if got := listed(search); got != "stream "+socket {
 		t.Fatalf("ConnectableSockets = %s; want the socket in the root after the large one, searched with its own budget", got)
 	}
 	words := strings.Join(search.Incomplete, "; ")
-	if len(search.Incomplete) != 2 || !strings.Contains(words, big) || !strings.Contains(words, "10 entries") || !strings.Contains(words, deep) || !strings.Contains(words, "deeper than 2") {
-		t.Fatalf("Incomplete = %q; want the large root (its entry budget) and the deep one (its depth), each named", search.Incomplete)
+	if len(search.Incomplete) != 1 || !strings.Contains(words, big) || !strings.Contains(words, "10 entries") {
+		t.Fatalf("Incomplete = %q; want the large root alone, by its entry budget", search.Incomplete)
 	}
 	// The root itself, then many and 8 of its files fill the 10: the words name the folder that filled the budget.
 	if !strings.Contains(words, "(most under "+many+" 9)") {
@@ -233,7 +229,7 @@ func TestConnectableSocketsNamesTheThreeHeaviestFoldersOfAStoppedWalkMostFirst(t
 		t.Fatal(err)
 	}
 
-	search := probe.ConnectableSockets([]string{root}, table(t, ""), noMounts, probe.SocketBounds{Entries: 15, Depth: 8}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), noMounts, probe.SocketBounds{Entries: 15}, 2*time.Second)
 	want := fmt.Sprintf("(most under %s 5, %s 4, %s 3)", filepath.Join(root, "b"), filepath.Join(root, "c"), filepath.Join(root, "d"))
 	if len(search.Incomplete) != 1 || !strings.HasSuffix(search.Incomplete[0], want) {
 		t.Fatalf("Incomplete = %q; want the stopped walk to end %q: the three heaviest, most first, and not a (2 entries)", search.Incomplete, want)
@@ -277,7 +273,7 @@ func TestConnectableSocketsSkipsProcAndSysfsButWalksTheMountsBelowThem(t *testin
 		t.Fatal(err)
 	}
 
-	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Entries: 10, Depth: 8}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Entries: 10}, 2*time.Second)
 	if got := listed(search); got != "stream "+reached {
 		t.Fatalf("ConnectableSockets = %s; want the socket on the tmpfs below proc, and not the one in sysfs", got)
 	}
@@ -316,7 +312,7 @@ func TestConnectableSocketsWalksEachMountBelowASkippedFolderOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Entries: 10, Depth: 8}, 2*time.Second)
+	search := probe.ConnectableSockets([]string{root}, table(t, ""), mountinfo, probe.SocketBounds{Entries: 10}, 2*time.Second)
 	if len(search.Incomplete) != 0 {
 		t.Fatalf("Incomplete = %q; want none: each mount below p walked once is 8 entries", search.Incomplete)
 	}
