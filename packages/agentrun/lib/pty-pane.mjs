@@ -56,6 +56,8 @@ export function screenModes() {
   let alt;
   let drew;
   let pushes;
+  // The CLI's own asks of the terminal's attributes (primary DA, ESC[c), whose answers the stop knows to read past.
+  let asked = 0;
   const reset = () => ((alt = false), (drew = false), (pushes = [0, 0]));
   reset();
   // An escape sequence cut by the end of a write, read whole with the next.
@@ -65,11 +67,15 @@ export function screenModes() {
     const csi = /^\x1b\[([<=>?]?)([\d;:]*)[ -/]*([@-~])$/.exec(seq);
     if (!csi) return;
     const [, mark, params, final] = csi;
+    if (mark === "" && final === "c" && (params === "" || params === "0")) asked += 1;
     if (mark === "?" && (final === "h" || final === "l") && params.split(";").some((p) => p === "1049" || p === "1047" || p === "47")) alt = final === "h";
     else if (final === "u" && mark === ">") pushes[alt ? 1 : 0] += 1;
     else if (final === "u" && mark === "<") pushes[alt ? 1 : 0] = Math.max(0, pushes[alt ? 1 : 0] - (Number(params) || 1));
   };
   return {
+    get asked() {
+      return asked;
+    },
     write(bytes) {
       const s = carry + Buffer.from(bytes).toString("latin1");
       carry = "";
@@ -107,6 +113,9 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
   let onData;
   let onResize;
   const modes = screenModes();
+  // The terminal's answers to an attributes ask read while attached (each sent on to the CLI).
+  let answered = 0;
+  const DA = /\x1b\[\?[\d;]*c/g;
   return {
     get columns() {
       return stdout.columns || 80;
@@ -120,7 +129,11 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
     // down a row, scrolling at the bottom, in the same column; the tty leaves it alone.
     write: (bytes) => (modes.write(bytes), stdout.write(Buffer.from(Buffer.from(bytes).toString("latin1").replaceAll("\n", "\x1bD"), "latin1"))),
     start(input, resize) {
-      onData = (chunk) => input(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      onData = (chunk) => {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        answered += bytes.toString("latin1").match(DA)?.length ?? 0;
+        input(bytes);
+      };
       onResize = () => resize();
       stdin.setRawMode?.(true);
       stdin.on("data", onData);
@@ -128,17 +141,22 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
       stdout.on("resize", onResize);
     },
     /** Undoes the CLI's screen, then asks the terminal its attributes (`\x1b[c`) and reads until it answers: a terminal
-     *  answers in order, so the answers to the CLI's last queries are read here, not left for the shell to read as typed. */
+     *  answers in order, so the answers to the CLI's last queries are read here, not left for the shell to read as typed.
+     *  An ask of the CLI's own still unanswered is answered first, in the same words: the reading goes on past each. */
     async stop(how) {
       stdin.off("data", onData);
       stdout.off("resize", onResize);
       stdout.write(`${modes.restore(how)}\x1b[c`);
+      let awaited = Math.max(0, modes.asked - answered) + 1;
       await new Promise((resolve) => {
         let seen = "";
         const done = () => (clearTimeout(timer), stdin.off("data", drain), resolve());
         const drain = (chunk) => {
-          seen = (seen + Buffer.from(chunk).toString("latin1")).slice(-64);
-          if (/\x1b\[\?[\d;]*c/.test(seen)) done();
+          seen += Buffer.from(chunk).toString("latin1");
+          awaited -= seen.match(DA)?.length ?? 0;
+          // What follows the last whole answer, which may be the start of one cut by the read.
+          seen = seen.slice(Math.max(seen.lastIndexOf("c") + 1, seen.length - 64));
+          if (awaited <= 0) done();
         };
         const timer = setTimeout(done, DRAIN_MS);
         stdin.on("data", drain);

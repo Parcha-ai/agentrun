@@ -418,6 +418,38 @@ test("the stop reads the terminal's answers to the CLI's last queries before it 
   assert.equal(stdin.raw, false);
   assert.deepEqual(typed, [], "the answers were not sent to the CLI as keys");
 
+  // The CLI asked the terminal's attributes itself (agy does as it starts), and its answer had not come at the leave: that
+  // answer does not end the reading, the stop's own does.
+  const asked = tty({ answers: false });
+  const cli = processTerminal(asked.stdin, asked.stdout);
+  cli.start(() => undefined, () => undefined);
+  cli.write(Buffer.from("\x1b[>q\x1b[c\x1b[?2026$p", "latin1"));
+  let left = false;
+  const leaving = cli.stop().then(() => (left = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  asked.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(left, false, "the CLI's own answer came first: still reading");
+  asked.stdin.emit("data", Buffer.from("\x1b[?2026;2$y"));
+  asked.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await leaving;
+
+  // One answered while attached is not waited for again.
+  const answered = tty({ answers: false });
+  const typed2 = [];
+  const other2 = processTerminal(answered.stdin, answered.stdout);
+  other2.start((bytes) => typed2.push(bytes), () => undefined);
+  other2.write(Buffer.from("\x1b[c", "latin1"));
+  answered.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  assert.equal(typed2.length, 1, "the answer went to the CLI");
+  let done2 = false;
+  const leaving2 = other2.stop().then(() => (done2 = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  answered.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done2, true, "its own answer alone ends the reading");
+  await leaving2;
+
   // A terminal that never answers is let go all the same.
   const mute = tty({ answers: false });
   const other = processTerminal(mute.stdin, mute.stdout);
