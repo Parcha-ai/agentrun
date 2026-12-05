@@ -48,7 +48,8 @@ const declarations = dir => readdirSync(dir).flatMap(name => {
   return statSync(path).isDirectory() ? declarations(path) : path.endsWith('.d.ts') ? [path] : [];
 });
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// The command builds; its tests import the helpers above. The workspace's Node (>=24.22.3) sets import.meta.main.
+if (import.meta.main) {
   rmSync(dist, { recursive: true, force: true });
   const external = [...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.peerDependencies ?? {})].filter(name => name !== DSL);
   await build({
