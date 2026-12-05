@@ -13,8 +13,8 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
 import { runProcessRedactor } from "./redact.js";
-import { journalReaderOf as readerOf } from "./big-reads.js";
-import { Channel } from "./run-channel.js";
+import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
+import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
@@ -57,12 +57,20 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
 
+/** The first of the claim's journal calls refused, a commit past the channel's frame (commitWithin) or a read with no
+ *  room for its answer (heldReads): the claim's start answers for it (startAnswer). */
+let refusal: TurnTooLarge | ReadsBusy | undefined;
+const refused = (error: unknown): never => {
+  if (error instanceof TurnTooLarge || error instanceof ReadsBusy) refusal ??= error;
+  throw error;
+};
+
 /** The run's journal, the runner's of the claim: every write and read made there, under its fence. */
 function remoteJournal(claim: Claim): Journal {
   return {
-    ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args)),
+    ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args).catch(refused)),
     async commit(batches, receive) {
-      const { result, seqs } = (await channel.call("journal", "commit", [batches])) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
+      const { result, seqs } = (await commitWithin(() => channel.call("journal", "commit", [batches])).catch(refused)) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
       for (const [index, seq] of seqs) receive(index, seq);
       return result;
     },
@@ -147,7 +155,7 @@ channel.expose("loop", async (method, args) => {
         channel.post("runner", "live", [state, keeps]);
       }, LIVE_POLL_MS);
       try {
-        return await loop.start(init.claim);
+        return await startAnswer(loop.start(init.claim), () => refusal);
       } finally {
         clearInterval(poll);
       }

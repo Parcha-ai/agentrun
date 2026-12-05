@@ -765,8 +765,8 @@ async function pagedWithin(cap: PageCap | undefined, method: string, limit: unkn
 }
 
 /** How `answer` (data alone) crosses to the run's process: as itself, or, past what one page may hold (`cap.bytes`, half
- *  the frame), as a stand-in its process pulls in pieces (big-reads.ts). One past what a read may carry fails in words
- *  naming its size. `body`: its serialized bytes, when already made. Without them it is serialized only when its bound
+ *  the frame), as a stand-in its process pulls in pieces (big-reads.ts), once there is room to hold it (a promise of
+ *  it). One past what a read may carry fails in words naming its size. `body`: its serialized bytes, when already made. Without them it is serialized only when its bound
  *  is past a page (sizedData), so a read the size of a record is not serialized twice. */
 function crossing(cap: PageCap | undefined, answer: unknown, body?: Uint8Array): unknown {
   if (!cap) return dataOnly(answer);
