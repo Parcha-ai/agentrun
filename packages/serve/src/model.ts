@@ -312,7 +312,10 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
     // ids whole refuses every such model ("Invalid model name passed in model=agent-model/…").
     const routed = !configured && id !== undefined && id.startsWith(`${MODEL_PROVIDER}/`) && id.length > MODEL_PROVIDER.length + 1;
     const sent = routed ? id.slice(MODEL_PROVIDER.length + 1) : id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
-    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(id && slash > 0 ? { namedProvider: id.slice(0, slash) } : {}) };
+    // The route prefix names no vendor either: the model's wire and price are read from its id (gatewayWire,
+    // catalogPrice), as AGENT_MODEL's, so a Claude model behind it goes on Messages.
+    const vendor = id && slash > 0 ? id.slice(0, slash) : undefined;
+    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(vendor && vendor !== MODEL_PROVIDER ? { namedProvider: vendor } : {}) };
   }
   if (!named) return { why: withPlanWords(env, harness, `${none}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}${ADD_A_KEY}`), host: true, needs: "key" };
   const slash = named.indexOf("/");
