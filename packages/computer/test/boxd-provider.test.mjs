@@ -66,6 +66,7 @@ function recorder(answers = {}) {
 		},
 		files: { upload: call("files.upload") },
 		fs: {
+			stat: call("fs.stat"),
 			readStream: (...args) => {
 				calls.push(["fs.readStream", ...args]);
 				return answers["fs.readStream"](...args);
@@ -409,19 +410,46 @@ function chunked(chunks, error) {
 	return { seen, stream };
 }
 
-test("download reads the file whole through boxd's fs.readStream, as the machine's user that exec runs as", async () => {
+/** A stream that gives one byte, then waits for release() before its second: a connection that stalls between chunks. */
+function stalled() {
+	const seen = { stopped: false };
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	const stream = (async function* () {
+		try {
+			yield new Uint8Array(1);
+			await gate;
+			yield new Uint8Array(1);
+		} finally {
+			seen.stopped = true;
+		}
+	})();
+	return { seen, stream, release };
+}
+
+const COPY = "/run/agentrun-read/0f";
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("download reads the file whole through boxd's fs.readStream, as the machine's user that exec runs as, into one buffer of its stat size", async () => {
 	const { seen, stream } = chunked([new Uint8Array([1, 2]), new Uint8Array([3]), new Uint8Array([4, 5, 6])]);
-	const { rec, host } = setup({}, { "fs.readStream": () => stream });
+	const { rec, host } = setup({}, { "fs.stat": { size: 6 }, "fs.readStream": () => stream });
 	assert.equal(typeof host.download, "function", "boxd has a download, so a big files.read leaves exec's slow stdout");
-	assert.deepEqual([...(await host.download("m-1", "/run/agentrun-read/0f", ctx, 6))], [1, 2, 3, 4, 5, 6]);
-	assert.deepEqual(rec.calls, [["fs.readStream", "m-1", "/run/agentrun-read/0f"]]);
+	assert.deepEqual([...(await host.download("m-1", COPY, ctx, 10))], [1, 2, 3, 4, 5, 6]);
+	assert.deepEqual(rec.calls, [
+		["fs.stat", "m-1", COPY],
+		["fs.readStream", "m-1", COPY],
+	]);
 	assert.equal(seen.stopped, true);
 });
 
-test("a download past maxBytes throws limit at the chunk that crossed it and stops boxd's stream there", async () => {
+test("a download past maxBytes throws limit: at once by its stat, else at the chunk that crossed it, which stops boxd's stream there", async () => {
+	const big = setup({}, { "fs.stat": { size: 7 }, "fs.readStream": () => assert.fail("no read of a file stat says is past maxBytes") });
+	await assert.rejects(big.host.download("m-1", COPY, ctx, 6), (error) => error.code === "limit" && /7 bytes/.test(error.message) && /6/.test(error.message));
 	const { seen, stream } = chunked([new Uint8Array(4), new Uint8Array(4), new Uint8Array(4), new Uint8Array(4)]);
-	const { host } = setup({}, { "fs.readStream": () => stream });
-	await assert.rejects(host.download("m-1", "/run/agentrun-read/0f", ctx, 6), (error) => {
+	const grew = setup({}, { "fs.stat": { size: 6 }, "fs.readStream": () => stream });
+	await assert.rejects(grew.host.download("m-1", COPY, ctx, 6), (error) => {
 		assert.equal(error.code, "limit", `${error.name}: ${error.message}`);
 		assert.match(error.message, /\/run\/agentrun-read\/0f/);
 		assert.match(error.message, /more than 6 bytes/);
@@ -429,34 +457,44 @@ test("a download past maxBytes throws limit at the chunk that crossed it and sto
 	});
 	assert.equal(seen.pulled, 2, "no chunk is asked for after the one that crossed maxBytes");
 	assert.equal(seen.stopped, true, "the stream is stopped, which cancels boxd's transfer");
+	const short = chunked([new Uint8Array(4)]);
+	const cut = setup({}, { "fs.stat": { size: 6 }, "fs.readStream": () => short.stream });
+	await assert.rejects(cut.host.download("m-1", COPY, ctx, 10), (error) => error.code === "vendor" && /4 bytes/.test(error.message) && /6/.test(error.message));
 });
 
-test("a download whose caller aborts, or whose bound passes, between chunks stops boxd's stream; boxd's own error comes as it came", async () => {
+test("a download stalled between chunks ends at the caller's abort or its bound, not at the next chunk, and boxd's stream is stopped once it moves", async () => {
 	const stop = new AbortController();
-	const aborting = chunked([new Uint8Array(1), new Uint8Array(1), new Uint8Array(1)]);
-	const first = setup({}, { "fs.readStream": () => aborting.stream });
+	const aborted = stalled();
+	const first = setup({}, { "fs.stat": { size: 2 }, "fs.readStream": () => aborted.stream });
+	const reading = first.host.download("m-1", COPY, { timeoutMs: 60_000, signal: stop.signal }, 10);
+	for (let i = 0; i < 5; i++) await tick();
 	stop.abort();
-	await assert.rejects(first.host.download("m-1", "/run/agentrun-read/0f", { timeoutMs: 5_000, signal: stop.signal }, 10), (error) => error.code === "aborted");
-	assert.equal(aborting.seen.stopped, true);
-	assert.ok(aborting.seen.pulled < 3, "stopped before the last chunk");
-	let lateStopped = false;
-	const slow = (async function* () {
-		try {
-			yield new Uint8Array(1);
-			await new Promise((resolve) => setTimeout(resolve, 60));
-			yield new Uint8Array(1);
-			yield new Uint8Array(1);
-		} finally {
-			lateStopped = true;
-		}
-	})();
-	const late = setup({}, { "fs.readStream": () => slow });
-	await assert.rejects(late.host.download("m-1", "/run/agentrun-read/0f", { timeoutMs: 20 }, 10), (error) => error.code === "timeout" && /20 ms/.test(error.message));
-	assert.equal(lateStopped, true);
+	await assert.rejects(reading, (error) => error.code === "aborted");
+	assert.equal(aborted.seen.stopped, false, "the SDK's stream is still waiting on boxd");
+	aborted.release();
+	for (let i = 0; i < 5; i++) await tick();
+	assert.equal(aborted.seen.stopped, true, "stopped once it moves, which cancels boxd's call");
+	const late = stalled();
+	const second = setup({}, { "fs.stat": { size: 2 }, "fs.readStream": () => late.stream });
+	const started = Date.now();
+	await assert.rejects(second.host.download("m-1", COPY, { timeoutMs: 30 }, 10), (error) => error.code === "timeout" && /30 ms/.test(error.message));
+	assert.ok(Date.now() - started < 1_000, "ended at its bound");
+	late.release();
+	for (let i = 0; i < 5; i++) await tick();
+	assert.equal(late.seen.stopped, true);
+	const already = new AbortController();
+	already.abort();
+	const never = setup({}, { "fs.stat": () => new Promise(() => {}), "fs.readStream": () => assert.fail("no read after an abort") });
+	await assert.rejects(never.host.download("m-1", COPY, { timeoutMs: 60_000, signal: already.signal }, 10), (error) => error.code === "aborted");
+});
+
+test("a download's stat or stream that fails throws boxd's own error as it came", async () => {
 	const missing = Object.assign(new Error("ENOENT: /run/agentrun-read/0f"), { name: "FilesystemError", code: "ENOENT" });
-	const broken = chunked([], missing);
-	const gone = setup({}, { "fs.readStream": () => broken.stream });
-	await assert.rejects(gone.host.download("m-1", "/run/agentrun-read/0f", ctx, 10), (error) => error === missing);
+	const nothing = setup({}, { "fs.stat": () => Promise.reject(missing), "fs.readStream": () => assert.fail("no read of a file stat can't find") });
+	await assert.rejects(nothing.host.download("m-1", COPY, ctx, 10), (error) => error === missing);
+	const broken = chunked([new Uint8Array(1)], missing);
+	const gone = setup({}, { "fs.stat": { size: 2 }, "fs.readStream": () => broken.stream });
+	await assert.rejects(gone.host.download("m-1", COPY, ctx, 10), (error) => error === missing);
 });
 
 test("upload is files.upload, and extend sets the janitor's deadline label with updateLabels", async () => {
