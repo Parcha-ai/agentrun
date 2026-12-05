@@ -4,10 +4,12 @@
 // its model, a program it starts or a file. Here each provider is the tests' fake fetch (fixtures/faux-jev.mjs,
 // fixtures/faux-parallel.mjs): no network, no real key.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
+import { JEV_MODEL } from "@parcha/agentrun-web";
 import { decisionsOf, jevRoute } from "../dist/decisions.js";
 import { flowAgent, follow, scratch, serve, storeRun, withEnv, startServe } from "./support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -17,6 +19,12 @@ import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
 const FAUX_JEV = new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname;
 const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname;
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
+/** OpenRouter's System One and its public catalog, faked (packages/decisions' faux): its catalog lists FAUX_CATALOG_IDS. */
+const FAUX_SYSTEM_ONE = new URL("../../decisions/dist/testing/faux-system-one.js", import.meta.url).href;
+const FAUX_CATALOG_IDS = ["~typesafe/jev-latest", "liquid/d1", "perplexity/pplx-decider-v1.2", "cloudflare/clef", "microsoft/microsoft-decision-1"];
+/** The models capabilities lists for jev on TypeSafe's names, and for parallel, one a mode. */
+const JEV_MODELS = ["jev-latest", JEV_MODEL, "jev-preview"];
+const PARALLEL_MODELS = PARALLEL_MODES.map((mode) => `parallel-${mode}`);
 const KEYS = ["TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "AGENTRUN_TEST_FAUX_JEV_CALLS", "AGENTRUN_TEST_FAUX_JEV_STATUS", "AGENTRUN_TEST_FAUX_JEV_HANG", "AGENTRUN_TEST_FAUX_JEV_COST", "PARALLEL_API_KEY", "AGENTRUN_TEST_FAUX_PARALLEL_CALLS", "AGENTRUN_TEST_FAUX_JEV_NO_USAGE"];
 const OPENROUTER_GATEWAY = "https://openrouter.ai/api/v1";
 /** Keys that are not the canary, so a request sent with one is not authorized: held in names, as no key literal sits beside a key variable. */
@@ -109,10 +117,16 @@ test("capabilities lists the decision providers: jev available where its key is 
   assert.equal(caps.workflows.adapters.includes("runJudge"), false, "no provider runs here: typed questions do not");
   process.env.TYPESAFE_API_KEY = CANARY;
   const on = await serve(t);
-  assert.deepEqual((await on.api("GET", "/capabilities")).body.workflows.decisions?.providers[0], { id: "jev", available: true });
+  assert.deepEqual((await on.api("GET", "/capabilities")).body.workflows.decisions?.providers[0], { id: "jev", available: true, models: JEV_MODELS });
   assert.ok((await on.api("GET", "/capabilities")).body.workflows.adapters.includes("runJudge"));
   delete process.env.TYPESAFE_API_KEY;
   process.env.OPENROUTER_API_KEY = "fake-test-key";
+  // Under --faux with no faux OpenRouter, the server never reads OpenRouter's catalog: any request to openrouter.ai is
+  // recorded here and answered 503, never sent.
+  const toOpenrouter = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (url, init) => (new URL(String(url instanceof Request ? url.url : url)).hostname === "openrouter.ai" ? (toOpenrouter.push(String(url)), Promise.resolve(new Response("{}", { status: 503 }))) : realFetch(url, init));
+  t.after(() => { globalThis.fetch = realFetch; });
   const gateway = await serve(t);
   const [routed] = (await gateway.api("GET", "/capabilities")).body.workflows.decisions.providers;
   assert.deepEqual([routed.id, routed.available, routed.reason], ["jev", true, undefined]);
@@ -120,12 +134,110 @@ test("capabilities lists the decision providers: jev available where its key is 
   assert.match(routed.note ?? "", /TYPESAFE_API_KEY/);
   const openrouter = (await gateway.api("GET", "/capabilities")).body.workflows.decisions.providers[2];
   assert.deepEqual([openrouter.id, openrouter.available], ["openrouter", true], "the gateway's key runs OpenRouter's decision models too");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual([openrouter.models, toOpenrouter], [undefined, []], "no faux OpenRouter: its catalog is never read, so none listed");
+  globalThis.fetch = realFetch;
   delete process.env.OPENROUTER_API_KEY;
   process.env.PARALLEL_API_KEY = PARALLEL_CANARY;
   const parallel = (await (await serve(t)).api("GET", "/capabilities")).body.workflows;
   assert.deepEqual(parallel.decisions.providers.map((p) => [p.id, p.available]), [["jev", false], ["parallel", true], ["openrouter", false]]);
-  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel" });
+  assert.deepEqual(parallel.decisions.providers[1], { id: "parallel", available: true, route: "parallel", models: PARALLEL_MODELS });
   assert.ok(parallel.adapters.includes("runJudge"), "Parallel's key alone runs typed questions");
+});
+
+test("capabilities lists the models a decision node may name: parallel's modes on either route, jev's three by TypeSafe's names; none where a provider does not run, nor for jev on OpenRouter's route, which names its models otherwise", () => {
+  const modelsOf = (env) => Object.fromEntries(decisionsOf(env).map((offer) => [offer.id, offer.models]));
+  assert.deepEqual(PARALLEL_MODELS, ["parallel-fast"], "the modes Parallel's provider takes");
+  assert.deepEqual(modelsOf({}), { jev: undefined, parallel: undefined, openrouter: undefined }, "none runs, none listed");
+  assert.deepEqual(modelsOf({ TYPESAFE_API_KEY: "t".repeat(20) }), { jev: JEV_MODELS, parallel: undefined, openrouter: undefined });
+  assert.deepEqual(modelsOf({ AGENT_MODEL_BASE_URL: "https://gateway.example/v1", AGENT_MODEL_API_KEY: "g".repeat(20) }).jev, JEV_MODELS, "the gateway route sends TypeSafe's names");
+  assert.deepEqual(modelsOf({ PARALLEL_API_KEY: "p".repeat(20) }), { jev: undefined, parallel: PARALLEL_MODELS, openrouter: undefined });
+  // On the OpenRouter key: jev is ~typesafe/... there, so its TypeSafe names would be refused; parallel's modes are mapped
+  // to OpenRouter's own; openrouter's models are the catalog's, which this sync read never asks (see the next tests).
+  assert.deepEqual(modelsOf({ OPENROUTER_API_KEY: "o".repeat(20) }), { jev: undefined, parallel: PARALLEL_MODELS, openrouter: undefined });
+});
+
+test("capabilities lists openrouter's models as OpenRouter's catalog does, read once for the server, and every offer still meets the contract", async (t) => {
+  withEnv(t, { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, KEYS);
+  const dir = await scratch(t);
+  const asked = join(dir, "asked.jsonl");
+  const fauxOpenrouter = join(dir, "faux-openrouter.mjs");
+  await writeFile(fauxOpenrouter, [
+    `import { appendFileSync } from "node:fs";`,
+    `import faux from ${JSON.stringify(FAUX_SYSTEM_ONE)};`,
+    `export default async (url, init = {}) => (appendFileSync(${JSON.stringify(asked)}, new URL(String(url)).pathname + "\\n"), faux(url, init));`,
+  ].join("\n"));
+  const { api, baseUrl } = await serve(t, { fauxOpenrouter });
+  const reads = async () => (await readFile(asked, "utf8").catch(() => "")).split("\n").filter((path) => path.endsWith("/v1/models")).length;
+  let caps;
+  for (const until = Date.now() + 20_000; Date.now() < until; await new Promise((resolve) => setTimeout(resolve, 100))) {
+    caps = (await api("GET", "/capabilities")).body;
+    if (caps.workflows.decisions.providers[2].models) break;
+  }
+  const openrouter = caps.workflows.decisions.providers[2];
+  assert.deepEqual(openrouter.models, FAUX_CATALOG_IDS, JSON.stringify(openrouter));
+  assert.deepEqual([openrouter.id, openrouter.available], ["openrouter", true]);
+  assert.equal(await reads(), 1, "one read for the server");
+  await api("GET", "/capabilities");
+  assert.equal(await reads(), 1, "a later answer reads it again never");
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, caps), [], "models meets the contract");
+});
+
+test("capabilities never waits on OpenRouter's catalog: while its read is held or after one failed, openrouter lists no models, and a read that failed is made again", async (t) => {
+  withEnv(t, { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, KEYS);
+  const dir = await scratch(t);
+  const log = join(dir, "catalog.jsonl");
+  const open = join(dir, "open");
+  const up = join(dir, "up");
+  const fauxOpenrouter = join(dir, "faux-openrouter.mjs");
+  // The catalog's read is held until `open` exists, whatever its own deadline says (so only `open` ends it), then answers
+  // 503 until `up` exists. Each read writes a line as it is asked and as it ends.
+  await writeFile(fauxOpenrouter, [
+    `import { appendFileSync, existsSync } from "node:fs";`,
+    `import faux from ${JSON.stringify(FAUX_SYSTEM_ONE)};`,
+    `const line = (at) => appendFileSync(${JSON.stringify(log)}, at + "\\n");`,
+    `export default async (url, init = {}) => {`,
+    `  if (!new URL(String(url)).pathname.endsWith("/v1/models")) return faux(url, init);`,
+    `  line("asked");`,
+    `  try {`,
+    `    while (!existsSync(${JSON.stringify(open)})) await new Promise((resolve) => setTimeout(resolve, 20));`,
+    `    if (!existsSync(${JSON.stringify(up)})) return new Response(JSON.stringify({ error: { message: "faux down" } }), { status: 503, headers: { "content-type": "application/json" } });`,
+    `    return await faux(url, init);`,
+    `  } finally { line("ended"); }`,
+    `};`,
+  ].join("\n"));
+  t.after(() => writeFile(open, ""));
+  const { api } = await serve(t, { fauxOpenrouter });
+  const lines = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean);
+  const count = async (at) => (await lines()).filter((line) => line === at).length;
+  const until = async (ok, what) => {
+    for (const end = Date.now() + 20_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) if (await ok()) return;
+    assert.fail(`${what}: ${JSON.stringify(await lines())}`);
+  };
+  const openrouterNow = async () => {
+    const answer = await api("GET", "/capabilities");
+    assert.equal(answer.status, 200);
+    return answer.body.workflows.decisions.providers[2];
+  };
+  // Held: the answer comes while the read is out, and lists no models. An answer that waited on the read would never
+  // come while `open` is missing; 30 s is only how long this test gives it before saying so.
+  let timer;
+  const held = await Promise.race([openrouterNow(), new Promise((resolve) => (timer = setTimeout(resolve, 30_000, "waited")))]);
+  clearTimeout(timer);
+  assert.notEqual(held, "waited", "the answer waited on the catalog's read");
+  assert.deepEqual([held.id, held.available, held.models], ["openrouter", true, undefined], JSON.stringify(held));
+  await until(async () => (await count("asked")) > 0, "a read was started");
+  assert.deepEqual([await count("asked"), await count("ended")], [1, 0], `one read, still held: ${JSON.stringify(await lines())}`);
+  // Released, and down: the read fails, and the next answers still list none.
+  await writeFile(open, "");
+  await until(async () => (await count("ended")) > 0 && (await count("ended")) === (await count("asked")), "the held read ended");
+  assert.equal((await openrouterNow()).models, undefined, "a read that failed lists nothing");
+  // Up: a later answer reads it again and lists its models.
+  await writeFile(up, "");
+  let models;
+  await until(async () => (models = (await openrouterNow()).models) !== undefined, "the models are listed once the catalog answers");
+  assert.deepEqual(models, FAUX_CATALOG_IDS);
 });
 
 /** A server on the decision variables `vars`, what its capabilities offer of jev, and a judge workflow's run on it: the
@@ -147,7 +259,7 @@ async function jevOn(t, vars) {
 
 test("TYPESAFE_API_KEY wins over OPENROUTER_API_KEY and an OpenRouter gateway's key: the judge sends it to TypeSafe, and capabilities has no note", async (t) => {
   const jev = await jevOn(t, { TYPESAFE_API_KEY: CANARY, OPENROUTER_API_KEY: OTHER_ROUTER_KEY, AGENT_MODEL_BASE_URL: OPENROUTER_GATEWAY, AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY });
-  assert.deepEqual(jev.offer, { id: "jev", available: true }, "no note: the decision key stays out of a run's processes");
+  assert.deepEqual(jev.offer, { id: "jev", available: true, models: JEV_MODELS }, "no note: the decision key stays out of a run's processes");
   const run = await jev.judged();
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.deepEqual(run.sent, [["/v1/systemone", true]], "one request, to TypeSafe, with the TypeSafe key");
@@ -175,18 +287,25 @@ test("on an OpenRouter gateway alone, Jev runs on AGENT_MODEL_API_KEY: capabilit
   assert.deepEqual(run.sent, [["/api/v1/systemone", true]], "one request, to OpenRouter, with the gateway's key");
 });
 
-test("a gateway whose host is not exactly openrouter.ai, or no gateway key, leaves Jev unavailable: capabilities says why and a judge run is 409", async (t) => {
-  const others = [
-    "https://openrouter.ai.example.com/v1", "https://example.com/openrouter.ai/v1", "https://user@openrouter.ai@example.com/v1", "https://notopenrouter.ai/api/v1",
-    "https://api.openai.com/v1", "http://127.0.0.1:9/openrouter.ai", "openrouter.ai/api/v1", "not a url",
-  ];
-  for (const base of others) {
+test("a gateway whose host is not exactly openrouter.ai never takes Jev's OpenRouter route: a gateway a key may go to is Jev's gateway route, any other or OpenRouter's with no key leaves Jev unavailable, and a judge run is 409", async (t) => {
+  // A gateway a key may go to (provider.ts gatewayBase) runs Jev through its own TypeSafe route on each run's own model
+  // key (decisions-gateway-route.test.mjs), never on the OpenRouter route with the gateway's key.
+  const gateways = {
+    "https://openrouter.ai.example.com/v1": "https://openrouter.ai.example.com/typesafe", "https://example.com/openrouter.ai/v1": "https://example.com/openrouter.ai/typesafe",
+    "https://notopenrouter.ai/api/v1": "https://notopenrouter.ai/api/typesafe", "https://api.openai.com/v1": "https://api.openai.com/typesafe", "http://127.0.0.1:9/openrouter.ai": "http://127.0.0.1:9/openrouter.ai/typesafe",
+  };
+  for (const [base, typesafe] of Object.entries(gateways)) {
+    const env = { AGENT_MODEL_BASE_URL: base, AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY };
+    assert.equal(jevRoute(env), "gateway", base);
+    assert.equal(decisionsOf(env)[0].note.includes(`(${typesafe})`), true, base);
+  }
+  for (const base of ["https://user@openrouter.ai@example.com/v1", "openrouter.ai/api/v1", "not a url"]) {
     const env = { AGENT_MODEL_BASE_URL: base, AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY };
     assert.equal(jevRoute(env), undefined, base);
     assert.equal(decisionsOf(env)[0].available, false, base);
   }
   for (const key of [undefined, " "]) assert.equal(jevRoute({ AGENT_MODEL_BASE_URL: OPENROUTER_GATEWAY, AGENT_MODEL_API_KEY: key }), undefined, "OpenRouter's gateway with no key of its own");
-  const jev = await jevOn(t, { AGENT_MODEL_BASE_URL: "https://openrouter.ai.example.com/v1", AGENT_MODEL_API_KEY: CANARY });
+  const jev = await jevOn(t, { AGENT_MODEL_BASE_URL: OPENROUTER_GATEWAY });
   assert.deepEqual([jev.offer.available, jev.offer.note], [false, undefined]);
   assert.match(jev.offer.reason, /AGENT_MODEL_API_KEY/, "the reason names the gateway route too");
   assert.equal(jev.adapters.includes("runJudge"), false);

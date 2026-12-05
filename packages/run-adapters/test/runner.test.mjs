@@ -517,14 +517,27 @@ test('a stop that lands while the session store is being read rejects aborted at
   }
 });
 
+test("an answered request's booking says when it was booked (`at`), as its request's record says when it left: a trace's model span runs from one to the other", async () => {
+  const store = memorySessionStore();
+  const key = 'chat:timed';
+  let now = Date.parse('2026-12-03T08:00:00.000Z');
+  const port = await modelPortFor(await store.open(key), { key, now: () => now });
+  await port.models.beforeRequest({ model: 'm' });
+  now += 1_234;
+  await port.models.afterRequest({ input: 10, output: 2, cacheRead: 0, usd: 0.5 });
+  const records = (await store.read(key)).filter((r) => r.kind.startsWith('runner.'));
+  assert.deepEqual(records.map((r) => [r.kind, r.data.at]), [[RUNNER_RECORDS.request, '2026-12-03T08:00:00.000Z'], [RUNNER_RECORDS.turn, '2026-12-03T08:00:01.234Z']]);
+});
+
 test("modelPortFor, alone (a chat run's session): the runner's records and events, its turn limit and refusal, and a cut request booked once across processes", async () => {
   const store = memorySessionStore();
   const key = 'chat:c1';
   const events = [];
   const asked = [];
   const port = async (extra = {}) => modelPortFor(await store.open(key), { key, maxTurns: 3, beforeRequest: (r) => { asked.push([r.key, r.turn, r.spentUsd]); }, onEvent: (e) => events.push(e), ...extra });
-  // A request's record says when it left (`at`, an ISO time: GRE-4835); the rest is compared whole.
-  const runnerRecords = async () => (await store.read(key)).filter((r) => r.kind.startsWith('runner.')).map((r) => { if (r.kind !== RUNNER_RECORDS.request) return [r.kind, r.data]; const { at, ...data } = r.data; assert.match(at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/); return [r.kind, data]; });
+  // A request's record says when it left (`at`, an ISO time), and an answered turn's when it was booked; the rest is
+  // compared whole.
+  const runnerRecords = async () => (await store.read(key)).filter((r) => r.kind.startsWith('runner.')).map((r) => { if (r.kind !== RUNNER_RECORDS.request && !(r.kind === RUNNER_RECORDS.turn && r.data?.at !== undefined)) return [r.kind, r.data]; const { at, ...data } = r.data; assert.match(at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/); return [r.kind, data]; });
 
   // The first process: one answered request, then one a crash cuts off (it left, no answer came back).
   const first = await port();
@@ -564,7 +577,8 @@ test("a runner.turn keeps its request's tokens in pi's shape; a usage that repor
   await port.models.afterRequest({ input: 12, output: 4, cacheRead: 30, cacheWrite: 5, usd: 0.25 }, await port.models.beforeRequest({ model: 'm' }));
   // The proxy books an answer whose usage it could not read with zeros, at an unknown cost.
   await port.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: null, estimated: true }, await port.models.beforeRequest({ model: 'm' }));
-  assert.deepEqual((await store.read(key)).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data), [
+  // Each answered turn says when it was booked (`at`); the rest is compared whole.
+  assert.deepEqual((await store.read(key)).filter((r) => r.kind === RUNNER_RECORDS.turn).map(({ data: { at, ...data } }) => (assert.match(at, /Z$/), data)), [
     { turn: 1, usd: 0.25, usage: { input: 12, output: 4, cacheRead: 30, cacheWrite: 5 } },
     { turn: 2, usd: null, estimated: true },
   ]);

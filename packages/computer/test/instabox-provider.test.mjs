@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import * as registry from "../dist/providers.js";
-import { keyPair, fingerprintOf } from "./fake-agent37.mjs";
+import { keyPair, fingerprintOf, killsExited } from "./fake-agent37.mjs";
 import { fakeHost } from "./fake-host.mjs";
 import { API_URL, fakeInstabox, fakeRest, KEY } from "./fake-instabox.mjs";
 
@@ -498,7 +498,7 @@ test("16 s of silence on an exec's channel is no end, past ssh2's keepalive boun
 });
 
 test("kill ends the process and every process under it, and wait answers -1; a kill after the end is nothing", async (t) => {
-	const { host } = await setup(t);
+	const { fake, host } = await setup(t);
 	const id = await running(host);
 	const proc = await host.exec(id, ["sh", "-c", "sleep 300 & echo $!; sleep 301 & echo $!; wait"], CTX);
 	await proc.end();
@@ -515,6 +515,8 @@ test("kill ends the process and every process under it, and wait answers -1; a k
 	await proc.kill();
 	assert.equal(await proc.wait(), -1);
 	await reading;
+	// The kill's walk over /proc can outlast the adapter's grace on a loaded host: its end is waited for, then the 5 s.
+	assert.ok(await killsExited(fake.sshd), "the kill command exited");
 	assert.ok(await until(() => !pids.some(alive)), "every sleep is gone");
 	const done = await host.exec(id, ["true"], CTX);
 	await done.end();

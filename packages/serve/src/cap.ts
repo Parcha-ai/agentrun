@@ -1,7 +1,7 @@
 // What a run's spend cap leaves behind in serve once the kernel's cap (run-adapters kernel/cap) holds the money: the
 // refusal's code and words as every reader of a refusal reads them, the cap modes a run is created with, and the spend
 // and /usage meters read back from a run's entries (spentFrom, meterFiguresFrom), over marks the kernel's cap also reads.
-import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
+import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
 
 /** How a request the cap refused begins its error, which the server ends the run with. */
 export const SPEND_CAP_REACHED = "spend_cap_reached";
@@ -128,6 +128,20 @@ function openFigures(entries: readonly EntryLike[]): { generation: Figure[]; com
  *  figure its start mark holds (openFigures), each the worst case the cap held for it; without that figure either stays
  *  cut, at an unknown cost. This cap's refusals are left out, as none left. Unknown is null, which a cap never reads as $0. */
 export function spentFrom(rows: readonly EntryLike[]): number | null {
+  const entries = capEntriesOf(rows);
+  return spentOfUsage(entries, timelineOf(entries, { settled: true }));
+}
+
+/** spentFrom, the same figure, its rendering letting the event loop run (timelineOfYielding): a long run's spend read in
+ *  the server (a runs list, a listing build) never holds every other request for the whole journal's rendering. */
+export async function spentFromYielding(rows: readonly EntryLike[]): Promise<number | null> {
+  const entries = capEntriesOf(rows);
+  return spentOfUsage(entries, await timelineOfYielding(entries, { settled: true }));
+}
+
+/** The cap's copy of a run's entries in log order (spentFrom): its refusals left out, each stopped or cut request closed
+ *  at what the cap held for it. */
+function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
   // The store's own entries, as read (without the answers written below for a stopped request): openFigures reads them.
   const entries: EntryLike[] = [];
   const read: EntryLike[] = [];
@@ -230,9 +244,14 @@ export function spentFrom(rows: readonly EntryLike[]): number | null {
         : { kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "stop", usage: { cost: { total: figure } }, timestamp: 0 }] });
     }
   }
-  // The timeline says whether the spend is known; the amount is summed here, as it is, since the timeline rounds its total
-  // for display (to the millionth of a dollar), and a cap must not lose what that drops.
-  const usage = timelineOf(entries, { settled: true }).find((row) => row.kind === "usage")?.usage;
+  return entries;
+}
+
+/** What the cap's `entries` (capEntriesOf) spent, by their settled timeline `rows`. The timeline says whether the spend is
+ *  known; the amount is summed here, as it is, since the timeline rounds its total for display (to the millionth of a
+ *  dollar), and a cap must not lose what that drops. */
+function spentOfUsage(entries: readonly EntryLike[], rows: readonly TimelineEvent[]): number | null {
+  const usage = rows.find((row) => row.kind === "usage")?.usage;
   if (usage === undefined) return 0;
   if (typeof usage.usd !== "number" || !Number.isFinite(usage.usd)) return null;
   return entries.reduce((sum, entry) => sum + costOf(entry), 0);
@@ -268,7 +287,23 @@ export const browserChargeRef = (data: { tag: string; at: unknown; final?: unkno
  *  no charge here: it adds nothing). The one computation, which the one-store reader (store-reads/cap.ts metersOverStore)
  *  runs over A's journal. A paid tool's charge reaches it as the TOOL_COST / TOOL_UNMETERED the store reader folds back in from the
  *  paid-tools session (store-reads/journal.ts withPaidCosts), as the file-backed run's root held each natively. */
-export function meterFiguresFrom(rows: readonly { conversation: number; entry: EntryLike }[]): Meters & { known: { tokens: number; browser: number; others: number } } {
+export function meterFiguresFrom(rows: readonly { conversation: number; entry: EntryLike }[]): MeterFigures {
+  const parts = meterPartsOf(rows);
+  return metersOfUsage(parts, timelineOf(parts.rest, { settled: true, holdsUnpriced: true }));
+}
+
+/** meterFiguresFrom, the same figures, its rendering letting the event loop run (timelineOfYielding): a long run's /usage
+ *  read never holds every other request for the whole journal's rendering. */
+export async function meterFiguresFromYielding(rows: readonly { conversation: number; entry: EntryLike }[]): Promise<MeterFigures> {
+  const parts = meterPartsOf(rows);
+  return metersOfUsage(parts, await timelineOfYielding(parts.rest, { settled: true, holdsUnpriced: true }));
+}
+
+/** A run's /usage meters with each meter's known dollars (meterFiguresFrom). */
+type MeterFigures = Meters & { known: { tokens: number; browser: number; others: number } };
+
+/** meterFiguresFrom's figures read off the charges alone, and `rest`: the root's entries its tokens meter is rendered from. */
+function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[]) {
   const root = rows.reduce((min, row) => Math.min(min, row.conversation), Infinity);
   const marks = new Set<unknown>();
   const charges: (number | undefined)[] = [];
@@ -293,8 +328,14 @@ export function meterFiguresFrom(rows: readonly { conversation: number; entry: E
   }
   const tools = marks.size || charges.some((usd) => usd === undefined) ? null : (charges as number[]).reduce((sum, usd) => sum + usd, 0);
   const rest = rows.filter(({ conversation, entry }) => conversation === root && entry.kind !== TOOL_STARTED && entry.kind !== TOOL_COST).map(({ entry }) => entry);
-  // A hold is no charge here (/usage says no "at most"): read as a cost no one knows, beside the exact charges.
-  const usage = timelineOf(rest, { settled: true, holdsUnpriced: true }).find((row) => row.kind === "usage");
+  return { marks, charges, browser, others, known, tools, rest };
+}
+
+/** The meters from their `parts` (meterPartsOf) and the settled `rows` of the root's rest, rendered with a hold read as no
+ *  charge (/usage says no "at most"): a cost no one knows, beside the exact charges. */
+function metersOfUsage({ marks, others, known: charged, tools, browser }: ReturnType<typeof meterPartsOf>, rows: readonly TimelineEvent[]): MeterFigures {
+  const known = { ...charged };
+  const usage = rows.find((row) => row.kind === "usage");
   const otherTools = marks.size || others.some((usd) => usd === undefined) ? null : (others as number[]).reduce((sum, usd) => sum + usd, 0);
   known.tokens = usage ? (usage.usage?.usd ?? usage.usage?.so_far_usd ?? 0) : 0;
   const notMetered = usage?.usage?.not_metered;

@@ -44,6 +44,12 @@ const threeCalls = () => ({
   root: { node: "chain", steps: NODES.map((word, index) => ({ node: "call", label: `call-${index}`, via: "tool", tool: "llm", args: { prompt: `${word}: say ok.` }, out: "Llm", as: `c${index}`, deadline_s: 120 })) },
 });
 
+/** The same three `llm` call nodes in two branches side by side: call node 0 alone, and call nodes 1 and 2 in a chain. */
+const sideBySide = () => {
+  const call = (index) => ({ node: "call", label: `call-${index}`, via: "tool", tool: "llm", args: { prompt: `${NODES[index]}: say ok.` }, out: "Llm", as: `c${index}`, deadline_s: 120 });
+  return { ...threeCalls(), name: "side-by-side", root: { node: "parallel", label: "both", branches: [call(0), { node: "chain", steps: [call(1), call(2)] }] } };
+};
+
 const sse = (events) => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 const said = (model, text) => sse([
   { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
@@ -84,7 +90,7 @@ function scriptedOrigin() {
   };
 }
 
-async function worldWith(t, origin) {
+async function worldWith(t, origin, workflow = threeCalls()) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-calls-"));
   storeDir = dir;
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -97,7 +103,7 @@ async function worldWith(t, origin) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Calls" }, { id: "rev-1", kind: "workflow", body: { workflow: threeCalls(), tools: ["llm"] } });
+  await server.agents.create({ id: "agent-1", name: "Calls" }, { id: "rev-1", kind: "workflow", body: { workflow, tools: ["llm"] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"c"}`,
@@ -149,4 +155,32 @@ test("a pause during call node 1: it finishes, call node 2 does not start until 
   const row = await rowWhen(server, endedRow, "the resumed run ends");
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyWords() }));
   assert.deepEqual(origin.counts, { "CALL-ONE": 1, "CALL-TWO": 1, "CALL-THREE": 1 }, "each call node once");
+});
+
+test("a pause while a call node's `llm` request is in flight beside another branch: that call finishes and is kept, the other branch's next call node does not start until the resume, and each node runs once", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("CALL-ONE");
+  origin.hold("CALL-TWO");
+  const arrived = Promise.all([origin.arrived("CALL-ONE"), origin.arrived("CALL-TWO")]);
+  const { server } = await worldWith(t, origin, sideBySide());
+  const watch = new AbortController();
+  await Promise.race([arrived, rowWhen(server, () => false, "both branches' first requests never came", 30_000, watch.signal)]);
+  watch.abort();
+  await server.command("run-1", { kind: "pause", body: {} });
+  await sleep(DELIVERED_MS);
+  // Call node 1 finishes and its branch goes on to call node 2, where the pause lands; call node 0 is still in flight,
+  // so the run is not paused yet.
+  origin.release("CALL-TWO");
+  await sleep(DELIVERED_MS);
+  const draining = await server.runs.get("run-1");
+  assert.equal(draining.state, "running", `call node 0 is still in flight: ${JSON.stringify({ state: draining.state, summary: draining.summary, why: whyWords() })}`);
+  assert.deepEqual(origin.counts, { "CALL-ONE": 1, "CALL-TWO": 1, "CALL-THREE": 0 }, "call node 2 has not started");
+  origin.release("CALL-ONE");
+  await rowWhen(server, pausedRow, "the run parks, paused, once call node 0 has finished");
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "CALL-ONE": 1, "CALL-TWO": 1, "CALL-THREE": 0 }, "nothing more was sent while paused");
+  await server.command("run-1", { kind: "resume", body: {} });
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyWords() }));
+  assert.deepEqual(origin.counts, { "CALL-ONE": 1, "CALL-TWO": 1, "CALL-THREE": 1 }, "each call node once: the one in flight at the pause was not run again");
 });

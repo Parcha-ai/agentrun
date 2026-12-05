@@ -14,6 +14,7 @@ import { ApiError, invalid, type InputIssue } from "./errors.js";
 import { priceValid } from "./mcp-probe.js";
 import { MCP_SERVER_NAME } from "./tool-names.js";
 import { isObject, type Json, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** Another Composio than the real one, and its fetch: a test's fake (the same seam as `archilControl`). `listDeadline`:
  *  the signal that ends the toolkit listing (composioToolkits), a test's own; else LIST_MS from its start. */
@@ -21,7 +22,7 @@ export type ComposioControl = { readonly baseUrl?: string; readonly fetch?: type
 
 const BASE = COMPOSIO_ORIGIN;
 /** The fields a Composio save takes (composioSave): no `url`, no `headers`. */
-const SAVE_FIELDS = ["api_key", "api_key_env", "toolkit", "tools", "user_id", "auth_config_id", "price_usd"] as const;
+const SAVE_FIELDS = BODY_FIELDS.saveComposioServer;
 /** The one Composio user a server's actions run as, unless the owner names another. */
 export const COMPOSIO_USER = "agentrun";
 /** The namespace an API token's Composio users are kept in at Composio: its save names `ops`, Composio knows
@@ -141,12 +142,22 @@ export function asking(control: ComposioControl, key: string, signal: AbortSigna
       throw new ApiError("upstream_failed", `Composio's answer while ${step} was not JSON: ${outcome}.`);
     }
     const said = isObject(json) && isObject(json.error) ? text(json.error.message) : isObject(json) ? text(json.message) : "";
-    if (res.status === 401 || res.status === 403) throw invalid([issue("api_key", "refused", `Composio refused the API key while ${step}: check it in Composio's dashboard.`)]);
+    if (res.status === 401 || res.status === 403) throw invalid([issue("api_key", "refused", keyRefused(step, res.status, key, withheld ? "" : scrub(said)))]);
     if (res.status === 404 && missing) throw invalid([typeof missing === "string" ? issue("toolkit", "not_found", missing) : missing]);
     if (res.status >= 400 && res.status < 500 && withheld) throw invalid([issue("body", "refused", `Composio refused the request while ${step} (HTTP ${res.status}): ${outcome}. Its answer is withheld because the request carried a sealed value.`)]);
     if (res.status >= 400 && res.status < 500) throw invalid([issue("body", "refused", `Composio refused the request while ${step} (${res.status})${said ? `: ${scrub(said)}` : ""}.`)]);
     throw new ApiError("upstream_failed", `Composio failed while ${step} (${res.status}): ${outcome}.`);
   };
+}
+
+/** A key Composio refused, in words that say which key it wants: the project's API key, sent as x-api-key. A user's key
+ *  (`uak_`) is the one most often pasted in its place, and Composio refuses it here. Composio's own words follow, when
+ *  they may (`said`, scrubbed of the key), with any piece of the key they echo masked (Composio answers "Invalid API
+ *  key: uak**alue", its first and last characters) taken out too: no part of a key is said. */
+export function keyRefused(step: string, status: number, key: string, said: string): string {
+  const user = key.startsWith("uak_") ? " This is a user API key (uak_): use the project's API key, from the project's settings in Composio's dashboard." : " Use the project's API key, from the project's settings in Composio's dashboard (a user or organization key is refused here).";
+  const words = said.replace(/\S*\*{2,}\S*/g, "[the key]").replace(/[.\s]+$/, "");
+  return `Composio refused the API key while ${step} (HTTP ${status}${words ? `: ${words}` : ""}).${user}`;
 }
 
 /** The Composio key `body` names, its problems pushed onto `issues`: its `api_key`, or the value of the variable its
@@ -243,13 +254,15 @@ const MAX_TOOLKIT_PAGES = 20;
 /** POST /settings/mcp-servers/composio/toolkits: the toolkits Composio offers, every page (at most MAX_TOOLKIT_PAGES, all
  *  within LIST_MS), by name: each one's slug, as a save takes it (a slug outside COMPOSIO_TOOLKIT is left out), and its
  *  name. Stores nothing. */
-export async function composioToolkits(body: unknown, control: ComposioControl, signal?: AbortSignal): Promise<{ toolkits: ComposioToolkit[] }> {
+export async function composioToolkits(body: unknown, control: ComposioControl, signal?: AbortSignal, withConnected = false): Promise<{ toolkits: ComposioToolkit[]; connected?: ComposioConnection[] }> {
   if (!isObject(body)) throw invalid([issue("body", "invalid", "The body is {api_key} or {api_key_env}.")]);
-  const issues = unknownFields(body, ["api_key", "api_key_env"]);
+  const issues = unknownFields(body, BODY_FIELDS.listComposioToolkits);
   const { key } = keyOf(body, issues);
   if (issues.length) throw invalid(issues);
   const within = control.listDeadline?.() ?? AbortSignal.timeout(LIST_MS);
   const ask = asking(control, key, signal ? AbortSignal.any([signal, within]) : within, "no toolkit was listed");
+  // The accounts first: one short page, so a key Composio refuses is said before the long toolkit list is read.
+  const connected = withConnected ? await composioConnected(ask) : undefined;
   const toolkitOf = (item: unknown): ComposioToolkit | undefined => {
     const slug = isObject(item) ? text(item.slug).trim().toLowerCase() : "";
     return TOOLKIT.test(slug) ? { slug, name: text((item as Json).name).trim() || slug } : undefined;
@@ -257,7 +270,31 @@ export async function composioToolkits(body: unknown, control: ComposioControl, 
   const found = new Map<string, ComposioToolkit>();
   const { items } = await pages(ask, "listing the toolkits", `/api/v3/toolkits?sort_by=alphabetically&limit=${PAGE}`, MAX_TOOLKIT_PAGES, toolkitOf);
   for (const kit of items) if (!found.has(kit.slug)) found.set(kit.slug, kit);
-  return { toolkits: [...found.values()].sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }) || a.slug.localeCompare(b.slug)) };
+  return { toolkits: [...found.values()].sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }) || a.slug.localeCompare(b.slug)), ...(connected ? { connected } : {}) };
+}
+
+/** An account the key's Composio project already has connected, as the console's form offers it: a save naming its
+ *  toolkit, `user_id` and `auth_config_id` stands on it, with nothing to connect. Never its tokens or state. */
+export type ComposioConnection = { toolkit: string; user_id: string; auth_config_id: string; account_id: string; label?: string };
+
+/** The ACTIVE connected accounts of the key's project, every page (at most MAX_PAGES of ACCOUNT_PAGE), each one a save
+ *  could name: a toolkit, user and auth config of the shapes a save takes, and never a user in the API token's namespace
+ *  (no save names one) nor a disabled account. Sorted by toolkit, then user. */
+async function composioConnected(ask: Ask): Promise<ComposioConnection[]> {
+  const connectionOf = (item: unknown): ComposioConnection | undefined => {
+    if (!isObject(item) || item.status !== "ACTIVE" || item.is_disabled === true) return undefined;
+    const toolkit = isObject(item.toolkit) ? text(item.toolkit.slug).trim().toLowerCase() : "";
+    const user = text(item.user_id);
+    const config = isObject(item.auth_config) ? text(item.auth_config.id) : "";
+    const account = text(item.id);
+    if (!TOOLKIT.test(toolkit) || !USER_ID.test(user) || user.toLowerCase().startsWith(COMPOSIO_TOKEN_USER_PREFIX) || user === COMPOSIO_PER_RUN) return undefined;
+    if (!COMPOSIO_AUTH_CONFIG_ID.test(config) || !COMPOSIO_ACCOUNT_ID.test(account)) return undefined;
+    const label = labelOf(item);
+    return { toolkit, user_id: user, auth_config_id: config, account_id: account, ...(label ? { label } : {}) };
+  };
+  const { items } = await pages(ask, "listing the connected accounts", `/api/v3/connected_accounts?statuses=ACTIVE&limit=${ACCOUNT_PAGE}`, MAX_PAGES, connectionOf);
+  const seen = new Set<string>();
+  return items.filter((c) => !seen.has(c.account_id) && !!seen.add(c.account_id)).sort((a, b) => a.toolkit.localeCompare(b.toolkit) || a.user_id.localeCompare(b.user_id));
 }
 
 /** Whether a saved Composio server's account is connected, as a refresh last read it at Composio: `connected`, an ACTIVE

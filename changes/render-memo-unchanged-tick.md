@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A run read again with nothing changed no longer renders its rows again. A Timeline long-poll reads its run's view and rows every second while it waits, and each read rendered every entry of the run's journal through the run's redactor, so a person watching a long run that sat in one long call, waited on a person or stood parked cost a full render of the run each second. Each read's rows are now kept, one slot per run, cut and options, with the journal revision they were rendered at (its entry count, its last id and a hash of every id). A read of the same journal under the same cut takes them. A new entry, or a cut that changed (a secret saved or rotated, which the server reads for every page, or a census written), renders again, so a secret rotated in is cut on the very next tick. Only a render cut by the run's own cut is kept: a run's unredacted whole answer, a read that grades calls whole and a caller's own redactor never are. A purged or deleted run's renders go with its other texts. The memo is bounded at half the cut memo's size (AGENTRUN_CUT_CACHE_MB).

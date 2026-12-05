@@ -33,7 +33,7 @@ const STAND_IN = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-s
 const CODEX_STAND_IN = { AGENTRUN_CODEX_STANDIN: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [STAND_IN], env: { FAKE_CODEX_MODEL: "remote" } }) };
 /** The default models on OpenRouter alone, as capabilities name them and as each is sent. */
 const CLAUDE_OR_MODEL = "anthropic/claude-sonnet-5.5";
-const CODEX_OR_MODEL = "openai/gpt-6.1-sol";
+const CODEX_OR_MODEL = "openai/gpt-6.1-terra";
 /** The id claude-agent's adapter puts on the wire for CLAUDE_OR_MODEL: Anthropic's native one. */
 const CLAUDE_OR_WIRE = "claude-sonnet-5-5";
 /** Every answer's usage: 1000 tokens in, 100 out, none cached. */
@@ -42,8 +42,10 @@ const USAGE = { input: 1000, output: 100 };
 const GATEWAY_PRICE = "1,2,0.5";
 /** An answer's cost at $`input` in and $`output` out per million tokens. */
 const atPrice = (input, output) => (USAGE.input * input + USAGE.output * output) / 1e6;
-/** Both OpenRouter defaults in serve's catalog, at every provider that lists them: $2 in, $10 out per million. */
-const AT_OR_PRICE = atPrice(2, 10);
+/** The OpenRouter defaults in serve's catalog, at every provider that lists them: Claude Sonnet 5.5 at $2 in, $10 out per
+ *  million; GPT-6.1 Terra at $1 in, $5 out. */
+const AT_CLAUDE_OR_PRICE = atPrice(2, 10);
+const AT_CODEX_OR_PRICE = atPrice(1, 5);
 /** `requests` answers at `each` USD, as the run's usage row rounds it (to the millionth). */
 const booked = (requests, each) => ({ usd: Math.round(requests * each * 1e6) / 1e6, requests });
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
@@ -78,7 +80,7 @@ async function onGateway(t, harness, base, { model = "openai/gpt-6.1-sol", price
   const { api } = await serve(t, { faux: undefined });
   // max_concurrent_runs follows the host's memory: admission.test.mjs checks it.
   const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === harness);
-  assert.deepEqual(offer, { id: harness, available: true, steer: harness === "pi", default_model: `agent-model/${model}`, run_memory_mib: { pi: 128, codex: 192, "claude-agent": 288 }[harness] });
+  assert.deepEqual(offer, { id: harness, available: true, steer: harness === "pi", default_model: `agent-model/${model}`, run_memory_mib: { pi: 128, codex: 256, "claude-agent": 288 }[harness] });
   assert.equal((await api("POST", "/agents", agent(`${harness}-gw`, harness === "pi" ? {} : { harness }))).status, 201);
   const { run, usage } = await runOf(api, `${harness}-gw`, deadlineMs);
   return { gw, run, usage, ...sent(gw) };
@@ -97,7 +99,7 @@ test("pi through serve's gateway at <gw>/api/v1 (OpenRouter's form, OpenRouter's
   const { run, usage, count, shapes, gw } = await onGateway(t, "pi", (url) => `${url}/api/v1`, { model: CODEX_OR_MODEL, price: null });
   assert.deepEqual(shapes, [["/api/v1/responses", `Bearer ${KEY("gateway")}`, null, CODEX_OR_MODEL]], JSON.stringify(gw.requests));
   assert.equal(run.status, "completed", JSON.stringify(run.error));
-  assert.deepEqual(usage, booked(count, AT_OR_PRICE), "at the catalog's price, with no price set");
+  assert.deepEqual(usage, booked(count, AT_CODEX_OR_PRICE), "at the catalog's price, with no price set");
 });
 
 for (const [form, base, path] of [["<gw>", (url) => url, "/v1/responses"], ["<gw>/v1", (url) => `${url}/v1`, "/v1/responses"], ["<gw>/api", (url) => `${url}/api`, "/api/v1/responses"], ["<gw>/api/v1", (url) => `${url}/api/v1`, "/api/v1/responses"]]) {
@@ -106,7 +108,7 @@ for (const [form, base, path] of [["<gw>", (url) => url, "/v1/responses"], ["<gw
     assert.ok(count >= 1, "codex asked the gateway");
     assert.deepEqual(shapes, [[path, `Bearer ${KEY("gateway")}`, null, CODEX_OR_MODEL]], JSON.stringify(gw.requests));
     assert.equal(run.status, "completed", JSON.stringify(run.error));
-    assert.deepEqual(usage, booked(count, AT_OR_PRICE), "each answer once, from its usage, at the catalog's price");
+    assert.deepEqual(usage, booked(count, AT_CODEX_OR_PRICE), "each answer once, from its usage, at the catalog's price");
   });
 }
 
@@ -150,7 +152,7 @@ test("claude-agent's OpenRouter form, guard on main: on its adapter as serve bui
   // The adapter sends Anthropic's native id (nativeModelId); the dotted id is the name capabilities and definitions use.
   assert.deepEqual(shapes, [["/api/v1/messages", `Bearer ${OR_KEY}`, null, CLAUDE_OR_WIRE]], JSON.stringify(gw.requests));
   assert.equal(end.status, "completed", JSON.stringify(end));
-  assert.deepEqual(usages.map((u) => [u.input, u.output, u.usd]), Array.from({ length: count }, () => [USAGE.input, USAGE.output, AT_OR_PRICE]), "each answer booked once, from its usage");
+  assert.deepEqual(usages.map((u) => [u.input, u.output, u.usd]), Array.from({ length: count }, () => [USAGE.input, USAGE.output, AT_CLAUDE_OR_PRICE]), "each answer booked once, from its usage");
 });
 
 // --- Key custody: the OpenRouter key never rides an explicit route. Guards on main. ----------------------------------
@@ -197,7 +199,7 @@ for (const [form, base, path] of [["<gw>", (url) => url, "/v1/responses"], ["<gw
     const { run, usage, count, shapes, gw } = await onGateway(t, "pi", base, { model: CODEX_OR_MODEL, price: null, deadlineMs: 170_000 });
     assert.deepEqual(shapes, [[path, `Bearer ${KEY("gateway")}`, null, CODEX_OR_MODEL]], `pi's requests: ${JSON.stringify(gw.requests)}`);
     assert.equal(run.status, "completed", JSON.stringify(run.error));
-    assert.deepEqual(usage, booked(count, AT_OR_PRICE));
+    assert.deepEqual(usage, booked(count, AT_CODEX_OR_PRICE));
   });
 }
 
@@ -208,13 +210,13 @@ for (const [harness, model] of [["claude-agent", CLAUDE_OR_MODEL], ["codex", COD
     const { api } = await serve(t, { faux: undefined });
     // How many fit at once is this host's memory (admission.test.mjs); the memory a run takes is the harness's own.
     const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === harness);
-    assert.deepEqual(offer, { id: harness, available: true, steer: harness === "claude-agent", default_model: model, run_memory_mib: { "claude-agent": 288, codex: 192 }[harness] });
+    assert.deepEqual(offer, { id: harness, available: true, steer: harness === "claude-agent", default_model: model, run_memory_mib: { "claude-agent": 288, codex: 256 }[harness] });
     assert.deepEqual(gw.requests, [], "no request reached the loopback gateway");
   });
 }
 
 /** pi's default on OpenRouter alone (capabilities' `provider/model-id`): undefined until it is set. */
-const PI_OR_DEFAULT = "openrouter/openai/gpt-6.1-sol";
+const PI_OR_DEFAULT = "openrouter/openai/gpt-6.1-terra";
 
 test("pi on OPENROUTER_API_KEY alone: its default model, on pi-ai's own openrouter provider, keyed by OPENROUTER_API_KEY and priced (red on main: pi has no default)", { timeout: 60_000, skip: !PI_OR_DEFAULT && "pi's default id on OpenRouter alone is not set yet" }, async (t) => {
   withEnv(t, { OPENROUTER_API_KEY: OR_KEY }, NAMES);

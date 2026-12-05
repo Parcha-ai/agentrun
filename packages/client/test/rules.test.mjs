@@ -4,11 +4,10 @@
 // by its timeout; a dropped stream resumes where it left off; a download comes back byte for byte.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { createServer } from "node:net";
 import { test } from "node:test";
 import { inspect } from "node:util";
 import { AgentRun, AgentRunAuthError, AgentRunError, AgentRunRefused, AgentRunTimeout, AgentRunUnreachable, AgentRunUnsupported, AgentRunUsage } from "../dist/index.js";
-import { JSON_HEADERS, listener } from "./helpers.mjs";
+import { JSON_HEADERS, listener, refusedPort } from "./helpers.mjs";
 import { pause } from "../dist/http.js";
 import { scrubberOf, secretsOf } from "../dist/scrub.js";
 import { OPERATIONS, resources } from "../dist/operations.generated.js";
@@ -251,10 +250,7 @@ test("a GET is tried again after a 503, never under its Retry-After; a POST is n
 });
 
 test("a server that cannot be reached is named by its failure's code, after one try; a 501 is unsupported with its capability", async (t) => {
-  const probe = createServer();
-  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
-  const { port } = probe.address();
-  await new Promise((resolve) => probe.close(resolve));
+  const port = await refusedPort(t);
   const gone = await thrown(new AgentRun({ baseUrl: `http://127.0.0.1:${port}/v2`, apiKey: KEY }).agents.list());
   assert.ok(gone instanceof AgentRunUnreachable);
   assert.deepEqual([gone.kind, gone.cause], ["unreachable", "ECONNREFUSED"]);

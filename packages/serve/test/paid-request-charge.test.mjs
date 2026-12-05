@@ -1,0 +1,47 @@
+// serve's paidRequest is web's Pay: told by its send what a request said (web's Sent), it settles the run's ledger by web's
+// one rule (settledUsd: the cost said, never above the hold; the hold where none was said; $0 for one never billed or
+// answered a 4xx other than a 408) and answers what it did (web's Charge), its hold standing where the settle failed.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { PaidRefused } from "@parcha/agentrun-web";
+import { parallelSearchFee } from "@parcha/agentrun-web/server";
+import { bookedIn, paidRequest } from "../dist/paid-calls.js";
+
+const FEE = parallelSearchFee(10);
+
+/** A run's one ledger that admits every request at its price and files what each settled at; `fails` refuses a settle. */
+function ledgerOf({ fails = false } = {}) {
+  const settled = [];
+  return {
+    settled,
+    paid: {
+      admit: async () => ({}),
+      settle: async (_id, usd) => {
+        if (fails) throw new Error("the settle was not written");
+        settled.push(usd);
+      },
+    },
+  };
+}
+
+const charged = async (sent, options) => {
+  const ledger = ledgerOf(options);
+  const charge = await bookedIn({ call: "call-1", paid: ledger.paid }, () => paidRequest(FEE, async (held) => (assert.equal(held, FEE.usd), sent)));
+  return { charge, settled: ledger.settled };
+};
+
+test("paidRequest settles a billed answer at the cost it said, never above its hold, and answers that Charge", async () => {
+  assert.deepEqual(await charged({ billed: true, cost: { usd: 0.0004, basis: "said" } }), { charge: { kind: "billed", usd: 0.0004, basis: "said" }, settled: [0.0004] });
+  assert.deepEqual(await charged({ billed: true, cost: { usd: 9, basis: "said" } }), { charge: { kind: "billed", usd: FEE.usd, basis: "said" }, settled: [FEE.usd] });
+  assert.deepEqual(await charged({ billed: true }), { charge: { kind: "billed", usd: FEE.usd }, settled: [FEE.usd] });
+});
+
+test("paidRequest settles an answer its provider may not bill, and one never sent, at $0", async () => {
+  assert.deepEqual(await charged({ billed: false }), { charge: { kind: "billed", usd: 0 }, settled: [0] });
+  assert.deepEqual(await charged({ unbilled: "ENOTFOUND" }), { charge: { kind: "unsent", why: "ENOTFOUND" }, settled: [0] });
+});
+
+test("paidRequest answers `held` when its settle was not written, and refuses unsent outside a call's ledger", async () => {
+  assert.deepEqual(await charged({ billed: true, cost: { usd: 0.0004, basis: "said" } }, { fails: true }), { charge: { kind: "held", usd: FEE.usd }, settled: [] });
+  await assert.rejects(paidRequest(FEE, async () => assert.fail("never sent")), PaidRefused);
+});

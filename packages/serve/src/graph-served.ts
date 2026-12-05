@@ -158,4 +158,13 @@ export class PartCache {
       this.bytes -= entry.bytes;
     }
   }
+
+  /** Drops `key`'s entry: whether there was one. */
+  delete(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (!entry) return false;
+    this.entries.delete(key);
+    this.bytes -= entry.bytes;
+    return true;
+  }
 }

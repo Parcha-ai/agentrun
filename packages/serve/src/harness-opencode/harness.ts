@@ -22,7 +22,7 @@ import { dirname, isAbsolute, join, normalize } from "node:path";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
-import { startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
 import { danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
@@ -73,7 +73,7 @@ export interface OpenCodeHarnessOptions {
   confine?: ConfineChild;
   parentWatch?: ParentWatch;
   /** The provider the proxy forwards to and its credential, read per request. */
-  provider: { origin: string; credential: () => Promise<string> | string };
+  provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>> };
   hooks: ModelProxyHooks;
   price?: ModelProxyOptions["price"];
   maxOutputTokens?: number;
@@ -343,6 +343,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       model: options.model,
       origin: options.provider.origin,
       credential: async () => (await options.provider.credential()) ?? "",
+      ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.price ? { price: options.price } : {}),
       log,
       ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -350,6 +351,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       onFiltered: (message) => ctx.halt?.(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => ctx.halt?.(new Error(message)),
+      // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Logged only,
+      // unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+      peers: { mode: peerModeOf(process.env), session: ctx.runId },
     }, proxyKey);
     const mcpKey = randomBytes(32).toString("base64url");
     // A start that fails here closes the model proxy it opened: the drive's own close is the finally below.
@@ -488,6 +492,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
+        // The model proxy's key is in a file of this user's, which every process of its user can read: the proxy checks
+        // that it comes from this OpenCode's own process.
+        onSpawn: (pid) => proxy.admitProcess(pid),
         env,
       });
       const live = server;

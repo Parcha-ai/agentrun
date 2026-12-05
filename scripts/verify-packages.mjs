@@ -8,8 +8,9 @@ import { readdirSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { auditBlockers } from './audit-exceptions.mjs';
+import { advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 import { MACHINE_PATH } from './machine-path.mjs';
+import { publishedTextChecker } from './published-text.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
 import { checkPiFamily, developedVersions, laggingWorkspaces, listCopies } from './consumer-pi.mjs';
 import { importsOf } from './package-imports.mjs';
@@ -19,11 +20,20 @@ import { runtimeSmokeChecks } from './release-preflight.mjs';
 import { verifyEvePackage } from './verify-eve-package.mjs';
 import { npmExecutableMode } from './npm-executable-mode.mjs';
 import { ALLOWED_MARKS, attributionProblems, boundaryProblems, carriesUpstream } from './upstream-attribution.mjs';
+import { PACKED_DIRECTORIES, packPackage } from './pack-packages.mjs';
 
 const exec = promisify(execFile);
 // `--console`: the server's packed dist must carry the console it answers at "/" (apps/console, built before the server's
 // build, which copies it in). Its files are scanned like every packed file either way.
 const requireConsole = process.argv.includes('--console');
+// The run in two halves, for the merge queue, which keeps the archives before anything resolved fresh from the registry runs (the
+// clean consumer installs, which have no lockfile). `--pack-only`
+// packs and inspects every package, keeps the archives in .release/packages and lists them in .release/packed.json (status
+// 'packed'), and installs nothing. `--packed` takes those archives, each only at the sha256 packed.json lists, then installs and
+// smokes them and writes .release/verification.json, as one run with neither flag does.
+const packOnly = process.argv.includes('--pack-only');
+const fromPacked = process.argv.includes('--packed');
+assert.ok(!(packOnly && fromPacked), '--pack-only and --packed are the two halves of one run: pass one of them');
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const receiptDir = join(root, '.release');
 const [major, minor, patch] = process.versions.node.split('.').map(Number);
@@ -32,9 +42,35 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/(
 const receipt = { status: 'running', startedAt: new Date().toISOString(), node: process.version, packages: [], demos: [], checks: [], limitations: ['The content scan is heuristic, not proof of complete secret detection.', 'Smoke tests use fake adapters and prohibit networking; live provider behavior is verified separately.', 'License and publication ownership remain separate release decisions.'] };
 await mkdir(receiptDir, { recursive: true });
 await rm(join(receiptDir, 'typescript-diagnostics.txt'), { force: true });
-const writeReceipt = () => writeFile(join(receiptDir, 'verification.json'), JSON.stringify(receipt, null, 2) + '\n');
+const writeReceipt = () => writeFile(join(receiptDir, packOnly ? 'packed.json' : 'verification.json'), JSON.stringify(receipt, null, 2) + '\n');
 await writeReceipt();
 const temporary = await mkdtemp(join(tmpdir(), 'agentrun-package-check-'));
+/** The archives in .release/packages, as the publish step uploads them. */
+async function keepArchives(tarballs) {
+  await rm(join(receiptDir, 'packages'), { recursive: true, force: true });
+  await mkdir(join(receiptDir, 'packages'), { recursive: true });
+  for (const tarball of tarballs) await cp(tarball, join(receiptDir, 'packages', tarball.split('/').at(-1)));
+}
+/** `--packed`: the archives a `--pack-only` run kept, copied to `temporary` in PACKED_DIRECTORIES order, each only when its bytes
+ *  are the ones packed.json lists (sha256). Their inspection's checks and entries go into this receipt. */
+async function loadPacked() {
+  const kept = JSON.parse(await readFile(join(receiptDir, 'packed.json'), 'utf8'));
+  assert.equal(kept.status, 'packed', '.release/packed.json is not the receipt of a --pack-only run that finished');
+  assert.equal(kept.packages?.length, PACKED_DIRECTORIES.length, '.release/packed.json lists another set of packages');
+  const tarballs = [];
+  for (const [at, directory] of PACKED_DIRECTORIES.entries()) {
+    const { name, filename, sha256 } = kept.packages[at];
+    assert.equal(name, (await json(join(root, 'packages', directory, 'package.json'))).name, `.release/packed.json lists ${name} where packages/${directory} is`);
+    assert.ok(typeof filename === 'string' && /^[\w.-]+\.tgz$/.test(filename), `.release/packed.json names no archive file for ${name}`);
+    const tarball = join(temporary, filename);
+    await cp(join(receiptDir, 'packages', filename), tarball);
+    assert.equal(createHash('sha256').update(await readFile(tarball)).digest('hex'), sha256, `.release/packages/${filename} is not the archive .release/packed.json lists`);
+    tarballs.push(tarball);
+  }
+  receipt.packages = kept.packages;
+  receipt.checks.push(...kept.checks);
+  return tarballs;
+}
 async function run(command, args, cwd = root, allowFailure = false, commandEnv = env) {
   try { return { ...(await exec(command, args, { cwd, env: commandEnv, maxBuffer: 16 * 1024 * 1024, timeout: 180_000 })), exitCode: 0 }; }
   catch (error) {
@@ -44,6 +80,8 @@ async function run(command, args, cwd = root, allowFailure = false, commandEnv =
   }
 }
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
+// What published text never says, read once (published-text.mjs).
+const publishedText = publishedTextChecker();
 const forbid = [
   // The one machine-path rule, shared with export-source.mjs (machine-path.mjs says what it takes and what it leaves).
   ['machine-specific path', MACHINE_PATH],
@@ -78,7 +116,7 @@ const allowedExtraFiles = {
   // The ACP adapter reads Goose's and Cursor's recipes from its own folder (src/goose.ts recipeFile) and starts its stdio MCP
   // bridge by path (src/harness.ts STDIO_BRIDGE). Its ./testing export starts the fake ACP agent by path (src/testing.ts
   // FAKE_ACP_AGENT). The recipes it ships by name are files too (src/bundled.ts bundledRecipePath).
-  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
   // The server's bin is its launcher, which hands the server its secrets over a pipe (launcher/agentrun-serve).
   // And the locks the CLI harnesses' first use installs by (src/harness-install.ts): each the package.json it locks and
   // npm's lock, metadata naming the package at its pin and every package of its tree by sha512, never the CLI itself.
@@ -91,7 +129,7 @@ const allowedExtraFiles = {
   // and the API's CLI with its command table generated from the server's OpenAPI document (scripts/generate-clients.mjs),
   // the list of its hand-written commands (local.mjs), its wait-and-follow module (follow.mjs), the commands that read a secret from stdin (login.mjs), its skill's
   // installer (skill.mjs), its template package check (template.mjs), its user service (service.mjs), its --public-url check (public-url.mjs) and its tailnet
-  // step (tailscale.mjs), and the installer that brings its own Node (install.sh), which `agentrun service upgrade` runs.
+  // step (tailscale.mjs), its launcher for the Slack bridge (slack.mjs), and the installer that brings its own Node (install.sh), which `agentrun service upgrade` runs.
   // The computer package ships its image recipe for remote computers with an Archil mount: the root helper, whose sha256
   // the provider reads at run time to check an image (src/mount-archil.ts), its Dockerfile and install.sh (the build's
   // steps, which a vendor that builds in its own account runs), and the scripts that build it
@@ -100,8 +138,17 @@ const allowedExtraFiles = {
   // which an operator builds for a Docker box that renders video, and the documents image's (documents/Dockerfile and its
   // layer documents.sh, which build-daytona.py --documents runs on the box image too), for one that writes Office files.
   computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md'],
-  agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/install.sh'],
+  agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/lib/agy.mjs', 'package/lib/pty-cli.mjs', 'package/install.sh'],
 };
+/** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
+ *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
+ *  that module's code. A pattern, or a file no bundle holds, stays as it is. */
+function bundledAllowances(allowances, bundledFrom) {
+  if (!bundledFrom) return allowances;
+  const holder = new Map(Object.entries(bundledFrom).flatMap(([file, modules]) => modules.map(module => [module, file])));
+  return allowances.map(([file, ...rest]) => [typeof file === 'string' ? (holder.get(file) ?? file) : file, ...rest]);
+}
+
 const allowedEndpoints = {
   'run-adapters-claude-agent': [
     // The test kit's scripted Anthropic API (`./testing`) listens on the loopback interface, on a port it chose.
@@ -145,6 +192,9 @@ const allowedEndpoints = {
     // Goose's recipe points its proxy variables at a closed loopback port, so a request that skips the model proxy fails.
     ['recipes/goose.json',
       'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // agy's recipe does the same.
+    ['recipes/agy.json',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
   ],
   agentrun: [
     // The CLI's last resort for the server started on this machine: the address agentrun-serve binds by default.
@@ -173,13 +223,15 @@ const allowedEndpoints = {
     // The served skill and its source copy document that same local native-connect default.
     ['dist/skills/agentrun-serve/SKILL.md', 'http://127.0.0.1:7340'],
     ['skills/agentrun-serve/SKILL.md', 'http://127.0.0.1:7340'],
-    // The same address in the changelog entry the release fold writes from the package's fragment (#625).
-    ['CHANGELOG.md', 'http://127.0.0.1:7340'],
     // The agentrun.v2/0 contract, vendored unchanged for GET /v2/openapi.json: its servers list the local server's default address.
     ['dist/openapi/agentrun-v2.openapi.json', 'http://127.0.0.1:7340'],
     // The OpenCode adapter's MCP server listens on the loopback interface, on the free port it chose, and gives OpenCode that address.
     ['dist/harness-opencode/host/mcp.js',
       'http://127.0.0.1/mcp'], // key-gate: loopback-rule declares the MCP address of the OpenCode adapter, which listens on 127.0.0.1 only
+    // An agy pane points agy's proxy variables at a closed loopback port, as agy's recipe does, so a request of agy's own
+    // that skips the model proxy (an update, telemetry) fails at once.
+    ['dist/runner/agy-attach.js',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
   ],
 };
 
@@ -199,18 +251,21 @@ const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
 const requiredFiles = {
   // The session readers behind serve's import, and the CLI that prints a home's per-session totals.
   import: ['package/LICENSE', 'package/NOTICE', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/cli.js'],
-  // serve's web_search and web_fetch machinery, and the link finder the console's timeline compiles from source.
-  web: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/text-urls.js', 'package/dist/text-urls.d.ts'],
+  // serve's web_search and web_fetch machinery: a caller's entry, the server's pieces (./server), and the link finder
+  // the console's timeline compiles from source.
+  web: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/server.js', 'package/dist/server.d.ts', 'package/dist/text-urls.js', 'package/dist/text-urls.d.ts'],
   computer: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/mount.js', 'package/dist/mount.d.ts', 'package/box/recipe.mjs', ...egressCode.map(file => `package/dist/docker/${file}`), ...Object.keys(daemonMachines).map(arch => `package/dist/computerd-linux-${arch}`), `package/dist/${DAEMON_RECORD}`],
   // What serve loads of the ACP adapter at runtime: its entry, Goose's and Cursor's recipes (recipeFile), and the stdio MCP
   // bridge an agent's MCP client starts by path (STDIO_BRIDGE), which no import reaches, so the import smoke alone misses it.
   // And the fake ACP agent a harness module's author tests on, which ./testing starts by path. And each recipe it ships by
   // name, which serve resolves to its file (bundledRecipePath) when an owner passes the name.
-  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
   eve: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.mjs', 'package/dist/index.d.ts', 'package/dist/tools/index.mjs', 'package/dist/tools/index.d.ts', 'package/dist/extension/_manifest.json', 'package/dist/extension/extension.mjs', 'package/dist/extension/hooks/learning.mjs', 'package/dist/extension/instructions.mjs', 'package/dist/extension/tools/learned_workflow.mjs'],
 };
 
-try {
+/** Packs every published package into `temporary` and inspects each archive (paths, allowlist, secret scan, boundaries,
+ *  attribution), listing each in the receipt with its sha256. Nothing installed from the registry runs here. Returns the archives. */
+async function packAndInspect() {
   // JSON keeps the last of two equal keys, so a merge that leaves a key twice passes every later check.
   for (const entry of await readdir(join(root, 'packages'), { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -219,13 +274,14 @@ try {
     assert.equal(text, JSON.stringify(JSON.parse(text), null, 2) + '\n', `packages/${entry.name}/package.json is not canonical two-space JSON: a key appears twice, or the layout differs`);
   }
   receipt.checks.push('Every packages/*/package.json is canonical two-space JSON, so no key appears twice.');
-  const packageDirectories = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'eve', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
+  const packageDirectories = PACKED_DIRECTORIES;
   const tarballs = [];
   const attributed = [];
   for (const directory of packageDirectories) {
     const cwd = join(root, 'packages', directory);
     const manifest = await json(join(cwd, 'package.json'));
-    const [packed] = JSON.parse((await run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], cwd)).stdout);
+    const packed = await packPackage(root, directory, temporary, env);
+    const endpoints = bundledAllowances(allowedEndpoints[directory] ?? [], packed.bundledFrom);
     assert.equal(packed.name, manifest.name);
     assert.equal(packed.version, manifest.version);
     const tarball = join(temporary, packed.filename);
@@ -257,9 +313,13 @@ try {
     for (const name of names.filter(n => !n.endsWith('/'))) {
       const content = await readFile(join(extracted, name), 'utf8');
       const decoded = content.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
-      const scanned = (allowedEndpoints[directory] ?? []).reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
+      const scanned = endpoints.reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
       const scannedDecoded = scanned.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
       for (const [kind, pattern] of forbid) assert.ok(!pattern.test(scanned) && !pattern.test(scannedDecoded), `${kind} found in ${manifest.name}/${name}; content omitted`);
+      // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
+      // its reviewed exceptions (published-text.allowlist) are named; a built file has none.
+      const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;
+      assert.deepEqual(blocked.map(finding => `${finding.rule} at line ${finding.line}`), [], `published-text rule found in ${manifest.name}/${name} (scripts/published-text.denylist); content omitted`);
       if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.d.ts')) {
         const imports = importsOf(content);
         for (const dependency of imports) {
@@ -276,7 +336,7 @@ try {
     const fileHash = createHash('sha256').update(await readFile(tarball)).digest('hex');
     receipt.packages.push({ name: manifest.name, version: manifest.version, filename: packed.filename, sha256: fileHash, files: names, size: packed.size, unpackedSize: packed.unpackedSize, license: manifest.license });
     tarballs.push(tarball);
-    for (const [file, literal] of allowedEndpoints[directory] ?? []) assert.ok(usedEndpoints.has(`${file} ${literal}`), `Allowed endpoint literal no longer in ${manifest.name}: ${file} ${literal}`);
+    for (const [file, literal] of endpoints) assert.ok(usedEndpoints.has(`${file} ${literal}`), `Allowed endpoint literal no longer in ${manifest.name}: ${file} ${literal}`);
     // Every package, as packed: no dependency on or import of @workflow/*, @vercel/sandbox or @vercel/agent-runs, no Vercel
     // name or mark beyond the listed allowances, no image file, and a copied-file header only where UPSTREAM.json records it.
     // A package that carries vercel-labs/durable-harness code also ships NOTICE (upstream's copyright line verbatim), LICENSE
@@ -285,7 +345,7 @@ try {
       assert.deepEqual(await attributionProblems(join(extracted, 'package')), [], `${manifest.name}: the durable-harness attribution and boundary rules (scripts/upstream-attribution.mjs)`);
       attributed.push(manifest.name);
     } else {
-      assert.deepEqual(await boundaryProblems(join(extracted, 'package'), { allow: ALLOWED_MARKS[directory] }), [], `${manifest.name}: the boundary rules every package keeps (scripts/upstream-attribution.mjs)`);
+      assert.deepEqual(await boundaryProblems(join(extracted, 'package'), { allow: bundledAllowances(ALLOWED_MARKS[directory] ?? [], packed.bundledFrom) }), [], `${manifest.name}: the boundary rules every package keeps (scripts/upstream-attribution.mjs)`);
     }
     console.log(`Packed and inspected ${manifest.name}@${manifest.version} (${names.length} files)`);
   }
@@ -294,6 +354,14 @@ try {
   assert.ok(attributed.includes('@parcha/agentrun-harness-codex'), 'the Codex adapter is checked for its attribution');
   receipt.checks.push(`Boundary rules passed on every package; attribution rules for vercel-labs/durable-harness code passed: ${attributed.join(', ')}.`);
   receipt.checks.push('Archive paths, file allowlist, heuristic secret scan, and dependency boundary inspection passed.');
+  return tarballs;
+}
+
+/** Installs `tarballs` in clean consumers (no lockfile: dependencies resolve from the registry) and runs the smoke, the type
+ *  checks and the dependency audit there. This runs code from the registry, so the merge queue keeps the archives before it
+ *  (--pack-only, then --packed in a job of its own). */
+async function smoke(tarballs) {
+  const packageDirectories = PACKED_DIRECTORIES;
   const consumer = join(temporary, 'consumer');
   await mkdir(consumer);
   // The consumer has no lockfile, so the @earendil-works packages that an upstream @earendil-works package depends on by
@@ -456,6 +524,7 @@ import * as computer from '@parcha/agentrun-computer';
 import * as computerMount from '@parcha/agentrun-computer/mount';
 import * as sessions from '@parcha/agentrun-import';
 import * as web from '@parcha/agentrun-web';
+import * as webServer from '@parcha/agentrun-web/server';
 import * as webUrls from '@parcha/agentrun-web/text-urls';
 assert.equal(validateWorkflow(supportTriage).ok,true);
 const schema=JSON.parse(await readFile(new URL(import.meta.resolve('@parcha/agentrun-dsl/schema')),'utf8'));
@@ -485,7 +554,7 @@ assert.ok(loadAuthorReference('language').includes(authorContract()));
 { const fetch=async()=>new Response(JSON.stringify({mode:'fast',answers:{holds:{type:'noul',noul:0.9},pick:{type:'choice',choice:'a',probabilities:{a:0.75,b:0.25}}},citations:[{url:'https://example.org/a',excerpts:[]}],usage:{input_tokens:1,output_tokens:0},decision_id:'decisions_0'}),{status:200,headers:{'content-type':'application/json'}}); const result=await judgeFromProvider(decisions.parallelProvider({apiKey:'fake-test-key',fetch}))({label:'smoke',kind:'judge',state:{},questions:{holds:{type:'noul',instructions:'Q?'},pick:{type:'choice',instructions:'Which?',criteria:{a:null,b:null}}}}); assert.equal(result.answers.holds.noul,0.9); assert.equal(result.answers.pick.confidence,0.5); assert.deepEqual([result.cost_basis,result.evidence.length,result.confidence_source.pick],['estimate',1,'derived']); assert.equal(typeof registerDecisionProviderConformance,'function'); }
 { assert.deepEqual(Object.keys(computerMount).sort(),['MOUNT_KINDS','WORKSPACE','checkMount','epochProblem','readBackOf']); for (const name of Object.keys(computerMount)) assert.equal(computerMount[name],computer[name],name); assert.equal(computerMount.WORKSPACE,'/workspace'); assert.deepEqual(computerMount.checkMount({kind:'bind',path:'relative'},['bind']).map(r=>r.field),['mount']); assert.deepEqual(computerMount.readBackOf({kind:'archil',disk:'d',region:'r',folder:'f',token:'t'},7),{kind:'archil',disk:'d',region:'r',folder:'f',exclusive:true,epoch:7}); assert.ok('other' in computerMount.readBackOf({kind:'archil',disk:'d',region:'r',folder:'f',token:'t'}),'an Archil read-back with no epoch is refused'); assert.ok(computer.providerIds.length>0); for (const id of computer.providerIds) { const module=await computer.providerModule(id); const mounts=computer.descriptorOf(id)?.mounts; assert.ok(Array.isArray(mounts)&&mounts.every(kind=>computerMount.MOUNT_KINDS.includes(kind)),id+' mounts'); assert.equal(module.MOUNT,undefined,id+' exports no MOUNT: the descriptor holds its mounts'); assert.equal(typeof module.create,'function',id+' create'); assert.equal(module.fromEnv,undefined,id+' has no fromEnv'); } const pkg=join(process.cwd(),'node_modules','@parcha','agentrun-computer'); for (const arch of ['amd64','arm64']) assert.equal((await stat(join(pkg,'dist','computerd-linux-'+arch))).mode&0o7777,${installedDaemonMode},'the install has dist/computerd-linux-'+arch+', executable with npm and system umasks applied'); }
 { assert.deepEqual(sessions.normalizeUsage('openai',{input_tokens:10,cached_input_tokens:4,output_tokens:3,reasoning_output_tokens:1}),{input:6,output:3,cacheRead:4,cacheWrite:0,reasoning:1},'input excludes the cache'); assert.deepEqual([...sessions.SOURCES].sort(),['claude-code','codex','copilot','cursor','opencode','pi']); assert.deepEqual(await sessions.parseHome(await mkdtemp(join(tmpdir(),'import-home-')),{env:{}}),[],'an empty home has no sessions'); }
-{ assert.equal(web.parallelExtractFee(1).usd,0.001); assert.ok(new web.PaidRefused('no price') instanceof Error); assert.equal(webUrls.linksOf,web.linksOf); assert.deepEqual([...web.linksOf('see https://example.org/a and more')],['https://example.org/a']); const page=await web.fetchPage('https://example.org/'); assert.equal(page.ok,false,'with no guard nothing is fetched'); assert.match(page.error,/no public-host guard/); }
+{ assert.equal(webServer.parallelExtractFee(1).usd,0.001); assert.ok(new web.PaidRefused('no price') instanceof Error); assert.equal(typeof web.createWeb,'function'); assert.equal(web.fetchPage,undefined,'a server piece is in ./server alone'); assert.deepEqual([...webUrls.linksOf('see https://example.org/a and more')],['https://example.org/a']); const page=await webServer.fetchPage('https://example.org/'); assert.equal(page.ok,false,'with no guard nothing is fetched'); assert.match(page.error,/no public-host guard/); }
 { const key='fake-test-key-0123456789'; const seen=[]; const fetch=async(url,init)=>{ seen.push([url,init.headers.authorization]); return new Response(JSON.stringify({error:{code:'bad_request',message:'echo '+key}}),{status:400,headers:{'content-type':'application/json'}}); }; const c=new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:key,fetch}); await assert.rejects(c.runs.get('..'),client.AgentRunUsage); assert.throws(()=>new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:'a\\nb'}),client.AgentRunAuthError); const refused=await c.agents.get('a b').catch((error)=>error); assert.ok(refused instanceof client.AgentRunRefused); assert.deepEqual([refused.status,refused.code,refused.error.message],[400,'bad_request','echo [hidden]']); assert.ok(!refused.message.includes(key)); assert.deepEqual(seen,[['https://agentrun.example.com/v2/agents/a%20b','Bearer '+key]]); }
 assert.equal(typeof agentrunEve,'function'); assert.ok(eveWorkflow);
 console.log(JSON.stringify({core:true,jev:true,browser:true,serve:true,decisions:true,adapters:true,computer:true,import:true,web:true,client:true,eve:true,network:'prohibited'}));
@@ -551,11 +620,30 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   const audit = JSON.parse(auditRun.stdout);
   await writeFile(join(receiptDir, 'npm-audit.json'), JSON.stringify(audit, null, 2) + '\n');
   assert.ok(audit.metadata?.vulnerabilities, 'npm audit could not produce a vulnerability report');
-  const { accepted, blocking } = auditBlockers(audit);
-  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, exitCode: auditRun.exitCode };
-  assert.equal(accepted.length + blocking.length, audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical, 'npm audit counts high or critical advisories it does not list; see .release/npm-audit.json');
-  assert.deepEqual(blocking, [], 'Production dependencies have high or critical advisories; see .release/npm-audit.json');
-  receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  // The version the consumer installed at each copy the report names: a `requiredBy` exception reads its packages' versions
+  // here, and the release preflight reads them again from the receipt.
+  const auditedVersions = Object.fromEntries(Object.values(audit.vulnerabilities ?? {}).flatMap(entry => entry.nodes ?? [])
+    .map(node => [node, consumerLock.packages[node]?.version]));
+  const { accepted, blocking } = auditBlockers(audit, Date.now(), undefined, auditedVersions);
+  // AGENTRUN_AUDIT=report (the caller's choice: ci.yml for a change that leaves the dependencies alone, the release, the
+  // nightly audit) reports what the audit finds and fails on none of it; anything else blocks on a high or critical
+  // advisory no exception accepts. Either way the advisories are written to .release/audit-advisories.md.
+  const reportOnly = process.env.AGENTRUN_AUDIT === 'report';
+  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed: auditedVersions, exitCode: auditRun.exitCode, mode: reportOnly ? 'report' : 'block' };
+  await writeFile(join(receiptDir, 'audit-advisories.md'), advisoryReport(audit, accepted, blocking));
+  const unlisted = accepted.length + blocking.length !== audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical;
+  const problems = [
+    ...(unlisted ? ['npm audit counts high or critical advisories it does not list; see .release/npm-audit.json'] : []),
+    ...(blocking.length ? ['Production dependencies have high or critical advisories; see .release/npm-audit.json', ...expiredExceptions(audit, Date.now(), undefined, auditedVersions)] : []),
+  ];
+  if (reportOnly) {
+    for (const problem of problems) console.log(`::warning::${problem} (AGENTRUN_AUDIT=report: reported, not blocking)`);
+    receipt.checks.push(problems.length ? `Production dependency audit, report only: ${blocking.length} high or critical package(s) not accepted (${blocking.map(entry => entry.package).join(', ') || 'none'}); see .release/audit-advisories.md.` : 'Production dependency audit, report only: no high or critical advisory beyond the accepted exceptions.');
+  } else {
+    assert.ok(!unlisted, problems[0]);
+    assert.deepEqual(blocking, [], problems.join(' '));
+    receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  }
   await writeFile(join(consumer, 'consumer.ts'), `import { runWorkflow, desugarWorkflow, defineWorkflow, runTypedWorkflow, type Workflow, type WorkflowDeps, type Predicate, type CallPredicate } from '@parcha/agentrun-dsl';
 import { z } from 'zod';
 import { createJevRunner, type JevOptions } from '@parcha/agentrun-jev';
@@ -671,11 +759,20 @@ try { console.log(JSON.stringify({ cliPath: verifyClaudeAgent({}).cliPath })); }
   assert.ok(installed.cliPath, `after "${missing.install}", the adapter's checks still fail: ${JSON.stringify(installed)}`);
   receipt.checks.push(`@parcha/agentrun-harness-claude without its SDK prints one install line ("${missing.install}"); run as printed in a clean consumer, it makes the adapter's pins pass.`);
   receipt.checks.push('Installed ESM imports, core execution, fake Jev/Pi adapters, and strict TypeScript consumer compilation passed.');
-  await rm(join(receiptDir, 'packages'), { recursive: true, force: true });
-  await mkdir(join(receiptDir, 'packages'), { recursive: true });
-  for (const tarball of tarballs) await cp(tarball, join(receiptDir, 'packages', tarball.split('/').at(-1)));
-  receipt.status = 'passed';
-  console.log('Clean consumer execution, declarations, and dependency audit passed. Receipt: .release/verification.json');
+}
+
+try {
+  const tarballs = fromPacked ? await loadPacked() : await packAndInspect();
+  if (packOnly) {
+    await keepArchives(tarballs);
+    receipt.status = 'packed';
+    console.log('Packed and inspected every package; the archives are in .release/packages. Receipt: .release/packed.json');
+  } else {
+    await smoke(tarballs);
+    if (!fromPacked) await keepArchives(tarballs);
+    receipt.status = 'passed';
+    console.log('Clean consumer execution, declarations, and dependency audit passed. Receipt: .release/verification.json');
+  }
 } catch (error) {
   receipt.status = 'failed';
   receipt.error = error instanceof Error ? error.message : 'Unknown verification failure';

@@ -186,6 +186,10 @@ function replyTo(context, faux) {
     process.getBuiltinModule("node:fs").writeFileSync(record[1], first);
     return faux.message("Recorded.");
   }
+  // Answers in words, then the JSON a file the test names holds as its last fenced json block: a structured answer that
+  // quotes values its request never carried (a held value the run's model requests are cut of; agent-output-schema.test.mjs).
+  const fromFile = /^Answer with the json in (\S+)$/.exec(first);
+  if (fromFile) return faux.message(`Here is the answer.\n\n\`\`\`json\n${process.getBuiltinModule("node:fs").readFileSync(fromFile[1], "utf8")}\n\`\`\``);
   // Answers in words, then the given JSON as its last fenced json block: an agent's structured answer
   // (agent-output-schema.test.mjs). Read off the message's first line; what a trigger appends after it is quoted back
   // first, as "Handed: ...", so a test reads what the run was handed.
@@ -421,6 +425,10 @@ function replyTo(context, faux) {
   // Responses API's incomplete answer, Chat Completions' finish_reason, and the Messages API's refusal with no explanation.
   const filtered = /Stop on the content filter \((responses|completions|anthropic)\)/.exec(first)?.[1];
   if (filtered) return faux.message("", { stopReason: "error", errorMessage: { responses: "Response incomplete: content_filter", completions: "Provider finish_reason: content_filter", anthropic: "The model refused to complete the request" }[filtered] });
+  // A provider's refusal on a safety policy, in pi-ai's words for a Responses stream that ended response.failed: the
+  // error's code, then the provider's words (content-filter.test.mjs pins them on pi-ai itself).
+  const policy = /Stop on the safety policy \((cyber_policy|bio_policy|server_error)\)/.exec(first)?.[1];
+  if (policy) return faux.message("", { stopReason: "error", errorMessage: `${policy}: This content was flagged for possible risk. Apply for an access program before retrying.` });
   // pi-ai's words for a provider that refused the key (401), as a model request on any tier would end.
   if (first.includes("Fail with a refused key")) return faux.message("", { stopReason: "error", errorMessage: '401: {"message":"User not found","code":401}' });
   // A final stop of the model's own with no text (turn-record.test.mjs): one empty text block (and an empty thinking

@@ -1,4 +1,4 @@
-// A model request's record says when it left (GRE-4835): the booking writes `runner.request` before the request leaves,
+// A model request's record says when it left: the booking writes `runner.request` before the request leaves,
 // stamped `at` on the port's clock, with the input it was admitted with (`inputTokensMax`), so a reader shows a request
 // still in flight (no `runner.turn` yet) from its start, on every harness the booking runs.
 import assert from "node:assert/strict";

@@ -791,9 +791,18 @@ export class FrameScan {
   }
 }
 
+/** The most links one page's read gives: a page's links past them are not resolved (`links_truncated`). */
+export const READ_LINKS_MAX = 20_000;
+/** The most characters one page's links are resolved from: each href read, kept or not, costs its own length and its
+ *  base's. A relative href resolves to its base and itself, so without a bound a long base and many short hrefs (a
+ *  `<base href>` of 100,000 characters and 50,000 anchors, in under a million characters of HTML) resolve to billions
+ *  of characters. The links held stay within a small multiple of it (percent-encoding grows a character to at most 9). */
+export const READ_LINKS_MAX_CHARS = 4_000_000;
+
 /** One pass over a page's tags, in steps so a caller on the event loop can yield between them: its title (the first
  *  title element's), the http(s) URLs its `a` elements link to (each resolved against the page's first `<base href>`,
- *  or `url`, without its fragment, once, in page order) and, when asked for, its plain text: the text between its tags,
+ *  or `url`, without its fragment, once, in page order, within READ_LINKS_MAX and READ_LINKS_MAX_CHARS, `linksCut` when
+ *  they stopped the resolution) and, when asked for, its plain text: the text between its tags,
  *  entities decoded and whitespace collapsed, a block's start and end a paragraph, a row's start or a `br` a line, and a
  *  row's cells joined with " | ". A "<" that starts no tag is text (tagsOf); one with no ">" after it ends the page. */
 export class PageScan {
@@ -858,12 +867,18 @@ export class PageScan {
     this.#text.push((raw.includes("&") ? this.decode(raw) : raw).replace(/[\s\u0000]+/g, " "));
   }
 
-  /** The title, the links and the plain text ("" when it was not asked for) of what was scanned. */
-  result(): { title: string; links: string[]; text: string } {
+  /** The title, the links and the plain text ("" when it was not asked for) of what was scanned; `linksCut` when
+   *  READ_LINKS_MAX or READ_LINKS_MAX_CHARS stopped the links' resolution before the last href. */
+  result(): { title: string; links: string[]; text: string; linksCut?: true } {
     let base = this.url;
     if (this.#base !== null) { try { base = new URL(this.#base, this.url).href; } catch { /* a base that does not parse: the page's own URL stands */ } }
     const links = new Set<string>();
+    let spent = 0;
+    let linksCut = false;
     for (const href of this.#hrefs) {
+      // Charged before it is resolved: what a resolution costs, in time and in the string it makes, grows with both.
+      spent += base.length + href.length;
+      if (links.size === READ_LINKS_MAX || spent > READ_LINKS_MAX_CHARS) { linksCut = true; break; }
       const link = URL.parse(href, base);
       if (!link || !/^https?:$/.test(link.protocol)) continue;
       link.hash = "";
@@ -877,6 +892,6 @@ export class PageScan {
       .replace(/ ?\n ?/g, "\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim() : "";
-    return { title: this.#title ?? "", links: [...links], text };
+    return { title: this.#title ?? "", links: [...links], text, ...(linksCut ? { linksCut: true as const } : {}) };
   }
 }

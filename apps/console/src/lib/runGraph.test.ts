@@ -1,7 +1,7 @@
 import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchPausedRun, batchRunAt, kybRun } from "@/demo/dwf/runs";
-import { itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, toneOf, usd, verdictOf } from "./runGraph";
+import { itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
 
 const MAP = "/root/steps/0";
 
@@ -44,6 +44,21 @@ describe("runMarks", () => {
     expect(m.items![MAP].some((it) => it.status === "held")).toBe(true);
     expect(m.items![MAP].some((it) => it.status === "working")).toBe(false);
   });
+  it("holds the begun map item of a cap-parked (input_required) run, as the server serves it, and pins a paused one; a running run's stays working", () => {
+    for (const [status, paused] of [["input_required", false], ["paused", true]] as const) {
+      const g = batchRunAt(BATCH_MID);
+      g.run = { ...g.run, status, paused };
+      const working = g.nodes[MAP].items!.find((it) => it.status === "working")!;
+      for (const m of [runMarks(g, null), runMarks(g, { path: MAP, item: working.index })]) {
+        expect(Object.values(m.status!), status).not.toContain("working");
+        expect(m.items![MAP].some((it) => it.status === "working"), status).toBe(false);
+        expect(m.items![MAP].find((it) => it.index === working.index)!.status, status).toBe("held");
+      }
+    }
+    const going = runMarks(batchRunAt(BATCH_MID), null);
+    expect(going.status![MAP]).toBe("working");
+    expect(going.items![MAP].some((it) => it.status === "working")).toBe(true);
+  });
   it("holds a selected in-flight item's body too, not only the rest of the graph", () => {
     const g = batchPausedRun();
     const working = g.nodes[MAP].items!.find((it) => it.status === "working")!;
@@ -78,6 +93,19 @@ describe("itemStates", () => {
     const failed = itemStates(g, MAP, 3);
     expect(failed[`${MAP}/body/steps/0`]).toBe("failed");
     expect(failed[`${MAP}/body/steps/1`]).toBe("not-run");
+  });
+  it("reads a call the run cut as stopped, whether or not its end was logged; a later attempt in flight or done wins", () => {
+    const workflow = { v: 2, root: { node: "map", label: "each", itemsPath: "docs", as: "rows", body: { node: "call", label: "ask", via: "tool", tool: "llm", args: {}, deadline_s: 60 } } };
+    const call = (status: string, endedAt: string | null) => ({ node: "/root/body", executionPath: "/root/items/0/body", item: 0, tool: "llm", status, input: {}, output: null, error: null, startedAt: "2026-12-04T00:00:01Z", endedAt });
+    const at = (status: string, ...effects: ReturnType<typeof call>[]) => itemStates({
+      run: { id: "r", agent: "a", revision: "1", status, paused: false, startedAt: "2026-12-04T00:00:00Z", endedAt: status === "running" ? null : "2026-12-04T00:00:09Z" },
+      workflow, graph: workflowGraph(workflow), decisions: [], effects, totals: { cost_usd: null, decisions: 0, effects: effects.length, elapsed_ms: 9000 },
+      nodes: { "/root": { status: "failed", items: [{ index: 0, status: status === "running" ? "working" : "stopped", executionPath: "/root/items/0" }] } },
+    }, "/root", 0)["/root/body"];
+    expect(at("failed", call("stopped", "2026-12-04T00:00:02Z"))).toBe("stopped");
+    expect(at("failed", call("stopped", null))).toBe("stopped");
+    expect(at("running", call("stopped", "2026-12-04T00:00:02Z"), call("working", null))).toBe("working");
+    expect(at("completed", call("stopped", "2026-12-04T00:00:02Z"), call("done", "2026-12-04T00:00:03Z"))).toBe("done");
   });
 });
 

@@ -483,12 +483,14 @@ export type PendingApproval = {
 // The refusal words (SettingFrom, DenyFrom, NOT_RUN, RAN_UNKNOWN, denyPlace, deniedText, refusedText) live in
 // refusal-words.ts, shared with the runner's loops.
 export { type DenyFrom, deniedText, denyPlace, NOT_RUN, RAN_UNKNOWN, refusedText, type SettingFrom } from "./refusal-words.js";
-/** The refusal of an ask where no one can approve it: a server with accounts off, whose answer route takes no token.
+/** The refusal of an ask where no one can approve it: a server with accounts off (AGENTRUN_ACCOUNTS=0, the API-only
+ *  profile or a share host), whose answer route takes no token. The words name no setting: the caller of a hosted
+ *  server cannot change one, and the fix that is theirs is the tool's setting.
  *  `because`: the tool's own reason (ToolEntry.asks) for a call its setting allows, which no setting lifts. */
 export const noApproverText = (tool: string, ran: "no" | "unknown" = "no", because?: string): string =>
   because === undefined
-    ? `${DENIED_OPENING}${tool} needs the owner's approval, and this server has accounts off (AGENTRUN_ACCOUNTS=0), so no one can give it: set the tool to allow or deny in the agent's Tools. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`
-    : `${DENIED_OPENING}${tool} needs the owner's approval for this call (${because}), and this server has accounts off (AGENTRUN_ACCOUNTS=0), so no one can give it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
+    ? `${DENIED_OPENING}${tool} needs the owner's approval, and this server has no owner sign-in, so no one can give it: set the tool to allow or deny in the agent's Tools. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`
+    : `${DENIED_OPENING}${tool} needs the owner's approval for this call (${because}), and this server has no owner sign-in, so no one can give it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
 
 /** The Timeline row of a call that waits for an approval. */
 export const APPROVAL_ROW = "tool_approval_requested" as const;
@@ -601,8 +603,10 @@ export class RunGate {
    *  only after every refusal. Where no one can approve (accounts off: the store's approvers row a runner reads at each
    *  claim, server-approvers.ts), the ask is refused at once in words, never parked, as `enter` refuses it. `replayed`:
    *  the call is run again after an earlier attempt that may have been sent (a replay-safe call rerun after a crash), so a
-   *  refusal says whether it took effect is not known, never that nothing was sent. */
-  async decide(name: string, args: unknown, options: { readonly replayed?: boolean } = {}): Promise<"allow" | "ask" | { deny: string }> {
+   *  refusal says whether it took effect is not known, never that nothing was sent. `keepAsk`: the caller refuses an ask
+   *  no one can approve in words of its own (a tool quota that asks, with its reason), so the ask is answered "ask" here
+   *  even where no one can approve; every refusal before it stands. */
+  async decide(name: string, args: unknown, options: { readonly replayed?: boolean; readonly keepAsk?: boolean } = {}): Promise<"allow" | "ask" | { deny: string }> {
     // tools_search, tools_call and the host's codemode (runner/meta-tools.ts) run: each call they make is asked about here
     // as its own tool, by its own name (a computer's tool by its kind's setting, KIND_TOOLS).
     // Each has a settings key of its own (allow unless an owner sets deny: a denied one is not offered, and a call to it is
@@ -669,7 +673,7 @@ export class RunGate {
       if (write === "ask") return "ask";
     }
     if (verdict === "allow") return "allow";
-    return this.approvers ? "ask" : { deny: noApproverText(tool, ran) };
+    return this.approvers || options.keepAsk ? "ask" : { deny: noApproverText(tool, ran) };
   }
 
   /** The refusal of a call of the run's computer's own tools (computerOwns) once that computer is off for the rest of the

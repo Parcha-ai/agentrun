@@ -4,6 +4,7 @@
 // name Composio shows, or its word id), never its id, a token or the key. Both against the fake Composio on loopback.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { keyRefused } from "../dist/composio-preset.js";
 import { startFakeComposio } from "./fixtures/fake-composio.mjs";
 import { clientOwnerSession, secretWritePath, serve, serverLog, storeBytes } from "./support.mjs";
 
@@ -25,7 +26,7 @@ test("the toolkits route lists every toolkit Composio offers, slug and name, eve
   const s = await setup(t, { toolkitsPage: 2 });
   const res = await s.api("POST", "/settings/mcp-servers/composio/toolkits", { api_key: s.composio.apiKey });
   assert.equal(res.status, 200, JSON.stringify(res.body));
-  assert.deepEqual(res.body, { toolkits: [{ slug: "github", name: "GitHub" }, { slug: "gmail", name: "Gmail" }, { slug: "hackernews", name: "Hacker News" }] });
+  assert.deepEqual(res.body, { toolkits: [{ slug: "github", name: "GitHub" }, { slug: "gmail", name: "Gmail" }, { slug: "hackernews", name: "Hacker News" }], connected: [] });
   assert.equal(s.composio.to("/api/v3/toolkits", "GET").length, 2, "both pages were read");
   assert.ok(s.composio.calls.every((call) => call.keyOk), "every Composio call sent the key as x-api-key");
   assert.ok(!JSON.stringify(res.body).includes(s.composio.apiKey) && !s.log.text().includes(s.composio.apiKey), "the key is in no answer and no log line");
@@ -46,6 +47,41 @@ test("the toolkits route is the owner's session alone, and refuses a missing key
   assert.equal(wrong.status, 422, JSON.stringify(wrong.body));
   assert.equal(wrong.body.error.fields[0].field, "api_key");
   assert.ok(!JSON.stringify(wrong.body).includes(`not-a-secret-${"x"}`));
+});
+
+test("the owner's toolkits listing answers the accounts the project already has connected, each one a save can stand on, never a token", async (t) => {
+  const token = `not-a-secret-${"token"}`;
+  const accounts = {
+    gmail: [{ id: "ca_gmail0001", status: "ACTIVE", auth_config: "ac_gmail1", user: "person@example.com", shown: { alias: "Work mail", state: { authScheme: "OAUTH2", val: { access_token: token } } } }],
+    googlecalendar: [{ id: "ca_cal000001", status: "ACTIVE", auth_config: "ac_cal1", user: "default", shown: { word_id: "calendar_blue-river" } }],
+    github: [
+      { id: "ca_gh0000001", status: "INITIATED", auth_config: "ac_gh1", user: "default" },
+      { id: "ca_gh0000002", status: "ACTIVE", auth_config: "ac_gh1", user: "agentrun.token.someone" },
+      { id: "ca_gh0000003", status: "ACTIVE", auth_config: "ac_gh1", user: "default", shown: { is_disabled: true } },
+    ],
+  };
+  const s = await setup(t, { accounts, accountsPage: 1 });
+  const res = await s.api("POST", "/settings/mcp-servers/composio/toolkits", { api_key: s.composio.apiKey });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.connected, [
+    { toolkit: "gmail", user_id: "person@example.com", auth_config_id: "ac_gmail1", account_id: "ca_gmail0001", label: "Work mail" },
+    { toolkit: "googlecalendar", user_id: "default", auth_config_id: "ac_cal1", account_id: "ca_cal000001", label: "calendar_blue-river" },
+  ], "ACTIVE accounts only, none disabled, none in the token's namespace, every page");
+  const asked = s.composio.to("/api/v3/connected_accounts", "GET");
+  assert.ok(asked.length >= 2 && asked.every((call) => call.query.statuses === "ACTIVE" && !call.query.user_ids && !call.query.toolkit_slugs), "the project's ACTIVE accounts, page by page");
+  assert.ok(!JSON.stringify(res.body).includes(token), "no account's token comes back");
+});
+
+test("a key Composio refuses is said with its status, Composio's words, and the key it wants; a user key is named as one", async (t) => {
+  const s = await setup(t);
+  const wrong = await s.api("POST", "/settings/mcp-servers/composio/toolkits", { api_key: `not-a-secret-${"x"}` });
+  assert.equal(wrong.status, 422, JSON.stringify(wrong.body));
+  const said = wrong.body.error.fields[0].message;
+  assert.match(said, /^Composio refused the API key while listing the connected accounts \(HTTP 401: Invalid API key\)\. Use the project's API key/);
+  const user = await s.api("POST", "/settings/mcp-servers/composio/toolkits", { api_key: `uak_not-a-secret-${"x"}` });
+  assert.match(user.body.error.fields[0].message, /This is a user API key \(uak_\): use the project's API key/);
+  assert.ok(!JSON.stringify(user.body).includes(`uak_not-a-secret-${"x"}`), "the key is in no answer");
+  assert.equal(s.composio.to("/api/v3/toolkits", "GET").length, 0, "a refused key reads no toolkit list");
 });
 
 test("a refresh reads the Composio server's account: waiting on the connect link, then connected with its label, never its id or a token", async (t) => {
@@ -272,4 +308,11 @@ test("a save never takes an account Composio answers as another user's as the se
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   assert.equal(saved.body.connect_url, "https://connect.composio.test/link/ac_managed", "the server's user has no account: the save answers the link to connect one");
   assert.deepEqual(s.composio.to("/api/v3/connected_accounts/link").map((call) => call.body), [{ auth_config_id: "ac_managed", user_id: "agentrun" }]);
+});
+
+test("a key refusal never says a piece of the key Composio echoes masked", () => {
+  const key = `uak_not-a-secret-${"value"}`;
+  const said = keyRefused("listing the toolkits", 401, key, "Invalid API key: uak**alue");
+  assert.equal(said, "Composio refused the API key while listing the toolkits (HTTP 401: Invalid API key: [the key]). This is a user API key (uak_): use the project's API key, from the project's settings in Composio's dashboard.");
+  assert.ok(!said.includes("alue") && !said.includes(key));
 });

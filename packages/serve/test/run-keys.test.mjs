@@ -134,7 +134,7 @@ test("keys names only the tool keys the run's revision reads, each a value of 8 
   }
   const tooShort = await api("POST", "/agents/searcher/runs", { input: { content: "x" }, keys: { PARALLEL_API_KEY: short } });
   assert.match(tooShort.body.error.fields[0].message, /\b8\b/, "the refusal names the minimum");
-  assert.match((await api("POST", "/agents/searcher/runs", { input: { content: "x" }, keys: { MONID_API_KEY: key } })).body.error.message, /MONID_API_KEY is a key no tool of this run's revision reads: it reads PARALLEL_API_KEY\./);
+  assert.match((await api("POST", "/agents/searcher/runs", { input: { content: "x" }, keys: { MONID_API_KEY: key } })).body.error.message, /MONID_API_KEY is a key no tool of this run's revision reads: it reads FIRECRAWL_API_KEY, PARALLEL_API_KEY\./);
   assert.equal((await api("GET", "/runs?agent=searcher")).body.runs.length, 0, "no run was made");
   // An inline run's keys are checked against the revision its definition makes, as a stored agent's are.
   const inline = await api("POST", "/runs", { external: { source: "host", kind: "agent", id: "a1", version: 1 }, definition: { name: "inline", instructions: "Answer.", tools: ["read"] }, input: { content: "Say hello." }, keys: { PARALLEL_API_KEY: key } });
@@ -270,7 +270,7 @@ test("AGENTRUN_RUN_KEYS=1 with no launch hook: a trigger made or moved through t
   assert.equal((await api("PATCH", `/triggers/${plain.body.id}`, { name: "renamed" })).status, 200, "a change that keeps its target is taken");
 });
 
-test("AGENTRUN_RUN_KEYS=1: a message_run trigger's firing to a run whose agent owes a key this server does not hold is refused, 409 agent_not_runnable at keys.PARALLEL_API_KEY, with the launch hook or without, and nothing is written; with the key held here it is sent", async (t) => {
+test("AGENTRUN_RUN_KEYS=1: a message_run trigger's firing to a run whose agent owes a key this server does not hold is refused, 409 agent_not_runnable at keys.PARALLEL_API_KEY, with the launch hook or without, and nothing is written; with the key held here it is sent, and so is a launch hook host's delivery, whose own keys its seal checks", async (t) => {
   const { storeOn } = await import("./store-helpers.mjs");
   const { triggerTargets } = await import("../dist/trigger-targets.js");
   const { keysOwed } = await import("../dist/run-keys.js");
@@ -279,7 +279,10 @@ test("AGENTRUN_RUN_KEYS=1: a message_run trigger's firing to a run whose agent o
   await store.agents.create({ id: "agent-1", name: "One" }, { id: "rev-1", kind: "agentic", body: {}, package: { id: "searcher", version: "1.0.0", sha: null, parameters_digest: "d", secrets: ["PARALLEL_API_KEY"] } });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const target = { kind: "message_run", run_id: "run-1", input: { content: "Once more." } };
-  for (const [what, held, hooked] of [["no key here", {}, false], ["no key here, the hook set", {}, true], ["the key held here", { PARALLEL_API_KEY: newKey() }, false]]) {
+  // A host's delivery (POST /runs/{id}/messages trigger_firing) brings its keys: their check is its seal's (server.ts
+  // messageSeal, in the message's write), never this one, which counts only the keys held here.
+  const handed = { values: [] };
+  for (const [what, held, hooked, options] of [["no key here", {}, false], ["no key here, the hook set", {}, true], ["the key held here", { PARALLEL_API_KEY: newKey() }, false], ["no key here, the host's delivery", {}, true, { handed }]]) {
     let written = 0;
     const targets = triggerTargets(store, {
       momentOf: async () => ({ id: "run-1", agentId: "agent-1", kind: "agentic", maxCostUsd: 1, waitsOnPerson: false }),
@@ -287,8 +290,8 @@ test("AGENTRUN_RUN_KEYS=1: a message_run trigger's firing to a run whose agent o
       keysOwed: (revision) => keysOwed(revision, held, []),
       hooked,
     });
-    const sending = targets.message(target, target.input, "fir_1", { trigger_id: "trg_1" }, { max: 1, reason: "A message is waiting." });
-    if (held.PARALLEL_API_KEY) {
+    const sending = targets.message(target, target.input, "fir_1", { trigger_id: "trg_1" }, { max: 1, reason: "A message is waiting." }, options);
+    if (held.PARALLEL_API_KEY || options?.handed) {
       await sending;
       assert.equal(written, 1, `${what}: sent`);
       continue;

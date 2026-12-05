@@ -1,0 +1,485 @@
+// Who is at the other end of a loopback connection to the model proxy, read from Linux's /proc. The session's key alone
+// can't tell the session's harness from another process of the same user: such a process can read the harness's
+// environment (/proc/<pid>/environ), where the key is. So the proxy also checks the caller:
+//  - The connection is the proxy's own socket, by its inode (/proc/self/fd), established, with the two ends the proxy
+//    reads. The client's socket is the established row with those ends the other way round: an end that was closed and
+//    taken again by another connection is not it.
+//  - Every process of the user that holds the client's socket must be a pin of the session: the exact process the host
+//    named (its pid and its start time, /proc/<pid>/stat field 22, so a later process with the same pid is not it). A
+//    child of a pin is not a pin: the harness's own tools don't call the provider with the session's key. But a child a
+//    pin starts holds a copy of every descriptor of the pin's, the socket's too, from fork until exec closes it (it is
+//    close-on-exec): a scan that lands in that window looks again, a little later each time, for about a second, while
+//    every holder that is no pin is a pin's own child still running the pin's own program (not exec'd yet, so only the
+//    pin's code has run in it), or is in the middle of its exec: the kernel gives it the new program before it closes
+//    its close-on-exec descriptors, and until the new program's words are laid out (/proc/<pid>/cmdline reads empty)
+//    only the kernel has run in it. A child that still holds it then (a fork that keeps it) is refused, and a holder
+//    that is anything else, a child that has exec'd and kept it included, is refused at once.
+//  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
+//    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
+//    (this process and its parents aside). A pin of another session that hides its files counts: it could be the caller.
+//  - No holder at all is a refusal.
+//
+// A socket of another user is admitted on its key alone: its holders can't be read from here (the open files of another
+// user's process are closed to this one), and that user can't read the harness's environment either.
+import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { open, readdir, readFile, readlink } from "node:fs/promises";
+import { endianness } from "node:os";
+
+/** A process, pinned: its pid and its start time (in clock ticks since boot, /proc/<pid>/stat field 22), which a later
+ *  process that takes the same pid doesn't share. */
+export interface ProcessPin {
+  readonly pid: number;
+  readonly start: string;
+}
+
+/** The parent and start time of `pid`, from /proc/<pid>/stat, or undefined once it is gone. The command name (field 2) is
+ *  in parentheses and may hold spaces and parentheses itself, so the fields are read after its last `)`. */
+async function statOf(pid: number): Promise<{ ppid: number; start: string } | undefined> {
+  let text: string;
+  try {
+    text = await readFile(`/proc/${pid}/stat`, "utf8");
+  } catch {
+    return undefined;
+  }
+  const after = text.slice(text.lastIndexOf(")") + 2).split(" ");
+  // After the name: state (3), ppid (4), ... starttime (22).
+  const ppid = Number(after[1]);
+  const start = after[19];
+  if (!Number.isSafeInteger(ppid) || typeof start !== "string" || !/^\d+$/.test(start)) return undefined;
+  return { ppid, start };
+}
+
+/** `pid` pinned by its start time, or undefined when it is gone or /proc can't be read. */
+export async function pinOf(pid: number): Promise<ProcessPin | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  const stat = await statOf(pid);
+  return stat ? { pid, start: stat.start } : undefined;
+}
+
+/** Whether this host has the /proc files the check reads: each opens and reads. Only the head of the TCP table is read:
+ *  the kernel writes the table as it is read, a row per socket of the namespace, and on a host of many thousands of
+ *  sockets writing all of it to learn that it reads costs tens of milliseconds at every session's start. */
+export async function peerCheckable(): Promise<boolean> {
+  try {
+    const table = await open("/proc/self/net/tcp", "r");
+    try {
+      await table.read(Buffer.alloc(TABLE_HEAD), 0, TABLE_HEAD, 0);
+    } finally {
+      await table.close();
+    }
+    await readFile("/proc/self/stat", "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The bytes of the TCP table peerCheckable reads: its header line and a little more. */
+const TABLE_HEAD = 256;
+
+/** One end of a TCP connection: its address as Node gives it (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) and its port. */
+export interface Endpoint {
+  readonly address: string;
+  readonly port: number;
+}
+
+/** The 16 bytes of an IP address as Node writes it, an IPv4 one as its IPv4-mapped IPv6 form; undefined when it does not
+ *  read as one. */
+export function addressBytes(address: string): number[] | undefined {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
+  if (v4) {
+    const octets = v4.slice(1).map(Number);
+    return octets.every((o) => o <= 255) ? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ...octets] : undefined;
+  }
+  let text = address.toLowerCase().replace(/%.*$/, "");
+  // An IPv4 tail (`::ffff:127.0.0.1`) as its two groups.
+  const tail = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+  if (tail) {
+    const o = tail.slice(1).map(Number);
+    if (!o.every((x) => x <= 255)) return undefined;
+    text = `${text.slice(0, tail.index)}${((o[0]! << 8) | o[1]!).toString(16)}:${((o[2]! << 8) | o[3]!).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return undefined;
+  const groupsOf = (part: string) => (part === "" ? [] : part.split(":"));
+  const head = groupsOf(halves[0]!);
+  const rest = halves.length === 2 ? groupsOf(halves[1]!) : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  const groups = [...head, ...Array<string>(Math.max(fill, 0)).fill("0"), ...rest];
+  if (groups.length !== 8 || fill < 0 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  return groups.flatMap((g) => [Number.parseInt(g, 16) >> 8, Number.parseInt(g, 16) & 0xff]);
+}
+
+/** The endpoint of a /proc/net/tcp{,6} address (`0100007F:1F90`): the address is its bytes in network order, written as
+ *  32-bit words in this host's byte order, and the port is in hex. Its address as 16 bytes, an IPv4 one IPv4-mapped. */
+function endpointOf(field: string, little: boolean): { bytes: number[]; port: number } | undefined {
+  const [hex, portHex] = field.split(":");
+  if (!hex || !portHex || (hex.length !== 8 && hex.length !== 32) || !/^[0-9A-Fa-f]+$/.test(hex)) return undefined;
+  const bytes: number[] = [];
+  for (let word = 0; word < hex.length; word += 8) {
+    const four = [0, 2, 4, 6].map((i) => Number.parseInt(hex.slice(word + i, word + i + 2), 16));
+    bytes.push(...(little ? four.reverse() : four));
+  }
+  return { bytes: bytes.length === 4 ? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ...bytes] : bytes, port: Number.parseInt(portHex, 16) };
+}
+
+const sameEnd = (row: { bytes: number[]; port: number } | undefined, end: { bytes: number[]; port: number }): boolean =>
+  row !== undefined && row.port === end.port && row.bytes.length === 16 && row.bytes.every((b, i) => b === end.bytes[i]);
+
+/** One row of /proc/net/tcp{,6}: its two ends, its state, and its socket's user and inode. */
+interface TcpRow {
+  readonly local: { bytes: number[]; port: number } | undefined;
+  readonly remote: { bytes: number[]; port: number } | undefined;
+  readonly state: string;
+  readonly uid: number;
+  readonly inode: string;
+}
+
+/** Every row of this network namespace's TCP tables. */
+async function tcpRows(): Promise<TcpRow[]> {
+  const little = endianness() === "LE";
+  const rows: TcpRow[] = [];
+  for (const table of ["/proc/self/net/tcp", "/proc/self/net/tcp6"]) {
+    let text: string;
+    try {
+      text = await readFile(table, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n").slice(1)) {
+      // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
+      const f = line.trim().split(/\s+/);
+      if (f.length < 10) continue;
+      const uid = Number(f[7]);
+      const inode = f[9]!;
+      if (!/^\d+$/.test(inode) || inode === "0" || !Number.isSafeInteger(uid)) continue;
+      rows.push({ local: endpointOf(f[1]!, little), remote: endpointOf(f[2]!, little), state: f[3]!, uid, inode });
+    }
+  }
+  return rows;
+}
+
+/** The inode of a socket of this process's, read now (as it is accepted), or undefined. */
+export function socketInodeNow(socket: unknown): string | undefined {
+  const fd = (socket as { _handle?: { fd?: unknown } } | undefined)?._handle?.fd;
+  if (typeof fd !== "number" || fd < 0) return undefined;
+  try {
+    return /^socket:\[(\d+)\]$/.exec(readlinkSync(`/proc/self/fd/${fd}`))?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/** A connection to the proxy as the proxy holds it: its own socket's inode, read as it was accepted (socketInodeNow), and
+ *  the two ends it reads of it. */
+export interface ProxyConnection {
+  readonly socket: string | undefined;
+  readonly proxy: Endpoint;
+  readonly client: Endpoint;
+}
+
+/** The client's socket of a connection: the proxy's socket found by its inode, established with the ends it was read with,
+ *  then the established row with those ends the other way round (one connection holds a pair of ends at a time). Matched
+ *  on the proxy's own inode, a connection whose client went and whose ends another one took is not found. */
+async function clientSocket(conn: ProxyConnection): Promise<{ inode: string; uid: number } | undefined> {
+  const own = conn.socket;
+  const proxyBytes = addressBytes(conn.proxy.address);
+  const clientBytes = addressBytes(conn.client.address);
+  if (!own || !proxyBytes || !clientBytes) return undefined;
+  const proxyEnd = { bytes: proxyBytes, port: conn.proxy.port };
+  const clientEnd = { bytes: clientBytes, port: conn.client.port };
+  const rows = await tcpRows();
+  const mine = rows.find((row) => row.inode === own);
+  if (!mine || mine.state !== "01" || !sameEnd(mine.local, proxyEnd) || !sameEnd(mine.remote, clientEnd)) return undefined;
+  const theirs = rows.find((row) => row.state === "01" && row.inode !== own && sameEnd(row.local, clientEnd) && sameEnd(row.remote, proxyEnd));
+  return theirs ? { inode: theirs.inode, uid: theirs.uid } : undefined;
+}
+
+/** Whether `pid` runs as `uid` (any of its real, effective, saved and filesystem user ids). /proc/<pid> is owned by the
+ *  process's user while it is dumpable; one that is not is shown as root's, so only for those is /proc/<pid>/status read
+ *  (it stays readable when the open files don't). */
+function runsAs(pid: number, uid: number): boolean {
+  try {
+    const owner = statSync(`/proc/${pid}`).uid;
+    if (owner === uid) return true;
+    if (owner !== 0) return false;
+    const line = /^Uid:\s+(.*)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1];
+    return line !== undefined && line.trim().split(/\s+/).some((id) => Number(id) === uid);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the open files in `dir` (/proc/<pid>/fd, or a thread's) hold `link`; undefined when they can't be read (not
+ *  dumpable), null when the process is gone. */
+function holdsIn(dir: string, link: string): boolean | undefined | null {
+  let fds: string[];
+  try {
+    fds = readdirSync(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === "EACCES" || code === "EPERM" ? undefined : null;
+  }
+  for (const fd of fds) {
+    try {
+      if (readlinkSync(`${dir}/${fd}`) === link) return true;
+    } catch {
+      // Closed while it was read.
+    }
+  }
+  return false;
+}
+
+/** Whether `pid` has exited and holds nothing open (a zombie, or dead), from its state in /proc/<pid>/stat. */
+function exited(pid: number): boolean {
+  try {
+    const text = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return /^[ZX]/.test(text.slice(text.lastIndexOf(")") + 2));
+  } catch {
+    return true;
+  }
+}
+
+/** The processes a scan reads before it lets the event loop run: each read is a short system call, so a few dozen
+ *  processes take well under a millisecond, and a host of thousands still answers its other connections between them. */
+const SCAN_CHUNK = 32;
+
+/** The processes of `uid` that hold socket `inode`, and those whose open files can't be read. `threads`: each thread's own
+ *  table read too (a thread started without CLONE_FILES has one), for when the answer rests on what can't be seen. Read
+ *  with plain system calls, a chunk of processes at a time: one asynchronous call per open file would queue tens of
+ *  thousands of them on libuv's few threads. */
+async function holdersOf(uid: number, inode: string, threads: boolean): Promise<{ holders: number[]; unreadable: number[] }> {
+  const link = `socket:[${inode}]`;
+  const holders: number[] = [];
+  const unreadable: number[] = [];
+  let pids: number[];
+  try {
+    pids = readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map(Number);
+  } catch {
+    return { holders, unreadable };
+  }
+  const one = (pid: number) => {
+    if (!runsAs(pid, uid)) return;
+    const held = holdsIn(`/proc/${pid}/fd`, link);
+    // A zombie's files are closed: it can't be read, and it holds nothing.
+    if (held === undefined && !exited(pid)) return void unreadable.push(pid);
+    if (held) return void holders.push(pid);
+    if (!threads || held === null) return;
+    let tids: string[] = [];
+    try {
+      tids = readdirSync(`/proc/${pid}/task`);
+    } catch {}
+    for (const tid of tids) {
+      if (tid !== String(pid) && holdsIn(`/proc/${pid}/task/${tid}/fd`, link)) return void holders.push(pid);
+    }
+  };
+  for (let at = 0; at < pids.length; at += SCAN_CHUNK) {
+    for (const pid of pids.slice(at, at + SCAN_CHUNK)) one(pid);
+    if (at + SCAN_CHUNK < pids.length) await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  return { holders, unreadable };
+}
+
+/** This process and each of its parents, pinned: the host the proxy runs in (its supervisor, its init). */
+async function hostChain(): Promise<ProcessPin[]> {
+  const chain: ProcessPin[] = [];
+  let at = process.pid;
+  for (let hops = 0; hops < 64 && at >= 1; hops += 1) {
+    const stat = await statOf(at);
+    if (!stat) break;
+    chain.push({ pid: at, start: stat.start });
+    if (at === 1) break;
+    at = stat.ppid;
+  }
+  return chain;
+}
+
+/** O_CLOEXEC, in the octal flags /proc/<pid>/fdinfo/<fd> shows. */
+const O_CLOEXEC = 0o2000000;
+
+/** What /proc shows of a holder that runs another program than its pin: the bytes its cmdline reads (undefined: not read),
+ *  whether each of its descriptors of the socket is close-on-exec, and whether it is in this process's user namespace. */
+export interface ExecProbe {
+  readonly cmdline: number | undefined;
+  readonly cloexec: readonly boolean[];
+  readonly userNs: boolean;
+}
+
+/**
+ * Whether a holder that runs another program than its pin is in the middle of its exec, and will close the socket by
+ * itself. The kernel gives the process its new program (its exe, its memory) before it closes the close-on-exec
+ * descriptors, and lays out the new program's words only after that: until then its cmdline reads empty. A process
+ * cannot empty its own words once its program runs without a capability (prctl PR_SET_MM, or PR_SET_MM_MAP in a user
+ * namespace of its own), so the holder must be in this process's user namespace too. Every copy of the socket it holds
+ * must be close-on-exec: a copy that is not survives the exec.
+ */
+export function midExec(probe: ExecProbe): boolean {
+  return probe.cmdline === 0 && probe.userNs && probe.cloexec.length > 0 && probe.cloexec.every(Boolean);
+}
+
+/** The ExecProbe of `pid` for the socket `link` (socket:[inode]), read from /proc. */
+async function execProbe(pid: number, link: string): Promise<ExecProbe> {
+  let cmdline: number | undefined;
+  try {
+    cmdline = (await readFile(`/proc/${pid}/cmdline`)).length;
+  } catch {
+    cmdline = undefined;
+  }
+  const cloexec: boolean[] = [];
+  let fds: string[] = [];
+  try {
+    fds = readdirSync(`/proc/${pid}/fd`);
+  } catch {}
+  for (const fd of fds) {
+    try {
+      if (readlinkSync(`/proc/${pid}/fd/${fd}`) !== link) continue;
+      const flags = /^flags:\s+([0-7]+)$/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, "utf8"))?.[1];
+      cloexec.push(flags !== undefined && (Number.parseInt(flags, 8) & O_CLOEXEC) !== 0);
+    } catch {
+      // Closed while it was read.
+    }
+  }
+  let userNs = false;
+  try {
+    userNs = readlinkSync(`/proc/${pid}/ns/user`) === readlinkSync("/proc/self/ns/user");
+  } catch {}
+  return { cmdline, cloexec, userNs };
+}
+
+/** The waits, in milliseconds, before each look again at a socket a pin's own child holds too: about a second in all, for
+ *  a child between fork and exec, or in the middle of its exec, on a loaded host. */
+const SETTLE_MS = [1, 2, 5, 10, 25, 50, 100, 200, 300, 500];
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Why the check admitted or refused a connection, by its step. */
+export type PeerStep =
+  /** Every holder is a pin of the session. */
+  | "pinned"
+  /** No holder can be read; a pin of the session can't be read, and no other process of the user hides its files. */
+  | "pinned-unreadable"
+  /** The client's socket is the session's run user's, not the proxy's: admitted on the key (its holders can't be read). */
+  | "other-user"
+  /** The client's socket is a user's that is neither the proxy's nor the session's run user. */
+  | "wrong-user"
+  /** The connection is not established with the ends the proxy reads, or the client's socket is not listed. */
+  | "inode-not-found"
+  /** A process that holds the client's socket is not a pin of the session (another process, a pin's child, a pid taken
+   *  again by a later process). */
+  | "pid-chain"
+  /** No holder can be read, and a process of the user that is no pin and not the host hides its files. */
+  | "unreadable-unknown-pid"
+  /** No process holds the client's socket, or none that could be the session's. */
+  | "no-holder";
+
+/** What the check says of one connection, for the host's log: never a key, never a value the client sent. */
+export interface PeerVerdict {
+  readonly ok: boolean;
+  readonly step: PeerStep;
+  /** The client's socket. */
+  readonly inode?: string;
+  /** Its user. */
+  readonly uid?: number;
+  /** The processes read holding it, each pinned as it was read. */
+  readonly holders: readonly ProcessPin[];
+  /** The processes of the user that hide their files and are no pin and not the host (step unreadable-unknown-pid). */
+  readonly unknown: readonly ProcessPin[];
+  /** How many times the check looked again while a pin's own child held the socket too (none: absent). */
+  readonly rescans?: number;
+}
+
+/** The program `pid` runs and the words it was started with. A child forked and not yet exec'd shows its parent's both. */
+async function imageOf(pid: number): Promise<string | undefined> {
+  try {
+    const [exe, cmdline] = await Promise.all([readlink(`/proc/${pid}/exe`), readFile(`/proc/${pid}/cmdline`, "latin1")]);
+    return `${exe}\0\0${cmdline}`;
+  } catch {
+    return undefined;
+  }
+}
+
+const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.start === b.start;
+
+/**
+ * Whether the client of `conn` is the session's: see the header. `pins`: the session's own processes, the exact ones that
+ * call the proxy. `uid`: the user the proxy runs as. `runUid`: the user the session's processes run as, when that is
+ * another (the proxy's own by default); a socket of any other user is refused. The only processes that may hide their files without that being a
+ * refusal are the session's own pins and this process and its parents. Another session's pin is not one of them: it could
+ * hold this session's key as well as its own.
+ */
+export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[], uid: number, runUid: number = uid): Promise<PeerVerdict> {
+  const socket = await clientSocket(conn);
+  if (!socket) return { ok: false, step: "inode-not-found", holders: [], unknown: [] };
+  const { inode } = socket;
+  if (socket.uid !== uid && socket.uid !== runUid) return { ok: false, step: "wrong-user", inode, uid: socket.uid, holders: [], unknown: [] };
+  if (socket.uid !== uid) return { ok: true, step: "other-user", inode, uid: socket.uid, holders: [], unknown: [] };
+  // The pins still running as the processes they were pinned as.
+  const live = (await Promise.all(pins.map(async (pin) => {
+    const now = await pinOf(pin.pid);
+    return now && samePin(now, pin) ? pin : undefined;
+  }))).filter((pin): pin is ProcessPin => pin !== undefined);
+  const judge = async (found: number[]): Promise<{ held: ProcessPin[]; stranger: boolean }> => {
+    const held = (await Promise.all(found.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined);
+    return { held, stranger: held.length < found.length || held.some((pin) => !live.some((own) => samePin(own, pin))) };
+  };
+  /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
+   *  exec'd yet: only the pin's code has run in it), is in the middle of its exec (midExec), or has let go of the socket
+   *  since, or is gone. A child that runs another program and still holds the socket kept it across exec: it is refused
+   *  at once, even if it lets go later. One that runs another program and holds it no more exec'd after the scan read
+   *  it, and its exec closed it. */
+  const pinsChildren = async (found: number[]): Promise<boolean> => {
+    for (const pid of found) {
+      const stat = await statOf(pid);
+      if (!stat) continue;
+      if (live.some((own) => samePin(own, { pid, start: stat.start }))) continue;
+      if (!live.some((own) => own.pid === stat.ppid)) return false;
+      const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
+      if (its !== undefined && its === parents) continue;
+      let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      if (holds === true) {
+        if (midExec(await execProbe(pid, `socket:[${inode}]`))) continue;
+        // Not in the middle of its exec when the probe read it: its exec may have ended since it was read holding the
+        // socket, and closed it. It is read again, as it is now.
+        holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      }
+      if (holds === null || (holds === undefined && exited(pid))) continue;
+      if (holds !== false) return false;
+    }
+    return true;
+  };
+  let rescans = 0;
+  /** The holders of the socket, looked at again while the only ones that are no pin are pins' own children. */
+  const scan = async (threads: boolean) => {
+    for (;;) {
+      const seen = await holdersOf(uid, inode, threads);
+      const judged = await judge(seen.holders);
+      if (!judged.stranger || rescans >= SETTLE_MS.length || !(await pinsChildren(seen.holders))) return { seen, ...judged };
+      await pause(SETTLE_MS[rescans++]!);
+    }
+  };
+  const looked = () => (rescans > 0 ? { rescans } : {});
+  const seen = await scan(false);
+  if (seen.stranger) return { ok: false, step: "pid-chain", inode, uid, holders: seen.held, unknown: [], ...looked() };
+  if (seen.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: seen.held, unknown: [], ...looked() };
+  // No holder can be read. Only a pin that hides its files can hold it, and only if nothing else of the user hides them.
+  const hidden = live.filter((pin) => seen.seen.unreadable.includes(pin.pid));
+  if (hidden.length === 0) return { ok: false, step: "no-holder", inode, uid, holders: [], unknown: [], ...looked() };
+  const close = await scan(true);
+  if (close.stranger) return { ok: false, step: "pid-chain", inode, uid, holders: close.held, unknown: [], ...looked() };
+  if (close.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: close.held, unknown: [], ...looked() };
+  const trusted = [...live, ...(await hostChain())];
+  const unknown = (await Promise.all(close.seen.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));
+  if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown, ...looked() };
+  return { ok: true, step: "pinned-unreadable", inode, uid, holders: [], unknown: [], ...looked() };
+}
+
+/** The variable that turns the check from logging what it would refuse (`log`, the default) to refusing it (`enforce`). */
+export const PEER_CHECK_ENV = "AGENTRUN_MODEL_PROXY_PEER_CHECK";
+
+/** What the check does with a connection it would refuse: `log` admits it and logs `would_refuse`; `enforce` refuses it. */
+export type PeerMode = "log" | "enforce";
+
+/** The mode `env` asks for: `enforce` only when PEER_CHECK_ENV says exactly that, `log` otherwise. */
+export function peerModeOf(env: Readonly<Record<string, string | undefined>>): PeerMode {
+  return env[PEER_CHECK_ENV] === "enforce" ? "enforce" : "log";
+}

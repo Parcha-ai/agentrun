@@ -1,0 +1,126 @@
+{
+ "Parallel on its key": {
+  "answer": {
+   "provider": "parallel",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://registry.example/widgets",
+     "title": "",
+     "snippet": "See the registry entry for Widgets, Inc. … Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under file 1234567. Widgets are registered in Delaware under…",
+     "published": "2026-10-01"
+    },
+    {
+     "url": "https://result.example/2",
+     "title": "Result 2 for widgets delaware",
+     "snippet": "Excerpt 2."
+    },
+    {
+     "url": "https://result.example/3",
+     "title": "Result 3 for widgets delaware",
+     "snippet": "Excerpt 3."
+    }
+   ]
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=parallel tries=parallel:ok classifier=off cost_usd=0.001"
+  ]
+ },
+ "Parallel on its key, the call stopped before it was asked": {
+  "answer": {
+   "error": "the search was stopped"
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=none tries=parallel:error/STOPPED classifier=off cost_usd=0"
+  ]
+ },
+ "Firecrawl on its key": {
+  "answer": {
+   "provider": "firecrawl",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://first.example/widgets",
+     "title": "Widgets, explained",
+     "snippet": "All about widgets."
+    },
+    {
+     "url": "https://second.example/gadgets",
+     "title": "Gadgets",
+     "snippet": "A second result."
+    }
+   ]
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=firecrawl tries=firecrawl:ok classifier=off cost_usd=0.00198"
+  ]
+ },
+ "keyless Firecrawl": {
+  "answer": {
+   "provider": "firecrawl-keyless",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://first.example/widgets",
+     "title": "Widgets, explained",
+     "snippet": "All about widgets and their uses."
+    },
+    {
+     "url": "https://second.example/gadgets",
+     "title": "Gadgets",
+     "snippet": "A second result."
+    }
+   ]
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=firecrawl-keyless tries=firecrawl-keyless:ok classifier=off cost_usd=0"
+  ]
+ },
+ "keyless Firecrawl out of quota, keyless Exa behind it": {
+  "answer": {
+   "provider": "exa-keyless",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "http://public.example/",
+     "title": "Public page",
+     "snippet": "The answer is forty-two. See the registry for more.",
+     "published": "2026-10-01T00:00:00.000Z"
+    },
+    {
+     "url": "https://result.example/2",
+     "title": "Result 2 for Where Widgets, Inc. is registered",
+     "snippet": "Excerpt 2."
+    },
+    {
+     "url": "https://result.example/3",
+     "title": "Result 3 for Where Widgets, Inc. is registered",
+     "snippet": "Excerpt 3."
+    }
+   ]
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=exa-keyless tries=firecrawl-keyless:error/KEYLESS_QUOTA_EXHAUSTED,exa-keyless:ok classifier=off cost_usd=0"
+  ]
+ },
+ "keyless Firecrawl out of quota, keyless Exa behind it rate-limited": {
+  "answer": {
+   "error": "Free web search is rate-limited right now. Try again in a minute, or add a Firecrawl key (or a Parallel key) in Settings → API Keys → Tool keys to search with a key."
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=none tries=firecrawl-keyless:error/KEYLESS_QUOTA_EXHAUSTED,exa-keyless:error/RATE_LIMITED classifier=off cost_usd=0"
+  ]
+ }
+}

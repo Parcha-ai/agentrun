@@ -49,6 +49,8 @@ import { dayIn, serverZone } from "./environment.js";
 import { instantOf } from "./trigger-adapter.js";
 import { applyBodyOf, compiled, filledPins, filledSource, onServerName, onServers, type Package, packageView, readPackage } from "./templates.js";
 import { INPUTS_DIR } from "./uploads.js";
+import { foldedName } from "./workspace/folded.js";
+import { AGENTS_DIR } from "./workspace/paths.js";
 import { inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF } from "./validate.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
 import { errLine } from "./line-out.js";
@@ -94,6 +96,9 @@ export { ON_DATA_WITH_SERVER };
 export { PATTERN_MS };
 
 const PROMPT_FIELDS = ["description", "runs", "max_cost_usd", "input"];
+/** The run folder's own configuration a case's files never seed, by its folded name (folded.ts foldedName): the agent's
+ *  skills (only the server lays them, from the revision) and Claude's settings and skills, which a harness loads. */
+const OWN_CONFIG_DIRS: readonly string[] = [AGENTS_DIR, ".claude"];
 const CASE_FIELDS = ["parameters", "grants", "mcp", "web", "monid", "learning", "now", "email", "calendar", "feed", "previous", "files"];
 const GRADER_FIELDS: Record<string, string[]> = {
   llm: ["type", "target"],
@@ -579,7 +584,9 @@ export function readCases(dir: string, names?: readonly string[]): { pkg: Packag
     }
     // The case's files: each run's work folder holds them before its first turn, as a run that resumes finds what the run
     // before it left (a keys file, say). Text only, each path in the folder and outside inputs/, which the server fills
-    // with the run's uploads and its message.
+    // with the run's uploads and its message, and outside the agent's own configuration (OWN_CONFIG_DIRS): its skills,
+    // which only the server lays from the revision, and a harness's own settings. That folder's name is folded as a
+    // filesystem that folds names would resolve it (".AGENTS", ".Claude.").
     let files: Record<string, string> | undefined;
     if (c.files !== undefined) {
       if (!isObject(c.files)) bad(`${at}/case.yaml: files is a mapping of a path in the run's work folder to the text that file starts with`);
@@ -589,6 +596,7 @@ export function readCases(dir: string, names?: readonly string[]): { pkg: Packag
           const shown = JSON.stringify(path);
           if (!path || path.startsWith("/") || /[\\\0]/.test(path) || path.split("/").some((part) => part === "" || part === "." || part === "..")) bad(`${at}/case.yaml: files: ${shown} is not a path in the run's work folder (relative, with no empty, . or .. segment)`);
           else if (path.split("/")[0] === INPUTS_DIR) bad(`${at}/case.yaml: files: ${shown} is under ${INPUTS_DIR}/, where the server puts the run's uploads and its message`);
+          else if (OWN_CONFIG_DIRS.includes(foldedName(path.split("/")[0]!))) bad(`${at}/case.yaml: files: ${shown} is under ${foldedName(path.split("/")[0]!)}/, the agent's own configuration (its skills, a harness's settings), which a case never seeds`);
           else if (typeof text !== "string") bad(`${at}/case.yaml: files: ${shown} is the file's text, a string`);
           // An own property, so a path such as __proto__ is a file, never the object's prototype.
           else Object.defineProperty(files, path, { value: text, writable: true, enumerable: true, configurable: true });
@@ -1237,11 +1245,13 @@ function longestKeep(size: (keep: number) => number, high: number, room: number)
 
 /** A grader's calls, one line each (`head`, then `: <result>`), in at most `room` characters: whole when they fit; else
  *  each result past a length L keeps its first two thirds and last third of L with its middle cut and marked, L the
- *  longest that fits, a web call's (`tool`, web-calls.ts) every url whole and each of its snippets or its page's text cut
- *  to L; else, when the web calls' url lists alone pass the room, every other result cut to nothing and each url list
- *  keeping its head and tail as a result does; else, every result cut to nothing, the middle calls dropped and marked. A
- *  cut says so on the list's first line, so the grader knows what it does not see; `what` names what follows each head
- *  there (a fake MCP server's list cuts a call's arguments). */
+ *  longest that fits, a web_search's (`tool`, web-calls.ts) every url whole and each of its snippets cut to L, and each
+ *  page a web_fetch read whole; else every result but those pages cut to nothing, and each page's text keeping its head
+ *  and tail at a length P, the longest that fits, its url and title whole (a page is a source a grader checks the run's
+ *  claims against, so it gives way last); else, when the web calls' url lists alone pass the room, every other result
+ *  cut to nothing and each url list keeping its head and tail as a result does; else, every result cut to nothing, the
+ *  middle calls dropped and marked. A cut says so on the list's first line, so the grader knows what it does not see;
+ *  `what` names what follows each head there (a fake MCP server's list cuts a call's arguments). */
 export function fitCalls(lines: readonly { head: string; result: string; tool?: string }[], room: number, what = "result"): string {
   return fitCallsWith(lines, room, what).text;
 }
@@ -1255,18 +1265,29 @@ function fitCallsWith(lines: readonly { head: string; result: string; tool?: str
   const results = lines.filter((one) => one.result).length;
   const said = saidCut;
   const webs = lines.map((one) => (one.tool ? webShownOf(one.tool, one.result) : undefined));
-  const LONG = said(`each long ${what} keeps its head and tail, its middle cut where marked${webs.some(Boolean) ? "; a web_search keeps every result's url, title and date, and a web_fetch its url and title, their snippets and page text cut" : ""}`);
+  // A page a web_fetch read is a source a grader checks the run's claims against: it is cut only once every other result
+  // is cut to nothing, and then to a length of its own (`page`), its text keeping its head and tail. One more length in
+  // the same search, so no share of the room is set aside for pages a run may not have fetched.
+  const pages = lines.map((one, i) => one.tool === WEB_FETCH_TOOL && webs[i] !== undefined);
+  const shownAs = (i: number, keep: number, page: number) => (pages[i] ? webs[i]!(page, middle) : webs[i]!(keep));
+  const searches = webs.some((web, i) => web && !pages[i]);
+  const LONG = (page: number) => said(`each long ${what} keeps its head and tail, its middle cut where marked${searches ? "; a web_search keeps every result's url, title and date, its snippets cut" : ""}${!pages.some(Boolean) ? "" : page === Number.POSITIVE_INFINITY ? "; a web_fetch keeps its whole page" : "; a web_fetch keeps its url and title, and its page text's head and tail, cut only once every other result is cut to nothing"}`);
   // What a result cut to `keep` adds to its line, ": " included: the marker a cut adds is at most 40 characters, counted
   // on every result `keep` cuts.
   const cutTo = (text: string, keep: number) => (text.length > keep ? keep + 42 : text ? text.length + 2 : 0);
   const high = Math.max(...lines.map((one) => one.result.length));
   const longest = (size: (keep: number) => number) => longestKeep(size, high, room);
   // A web call's line is measured as it is shown.
-  const size = (keep: number) => LONG.length + 1 + lines.reduce((sum, one, i) => sum + (webs[i] ? line(one.head, webs[i](keep)).length : one.head.length + cutTo(one.result, keep)) + 1, 0);
-  if (size(0) <= room) {
-    const keep = longest(size);
-    return { text: [LONG, ...lines.map((one, i) => line(one.head, webs[i] ? webs[i](keep) : middle(one.result, keep)))].join("\n"), cut: lines.filter((one) => one.result.length > keep).length, dropped: 0 };
-  }
+  const size = (keep: number, page: number) => LONG(page).length + 1 + lines.reduce((sum, one, i) => sum + (webs[i] ? line(one.head, shownAs(i, keep, page)).length : one.head.length + cutTo(one.result, keep)) + 1, 0);
+  const fitted = (keep: number, page: number) => ({
+    text: [LONG(page), ...lines.map((one, i) => line(one.head, webs[i] ? shownAs(i, keep, page) : middle(one.result, keep)))].join("\n"),
+    cut: lines.filter((one, i) => (pages[i] ? shownAs(i, keep, page) !== shownAs(i, keep, Number.POSITIVE_INFINITY) : one.result.length > keep)).length,
+    dropped: 0,
+  });
+  // The pages whole and every other result cut to the longest length that fits; else every other result cut to nothing
+  // and the pages to the longest length that fits.
+  if (size(0, Number.POSITIVE_INFINITY) <= room) return fitted(longest((keep) => size(keep, Number.POSITIVE_INFINITY)), Number.POSITIVE_INFINITY);
+  if (size(0, 0) <= room) return fitted(0, longest((page) => size(0, page)));
   // The web calls' url lists alone pass the room: every other result is left out, and each list keeps its head and tail.
   if (webs.some(Boolean)) {
     const OVER = said(`the web calls' url lists alone pass it, so every other ${what} is left out, and each url list keeps its head and tail, its middle cut where marked`);
@@ -1917,7 +1938,7 @@ export async function evalTemplate(options: EvalOptions): Promise<Report> {
     const serveOptions = options.serve ?? {};
     // Its run lines go to stderr: stdout is the eval's report. Off the event loop when stderr is a file (line-out.ts), so a
     // disk that stalls never holds the runner's renews.
-    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, onLine: errLine, ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
+    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, serverFacts: serve.serverFacts, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, onLine: errLine, ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
       await closeServe();
       removeTree(scratch!);
       throw error;

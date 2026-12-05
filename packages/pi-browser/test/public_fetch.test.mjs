@@ -78,6 +78,31 @@ test("redirects: five are followed, a sixth is refused at the cap before it is d
   assert.deepEqual(six.dialled, [0, 1, 2, 3, 4, 5].map((i) => `http://public.example/${i}`), "the sixth redirect's target is never dialled");
 });
 
+test("beforeRedirect is asked with each redirect's target once its checks pass, before it is dialled, never with the first hop; what it throws ends the fetch there, unsent, as thrown, and the signal bounds it", async () => {
+  const asked = [];
+  const two = network({ answers: chain(2) });
+  const answer = await publicFetch("http://public.example/0", { ...two, beforeRedirect: (url) => void asked.push(url) });
+  assert.deepEqual([answer.url, answer.status], ["http://public.example/2", 200]);
+  assert.deepEqual(asked, ["http://public.example/1", "http://public.example/2"]);
+  const stopped = network({ answers: chain(2) });
+  const refusal = new Error("not that host");
+  await assert.rejects(publicFetch("http://public.example/0", { ...stopped, beforeRedirect: async (url) => { if (url.endsWith("/2")) throw refusal; } }), (error) => error === refusal);
+  assert.deepEqual(stopped.dialled, ["http://public.example/0", "http://public.example/1"], "the refused target is never dialled");
+  // A target the guard refuses itself is never asked about: its refusal comes first.
+  const inside = network({ names: { "inside.example": ["10.1.2.3"] }, answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location: "http://inside.example/" } }) } });
+  const seen = [];
+  await assert.rejects(publicFetch("http://public.example/go", { ...inside, beforeRedirect: (url) => void seen.push(url) }), refused(/^refused: inside\.example is not a public host$/));
+  assert.deepEqual(seen, []);
+  // One that never answers ends at the caller's signal, and the target is never dialled.
+  const stalled = network({ answers: chain(1) });
+  await assert.rejects(publicFetch("http://public.example/0", { ...stalled, beforeRedirect: () => new Promise(() => undefined), signal: AbortSignal.timeout(200) }), { name: "TimeoutError" });
+  assert.deepEqual(stalled.dialled, ["http://public.example/0"]);
+  // publicDownload follows the same hops.
+  const download = network({ answers: chain(1) });
+  await assert.rejects(publicDownload("http://public.example/0", { ...download, beforeRedirect: () => { throw refusal; } }), (error) => error === refusal);
+  assert.deepEqual(download.dialled, ["http://public.example/0"]);
+});
+
 test("a redirect to file:, data: or ftp: is refused, never followed", async () => {
   for (const location of ["file:///etc/passwd", "data:text/html,<h1>hi</h1>", "ftp://public.example/"]) {
     const net = network({ answers: { "http://public.example/go": () => new Response(null, { status: 302, headers: { location } }) } });
@@ -192,6 +217,10 @@ test("the special-purpose ranges are private: each refused by isPrivateAddress a
   // 6to4 (2002::/16) is judged by the IPv4 address it carries: metadata, loopback and private ones are private; a public one is not.
   for (const ip of ["2002:a9fe:a9fe::", "2002:a9fe:a9fe::1", "2002:7f00:1::", "2002:a00:1::", "2002:c0a8:101::"]) assert.equal(isPrivateAddress(ip), true, `6to4 ${ip}`); // key-gate: denylist refused 6to4 targets
   assert.equal(isPrivateAddress("2002:808:808::"), false, "6to4 of a public address");
+  // Teredo (2001::/32) hides the IPv4 address a relay delivers to in its last 32 bits: the prefix is refused whole.
+  for (const ip of ["2001::", "2001:0:4136:e378:8000:63bf:80ff:fffe", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff"]) assert.equal(isPrivateAddress(ip), true, `Teredo ${ip}`); // key-gate: denylist refused Teredo targets
+  assert.equal(isPrivateAddress("2001:1::1"), false, "outside 2001::/32");
+  assert.equal(isPrivateAddress("2001:4860:4860::8888"), false, "a public 2001: address");
 });
 
 test("readPage gives the title, the text and each absolute http(s) link once", async () => {
@@ -412,4 +441,21 @@ test("a body refused for its size is never joined: nothing read is copied before
   await assert.rejects(publicDownload("http://public.example/big.txt", { ...net, maxBytes: 4096 }), refused(/^refused: the file is over 4096 bytes$/));
   await assert.rejects(publicFetch("http://public.example/big.txt", { ...net, maxBytes: 4096 }), refused(/^refused: the page is over 4096 bytes$/));
   assert.equal(joined, 0);
+});
+
+test("every hop sends the User-Agent asked, a redirect's as the first's, and pi-browser when none is asked", async () => {
+  const sent = [];
+  const answers = { "https://public.example/go": () => new Response(null, { status: 302, headers: { location: "https://public.example/page" } }) };
+  const net = network({ answers });
+  const fetchImpl = (url, init) => (sent.push([url.href, init.headers["user-agent"]]), net.fetchImpl(url, init));
+  await publicFetch("https://public.example/go", { lookup: net.lookup, fetchImpl, userAgent: "AgentRun/1.2.3 (+https://example.org/agentrun)" });
+  await publicDownload("https://public.example/go", { lookup: net.lookup, fetchImpl, userAgent: "AgentRun/1.2.3 (+https://example.org/agentrun)" });
+  await publicFetch("https://public.example/page", { lookup: net.lookup, fetchImpl });
+  assert.deepEqual(sent, [
+    ["https://public.example/go", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/page", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/go", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/page", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/page", "pi-browser"],
+  ]);
 });

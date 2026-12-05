@@ -1,6 +1,8 @@
 // A run's screen recordings as the API serves them: the files computer-record.ts writes into the run's recordings folder
 // on this machine (workspace/paths.ts recordingsFolder), beside its work/ folder. The run view lists them (`recordings`),
-// and the run files route serves them under recordings/, read-only, to the readers of the run's other files.
+// and the run files route serves them under recordings/, read-only, to the readers of the run's other files. In Mode 2
+// the runner puts each finished file on the run's Archil disk and removes it here (recordings-disk.ts), so a server apart
+// from its runner lists those (KeptRecording) beside any still being written on its own machine.
 //
 // A file's length is read from its own boxes, never by running a program: ffmpeg's fragmented MP4 says each fragment's
 // start (tfdt) and each frame's duration (trun, else tfhd's or trex's default), at its track's timescale (mdhd). A
@@ -110,39 +112,66 @@ async function readOf(path: string, file: { size: number; mtimeMs: number; birth
   return read;
 }
 
-/** The recordings in `folder`, in the order they were recorded: computers by when their first file started, each
- *  computer's files in the order it recorded them. A file's start is the one its header says (computer-record.ts writes
- *  it), else its birth time, else its last change when this process first read it: never a time that moves while the
- *  file is written, so a computer that records on does not move behind one that started after it. Each is its path on
- *  the files route, its
- *  computer (its ref id, as its file is named: computer-record.ts names a computer's later files <computer>-2.mp4 and
- *  on), its length in seconds, its size, and whether it is finished: its trailer is there, or the run ended at `endedAt`
- *  and neither that end nor the file's last change is within twice the time the recorder gives ffmpeg to finish it
- *  (RECORDING_LIMITS.settleMs; the recorder stops at the computer's release, right after the run's end is saved, and a
- *  quiet screen's file may not have changed for a while before it). None when the folder isn't there. A file that can't
- *  be read is listed with 0 seconds. */
-export async function recordingsOf(folder: string, endedAt: number | null): Promise<RecordingView[]> {
+/** A recording its runner put on the run's Archil disk (recordings-disk.ts), as the server reads it there: its name in the
+ *  run's recordings, its size on the disk, and what the runner read of the file before it put it there (its facts file
+ *  beside it, factsName): its length in seconds, when it started (its header's, in ms; 0 when it says none) and when it was
+ *  made (its birth time on the runner, in ms). A file is put there only once it is finished. */
+export type KeptRecording = { readonly name: string; readonly bytes: number; readonly seconds: number; readonly created: number; readonly made: number };
+
+/** The facts file beside recording `name` on the run's disk: `<name>.json`. */
+export const factsName = (name: string): string => `${name}.json`;
+
+/** What a finished file at `path` on this machine says, for its facts file: its length in seconds, when it started and when
+ *  it was made, read as recordingsOf reads it. Its read is not kept: the file leaves this machine once it is on the disk. */
+export async function recordingFacts(path: string): Promise<{ readonly seconds: number; readonly created: number; readonly made: number }> {
+  const file = await lstat(path);
+  try {
+    const read = await readOf(path, file);
+    return { seconds: read.timescale ? Math.round((read.end / read.timescale) * 10) / 10 : 0, created: read.created, made: read.made };
+  } finally {
+    reads.delete(path);
+  }
+}
+
+/** The recordings in `folder` and those `kept` on the run's disk, in the order they were recorded: computers by when their
+ *  first file started, each computer's files in the order it recorded them. A file's start is the one its header says
+ *  (computer-record.ts writes it), else its birth time, else its last change when this process first read it: never a
+ *  time that moves while the file is written, so a computer that records on does not move behind one that started after
+ *  it. Each is its path on the files route, its computer (its ref id, as its file is named: computer-record.ts names a
+ *  computer's later files <computer>-2.mp4 and on), its length in seconds, its size, and whether it is finished: its
+ *  trailer is there, or the run ended at `endedAt` and neither that end nor the file's last change is within twice the
+ *  time the recorder gives ffmpeg to finish it (RECORDING_LIMITS.settleMs; the recorder stops at the computer's release,
+ *  right after the run's end is saved, and a quiet screen's file may not have changed for a while before it). A file on
+ *  the disk is finished, and is the one listed when this machine has one of its name too (its runner had not removed it
+ *  yet). None when neither has any. A file here that can't be read is listed with 0 seconds. */
+export async function recordingsOf(folder: string, endedAt: number | null, kept: readonly KeptRecording[] = []): Promise<RecordingView[]> {
   const names = await readdir(folder).catch(() => [] as string[]);
-  const files = new Set(names.filter((name) => name.endsWith(".mp4")));
+  const onDisk = new Map(kept.map((one) => [one.name, one]));
+  const files = new Set([...names.filter((name) => name.endsWith(".mp4")), ...onDisk.keys()]);
   const series = [...files].map((name) => {
     const base = name.slice(0, -".mp4".length);
     const later = /^(.+)-(\d+)$/.exec(base);
     return later && Number(later[2]) >= 2 && files.has(`${later[1]}.mp4`) ? { name, computer: later[1]!, n: Number(later[2]) } : { name, computer: base, n: 1 };
   });
-  const found: { name: string; computer: string; n: number; view: RecordingView; read: Read | undefined }[] = [];
+  const found: { name: string; computer: string; n: number; view: RecordingView; start: [number, number] | undefined }[] = [];
   for (const { name, computer, n } of series) {
+    const there = onDisk.get(name);
+    if (there) {
+      found.push({ name, computer, n, start: [there.created || there.made, there.made], view: { path: `${RECORDINGS}/${name}`, computer, seconds: there.seconds, bytes: there.bytes, finished: true } });
+      continue;
+    }
     const path = join(folder, name);
     const file = await lstat(path).catch(() => undefined);
     if (!file?.isFile()) continue;
     const read = await readOf(path, file).catch(() => undefined);
     const seconds = read?.timescale ? Math.round((read.end / read.timescale) * 10) / 10 : 0;
     const settled = endedAt !== null && Date.now() - Math.max(endedAt, file.mtimeMs) > 2 * RECORDING_LIMITS.settleMs;
-    found.push({ name, computer, n, read, view: { path: `${RECORDINGS}/${name}`, computer, seconds, bytes: file.size, finished: read?.finished === true || settled } });
+    found.push({ name, computer, n, start: read ? [read.created || read.made, read.made] : undefined, view: { path: `${RECORDINGS}/${name}`, computer, seconds, bytes: file.size, finished: read?.finished === true || settled } });
   }
   // Each computer's start, from its first file: its header's (to the second), then its making (to the ms, for two that
   // started in the same second), then its name. A computer whose first file can't be read goes last.
   const starts = new Map<string, [number, number]>();
-  for (const { computer, n, read } of found) if (n === 1 && read) starts.set(computer, [read.created || read.made, read.made]);
+  for (const { computer, n, start } of found) if (n === 1 && start) starts.set(computer, start);
   const last: [number, number] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
   found.sort((a, b) => {
     if (a.computer === b.computer) return a.n - b.n;
