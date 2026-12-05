@@ -187,6 +187,8 @@ export const resume = (store: RunsStore, moment: RunMoment): Promise<{ run_id: s
  *  the run asked, or a follow-up turn of its own. The runner delivers a steer command as the right one from the run's state;
  *  this is the label the v2 answer reports. */
 export type MessageMode = "steer" | "answer" | "follow_up";
+/** The mode a message to the run at `moment` takes (message's label). */
+export const modeOf = (moment: Pick<RunMoment, "working" | "steers" | "awaitingAnswer">): MessageMode => (moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up");
 
 /** One message to an agentic run: a command row the run's runner reads and delivers. A person's message that declines a tool
  *  call waiting for approval is a deny with the person's words as the reason (as runs.ts declineBy did); every other message
@@ -267,7 +269,7 @@ export async function message(
   if (moment.pausedWords !== undefined) {
     throw new ApiError("budget_reached", `The run is paused at its ${money(moment.maxCostUsd ?? 0)} cap: raise the cap first. ${moment.pausedWords}`, { details: { cap_usd: moment.maxCostUsd ?? null } });
   }
-  const mode: MessageMode = moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up";
+  const mode = modeOf(moment);
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
   if (mode === "answer" && answers === false) throw waitingRefusal();
   const messageId = requestId ?? newMessageId();

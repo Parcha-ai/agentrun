@@ -862,6 +862,10 @@ export interface components {
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
     } | components["ComposioRunBinding"]>;
+    trigger_firing?: {
+      trigger_id: string;
+      firing_id: string;
+    };
     keys?: Record<string, string>;
   };
   MessageResult: {
