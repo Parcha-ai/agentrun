@@ -195,6 +195,15 @@ export async function runGraph(given: GraphInput) {
   // never asked, called or committed anything in waits, pending, until the resume. A node's start alone on the node log
   // is not an ask: a decision node the pause stopped before its request was admitted logs one and sends nothing.
   const paused = !given.ended && (given.run.paused || given.run.status === "paused");
+  // A judge's or pick's decision whose answer landed at `where` (some request answered, none still asked) and that the
+  // pause kept the run from committing: the resume commits that answer and asks nothing again, so nothing of the node is
+  // left to do. A route's answer only picks a branch, which has yet to run, and a sift asks its items in turns.
+  const answeredAt = (where: string, kind: string | undefined): boolean => {
+    if (kind !== "judge" && kind !== "pick") return false;
+    const requests = pin.decisions?.[where];
+    const records = isObject(requests) ? Object.values(requests).filter(isObject) : [];
+    return records.some((r) => r.status === "answered") && !records.some((r) => r.status === "requested");
+  };
   // Where an ended run's map items failed or were cut, each by execution path. A call's (or code node's) latest attempt as
   // the node log ends it: `failed` on its own, `stopped` when the run or a sibling's failure cut it (runEffectOf); an
   // attempt begun and never ended leaves its start last. A decision request the driver marked failed (its own failure
@@ -242,6 +251,9 @@ export async function runGraph(given: GraphInput) {
       // Begun and left unfinished by an ended run: in a map that failed, failed by its own mark (a call or a decision that
       // failed in it); else cut off by the run's end or a sibling's failure: stopped, or escalated with its map. Only a
       // failed map's marks count: a run logged before a cut call's end said stopped ends every cut call failed.
+      // Paused with every step of the item committed or answered: nothing of it is in flight or left to ask, so it reads
+      // done, not working, while it waits for the resume to commit what was answered.
+      else if (paused && steps.every((step) => done.has(`${exec}/body${step}`) || answeredAt(`${exec}/body${step}`, kinds.get(`${body}${step}`)))) status = "done";
       else if (paused && seen.has(index) && !acted.some(inside)) status = "pending";
       else if (seen.has(index)) status = !given.ended ? "working" : own.status === "failed" && failedAt.some(inside) ? "failed" : own.status === "escalated" ? "escalated" : "stopped";
       else status = given.ended ? "not_run" : "pending";
