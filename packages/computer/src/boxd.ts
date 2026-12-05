@@ -333,7 +333,9 @@ class BoxdHost implements MachineHost {
 	/**
 	 * The bytes of the file at path, whole, through boxd's file API (machines.fs.readStream): read as the machine's user,
 	 * the user boxd's exec runs as, so a read copy, which is given to exec's calling user (read-stage, ./hosted/scripts.ts),
-	 * is one it can open. exec's stdout on boxd carries about 0.3 MB/s (a 10 MiB read took 36 s, 12-05); a file needn't.
+	 * is one it can open. One stream, not the daemon's pages: a 10 MiB read took 25 s where the daemon's took 36 s in fra,
+	 * and 1.9 s where it took 2.9 s in nyc (12-05). boxd's rate per connection is the bound, and it falls with distance:
+	 * a region near the server (COMPUTER_BOXD_REGION) does more for a big read than anything here.
 	 * The stream is read a chunk at a time: the chunk that takes it past maxBytes throws limit, and a caller's abort or
 	 * ctx.timeoutMs passed, read after each chunk, throw aborted or timeout. Each stops the stream, which cancels boxd's
 	 * transfer, so no more than maxBytes and the chunk that crossed it is held. A stream that sends nothing more ends at
