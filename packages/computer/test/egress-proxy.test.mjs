@@ -323,6 +323,174 @@ test('a public CONNECT tunnels to the checked address, and the bytes pass both w
 	}
 });
 
+test('a pinned CONNECT checks its logical host and all DNS answers, then tunnels to the selected address without forwarding its proxy header', async () => {
+	const v6 = '2606:4700::1111';
+	for (const [address, authority, canonical] of [[PUBLIC, PUBLIC, PUBLIC], [v6, `[${v6}]`, '2606:4700:0:0:0:0:0:1111']]) {
+		let calls = 0;
+		const t = await proxy({ names: { 'origin.test': () => calls++ === 0 ? [PUBLIC_B, address] : [LOOPBACK] }, options: { allow: ['origin.test'] } });
+		try {
+			const { got, socket } = await talk(t.path, `CONNECT ${authority}:443 HTTP/1.1\r\nHost: ${authority}:443\r\nX-AgentRun-Target-Host: origin.test\r\n\r\n`, ended);
+			assert.equal(head(got).status, 200, head(got).line);
+			const answer = await new Promise((ok) => {
+				let text = '';
+				socket.on('data', (chunk) => { text += chunk; if (text.includes('origin /pinned')) ok(text); });
+				socket.write('GET /pinned HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n');
+			});
+			assert.match(answer, /^HTTP\/1\.1 200/);
+			assert.deepEqual(t.lookups, ['origin.test'], 'no second resolution can change the pinned target');
+			assert.deepEqual(t.dials, [`${canonical}:443`], 'the selected answer, not the first answer, is dialled');
+			assert.equal(t.fake.heads[0]['x-agentrun-target-host'], undefined);
+			socket.destroy();
+		} finally {
+			await t.close();
+		}
+	}
+});
+
+test('a pinned CONNECT refuses a changed DNS answer, any private answer, local address, unlisted host or port before dialing', async () => {
+	const cases = [
+		['wrong address', 'origin.test', PUBLIC_B, 443, [PUBLIC], {}, 1],
+		['private pin', 'origin.test', PRIVATE, 443, [PRIVATE], {}, 1],
+		['mixed private answers', 'origin.test', PUBLIC, 443, [PUBLIC, PRIVATE], {}, 1],
+		['mixed local answers', 'origin.test', PUBLIC, 443, [PUBLIC, PUBLIC_B], { alsoLocal: () => [PUBLIC_B] }, 1],
+		['unlisted host', 'other.test', PUBLIC, 443, [PUBLIC], {}, 0],
+		['unlisted port', 'origin.test', PUBLIC, 444, [PUBLIC], {}, 0],
+		['invalid DNS answer', 'origin.test', PUBLIC, 443, [PUBLIC, 'not-an-address'], {}, 1, 502],
+	];
+	for (const [label, host, address, port, answers, options, lookups, status = 403] of cases) {
+		const t = await proxy({ names: { [host]: answers }, options: { allow: ['origin.test'], ...options } });
+		try {
+			const { got, socket } = await talk(t.path, `CONNECT ${address}:${port} HTTP/1.1\r\nHost: ${address}:${port}\r\nX-AgentRun-Target-Host: ${host}\r\n\r\n`, ended);
+			socket.destroy();
+			assert.equal(head(got).status, status, label);
+			assert.equal(t.lookups.length, lookups, label);
+			assert.deepEqual(t.dials, [], label);
+		} finally {
+			await t.close();
+		}
+	}
+});
+
+test('the pinned target header is a single DNS hostname on an IP CONNECT only, never a plain HTTP forwarding header', async () => {
+	const headers = [
+		'X-AgentRun-Target-Host: origin.test\r\nX-AgentRun-Target-Host: origin.test',
+		'X-AgentRun-Target-Host: origin.test,other.test',
+		'X-AgentRun-Target-Host: origin.test:443',
+		'X-AgentRun-Target-Host: https://origin.test',
+		'X-AgentRun-Target-Host: *.origin.test',
+		'X-AgentRun-Target-Host: origin..test',
+		'X-AgentRun-Target-Host: ',
+		`X-AgentRun-Target-Host: ${PUBLIC}`,
+	];
+	const requests = headers.map((header) => `CONNECT ${PUBLIC}:443 HTTP/1.1\r\nHost: ${PUBLIC}:443\r\n${header}\r\n\r\n`);
+	requests.push('CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\nX-AgentRun-Target-Host: origin.test\r\n\r\n');
+	requests.push('GET http://origin.test/page HTTP/1.1\r\nHost: origin.test\r\nX-AgentRun-Target-Host: origin.test\r\nConnection: close\r\n\r\n');
+	const t = await proxy();
+	try {
+		for (const request of requests) {
+			const { got, socket } = await talk(t.path, request, ended);
+			socket.destroy();
+			assert.equal(head(got).status, 400, request);
+		}
+		assert.deepEqual(t.lookups, []);
+		assert.deepEqual(t.dials, []);
+		assert.deepEqual(t.fake.seen, []);
+	} finally {
+		await t.close();
+	}
+});
+
+const RESOLVE = (target, headers = 'X-AgentRun-Resolve: 1') => `OPTIONS * HTTP/1.1\r\nHost: proxy.invalid\r\n${headers}\r\nX-AgentRun-Resolve-Target: ${target}\r\nConnection: close\r\n\r\n`;
+
+test('proxy DNS returns every checked address without dialing, then a pinned CONNECT selects one of those answers', async () => {
+	const t = await proxy({ names: { 'origin.test': [PUBLIC, PUBLIC_B, '2606:4700::1111'] }, options: { allow: ['origin.test'], maxConnections: 2 } });
+	try {
+		const response = head((await talk(t.path, RESOLVE('origin.test:443'))).got);
+		assert.equal(response.status, 200, response.line);
+		assert.match(response.text, /\r\nx-agentrun-resolve: 1\r\n/i);
+		const body = response.text.split('\r\n\r\n')[1];
+		assert.deepEqual(JSON.parse(body), { version: 1, addresses: [PUBLIC, PUBLIC_B, '2606:4700:0:0:0:0:0:1111'] });
+		assert.match(response.text, new RegExp(`\\r\\ncontent-length: ${Buffer.byteLength(body)}\\r\\n`, 'i'));
+		assert.deepEqual(t.lookups, ['origin.test']);
+		assert.deepEqual(t.dials, [], 'resolution does not open a target connection');
+		assert.deepEqual(t.fake.seen, []);
+		assert.deepEqual(t.lines, [`egress resolve host="origin.test" port=443 ip=${PUBLIC},${PUBLIC_B},2606:4700:0:0:0:0:0:1111 class=ok`]);
+		const { got, socket } = await talk(t.path, `CONNECT ${PUBLIC_B}:443 HTTP/1.1\r\nHost: ${PUBLIC_B}:443\r\nX-AgentRun-Target-Host: origin.test\r\n\r\n`, ended);
+		assert.equal(head(got).status, 200);
+		assert.deepEqual(t.dials, [`${PUBLIC_B}:443`]);
+		socket.destroy();
+		assert.equal(head((await talk(t.path, RESOLVE('origin.test:443'))).got).status, 429, 'resolution shares the request budget');
+		assert.deepEqual(t.lookups, ['origin.test', 'origin.test'], 'budget refusal performs no lookup');
+		assert.equal(t.lines.at(-1), 'egress resolve host="origin.test" port=443 ip=- class=connection budget');
+	} finally { await t.close(); }
+});
+
+test('proxy DNS refuses unsupported framing or versions, unlisted targets, and any unsafe or oversized answer set without dialing', async () => {
+	const cases = [
+		['unlisted name', RESOLVE('other.test:443'), [PUBLIC], 403, 0],
+		['unlisted port', RESOLVE('origin.test:444'), [PUBLIC], 403, 0],
+		['literal target', RESOLVE(`${PUBLIC}:443`), [PUBLIC], 400, 0],
+		['invalid name', RESOLVE('origin..test:443'), [PUBLIC], 400, 0],
+		['wrong version', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 2'), [PUBLIC], 400, 0],
+		['duplicate version', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Resolve: 1'), [PUBLIC], 400, 0],
+		['duplicate target', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Resolve-Target: origin.test:443'), [PUBLIC], 400, 0],
+		['pin header', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nX-AgentRun-Target-Host: origin.test'), [PUBLIC], 400, 0],
+		['body', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nContent-Length: 1') + 'x', [PUBLIC], 400, 0],
+		['transfer encoding', RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nTransfer-Encoding: chunked') + '0\r\n\r\n', [PUBLIC], 400, 0],
+		['mixed private', RESOLVE('origin.test:443'), [PUBLIC, PRIVATE], 403, 1],
+		['mixed local', RESOLVE('origin.test:443'), [PUBLIC, LOOPBACK], 403, 1],
+		['invalid answer', RESOLVE('origin.test:443'), [PUBLIC, 'invalid'], 502, 1],
+		['empty answers', RESOLVE('origin.test:443'), [], 502, 1],
+		['too many answers', RESOLVE('origin.test:443'), Array.from({ length: 65 }, (_, i) => `93.184.215.${i + 1}`), 502, 1],
+		['wrong method', RESOLVE('origin.test:443').replace('OPTIONS *', 'GET http://origin.test/'), [PUBLIC], 400, 0],
+		['CONNECT misuse', RESOLVE('origin.test:443').replace('OPTIONS *', 'CONNECT origin.test:443'), [PUBLIC], 400, 0],
+	];
+	for (const [label, request, answers, status, lookups] of cases) {
+		const t = await proxy({ names: { 'origin.test': answers }, options: { allow: ['origin.test'] } });
+		try {
+			const { got, socket } = await talk(t.path, request, ended);
+			socket.destroy();
+			assert.equal(head(got).status, status, label);
+			assert.equal(t.lookups.length, lookups, label);
+			assert.deepEqual(t.dials, [], label);
+			if (label !== 'CONNECT misuse') {
+				assert.equal(t.lines.length, 1, `${label}: one resolution decision is recorded`);
+				const reason = /\r\nx-egress-refused: ([^\r\n]+)\r\n/i.exec(head(got).text)?.[1];
+				assert.ok(reason, label);
+				assert.ok(t.lines[0].endsWith(` class=${reason}`), label);
+				assert.match(t.lines[0], /^egress resolve host="[^"]*" port=\d+ ip=\S+ class=/, label);
+				if (label === 'mixed private') assert.ok(t.lines[0].includes(` ip=${PRIVATE} `), label);
+			}
+		} finally { await t.close(); }
+	}
+});
+
+test('a disconnected proxy DNS client releases its slot before a stalled lookup finishes', async (context) => {
+	const started = Promise.withResolvers(), cancelled = Promise.withResolvers();
+	let delayed;
+	const t = await proxy({ options: {
+		allow: ['origin.test'], maxTunnels: 1,
+		lookup: (_host, _options, callback) => {
+			if (!delayed) { delayed = callback; started.resolve(); }
+			else callback(null, [{ address: PUBLIC, family: 4 }]);
+		},
+		log: (line) => { if (line.endsWith('class=resolution cancelled')) cancelled.resolve(); },
+	} });
+	context.after(() => t.close());
+	try {
+		const client = connect(t.path);
+		client.on('error', () => {});
+		client.write(RESOLVE('origin.test:443'));
+		await started.promise;
+		client.destroy();
+		await cancelled.promise;
+		const answer = head((await talk(t.path, RESOLVE('origin.test:443'))).got);
+		assert.equal(answer.status, 200, 'the next request acquires the released slot');
+		delayed(null, [{ address: PUBLIC, family: 4 }]);
+		assert.deepEqual(t.dials, [], 'neither resolution nor the late answer opens a target connection');
+	} finally { await t.close(); }
+});
+
 test("plain HTTP goes to the URI's host; a Host header naming another host is refused (400) before any dial", async () => {
 	const t = await proxy();
 	try {
@@ -401,10 +569,12 @@ test('a log line holds the host, the port, the address and the class: never a pa
 		await talk(t.path, `GET http://${PRIVATE}/x?token=CANARY-QUERY HTTP/1.1\r\nHost: ${PRIVATE}\r\nAuthorization: Bearer CANARY-HEADER\r\nConnection: close\r\n\r\n`);
 		const { socket } = await talk(t.path, 'CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\nProxy-Authorization: Basic CANARY-PROXY\r\n\r\n', ended);
 		socket.destroy();
-		assert.ok(t.lines.length >= 3);
+		await talk(t.path, RESOLVE('origin.test:443', 'X-AgentRun-Resolve: 1\r\nAuthorization: Bearer CANARY-HEADER'));
+		await talk(t.path, RESOLVE('origin.test:443').replace('OPTIONS *', 'GET http://origin.test/secret-path?token=CANARY-QUERY'));
+		assert.equal(t.lines.length, 5);
 		for (const line of t.lines) {
 			assert.doesNotMatch(line, /CANARY|secret-path|token/, line);
-			assert.match(line, /^egress (connect|http|socks) host="[^"]*" port=\d+ ip=\S+ class=[a-z0-9 -]+$/, line);
+			assert.match(line, /^egress (connect|http|socks|resolve) host="[^"]*" port=\d+ ip=\S+ class=[a-z0-9 -]+$/, line);
 		}
 	} finally {
 		await t.close();
