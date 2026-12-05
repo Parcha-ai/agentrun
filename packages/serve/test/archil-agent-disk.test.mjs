@@ -141,6 +141,27 @@ test("a claim checks its launch disk's workspace: a queued run of W2 on W1's dis
   assert.equal(posts(env.control, `/api/disks/${SHARED}/users`).length, 0, "nothing minted on the shared disk");
 });
 
+test("an agent's own disk a run names is no workspace's launch disk: a workspace run claims it and binds nothing, and a run of an agent in no workspace still claims it after", async (t) => {
+  const env = await setup(t);
+  await env.store.agents.create({ id: "agent-w1", name: "agent-w1", workspace: "w1" }, { id: "rev-agent-w1", kind: "agentic", body: { instructions: "Answer." } });
+  await env.store.agents.create({ id: "agent-none", name: "agent-none" }, { id: "rev-agent-none", kind: "agentic", body: { instructions: "Answer." } });
+  // agent-w1's own disk, made by its first run that uses it.
+  const own = (await claimOf(env, { agentId: "agent-w1", runId: "run-own" })).disk;
+  assert.equal((await agentDiskOf(env.store, "agent-w1"))?.diskId, own);
+  /** Run `id` of `agent` queued naming `disk`, its launch record as the server writes it. */
+  const queuedOn = async (id, agent, disk) => {
+    const launch = { diskId: disk, kind: "launch" };
+    await env.store.runs.create({ id, agentId: agent, revisionId: `rev-${agent}` }, { body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, archilDisk: launch }) });
+    return { agentId: agent, runId: id, launch };
+  };
+  const inW1 = await claimOf(env, await queuedOn("run-w1-named", "agent-w1", own));
+  assert.equal(inW1.disk, own, "a workspace run that names its agent's disk claims it");
+  assert.equal(await env.store.settings.get(`${ARCHIL_SETTINGS_KEY}.launch.${own}`), undefined, "and binds no launch disk row");
+  const inNone = await claimOf(env, await queuedOn("run-none-named", "agent-none", own));
+  assert.equal(inNone.disk, own, "a run in no workspace that admission let name the disk still claims it");
+  assert.equal(await env.store.settings.get(`${ARCHIL_SETTINGS_KEY}.launch.${own}`), undefined, "no row is written for it either");
+});
+
 test("a restart keeps the run's disk: its launch record names it, and the reclaim and revoke act on it", async (t) => {
   const env = await setup(t);
   // The launch record as the server writes it and a runner reads it back.

@@ -11,7 +11,7 @@
 //   agentrun-<server id>-i-<agent id> (diskNameOf), idempotent by that name. The plan's disk limit refuses the run in words.
 //   One it has is read at Archil at every claim (one GET), as a launch's is: a disk Archil no longer has, or one in
 //   another region, refuses the run in words naming the disk, the region and the way out, before any call on the disk.
-import { agentDiskOf, diskNameOf, keepRunDisk, launchDiskHolder, runDiskKept, serverIdOf, sharedLaunchDiskWords, storeAgentDisk } from "../archil-settings.js";
+import { agentDiskOf, agentsOnDisk, diskNameOf, keepRunDisk, launchDiskHolder, runDiskKept, serverIdOf, sharedLaunchDiskWords, storeAgentDisk } from "../archil-settings.js";
 import type { Agents, Runs, Settings } from "../store/index.js";
 import type { LaunchDisk } from "../run-launch.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
@@ -25,9 +25,9 @@ export interface RunDisk {
 }
 
 export interface RunDiskOptions {
-  /** The store's settings (the agent's stored disk, the server's id, a launch disk's workspace), and the runs and agents a
+  /** The store's settings (the agent's stored disk, the server's id, a launch disk's workspace, every agent's disk), and the runs and agents a
    *  launch disk's workspace is read from (Runs.workspace, else Agents.workspace before the run's row is written). */
-  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent">; readonly runs: Pick<Runs, "list" | "workspace">; readonly agents: Pick<Agents, "workspace"> };
+  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "all">; readonly runs: Pick<Runs, "list" | "workspace">; readonly agents: Pick<Agents, "workspace"> };
   readonly agentId: string;
   /** The run, when the claim is a run's: the agent's disk it first resolves to is kept for it (a reopened run mounts that one). */
   readonly runId?: string;
@@ -67,12 +67,16 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
       throw new ArchilClaimRefused(`This run's Archil disk ${launch.diskId} could not be read: ${(error as Error).message}`, { cause: error });
     });
     if (problem !== undefined) throw new ArchilClaimRefused(problem);
-    // The run's workspace (its own, else its agent's; its agent's before its row is written) must hold the disk: one
-    // another workspace holds reads as a disk Archil does not have, as at the launch.
-    const workspace = (options.runId === undefined ? undefined : await options.store.runs.workspace(options.runId)) ?? (await options.store.agents.workspace(options.agentId)) ?? null;
-    const hold = await launchDiskHolder(options.store, launch.diskId, workspace);
-    if (hold === "shared") throw new ArchilClaimRefused(sharedLaunchDiskWords(launch.diskId));
-    if (hold === "theirs") throw new ArchilClaimRefused(noDiskWords(launch.diskId, region));
+    // A disk that is an agent's own is no workspace's launch disk, as at the launch (server.ts launchDiskOf binds only a
+    // disk no agent owns): the scope check there stands, and this claim binds nothing. Any other must be held by the
+    // run's workspace (its own, else its agent's; its agent's before its row is written): one another workspace holds
+    // reads as a disk Archil does not have, as at the launch.
+    if ((await agentsOnDisk(options.store, launch.diskId)).length === 0) {
+      const workspace = (options.runId === undefined ? undefined : await options.store.runs.workspace(options.runId)) ?? (await options.store.agents.workspace(options.agentId)) ?? null;
+      const hold = await launchDiskHolder(options.store, launch.diskId, workspace);
+      if (hold === "shared") throw new ArchilClaimRefused(sharedLaunchDiskWords(launch.diskId));
+      if (hold === "theirs") throw new ArchilClaimRefused(noDiskWords(launch.diskId, region));
+    }
     return { diskId: launch.diskId, kind: "launch" };
   }
   const stored = await agentDiskOf(options.store, options.agentId);
