@@ -2301,7 +2301,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (round >= LOGIN_ROUNDS) throw new ApiError("unavailable", `Claude Code's login on this machine was handed over again, or the offers made from it failed, each time this request waited for them, ${LOGIN_ROUNDS} times: ask again.`);
     }
   };
-  // The boxes a place may name, read once from the computers runs execute on (place-offers.ts): AGENTRUN_BOXES lists
+  // The boxes a place may name, read from the computers runs execute on (place-offers.ts): AGENTRUN_BOXES lists
   // them, the local box (Docker's) alone when it is not set; the local box by Docker's probe, a vendor's by its
   // provider's required keys, read as a run's claim reads them. Under --faux, `fauxDocker` stands in for Docker's
   // answer, and nothing asks Docker.
@@ -2310,7 +2310,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // in AgentRun's image (the deploy walk's) says the image's words; `probeContainer` pins it for a test.
   // The probe names Docker's architecture too, which says which computerd build a Docker computer binds (below).
   let dockerArch: string | undefined;
-  const found = await placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await loadArchilSettings(store, env).catch(() => undefined)), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}) });
+  // The same read, at the start and each time a vendor's keys or Archil's settings change (boxesAgain, below), which
+  // keeps the local boxes the start found (`localOffers`): Docker is asked nothing again.
+  const offersRead = async (localOffers?: readonly BoxOffer[]): Promise<BoxOffer[]> =>
+    placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await loadArchilSettings(store, env).catch(() => undefined)), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}), ...(localOffers ? { localOffers } : {}) });
+  let found = await offersRead();
   // Docker answers here: the local box (on this machine's container engine) is available.
   const docker = found.some((offer) => LOCAL_BOXES.includes(offer.id) && offer.available);
   // Under --faux, the mountinfo a test gives (fauxMountinfo, or FAUX_MOUNTINFO_ENV in the process's own environment, which
@@ -2342,16 +2346,37 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // are composed again. One that failed with the operator's addresses known changes no box: the retry only removes the
   // containers it left. The close cuts a read in flight (its client killed) and stop() awaits the retry last, so the
   // read's container is removed within the stop's deadline (docker-host-addresses.ts REMOVE_MS).
-  const boxesOf = (hostAddresses: { addresses: readonly string[]; why?: string } | undefined): BoxOffer[] => {
-    if (hostAddresses) log?.(logLine("docker_host_addresses", { addresses: hostAddresses.addresses.join(",") || "none", ...(hostAddresses.why ? { read: hostAddresses.why, level: "warn" } : {}) }));
-    const dockerRefused = dockerUnrunnable ?? (hostAddresses && hostAddresses.addresses.length === 0 ? noHostAddresses(hostAddresses.why ?? "the read through Docker's socket found none") : undefined);
+  /** The Docker host's addresses as last read (none asked: undefined), which every making of the boxes reads. */
+  let hostNow: { addresses: readonly string[]; why?: string } | undefined;
+  const hostRead = (read: { addresses: readonly string[]; why?: string } | undefined): void => {
+    if (read) log?.(logLine("docker_host_addresses", { addresses: read.addresses.join(",") || "none", ...(read.why ? { read: read.why, level: "warn" } : {}) }));
+    hostNow = read;
+  };
+  const boxesOf = (): BoxOffer[] => {
+    const dockerRefused = dockerUnrunnable ?? (hostNow && hostNow.addresses.length === 0 ? noHostAddresses(hostNow.why ?? "the read through Docker's socket found none") : undefined);
     // Each box with what it reaches (place-offers.ts withNetworks).
-    const offers = withNetworks(found, boxAllow, { ...(dockerRefused !== undefined ? { refused: dockerRefused } : {}), ...(hostAddresses ? { hostAddresses: hostAddresses.addresses } : {}), faux: fauxDocker });
+    const offers = withNetworks(found, boxAllow, { ...(dockerRefused !== undefined ? { refused: dockerRefused } : {}), ...(hostNow ? { hostAddresses: hostNow.addresses } : {}), faux: fauxDocker });
     log?.(logLine("boxes", boxesLog(offers, enabledBoxes(env))));
     return offers;
   };
   const hostAddresses = dockerUnrunnable === undefined && "paths" in dockerPaths && boxAllow !== "none" ? unionOf(await hostAddressesOnce(env), dockerHostAddressesOf(env)) : undefined;
-  let boxOffers = boxesOf(hostAddresses);
+  hostRead(hostAddresses);
+  let boxOffers = boxesOf();
+  // A vendor's box follows its keys and Archil's settings with no restart: a save or removal of a provider's keys in
+  // Settings → Computers, and a save of Archil's settings or turning it off, read the boxes again (offersRead, the
+  // start's read, the local boxes kept as found), made with the host addresses known now (boxesOf), before the route
+  // answers; capabilities are composed again. Taken in turn, so a read that started first never lands over a later
+  // one's: boxOffers is the answer to the latest save.
+  let boxesTurn: Promise<void> = Promise.resolve();
+  const boxesAgain = (): Promise<void> => {
+    const turn = boxesTurn.then(async () => {
+      found = await offersRead(found);
+      boxOffers = boxesOf();
+      if (caps) recompose();
+    });
+    boxesTurn = turn.catch(() => undefined);
+    return turn;
+  };
   const hostRetried: Promise<void> =
     hostAddresses === undefined || hostAddresses.why === undefined
       ? Promise.resolve()
@@ -2361,7 +2386,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             ? {
                 read: () => hostAddressesOnce(env, stopping.signal),
                 found: (read: HostRead) => {
-                  boxOffers = boxesOf(unionOf(read, dockerHostAddressesOf(env)));
+                  hostRead(unionOf(read, dockerHostAddressesOf(env)));
+                  boxOffers = boxesOf();
                   // Capabilities are first composed at the start's probe, below; before it, there is nothing to compose again.
                   if (caps) recompose();
                 },
@@ -7094,7 +7120,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = found.name === "saveComputerKeys" ? await bodyOf(req) : undefined;
         const controller = new AbortController();
         req.once("close", () => controller.abort());
-        return send(res, 200, await settingsComputerRoute(computersOf(), found.name, { ...(provider !== undefined ? { provider } : {}), ...(body !== undefined ? { body } : {}), signal: controller.signal, scoped: workspaceNow() !== undefined }), { "cache-control": "no-store" });
+        // A key save or removal reads the vendors' boxes again before it answers (boxesAgain), even one that failed part way.
+        const answer = await settingsComputerRoute(computersOf(), found.name, { ...(provider !== undefined ? { provider } : {}), ...(body !== undefined ? { body } : {}), signal: controller.signal, scoped: workspaceNow() !== undefined }).finally(() => (found.name === "saveComputerKeys" ? boxesAgain() : undefined));
+        return send(res, 200, answer, { "cache-control": "no-store" });
       }
       case "getWorkspaceArchil":
       case "putWorkspaceArchil":
@@ -7104,7 +7132,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = found.name === "putWorkspaceArchil" ? await bodyOf(req) : undefined;
         const controller = new AbortController();
         req.once("close", () => controller.abort());
-        return send(res, 200, await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }), { "cache-control": "no-store" });
+        // Archil's settings saved or turned off read the boxes again before the answer (boxesAgain): Archil's box needs its
+        // account key and its region.
+        const answer = await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }).finally(() => (found.name === "putWorkspaceArchil" || found.name === "deleteWorkspaceArchil" ? boxesAgain() : undefined));
+        return send(res, 200, answer, { "cache-control": "no-store" });
       }
       case "listRunFiles": {
         await needRun(id);

@@ -158,6 +158,12 @@ test("a vendor's box follows its keys saved or removed in Settings → Computers
   const off = (await boxes()).archil;
   assert.equal(off[0], false, "Archil off: its box is not offered");
   assert.match(off[1], /archilRegion/, "naming its region");
+  // Saves sent at once: the box ends as the key ends, never at an earlier read's answer.
+  for (const order of [["fake-test-key", null], [null, "fake-test-key"], ["fake-test-key", null, "fake-test-key"]]) {
+    await Promise.all(order.map((value) => api("PUT", "/computers/e2b/keys", { E2B_API_KEY: value })));
+    const e2b = (await api("GET", "/computers")).body.kinds.find((one) => one.kind === "sandbox").providers.find((one) => one.id === "e2b");
+    assert.equal((await boxes()).e2b[0], e2b.secrets[0].set, `the box agrees with the saved key after ${JSON.stringify(order)}`);
+  }
 });
 
 /** A Daytona sandbox ready in Mode 2: warned of nothing at its save, never refused for its computer at its run's start. */
