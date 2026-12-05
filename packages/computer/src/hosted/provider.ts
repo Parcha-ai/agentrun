@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
+import { noDaemonWords } from "../daemon-fix.js";
 import { mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
@@ -1245,7 +1246,7 @@ export class HostedProvider implements ComputerProvider {
 		try {
 			read = daemonAt(this.#daemonPath);
 		} catch {
-			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
+			return this.#fail("no_daemon", noDaemonWords(this.#daemonPath));
 		}
 		const { sha256 } = read;
 		marked(mark, "daemon_read", at);
@@ -1364,7 +1365,7 @@ export class HostedProvider implements ComputerProvider {
 		try {
 			read = daemonAt(this.#daemonPath);
 		} catch {
-			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
+			return this.#fail("no_daemon", noDaemonWords(this.#daemonPath));
 		}
 		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, read.sha256);
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
