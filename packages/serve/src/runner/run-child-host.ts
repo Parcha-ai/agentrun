@@ -28,6 +28,7 @@ import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, VIEWER_F
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
+import { heldCodexStateSeed } from "../codex-seed-held.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
@@ -1260,6 +1261,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim);
     },
+    // The claim's own harness, whatever the process names: a Codex claim's run alone is handed the seed's bytes.
+    codexStateSeed: async () => heldCodexStateSeed(deps.data, launch.harness ?? (revision.body as { harness?: string }).harness),
     computer: (ask: HeldComputerAsk) => projectCall(async () => {
       const made = await archilOf();
       const mode: 1 | 2 = made === undefined ? 1 : 2;
