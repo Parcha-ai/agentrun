@@ -1588,9 +1588,10 @@ tried again at the next tool call, under the same request, and does not count. I
 credential, and the lost one's credential is removed. The run's folder is kept; what was on the lost sandbox outside it
 (its processes, `/tmp`) is gone. The timeline says `Its computer was lost; started a new one (<name>).` A claim starts
 at most 2 new sandboxes. The loss after that fails the run at once, whichever call finds it with error code `computer_unavailable`, in serve's
-words. A provider's failure reaches a person only as one of five sentences (its key refused, its account out of quota
-or credit, the provider not reached, the machine refused or gone, anything else), each naming the provider and what to
-do; the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
+words. A provider's failure reaches a person only as one of six sentences (its key refused, its account out of quota
+or credit, the provider not reached, the machine refused or gone, this server's computerd build missing, anything
+else), each saying what to do, and each but the build's naming the provider (the build is this server's: the provider's
+code `no_daemon` says so, and its log line says how to build or reinstall it); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
 
 **A phone's apps.** A phone has its stock apps. To give every phone more, the operator names APK files on the machine

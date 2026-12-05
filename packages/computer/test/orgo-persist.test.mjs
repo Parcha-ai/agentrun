@@ -539,7 +539,8 @@ test("Orgo Linux: an attach whose agent's computer's daemon needs replacing whil
 	assert.equal(attached.ok, false);
 	assert.equal(attached.error.code, "no_daemon");
 	assert.match(attached.error.message, /daemon needs replacing, since .*0\.0\.1.*, and there is no daemon binary at /);
-	assert.ok(attached.error.message.endsWith(`no daemon binary at ${daemonPath}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``), attached.error.message);
+	// The attach puts the computer back as it found it (suspended), and says so after.
+	assert.ok(attached.error.message.includes(`no daemon binary at ${daemonPath}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\`; `), attached.error.message);
 	assert.equal(box.stopped, undefined, "the old init is never stopped for a daemon it can't replace");
 });
 

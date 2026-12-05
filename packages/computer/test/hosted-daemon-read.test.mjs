@@ -71,7 +71,7 @@ test("creates of an unchanged, settled daemon read it once: the first opens the 
 	assert.equal(opens.length, 1, "the file was opened once for three creates");
 });
 
-test("a create or a bake with no daemon at daemonPath is no_daemon, naming the file and how this checkout builds it, and asks the host nothing", async () => {
+test("a create or a bake with no daemon at daemonPath is no_daemon, naming the file and how this checkout builds it, and makes no machine", async () => {
 	const path = join(dir, "computerd-never-built");
 	const fake = fakeHost();
 	const provider = new HostedProvider(fake.host, { daemonPath: path, timeouts: TIMEOUTS });
@@ -82,7 +82,9 @@ test("a create or a bake with no daemon at daemonPath is no_daemon, naming the f
 	const baked = await provider.bakeImage("img");
 	assert.equal(baked.ok, false);
 	assert.deepEqual([baked.error.code, baked.error.message], ["no_daemon", words]);
-	assert.deepEqual(fake.calls, []);
+	// The create looks for a machine its request made before (a listing); it makes none.
+	assert.deepEqual(fake.calls.filter(([what]) => what !== "list"), []);
+	assert.equal(fake.machines.size, 0);
 });
 
 test("a daemon rewritten in place before each create, the same size and its mtime put back each time, is never served stale", async () => {
