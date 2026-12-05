@@ -558,6 +558,8 @@ test("a run that runs no agent's code here stays in its runner: a learning run, 
   assert.equal(host.runsInRunner("claude-agent", { sdk: { runtime: "claude-agent-sdk", instructions: "Policy." } }), true, "an SDK backend run");
   assert.equal(host.runsInRunner("pi", { native: { runtime: "claude-code", remote: { connector_id: "c-1" } } }), true, "a native run");
   assert.equal(host.runsInRunner("cli", { cli_learning: { runtime: "codex-cli", connection_id: "connection", session_id: "session", turn_id: "turn" } }), true, "a source CLI capture runs no agent code here");
+  // A pane opens the agent's workspace and seals its session's handover, its runner's alone (pane-loop.ts).
+  for (const pane of ["codex", "pi", "claude", "agy"]) assert.equal(host.runsInRunner("pi", { pane }), true, `a ${pane} pane`);
   for (const harness of ["pi", "claude-agent", "codex", "cli"]) assert.equal(host.runsInRunner(harness, {}), false, harness);
 });
 

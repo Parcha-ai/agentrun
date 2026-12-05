@@ -1,16 +1,19 @@
 import { Play } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FilePicker, type UploadLimits, useAttachments } from "@/components/FilePicker";
-import { Button, Dialog, Field, Textarea } from "@/components/ui";
+import { Button, Dialog, Field, Picker, Textarea } from "@/components/ui";
 import type { Agent } from "@/lib/agentForm";
 import { type Client, ClientError, type FieldIssue } from "@/lib/client";
+import { pathFields, placedPaths, withPaths } from "@/lib/runInputs";
 import { exampleHint, exampleInput, keeper, startBody, submitStart } from "@/lib/runStart";
 import { sendUpload, type Upload } from "@/lib/uploads";
 
 type Sent = { status: number; runId?: string; problem?: { message: string; fields?: FieldIssue[] } };
 
 /** Starts a run of the revision of a workflow agent the page shows (`agent.revision`, sent as the run's revision): its input as JSON (the workflow's example input to start from) and
- *  files for its `inputs/`, sent at once and named by the run (`file_ids`). A started run opens on its live page; a
+ *  files for its `inputs/`, sent at once and named by the run (`file_ids`). Each sent file's path, as the run will find it
+ *  (`inputs/<name>`), goes into the input's list of paths: its one field that is a list of strings, or the one the person
+ *  picks when there are several; with none, the dialog names the paths. A started run opens on its live page; a
  *  refusal is said in the server's words, and Start run sends the same request again (its Idempotency-Key kept), so a
  *  retry never starts a second run. Mounted while open: closing it deletes the files no run named. */
 export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload, limits }: { agent: Agent; v2: Client; go: (hash: string) => void; onClose: () => void; upload?: Upload; limits?: UploadLimits }) {
@@ -20,6 +23,27 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
   const [problem, setProblem] = useState<Sent["problem"] | null>(null);
   const keys = useMemo(() => keeper(), []);
   const attachments = useAttachments({ upload, remove: v2.deleteUpload, limits, frozen: sending });
+  const fields = useMemo(() => pathFields(agent.definition.workflow), [agent.definition.workflow]);
+  const [field, setField] = useState(fields.length === 1 ? fields[0]! : "");
+  const sentPaths = attachments.items.flatMap((x) => (x.file && !x.removing ? [x.file.path ?? x.name] : []));
+  // A key that keeps every name whole (a name may hold a newline), so the paths change only when the files do.
+  const pathsKey = JSON.stringify(sentPaths);
+  const paths = useMemo(() => placedPaths(JSON.parse(pathsKey) as string[]), [pathsKey]);
+  // The paths the input holds now, and in which field, so the next change takes them out before it puts the new ones in.
+  const placed = useRef<{ field: string; paths: string[] }>({ field: "", paths: [] });
+  const typed = useRef(text);
+  typed.current = text;
+  // The input is not a JSON object: the paths wait, and go in once it is one.
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    const was = placed.current;
+    const moved = was.field && was.field !== field ? withPaths(typed.current, was.field, was.paths, []) : typed.current;
+    const next = moved === null ? null : withPaths(moved, field, was.field === field ? was.paths : [], paths);
+    setWaiting(next === null && (paths.length > 0 || was.paths.length > 0));
+    if (next === null) return;
+    placed.current = { field, paths };
+    if (next !== typed.current) setText(next);
+  }, [field, paths, waiting ? text : ""]);
   // The revision the page shows, so a save another tab made since never changes what this run starts.
   const built = startBody("workflow", { text, revision: agent.revision, fileIds: attachments.fileIds });
   const shown = useRef(true);
@@ -61,6 +85,18 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
             onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void start(); } }} />
         </Field>
         <FilePicker attachments={attachments} limits={limits} />
+        {attachments.items.length > 0 && fields.length > 1 && (
+          <Field label="Field for the files' paths" note="The input's lists of paths: the one picked holds each attached file's path.">
+            <Picker label="Field for the files' paths" value={field} onChange={setField} placeholder="Pick a field"
+              options={[{ value: "", label: "None" }, ...fields.map((f) => ({ value: f, label: f }))]} small steady />
+          </Field>
+        )}
+        {paths.length > 0 && (
+          <p className="text-small text-muted-foreground" role="status">
+            The run finds them at <span className="font-mono text-foreground">{paths.join(", ")}</span>
+            {waiting ? ". The input is not a JSON object, so their paths are not in it yet." : field ? `: their paths are in the input's ${field}.` : fields.length ? "." : ". The workflow's input has no list of paths: name them in it where its steps read them."}
+          </p>
+        )}
         {problem && (
           <div className="border border-destructive/50 bg-destructive/10 px-3 py-2 font-mono text-small text-destructive-text" role="alert">
             <p>The run did not start: {problem.message}</p>

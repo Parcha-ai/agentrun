@@ -8,6 +8,7 @@ import { SecretOnce } from "@/components/Schedules";
 import { ListSkeleton } from "@/components/Skeleton";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
+import { CopyButton } from "@/components/ui/copy-button";
 import { formColumnsClass, Input } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
@@ -21,7 +22,7 @@ import { allPages, type Client, ClientError, type FieldIssue } from "@/lib/clien
 import { keeper } from "@/lib/idempotency";
 import { cn } from "@/lib/utils";
 import { modelLabel } from "@/lib/models";
-import { hookUrlOf, isScheduleTrigger, type Schedule, scheduleLine, TRIGGER_KINDS } from "@/lib/schedules";
+import { HOOK_URL_HINT, hookUrlGuessed, hookUrlOf, isScheduleTrigger, isWebhookTrigger, type Schedule, scheduleLine, TRIGGER_KINDS, type WebhookTrigger } from "@/lib/schedules";
 import { type Problem, problem } from "@/lib/problem";
 import { type McpServer, SOURCE_LABEL } from "@/lib/mcp";
 import { type FieldSpec, fieldIssueWords, fieldKind, fieldLabel, fieldOfIssue, fieldStartText, fieldValid, fieldValues, schemaFields } from "@/lib/inputForm";
@@ -277,9 +278,16 @@ function InstallTemplate({ v2, source, go }: { v2: Client; source: string; go: (
       )}
       <RunInputs t={t} />
       <EvalCases t={t} />
-      <Section title="Instructions" note="What the agent is told, in full: a package from someone else says this to your agent.">
-        <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-instructions>{read.instructions}</pre>
-      </Section>
+      {read.workflow ? (
+        // A workflow package's agent has no instructions of its own: each node of its workflow carries its own.
+        <Section title="Workflow" note={`What the agent runs (${t.workflow}), in full: each step's instructions are what that step is told.`}>
+          <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-workflow>{JSON.stringify(read.workflow, null, 2)}</pre>
+        </Section>
+      ) : (
+        <Section title="Instructions" note="What the agent is told, in full: a package from someone else says this to your agent.">
+          <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-instructions>{read.instructions}</pre>
+        </Section>
+      )}
       {t.output?.json_schema && (
         // Each run is told the answer's schema whole (its output contract), each description in it included.
         <Section title="Output schema" note={`What the agent is told to answer in (${t.output.schema}), in full: its descriptions are instructions too.`}>
@@ -327,6 +335,9 @@ export const installHash = (source: string) => `#/templates/install?src=${encode
  *  show first: a schedule with when it runs and its next run, as the Triggers page says them. */
 /** How long the Apply page waits on one of its new triggers' read-back before it leaves that trigger out. */
 export const TRIGGER_READ_MS = 3_000;
+/** Where a kept webhook's secret is, said before its read-back names its signature: Stream's is given with Set secret,
+ *  and Rotate refuses it; another's is shown by Rotate. */
+export const HOOK_SECRET_UNREAD = "Open it for its secret: Set secret for a Stream webhook, Rotate for another";
 /** What an apply did to its agent, as its answer says it (agent_change, revision_version): the title's last word and the
  *  sentence above its warnings. An Update that changed nothing wrote no revision, and says so. */
 const CHANGE_WORDS: Record<TemplateApplied["agent_change"], { title: string; said: (rev: number) => string }> = {
@@ -370,6 +381,8 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
   const [made, setMade] = useState<TemplateApplied | null>(null);
   // The schedules the apply made, each read back (GET /triggers/{id}) for its line and next run.
   const [schedules, setSchedules] = useState<Schedule[]>([]);
+  // The webhooks it made whose secret its answer does not carry, each read back for its signature and hook URL.
+  const [hooks, setHooks] = useState<WebhookTrigger[]>([]);
   // The parameters an apply sent: what its "applied" title names, whatever was typed while it was under way.
   const [sentValues, setSentValues] = useState<ParameterText>({});
   const keys = useRef(keeper()).current;
@@ -459,6 +472,14 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
         const read = await Promise.all(done.triggers.filter((x) => x.kind === "schedule").map((x) => bounded(v2.getTrigger(x.trigger_id), TRIGGER_READ_MS).catch(() => null)));
         return read.filter((x): x is Schedule => x !== null && x !== undefined && isScheduleTrigger(x));
       };
+      // Each webhook it made whose secret is not in this answer, read back the same way: a Stream webhook's secret is
+      // Stream's own, given with Set secret; another's is the trigger's, shown by Rotate. Its URL is the one the server
+      // serves (its public address when it has one).
+      const keptHooks = done.triggers.filter((x) => x.kind === "webhook" && !done.webhook_secrets?.some((one) => one.trigger_id === x.trigger_id));
+      const hooksOf = async (): Promise<WebhookTrigger[]> => {
+        const read = await Promise.all(keptHooks.map((x) => bounded(v2.getTrigger(x.trigger_id), TRIGGER_READ_MS).catch(() => null)));
+        return read.filter((x): x is WebhookTrigger => x !== null && x !== undefined && isWebhookTrigger(x));
+      };
       // An apply that changed the agent, made no trigger and says nothing more opens the agent at once. One that changed
       // nothing (agent_change unchanged) says so first.
       if (!shown.current) return;
@@ -469,6 +490,7 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
       setSentValues(sending);
       setMade(done);
       if (done.triggers.some((x) => x.kind === "schedule")) void schedulesOf().then((read) => { if (shown.current) setSchedules(read); }, () => {});
+      if (keptHooks.length) void hooksOf().then((read) => { if (shown.current) setHooks(read); }, () => {});
     } catch (e) {
       if (e instanceof ClientError && e.fields?.length) {
         setIssues(e.fields); setSaid({ text: e.message, withIssues: true });
@@ -517,22 +539,33 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
         })}
         {/* Every trigger the apply made or kept, of any kind, by the package's name for it: what starts it in words and
             whether it is on. A schedule read back says its line and next run (scheduleLine), as the Triggers page does. A
-            webhook with no webhook_secrets item (one the apply kept) says its page is where its secret is. */}
+            webhook with no webhook_secrets item (one the apply kept) says its page is where its secret is: Set secret for
+            a Stream one, Rotate for another, and both until it is read back. */}
         {made.triggers.length > 0 && (
           <ul className="mt-4 divide-y border" aria-label="Triggers">
             {made.triggers.map((x) => {
               const s = schedules.find((one) => one.id === x.trigger_id);
               const kept = x.kind === "webhook" && !made.webhook_secrets?.some((one) => one.trigger_id === x.trigger_id);
+              const hook = kept ? hooks.find((one) => one.id === x.trigger_id) : undefined;
+              // Its signature is known once it is read back. Until then (a read that failed, or one not answered within
+              // TRIGGER_READ_MS) the words name both ways, so a Stream webhook is never sent to Rotate, which refuses it.
+              const secretWords = !hook ? HOOK_SECRET_UNREAD : hook.source.signature === "stream" ? "Open it to give it Stream's secret (Set secret)" : "Open it to get its signing secret (Rotate)";
               return (
                 <li key={x.trigger_id} data-trigger={x.trigger_id} className="px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <a href={`#/triggers/${encodeURIComponent(x.trigger_id)}`} className="break-words text-prose font-semibold hover:underline">{x.name}</a>
-                    {kept && <span className="text-small text-muted-foreground">Open it to get its signing secret (Rotate)</span>}
+                    {kept && <span className="text-small text-muted-foreground">{secretWords}</span>}
                     <Chip tone={x.enabled ? "success" : "plain"}>{x.enabled ? "on" : "off"}</Chip>
                   </div>
                   {/* Its kind and what starts a run of it, as the Triggers page says each kind. */}
                   <p className="mt-1 break-words text-body">{TRIGGER_KINDS[x.kind].label} · {TRIGGER_KINDS[x.kind].what}{x.enabled ? "" : " It is off: it starts nothing until it is turned on."}</p>
                   {s && <p className="mt-1 break-words font-mono text-small text-muted-foreground">{scheduleLine(s.source, s.next_at)}</p>}
+                  {hook && (
+                    <p className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
+                      <code className="min-w-0 break-all font-mono text-small">{hookUrlOf(hook)}</code><CopyButton text={hookUrlOf(hook)} label="Copy URL" />
+                      {hookUrlGuessed(hook) && <span className="basis-full text-small text-muted-foreground">{HOOK_URL_HINT}</span>}
+                    </p>
+                  )}
                 </li>
               );
             })}

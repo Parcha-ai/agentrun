@@ -32,7 +32,8 @@ export class ChannelRefused extends Error {
 
 /** A call or an answer past the channel's cap: it fails alone, and the channel goes on. It crosses as itself (registered
  *  on both sides), so a runner can tell a run with a record that cannot cross from one that may go on; its message names
- *  the bytes and the cap. A paged read is kept within the cap page by page (run-child-host.ts pagedWithin). */
+ *  the bytes and the cap. A paged read is kept within the cap page by page (run-child-host.ts pagedWithin), and a read's
+ *  answer past what a page may hold crosses in pieces its receiver pulls (big-reads.ts). */
 export class FrameTooLarge extends RangeError {
   override name = "FrameTooLarge";
 }
