@@ -311,7 +311,8 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
       return <Switch checked={value === true} onChange={onValue} label={field.label} />;
     case "enum": {
       const options = input.options.map((option) => ({ value: option, label: option }));
-      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      // A field the node needs, empty, asks for a pick; one it may leave out reads as left out.
+      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
         options={field.required ? options : [{ value: "", label: "Not set" }, ...options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
     }
     case "number":
