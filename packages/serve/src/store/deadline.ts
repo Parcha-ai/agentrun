@@ -1,6 +1,7 @@
 // A store transaction's deadline counted from its begin, the one rule both connections keep (sqlite/connection.ts,
-// postgres/connection.ts): only the time this process could run counts. One counted from its call (a lease's renew, a
-// fromCall transaction) stays each connection's wall-clock timer.
+// postgres/connection.ts): only the time this process could run counts. Postgres's bounds on getting a connection (a new
+// connection's connect, a busy pool's wait) count the same way. One counted from its call (a lease's renew, a fromCall
+// transaction) stays each connection's wall-clock timer.
 
 /** How often an open transaction's deadline looks at the process's event loop, and how far past its look a look may
  *  come before the gap counts as the process held up (runnableDeadline). */

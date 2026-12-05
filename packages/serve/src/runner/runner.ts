@@ -147,6 +147,9 @@ export const END_RETRY_AT_CAP = 11;
 /** The most a run's end waits for its census (RunnerOptions.census): 60 s, for up to CENSUS_BYTES_MAX (64 MiB) read
  *  over the run's Workspace (an Archil disk's included). Past it the end goes on without one. */
 export const CENSUS_MS = 60_000;
+/** The most the one census retry after an end that made none takes (censusRetry), when it is longer than censusMs: 5
+ *  min. No end waits for it, so it gets the time a run of many files on a slow disk needs, which an end's wait can't. */
+export const CENSUS_RETRY_MS = 300_000;
 
 /** How many times in a row a run's turn may lose its runner before the next claim ends it failed (RunnerOptions
  *  maxLostRunners). Three: one lost runner is a crash, two a coincidence; a third on the same turn is the turn. */
@@ -252,6 +255,9 @@ export interface RunnerOptions {
   census?: (runId: string, watch: CensusWatch) => Promise<RunPatch["census"] | undefined>;
   /** The most a run's end waits for its census. Default CENSUS_MS. */
   censusMs?: number;
+  /** The most the one retry after an end that made no census takes (censusRetry). Default the longer of CENSUS_RETRY_MS
+   *  and censusMs. */
+  censusRetryMs?: number;
   /** A refused stopped end that withdraws a call (endRefused): the first wait, its cap, and the tries at the cap before
    *  the run ends on its row alone. Defaults END_RETRY_BACKOFF_MS, END_RETRY_CAP_MS, END_RETRY_AT_CAP. */
   endRetryBackoffMs?: number;
@@ -480,6 +486,7 @@ export function startRunner(options: RunnerOptions): Runner {
     memory,
     census,
     censusMs = CENSUS_MS,
+    censusRetryMs = Math.max(CENSUS_RETRY_MS, censusMs),
     endRetryBackoffMs = END_RETRY_BACKOFF_MS,
     endRetryCapMs = END_RETRY_CAP_MS,
     endRetryAtCap = END_RETRY_AT_CAP,
@@ -613,11 +620,13 @@ export function startRunner(options: RunnerOptions): Runner {
   };
 
   /** `counting`'s answer within `ms`, or none: `cause` "timeout" past it, or the error's code or name when it fails (never
-   *  its message, which may name a file of the run's). The count itself is left to go on. */
-  const within = async <T>(counting: Promise<T>, ms: number): Promise<{ made?: T; cause?: string }> => {
+   *  its message, which may name a file of the run's). The count itself is left to go on. `background`: its timer holds
+   *  no process open (the retry's, which no end waits for). */
+  const within = async <T>(counting: Promise<T>, ms: number, { background = false }: { background?: boolean } = {}): Promise<{ made?: T; cause?: string }> => {
     let stop = () => {};
     const late = new Promise<{ cause: string }>((resolve) => {
       const timer = setTimeout(() => resolve({ cause: "timeout" }), ms);
+      if (background) timer.unref();
       stop = () => clearTimeout(timer);
     });
     return Promise.race([counting.then((made) => ({ made }), (error: unknown) => ({ cause: causeOf(error) })), late]).finally(() => stop());
@@ -628,7 +637,7 @@ export function startRunner(options: RunnerOptions): Runner {
 
   /**
    * The one retry after run `runId`'s end wrote `marker` (run-census.ts CensusMarker) with no census, in the background,
-   * with its own censusMs. `count`: the end's count still going when it ran out of time (no second walk over the same
+   * within censusRetryMs. `count`: the end's count still going when it ran out of time (no second walk over the same
    * files), else the same count again when the end's failed; `tally` fills as it reads. Its census is written in the
    * marker's place (store.runs.recensus) only while the launch still holds that marker and no sealed secrets: until the
    * end lands (the launch still holds `marker.sealed`) it tries again every 200 ms within its time; a message that seals
@@ -640,10 +649,10 @@ export function startRunner(options: RunnerOptions): Runner {
     const recensus = store.runs.recensus;
     censusRetries.add(runId);
     const began = performance.now();
-    const deadline = began + censusMs;
+    const deadline = began + censusRetryMs;
     const failed = (cause: string) => emit({ type: "census-retry-failed", runId, cause, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes });
     void (async () => {
-      const { made, cause } = await within(count(), censusMs);
+      const { made, cause } = await within(count(), censusRetryMs, { background: true });
       if (!made) return failed(cause ?? "empty");
       for (;;) {
         if (closed || killed) return failed("closed");
@@ -1420,16 +1429,24 @@ export function startRunner(options: RunnerOptions): Runner {
       },
       // A row the loop took for now and refused later (the dispatch's replay): written refused under the claim held now (its
       // last renew's), as deliver writes a refusal the loop answered at once. As there, nothing is written once the end
-      // sealed the claim, and a fenced write loses the claim.
+      // sealed the claim, and a fenced write loses the claim. As a commit (fenced), it waits for a late deadline's renew on
+      // its way (revive), and one the store refused on the lease that ran out while that renew was sent is written once
+      // more under the claim it keeps: the row's cursor is past it, so a refusal dropped here is not asked again.
       refuse: async (commandId, reason) => {
         const held = heldNow;
         if (!held || held.sealed || killed) return;
-        try {
-          await store.take(held.claim, commandId, "refused", reason);
-        } catch (error) {
-          if (held.sealed || killed) return;
-          if (isFenced(error)) return void loseClaim(held, "fenced");
-          throw error;
+        for (let tries = 0; ; tries += 1) {
+          while (held.fence.reviving) await held.fence.reviving;
+          if (held.fence.lost || held.sealed || killed) return;
+          const revives = held.fence.revives;
+          try {
+            await store.take(held.claim, commandId, "refused", reason);
+            break;
+          } catch (error) {
+            if (held.sealed || killed) return;
+            if (!isFenced(error)) throw error;
+            if (tries > 0 || held.fence.revives === revives) return void loseClaim(held, "fenced");
+          }
         }
         emit({ type: "refused", runId: held.claim.runId, commandId, reason });
       },

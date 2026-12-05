@@ -980,9 +980,11 @@ export interface FiringChange {
    *  startBy not passed. Read in the settle's own transaction: a host start that pushes a startBy out (triggers.ts
    *  handedStart) leaves a firing whose window closed, or whose run started, meanwhile as it is. */
   readonly holdsAt?: number;
-  /** Written only while the firing is sent with no run and its startBy is still this one, read in the settle's own
-   *  transaction: a host start that pushed a startBy out and wrote no run puts it back (triggers.ts handedStart), unless
-   *  its run started, or another start moved it, meanwhile. */
+  /** Written only while the firing is sent and its startBy is still this one, read in the settle's own transaction: a
+   *  host start that pushed a startBy out and wrote no run puts it back (triggers.ts handedStart), unless its run
+   *  started, or another start moved it, meanwhile; a host's delivery that the run refused ends a message firing only
+   *  while no other delivery of it was written (which clears its startBy: triggers.ts undelivered). A start firing that
+   *  is sent has no run, so for one this is also "with no run". */
   readonly startByWas?: number;
   /** Written only while the firing has no run, read in the settle's own transaction (with `from`, a firing's start by a
    *  run written apart from it, triggers.ts handedRan): one a release failed, or another run started, meanwhile is left
@@ -1183,20 +1185,29 @@ export interface Triggers {
   /** A message_run firing's message queued for run `runId` as a command row (its body's origin names the trigger), with
    *  the firing marked sent and the trigger's streak reset, in one transaction; unless the run already holds `bound.max`
    *  untaken command rows from this trigger, read in that same transaction: then the firing is skipped with
-   *  `bound.reason` and nothing is queued. Undefined when the firing is gone or no longer due. A run that has ended takes no
+   *  `bound.reason` and nothing is queued. Undefined when the firing is gone, or neither due nor one its launch hook's
+   *  host took for `runId` (sent to it with a startBy, which this write clears: triggers.ts handMessage). A run that has ended takes no
    *  message (RunFinal, as command()), and nothing is written; nor does one its `conversation` no longer reaches
-   *  (ConversationMoved, MessageFiring). */
-  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
-  /** Every due firing waiting for its trigger's room (waits_on), oldest first, each with whether the room is there at
-   *  `now` (the triggers' clock): fewer of what holds its trigger's room (roomTaken) than its max_active_runs, or no
-   *  max_active_runs (cleared while the firing waited: the engine's own check decides). One read for all of them. */
+   *  (ConversationMoved, MessageFiring). `launchSealed`: a host's delivery's launch secrets, written with the command row
+   *  as command() writes a message's. */
+  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
+  /** Every due firing that waits (waits_on), oldest first, each with whether it may be driven again at `now` (the
+   *  triggers' clock), `free`: never while an earlier event of its conversation is due (ahead); one waiting behind such an
+   *  event (waits_on names a firing that holds no room) once none is; any other, waiting for its trigger's room, once
+   *  fewer of what holds that room (roomTaken) than its max_active_runs, or no max_active_runs (cleared while the firing
+   *  waited: the engine's own check decides). One read for all of them. */
   waiting(now: number): Promise<(FiringRow & { readonly free: boolean })[]>;
+  /** The newest due firing of the trigger recorded before firing `key` that is an event of the same conversation (its
+   *  attrs' `conversation`): an earlier event not answered yet, which `key`'s is handed after (triggers.ts drive). One
+   *  read; undefined when there is none, or `key` names no conversation. */
+  ahead(triggerId: string, key: string): Promise<string | undefined>;
   /** The soonest next time of an enabled trigger, or null. */
   soonest(): Promise<number | null>;
   /** What holds the trigger's room at `now` (the triggers' clock), in no order, each once (RoomTaker): every run in
    *  progress (not final) that one of its firings started or was sent to (a conversation's follow-up that opened it
-   *  again), or that one of its conversations reaches, and every firing its launch hook's host took with no run yet, up to its startBy. max_active_runs counts
-   *  them. */
+   *  again), or that one of its conversations reaches; every firing its launch hook's host took with no run yet, up to
+   *  its startBy; and every ended run that a message its host took will open again (sent to it, not delivered yet, up
+   *  to its startBy). max_active_runs counts them. */
   roomTaken(triggerId: string, now: number): Promise<RoomTaker[]>;
   /** The newest of the trigger's firings that hold its room at `now` (taken by its launch hook's host with no run yet, its
    *  startBy not passed): its key, or undefined. */
@@ -1399,8 +1410,9 @@ export interface Runs {
    *  the end it read, never a later one): any other is RunFinal too. With `firing` (a conversation's event, the follow-up
    *  it is: triggers.ts converse), that firing is marked sent with this run and its trigger's streak reset in the same
    *  transaction, its trigger's row locked after the run's agent and before the run (the order triggers.fire, a
-   *  trigger's update and store.triggers.message keep); a firing that is gone or
-   *  no longer due is FiringMoved, and nothing is written, so a firing driven again never opens the run twice. Its
+   *  trigger's update and store.triggers.message keep); a firing that is gone, or neither due nor taken by its launch
+   *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
+   *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
   reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: MessageFiring }): Promise<Command>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
@@ -2177,7 +2189,7 @@ export interface LiveViewers {
 }
 
 /** The agent CLIs whose own TUI may attach to a pane's live session (EXPERIMENTAL, agent-attach.ts). */
-export type AttachCli = "codex" | "pi";
+export type AttachCli = "codex" | "pi" | "claude" | "agy";
 
 /** A pane's live agent session as the store keeps it: one row per (run, CLI), its token sealed
  *  (sealedAt.agentAttach), `host` where it answers on a runner on another host than the server (none: the server's own

@@ -1303,6 +1303,23 @@ the CLI sees it. Its file reads and connects are not confined then. As the serve
 server's keys (the server process's environment under /proc, the server's files), so on such a host a pane is for a
 server whose users all trust each other.
 
+A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
+jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
+of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says
+`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, but an `@path` in a
+prompt reads that file on the server.
+
+An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy runs
+unconfined everywhere. It starts no terminal UI without its language server, which listens on a loopback port, and the
+jail takes no listening socket, so the server's log says `pane_isolation: none` with that reason wherever the jail would
+otherwise hold. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
+are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
+picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
+address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
+`AGENTRUN_SERVE_HARNESSES` names it; a list, once set, is the whole offer, so it names every harness the server offers.
+The start's `harness_offers` log line names the harnesses off for serving others and that setting, which the API's
+`harness_not_allowed` refusal never names.
+
 The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
 nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
 those ports is not.
@@ -5013,8 +5030,46 @@ sends `trigger.failed`. A host whose start lands while its firing waits on a ret
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
-A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`. A
-`message_run` target starts no run and is unchanged.
+A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`.
+
+A trigger message goes to the host too, and this server delivers none itself: a `message_run` target's firing, and
+each later event of a webhook conversation (the events after the one that started its run). The POST is signed the
+same way and carries `kind: "message"`, which a start never does:
+
+```json
+{ "kind": "message", "firing_id": "fir_...", "trigger_id": "trg_...", "agent_id": "support", "run_id": "019...",
+  "conversation": "T01:C02:1733300000.000100",
+  "input": { "content": "\n\n<trigger-payload source=\"webhook\" untrusted>\nAnd the rollback?\n</trigger-payload>..." },
+  "fired_at": "2026-06-01T00:10:00Z" }
+```
+
+`run_id` is the run the target or the conversation names, `conversation` the conversation's key (`null` for a
+`message_run` firing), and `input` what the run would be told. The host delivers it with
+`POST /v2/runs/{run_id}/messages`, its `content` the input's, and `"trigger_firing": { "trigger_id": ..., "firing_id": ... }`
+as it was sent. The message is the trigger's, as one this server would send: its origin is the trigger's, never the
+host's key, it waits within the trigger's bound, and a conversation's event steers the run, answers its question or
+opens a completed run again. The firing is the message's key: a second delivery writes nothing and answers the same
+`message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
+handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
+the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
+no answer is a failed try, as for a start. Any other answer is final: the firing is `skipped`, its `reason` the `code`
+of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
+`kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
+
+Only the host delivers one: `trigger_firing` on a message is taken from a request a server token (`AGENTRUN_TOKENS`)
+opened that names no person (no `AgentRun-Caller`). A key made in the console, a console or owner session, or a server
+token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_firing`, and nothing is written. (A host's
+RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
+starts no run: RunCreate given it is 422 `not_due`.
+
+A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
+2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
+`due` with a reason that says so, and goes once the earlier one is `sent` or `skipped`; a restart keeps that order.
+Another conversation's events are not held by it. The hook is called for one firing of a trigger at a time, starts and
+messages alike, so a host that holds its answer holds that trigger's next hand.
+
+Under `max_active_runs`, a message the host took for a run that has ended holds the trigger's room until it is
+delivered or its `start_by` passes, as a start it took does: its delivery opens that run again.
 
 The start prints the hook's origin, never its path or the secret. The hook is `https`: a firing's input can carry a
 person's data, and the signature proves who sent it, not that no one else read it, so plain `http` is taken only for

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
@@ -45,6 +46,8 @@ const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs",
 const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
+const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
+const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-pane";
 
@@ -68,7 +71,7 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
   assert.deepEqual(paneIssues({}, {}), [], "no pane asked");
   assert.deepEqual(paneIssues({ pane: "codex" }, {}).map((i) => [i.field, i.reason]), [["pane", "not_allowed"]]);
   assert.deepEqual(paneIssues({ pane: "codex" }, on), []);
-  assert.deepEqual(paneIssues({ pane: "claude" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  assert.deepEqual(paneIssues({ pane: "cursor" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
   assert.deepEqual(paneIssues({ pane: "codex", hold: true }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
   assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
   assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");
@@ -147,6 +150,28 @@ test("threads: what was mirrored is restored as it was; a partial last line wait
   const again = [];
   await mirrorThreads(b, restored, async (path, text) => void again.push(text));
   assert.deepEqual(again, []);
+});
+
+test("threads: a mirror journals the files that grew oldest-written first, so the journal's last piece is the conversation written last, whatever the names", async (t) => {
+  const home = scratch(t, "pane-threads-order");
+  const files = join(home, "sessions");
+  mkdirSync(files, { recursive: true });
+  // Both grow between two mirrors; a.jsonl, first by name, is the one written last.
+  writeFileSync(join(files, "z.jsonl"), '{"z":1}\n');
+  writeFileSync(join(files, "a.jsonl"), '{"a":1}\n');
+  const now = Date.now() / 1000;
+  utimesSync(join(files, "z.jsonl"), now - 20, now - 20);
+  utimesSync(join(files, "a.jsonl"), now - 10, now - 10);
+  const order = [];
+  const sizes = new Map();
+  await mirrorThreads(home, sizes, async (path) => void order.push(path));
+  assert.deepEqual(order, ["z.jsonl", "a.jsonl"], "the one written last, last");
+  appendFileSync(join(files, "a.jsonl"), '{"a":2}\n');
+  appendFileSync(join(files, "z.jsonl"), '{"z":2}\n');
+  utimesSync(join(files, "a.jsonl"), now - 5, now - 5);
+  utimesSync(join(files, "z.jsonl"), now, now);
+  await mirrorThreads(home, sizes, async (path) => void order.push(path));
+  assert.deepEqual(order.slice(2), ["a.jsonl", "z.jsonl"], "z written last this time: z last");
 });
 
 test("threads: the mirror reads, as the runner, only regular files beneath Codex's own sessions/: a link the CLI makes there (sessions/ itself moved aside for one, a file, a folder, a hard link) mirrors nothing it names", async (t) => {
@@ -659,6 +684,102 @@ test("a stop closes the session's attached clients as the run ends, with a close
   const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve({ code, reason: String(reason) })));
   await sendCommand(server, RUN, { kind: "stop" });
   assert.deepEqual(await closed, { code: 1000, reason: "the run ended" }, `told in a close frame, not dropped (1006): ${said()}`);
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a Claude Code pane on the same loop: its CLI started by a person's terminal, its conversation mirrored into the run's journal; parked, an attach wakes it and the next terminal goes on with that conversation, restored", { timeout: 120_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
+  const { server, logged, entries } = await paneRun(t, {
+    idleMs: 1_500,
+    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+    hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
+  });
+  const said = () => logged.join("\n");
+  const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
+  /** A person's terminal on the pane's hand-over until `seen` is on its screen; then Ctrl-]. */
+  const terminal = async (handover, hello, seen) => {
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    assert.equal((await done).left, "escape");
+    return found;
+  };
+
+  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+  const [, id] = await terminal(first, { pty: "new" }, /NEW (conv-\d+)/);
+  await until(async () => (await rollouts()).some((r) => r.path === `${id}.jsonl`), `its conversation mirrored: ${said()}`);
+  const mirrored = (await rollouts()).filter((r) => r.path === `${id}.jsonl`).map((r) => r.text).join("");
+  assert.deepEqual(JSON.parse(mirrored), { seen: 0, model: "claude-sonnet-5-5" }, "the conversation's file as the CLI wrote it, on the run's model");
+  assert.ok((await rollouts()).every((r) => !r.path.includes("/")), "only the working directory's conversations, at the folder's top");
+
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "claude"), undefined, "a parked pane hands over no session");
+
+  // An attach wakes it; the terminal with none named goes on with the conversation, its file restored from the journal.
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "claude", { waitMs: 30_000 });
+  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
+  const [, again, lines] = await terminal(woken, {}, /RESUMED (conv-\d+) LINES (\d+)/);
+  assert.equal(again, id, "the conversation the person had");
+  assert.equal(lines, "2", "its file restored as it was, then gone on with");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("an agy pane on the same loop: its conversation's state (its files under agy's home, not its -shm) kept in the run's journal; parked, an attach wakes it on a home rebuilt from the journal and the next terminal goes on with that conversation", { timeout: 120_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const { PANE_STATE } = await import("../dist/runner/pane-drivers.js");
+  const { agyModels } = await import("../dist/harness-agy.js");
+  const { MODEL_PROVIDER } = await import("../dist/model.js");
+  const [model] = agyModels();
+  assert.ok(model, "the ACP package lists agy's models");
+  // The agent has an MCP server of its own (calc): the pane serves it, and agy connects it beside the session's.
+  const { revised } = await agentMcp(t);
+  const { server, logged, entries, dir } = await paneRun(t, {
+    idleMs: 1_500,
+    revised,
+    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
+    hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
+  const terminal = async (handover, hello, seen) => {
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    assert.equal((await done).left, "escape");
+    return found;
+  };
+
+  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  const [, id, servers] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP (\S+)/);
+  assert.equal(servers, ["agentrun", SANDBOX_MCP, "calc"].sort().join(","), "agy's own MCP config names the session's servers and the agent's own, which it connects at its start");
+  const kept = async () => JSON.stringify(await states());
+  await until(async () => (await kept()).includes(`conversations/${id}.db`) && (await kept()).includes(`brain/${id}/plan.md`), `its conversation's state kept: ${said()}`);
+  assert.ok(!(await kept()).includes(".db-shm"), "a database's shared memory is never kept");
+  assert.ok((await kept()).includes("last_conversations.json"), "nor is which conversation was last lost");
+
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "agy"), undefined, "a parked pane hands over no session");
+  // Each claim's home is its own, fresh (pane-loop.ts): the next one's is rebuilt from the journal alone. Its working
+  // directory goes too, as on another runner.
+  rmSync(join(dir, "pane-agy"), { recursive: true, force: true });
+
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
+  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
+  const [, again, bytes, brain] = await terminal(woken, {}, /RESUMED (\S+) BYTES (\d+) BRAIN (\w+)/);
+  assert.equal(again, id, "the conversation the person had");
+  assert.equal(bytes, "71000", "its file restored as it was, then gone on with");
+  assert.equal(brain, "yes", "its brain folder restored with it");
+
+  await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 

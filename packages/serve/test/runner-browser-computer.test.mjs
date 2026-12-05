@@ -181,7 +181,7 @@ const CLI_HARNESSES = {
   opencode: GATEWAY,
   goose: ANTHROPIC,
   cursor: { model: { provider: "cursor", modelId: "default" }, env: () => ({ CURSOR_API_KEY: fake("cursor") }) },
-  // agy runs a Gemini model of serve's gateway alone (harness-agy.ts agyModel).
+  // agy runs a Gemini model of serve's gateway here (harness-agy.ts agyModel).
   agy: { model: { provider: "agent-model", modelId: "gemini-4-neon" }, env: GATEWAY.env },
 };
 const CLI = Object.keys(CLI_HARNESSES);

@@ -2,12 +2,12 @@
 // A stand-in for `agentrun-jail pane` (runner/pane-jail.ts) where a test is about the pane, not its jail: the real one
 // needs a uid of its own or Linux 6.12, which a test runner may not have (codex-pane-jail.test.mjs runs the real one).
 // It reads the jail's arguments as the real one does and holds what a test can see of them: it refuses, as the real one
-// does (exit 126, "nothing ran"), a --parent that isn't its parent, a program outside its read set, a --connect below
-// 1024, and an environment value on its command line; it starts the program with the --keep-env names alone; and it
-// writes what it was given to `jail-args.json` in its working folder. (refusing-pane-jail.sh refuses every pane, as
-// the real one does on a host with neither tier.)
+// does (exit 126, "nothing ran"), a --parent that isn't its parent, a --read or --write path that is missing, a
+// program outside its read set, a --connect below 1024, and an environment value on its command line; it starts the
+// program with the --keep-env names alone; and it writes what it was given to `jail-args.json` in its working folder.
+// (refusing-pane-jail.sh refuses every pane, as the real one does on a host with neither tier.)
 import { spawn } from "node:child_process";
-import { realpathSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
 
 const refuse = (why) => {
@@ -31,6 +31,8 @@ for (; at < rest.length && rest[at] !== "--"; at += 2) {
 const [program, ...args] = rest.slice(at + 1);
 if (given.parent !== process.ppid) refuse(`parent: its caller, pid ${given.parent}, is not its parent (pid ${process.ppid})`);
 if (!program) refuse("no program");
+// Every --read and --write path is opened for its rule, as the real one opens it: one missing refuses the pane.
+for (const path of [...given.read, ...given.write]) if (!existsSync(path)) refuse(`${path}: no such file or directory`);
 const inside = (path, roots) => roots.some((root) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep));
 if (!inside(realpathSync(program), given.read.map((p) => realpathSync(p)))) refuse(`${program} is outside its read set`);
 for (const port of given.connect) if (!(port >= 1024 && port <= 65535)) refuse(`--connect ${port}: below 1024`);

@@ -1269,9 +1269,11 @@ export function wordsErrorOf(text: string): string | undefined {
 /** Whether a stream shows the model began its output, read from each event's data by its fields, never its words: a
  *  Messages block it opened (`content_block_start`), a Responses output item (`response.output_item.added`) or a
  *  Responses delta with something in it, a Chat Completions chunk whose delta holds content, reasoning, a refusal or a
- *  tool call. Its content need not have streamed: a model's hidden reasoning (a Responses reasoning item) shows none, and
- *  neither does a block a translation held until its end. An empty delta (a first chunk's `content: ""`, the one a
- *  mid-stream error comes in) is no output. */
+ *  tool call, a Gemini candidate's part with text, a function call or a thought signature, or a thought (hidden
+ *  reasoning, its text empty: what a translation sends for reasoning its client did not ask to see). Its content need not
+ *  have streamed: a model's hidden reasoning (a Responses reasoning item) shows none, and neither does a block a
+ *  translation held until its end. An empty delta (a first chunk's `content: ""`, the one a mid-stream error comes in)
+ *  is no output, and nor is a Gemini part of empty text alone. */
 export function outputBeganIn(text: string): boolean {
   const filled = (value: unknown) => (typeof value === "string" && value.length > 0) || (Array.isArray(value) && value.length > 0);
   for (const raw of text.replace(/\r\n|\r/g, "\n").split("\n\n")) {
@@ -1288,6 +1290,9 @@ export function outputBeganIn(text: string): boolean {
     if (typeof type === "string" && type.startsWith("response.") && type.endsWith(".delta") && filled(event.delta)) return true;
     const choices = Array.isArray(event.choices) ? (event.choices as { delta?: Record<string, unknown> }[]) : [];
     if (choices.some((choice) => ["content", "reasoning", "reasoning_content", "reasoning_text", "refusal", "tool_calls"].some((field) => filled(choice?.delta?.[field])))) return true;
+    const candidates = Array.isArray(event.candidates) ? (event.candidates as { content?: { parts?: unknown } }[]) : [];
+    const parts = candidates.flatMap((candidate) => (Array.isArray(candidate?.content?.parts) ? (candidate.content.parts as Record<string, unknown>[]) : []));
+    if (parts.some((part) => typeof part === "object" && part !== null && (part.thought === true || filled(part.text) || filled(part.thoughtSignature) || (typeof part.functionCall === "object" && part.functionCall !== null)))) return true;
   }
   return false;
 }
