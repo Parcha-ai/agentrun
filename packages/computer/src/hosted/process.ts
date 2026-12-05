@@ -219,8 +219,10 @@ function lastOf(text: string): string {
 /**
  * argv run in the machine as root through exec, stdin (when given: one write per piece, each whole UTF-8 text) written
  * and ended, waited for until it ends, within ms and the caller's signal; a process past them is killed, and the kill
- * waited for at most ms (and CALL_SLACK_MS). A non-zero exit is a result, not an error. With no stdin, on a host with a
- * one-shot run (MachineHost.run), one call of it instead, bounded the same: the vendor ends the command at its bound.
+ * waited for at most ms (and CALL_SLACK_MS). An exec that answers only after the bound or the caller's abort has started
+ * a process no one waits for: it is killed once it is known, as the bridge's late start is. A non-zero exit is a result,
+ * not an error. With no stdin, on a host with a one-shot run (MachineHost.run), one call of it instead, bounded the
+ * same: the vendor ends the command at its bound.
  */
 export async function runToExit(host: MachineHost, id: string, argv: readonly string[], { stdin, ms, signal, what }: { stdin?: Iterable<Uint8Array>; ms: number; signal?: AbortSignal; what: string }): Promise<Result<RunResult>> {
 	const fail = failFor(host.descriptor.id);
@@ -230,7 +232,7 @@ export async function runToExit(host: MachineHost, id: string, argv: readonly st
 		if (!ran.ok) return ran.error.code === "timeout" ? fail("timeout", `${what} did not end within ${seconds(ms)}`) : ran;
 		return ok({ exitCode: ran.value.exitCode, stdout: lastOf(ran.value.stdout), stderr: lastOf(ran.value.stderr) });
 	}
-	const started = await hostCall(host, what, (ctx) => execOf(host)(id, argv, ctx), ms, signal);
+	const started = await hostCall(host, what, (ctx) => execOf(host)(id, argv, ctx), ms, signal, (late) => late.ok && late.value.kill());
 	if (!started.ok) return started;
 	const proc = started.value;
 	const out = drain(proc.stdout, OUTPUT_MAX);

@@ -326,6 +326,66 @@ test("web_fetch on a terminal kind: each case is judged by the journal's result,
   assert.match(skipped[0].detail, /sees only the call's heading/);
 });
 
+test("a terminal pane's tools by the names its CLI shows: the session's files server (agentrun_files), web calls counted", async () => {
+  // What the live CLIs show on a pane: agy `● Used McpAgentrunFilesWrite`, `McpAgentrunWebFetch`; Claude Code
+  // mcp__agentrun_files__read, its own Bash, mcp__agentrun__web_fetch.
+  const shown = {
+    agy: ["McpAgentrunFilesRead", "McpAgentrunFilesWrite", "McpAgentrunFilesEdit", "McpAgentrunFilesBash", "McpAgentrunWebFetch", "McpAgentrunWebSearch"],
+    claude: ["Bash", "mcp__agentrun_files__read", "mcp__agentrun_files__write", "mcp__agentrun_files__edit", "mcp__agentrun__web_fetch", "mcp__agentrun__web_search"],
+  };
+  for (const name of ["agy", "claude"]) {
+    const kind = KINDS[name];
+    const listed = fakeX({ api: fakeApi(() => undefined).api, kind, session: { prompt: async () => ({ text: shown[name].join(", "), tools: [], errors: [], end: "idle" }), mcpServers: async () => ["agentrun", "agentrun_files"] } });
+    await SCENARIOS.paneTools(listed);
+    const offers = listed.R.report.checks.filter((c) => c.id.startsWith("offers_"));
+    assert.equal(offers.length, 5, name);
+    for (const c of offers) assert.equal(c.pass, true, `${name} ${c.id}: ${c.detail}`);
+
+    // web_fetch: each call the screen shows is counted, under the CLI's own spelling of the name.
+    const rows = [];
+    const { api } = fakeApi((m, p) => (m === "GET" && p.startsWith("/runs/run-1/timeline") ? { status: 200, json: { rows, has_more: false, next_after: rows.length } } : undefined));
+    let n = 0;
+    const webName = shown[name].find((t) => /web_?fetch/i.test(t));
+    const session = {
+      prompt: async (text) => {
+        const id = `call-${++n}`;
+        const res = /169\.254/.test(text) ? { ok: false, refused: "not a public host" } : /status\/404/.test(text) ? { ok: false, status: 404, error: "HTTP 404" } : { ok: true, status: 200, text: "Example Domain Dummy PDF file" };
+        rows.push({ id: `${id}-use`, kind: "tool_use", tool_name: "agentrun.web_fetch", tool_use_id: id });
+        rows.push({ id: `${id}-res`, kind: "tool_result", tool_use_id: id, tool_status: res.ok ? "success" : "failed", tool_result_text: JSON.stringify(res) });
+        return { tools: [{ name: webName, ms: null, isError: false, text: "", source: "screen" }], text: "done", errors: [], end: "idle" };
+      },
+    };
+    const fetched = fakeX({ api, kind, session, T: { journalWait: 0 } });
+    await SCENARIOS.webFetch(fetched);
+    const journaled = fetched.R.report.checks.find((c) => c.id === "journaled_server_side");
+    assert.equal(journaled.pass, true, `${name}: ${journaled.detail}`);
+  }
+});
+
+test("a terminal pane's sandbox calls are its CLI's own: tools_journaled is a skip that says so, never a fail", async () => {
+  for (const name of ["agy", "claude"]) {
+    const files = new Map();
+    const turn = (tool, answer) => ({ tools: [{ name: tool, ms: null, isError: false }], text: answer ?? "", errors: [], end: "idle", source: "screen" });
+    const session = {
+      prompt: async (text) => {
+        let m;
+        if ((m = /create (\S+) containing exactly the text: (\S+)/.exec(text))) { files.set(m[1], m[2]); return turn("write", "ok"); }
+        if ((m = /read (\S+), then/.exec(text))) return turn("read", files.get(m[1]));
+        if ((m = /on (\S+) to replace "(\S+)" with "(\S+)"/.exec(text))) { files.set(m[1], files.get(m[1]).replace(m[2], m[3])); return turn("edit", "ok"); }
+        if ((m = /run: cat (\S+) and/.exec(text))) return turn("bash", files.get(m[1]));
+        return turn("none", "ok");
+      },
+      shell: async (cmd) => ({ output: `${files.get(/^cat (\S+)$/.exec(cmd)?.[1])}\n`, exitCode: 0 }),
+    };
+    const { api } = fakeApi((m, p) => (m === "GET" && p.startsWith("/runs/run-1/timeline") ? { status: 200, json: { rows: [], has_more: false, next_after: 0 } } : undefined));
+    const x = fakeX({ api, kind: KINDS[name], session });
+    await SCENARIOS.tools(x);
+    const c = x.R.report.checks.find((y) => y.id === "tools_journaled");
+    assert.equal(c?.pass, null, `${name}: ${c?.detail}`);
+    assert.match(c.detail, /CLI's own/);
+  }
+});
+
 test("tools: an answer passes only with its token, and the edited file is read apart by the person's shell", async () => {
   const session = ({ writes }) => {
     const files = new Map();

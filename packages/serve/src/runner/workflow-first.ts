@@ -185,8 +185,9 @@ export function workflowCostsOf(past: PastRuns): { workflow: string; digest: str
  *  runner/learned-first.ts); `no_by_hand_cost`, the one that serves has COST_WINDOW served runs and no by-hand cost to
  *  hold them to (stopReasonOf), and fails closed: the agent takes the run, no revision asked; `past_unread`, the money
  *  rule could not read the agent's past runs, and fails closed: the agent takes the run; `held`, a check refused the
- *  claim's workflow and nothing serves this claim. */
-export const FIRST_REASONS = ["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held"] as const;
+ *  claim's workflow and nothing serves this claim; `withheld`, the launch hook's host did not keep the workflow that
+ *  would serve first, or be asked to be revised, for the run (runner/learning-served.ts), and the agent takes it. */
+export const FIRST_REASONS = ["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] as const;
 export type FirstReason = (typeof FIRST_REASONS)[number];
 
 /** What firstChoice chose: the workflow the run serves first, or the one the money rule stopped (the run asks for its
