@@ -156,9 +156,15 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     log: (line) => lines.push(line),
   });
   t.after(() => session.stop());
+  // app-server's own end, when it comes before the test stops the session: said in a failed wait's words.
+  let appEnded;
+  void session.ended.then((why) => (appEnded = why));
+  /** What a wait that saw no answer says beside its method: the socket's state, app-server's end, the session's last log lines. */
+  const why = (socket) => `socket ${["connecting", "open", "closing", "closed"][socket.readyState]}${socket.closedWith ? ` (${socket.closedWith})` : ""}; app-server ${appEnded ?? "running"}; the session's last lines:\n${lines.slice(-25).join("\n")}`;
 
   const ws = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}` } });
   const got = [];
+  ws.on("close", (code, reason) => (ws.closedWith = `${code} ${reason}`));
   ws.on("message", (d) => {
     const message = JSON.parse(d.toString());
     got.push(message);
@@ -177,7 +183,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       if (m) return m;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.fail(`${method}: no answer in ${ms} ms`);
+    assert.fail(`${method}: no answer in ${ms} ms; ${why(ws)}`);
   };
   const completed = () => got.filter((g) => g.method === "turn/completed");
   const turn = async (threadId, input, extra = {}) => {
@@ -366,6 +372,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       const client = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}` } });
       const seen = [];
       client.on("message", (d) => seen.push(JSON.parse(d.toString())));
+      client.on("close", (code, reason) => (client.closedWith = `${code} ${reason}`));
       await once(client, "open");
       t.after(() => client.terminate());
       let n = 0;
@@ -377,7 +384,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
           if (m) return m;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
-        assert.fail(`${method}: no answer`);
+        assert.fail(`${method}: no answer; ${why(client)}`);
       };
       ok(await call("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
       client.send(JSON.stringify({ method: "initialized" }));
