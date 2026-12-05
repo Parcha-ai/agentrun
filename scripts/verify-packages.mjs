@@ -323,6 +323,9 @@ async function packAndInspect() {
       const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;
       assert.deepEqual(blocked.map(finding => `${finding.rule} at line ${finding.line}`), [], `published-text rule found in ${manifest.name}/${name} (scripts/published-text.denylist); content omitted`);
       if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.d.ts')) {
+        // The workflow views import the DSL as @dsl/<subpath> in source; the build writes each specifier (an import, an export
+        // from, or a declaration's import() type) as @parcha/agentrun-dsl/<subpath>. A comment may still say @dsl/.
+        if (directory === 'workflow-ui') assert.ok(!/(?:\bfrom|\bimport)\s*\(?\s*["']@dsl\//.test(content), `${manifest.name}/${name} imports a @dsl/ specifier, which no consumer resolves: build it again`);
         const imports = importsOf(content);
         for (const dependency of imports) {
           if (dependency.startsWith('.')) {
