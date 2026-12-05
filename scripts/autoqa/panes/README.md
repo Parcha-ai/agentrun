@@ -32,7 +32,7 @@ failures, skips, p50/p95), `OUT/screens/*.txt` for the grader (GRADER.md), and `
 | `kinds/pty.mjs` | The terminal wire (PTY_WIRE 1: binary terminal bytes, JSON control `hello`/`ready`/`resize`/`ping`/`pong`/`exit`, and with `events: true` the session's `turn`/`model`/`tool` events) read through a headless xterm; the events give turns, first tokens, tools and aborts, the screen markers are the fallback |
 | `kinds/claude.mjs`, `kinds/agy.mjs` | The two terminal kinds: pane, tools, screen markers, TUI keys |
 | `lib/scenarios.mjs` | The scenarios, written once over the driver interface, and `LIMITS` |
-| `lib/tui.mjs` | The real CLI in tmux: cold draw, prompt, Esc, resize, a second terminal, leave, `--run`, park and wake |
+| `lib/tui.mjs` | The real CLI in tmux: cold draw, prompt, Esc, resize, a second terminal, leave (the leave keys one at a time, none once the CLI has left), `--run`, park and wake |
 | `lib/report.mjs` | TAP lines, report.json, summary.md |
 | `lib/core.mjs` | Clocks, masking, the token read by name, the HTTP API and the attach socket |
 | `lib/labels.mjs` | The computers provider's packed Archil labels (`packages/computer/src/hosted/values.ts`) read back |
