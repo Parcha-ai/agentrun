@@ -1381,8 +1381,11 @@ export const childArgv = (): string[] => [process.execPath, "--import", serveFil
  *  run (launch.sdk): its agent runs in the caller's application, and its loop here reads the evidence it posts and closes
  *  its inbox. A CLI capture (launch.cli_learning) likewise only receives source evidence and serves owner corrections.
  *  A native run (launch.native): its agent is the source machine's own sign-in, reached through the server's
- *  connectors, whose rows are the server's. */
-export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native" | "cli_learning">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native) || Boolean(launch.cli_learning);
+ *  connectors, whose rows are the server's. A pane (launch.pane, pane-loop.ts): its code runs in its sandbox, and its CLI
+ *  on the runner as a child of the runner's own (in the pane's jail where the host gives one); the loop opens the agent's
+ *  workspace (on Archil, its runner's alone) and seals the session's handover with the runner's seal key, neither of
+ *  which a run's own process holds. */
+export const runsInRunner = (harness: string, launch: Pick<RunLaunch, "sdk" | "native" | "cli_learning" | "pane">): boolean => harness === "learning" || Boolean(launch.sdk) || Boolean(launch.native) || Boolean(launch.cli_learning) || launch.pane !== undefined;
 
 /** The words a run on this machine's own Claude Code login (the `machine` place: claude-login.ts machineFolder, ~/.claude
  *  or the server's CLAUDE_CONFIG_DIR) is refused in where each run is a user of its own: only AgentRun's own login folder
