@@ -815,6 +815,12 @@ Route: `GET /suggestions/{suggestion_id}`.
 
 - `--name STRING` (string): The agent's name a create would be sent (`POST .../create` `name`): `files` are rendered with it, as the create pushes them. 422 when it is not 3 to 60 characters.
 
+### `agentrun local get-template-sample TEMPLATE FILE`
+
+A file one of a template package's samples names.
+
+Route: `GET /templates/{template}/samples/{file}`. It prints the answer's bytes as they are.
+
 ### `agentrun local get-trigger-conversation TRIGGER_ID KEY`
 
 One conversation of a webhook trigger with `conversation`, by its key: its state and its run.

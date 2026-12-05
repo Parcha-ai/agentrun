@@ -56,6 +56,7 @@ export const attachedIn = (input) => JSON.stringify(input).match(/"inputs\/[^"]+
  *  | { "choice": "<option>", "confidence": <n> } } }`, for the first marker the call's state holds (a document's file
  *  name). A question the row leaves out keeps the faux's hashed answer. A route's question is `branch`, a pick's `pick`.
  *  A row's `by_model` holds answers for one model alone, keyed by a part of the model's name the call sends.
+ *  An answer of "refusal" is the provider refusing that question.
  *  A call with images sends a multipart Blob, which reads again after the faux has read it. */
 export function fauxTable(dir, table) {
   writeFileSync(join(dir, "table.json"), JSON.stringify(table));
@@ -85,7 +86,7 @@ export default async (url, init = {}) => {
     const answer = body.answers?.[id];
     if (!answer) continue;
     const options = Object.keys(answer.probabilities ?? {});
-    body.answers[id] = typeof chosen === "number" ? { type: "noul", noul: chosen } : { ...answer, choice: chosen.choice, confidence: chosen.confidence, probabilities: Object.fromEntries(options.map((o) => [o, o === chosen.choice ? chosen.confidence : (1 - chosen.confidence) / Math.max(1, options.length - 1)])) };
+    body.answers[id] = chosen === "refusal" ? { type: "refusal" } : typeof chosen === "number" ? { type: "noul", noul: chosen } : { ...answer, choice: chosen.choice, confidence: chosen.confidence, probabilities: Object.fromEntries(options.map((o) => [o, o === chosen.choice ? chosen.confidence : (1 - chosen.confidence) / Math.max(1, options.length - 1)])) };
   }
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 };

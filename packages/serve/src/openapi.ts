@@ -1613,7 +1613,7 @@ const RUN_PATH: Record<string, Json> = {
   },
   first_choice: {
     oneOf: [{ enum: [...FIRST_REASONS] }, { type: "null" }],
-    description: "Why the platform ran a learned workflow first on the run's last claim, or why not: `served`; `replay`, a replay run serves the workflow it replays; `replay_missing`; `none_laid`, the agent learns no workflow (or its run is not agentic); `off`, its launch set `workflow_first: false`; `none_fit`, no workflow takes its input; `many_fit`, more than one does; `not_promoted`, the one that does is not checked to serve yet; `champion_misfit`, the revision serving in its place does not take the input; `many_champions`; `cost_stop`, the money rule stopped it, over its cost by hand; `no_by_hand_cost`, the money rule stopped it, with no cost by hand to hold its served runs to (it is never served unchecked); `past_unread`, the money rule could not read the agent's past runs, so nothing ran first (it fails closed); `held`, a check refused the claim's workflow. Null on a run whose end recorded none (one that does not learn, or an SDK or native run).",
+    description: "Why the platform ran a learned workflow first on the run's last claim, or why not: `served`; `replay`, a replay run serves the workflow it replays; `replay_missing`; `none_laid`, the agent learns no workflow (or its run is not agentic); `off`, its launch set `workflow_first: false`; `none_fit`, no workflow takes its input; `many_fit`, more than one does; `not_promoted`, the one that does is not checked to serve yet; `champion_misfit`, the revision serving in its place does not take the input; `many_champions`; `cost_stop`, the money rule stopped it, over its cost by hand; `no_by_hand_cost`, the money rule stopped it, with no cost by hand to hold its served runs to (it is never served unchecked); `past_unread`, the money rule could not read the agent's past runs, so nothing ran first (it fails closed); `held`, a check refused the claim's workflow; `withheld`, the launch hook's host did not keep the workflow that would have served first for the run, so the agent took it. Null on a run whose end recorded none (one that does not learn, or an SDK or native run).",
     "x-agentrun-serve": "path/1",
   },
 };
@@ -1895,7 +1895,7 @@ const TEMPLATE = closedWith({
   evals: { type: "array", items: { type: "string" }, description: `Its eval cases (evals/<case>/: prompt.md and graders of ${GRADER_TYPES.join(", ")}); none runs here.` },
 }, {
   samples: {
-    type: "array", description: "Its samples (agent.md's `samples`): files under samples/ a person runs the agent on, each with its run's input. A run on one uploads each file (POST /files) and names them in `file_ids`, so each lands at inputs/<file>, with `input` as written. Absent: none.",
+    type: "array", description: "Its samples (agent.md's `samples`): files under samples/ a person runs the agent on, each with its run's input. A run on one uploads each file (POST /files, its bytes from GET /templates/{template}/samples/{file}) and names them in `file_ids`, so each lands at inputs/<file>, with `input` as written. Absent: none.",
     items: closed({
       name: { type: "string" }, title: { type: "string" },
       files: { type: "array", minItems: 1, maxItems: 20, items: closed({ path: { type: "string", description: "`samples/<file>`." }, size: { type: "integer", minimum: 0, description: "Its bytes." } }) },
@@ -2043,7 +2043,15 @@ const RUN_LEARNING = {
       seed: { ...NULL_STRING, description: "The commit of main the run started from; null when its seed failed." },
       seed_failed: { enum: ["unreadable", "not_copied", "other_disk", null], description: "Why the run started with nothing learned, when it did: `unreadable`, its agent's learning could not be read; `not_copied`, what was read could not be made into its start; `other_disk`, it runs on a disk of its own, which learns nothing. null when its seed was read." },
       seed_waited: { enum: ["ended", "timed_out", null], description: "When the run was started while another run of its agent was still keeping what it learned (its job ended with its learning reflecting, or a follow-up turn running), its first claim waited for that, then read its seed again: `ended`, it ended first; `timed_out`, the runner's bound (3 minutes by default) ran out and it started from its agent's learning as it was then. null when it waited on none." },
-      learned_chars: { ...COUNT, description: "The length in characters of the # Learned text the run was given (its owner's corrections as its start read them, cut of the host's secrets); 0 when it was given none." },
+      learned_chars: { ...COUNT, description: "The length in characters of the # Learned text the run was given (its owner's corrections as its start read them, cut of the host's secrets); 0 when it was given none, or the launch hook's host withheld its corrections (`withheld`)." },
+      withheld: {
+        type: "array",
+        items: closed({
+          item: { type: "string", description: "What was withheld: `corrections`, the run's # Learned corrections, or `workflow:<name>`, one learned workflow." },
+          why: { enum: ["refused", "unjudged"], description: "`refused`, the host refused it; `unjudged`, the host gave no verdict on it (no answer in time, an answer in no shape, or none for that item)." },
+        }),
+        description: "What the launch hook's host did not keep of what the run would have been given of its agent's learning, at any of its claims, each item once: the run ran on without it, and was told nothing of it. Each claim asks the host before the run is given its corrections or its learned workflows, on a server with a launch hook; empty on one with none, and on a run whose host kept everything.",
+      },
       merged: { ...NULL_STRING, description: "Its merge commit on main, once merged." },
       workflows: { type: "array", items: MERGED_WORKFLOW, description: "The workflow draft its merge wrote, `pending` while it waits for the owner's OK; empty when none." },
       corrections: { ...COUNT, description: "How many lines of its owner's words its merge added to corrections.md: 1 when a correction was kept, else 0." },
@@ -4226,6 +4234,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ],
       responses: { "204": { description: "Removed." }, ...errors(401, 403, 404, 412, 429, 500) },
       "x-agentrun-options-second": "It shipped as (template, options) before it took `sha`: a call written that way still passes its options.",
+      ...TEMPLATE_MARK,
+    },
+  },
+  "/templates/{template}/samples/{file}": {
+    get: {
+      operationId: "getTemplateSample", tags: ["local"], summary: "A file one of a template package's samples names",
+      description: "Its bytes as the package holds them, for a run on the sample: upload it (POST /files) and name it in the run's `file_ids`. Served as a download (`content-disposition: attachment`), its type by its name. A file no sample names, or a package this request does not see, is 404.",
+      parameters: [
+        { name: "template", in: "path", required: true, schema: { type: "string" }, description: "The package's id (GET /templates `id`), URL-encoded." },
+        { name: "file", in: "path", required: true, schema: { type: "string" }, description: "The file's name in samples/ (a sample's `files[].path` without `samples/`), URL-encoded." },
+      ],
+      responses: { "200": { description: "The file's bytes.", content: RAW }, ...errors(401, 404, 429, 500) },
       ...TEMPLATE_MARK,
     },
   },
