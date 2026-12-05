@@ -279,7 +279,17 @@ test("a copy directory that keeps vanishing, an unreadable directory above it, a
 	assert.match(read.result.error.message, new RegExp(`cannot read the daemon's copy at ${join(read.cache, COPY_NAME)}: EIO`));
 });
 
-test("a daemon this process cannot read is refused in words, with no docker call", { skip: process.getuid() === 0 ? "root reads any file" : false }, async () => {
+test("daemonCopy of a daemon that is not there, or is no file, is no_daemon, naming the path and how this checkout builds it", () => {
+	const missing = join(fresh(), "computerd");
+	const directory = fresh();
+	for (const source of [missing, directory]) {
+		const result = daemonCopy(source, fresh());
+		assert.equal(result.ok, false, source);
+		assert.deepEqual(result.error, { code: "no_daemon", message: `no daemon binary at ${source}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\`` });
+	}
+});
+
+test("a daemon this process cannot read is refused in words, with no docker call",{ skip: process.getuid() === 0 ? "root reads any file" : false }, async () => {
 	const { provider, calls, daemonPath } = fakeDocker({ daemonMode: 0o000 });
 	const result = await provider.create(SPEC, req());
 	assert.equal(result.ok, false);

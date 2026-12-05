@@ -2,7 +2,7 @@
 // provider's. A provider's error text can carry a host path, a vendor's JSON, a request id or a key-shaped string; none of
 // it is anything a person can act on, and some of it is this machine's. So every site where a provider's failure reaches
 // a person (a run's failure words at its claim, a tool result that reports its computer's failure, the console's read of a
-// run's files) says it through this one mapper: the error is sorted into one of five classes, each with one fixed
+// run's files) says it through this one mapper: the error is sorted into one of six classes, each with one fixed
 // sentence that names the provider by its product name and what the person can do, and the provider's own words go to
 // one runner log line, with the run's id and the site. The secrets redaction stays as a second layer on that line, and
 // the run's own redactor still cuts the words.
@@ -17,9 +17,10 @@
 import type { ComputerErrorCode } from "@parcha/agentrun-computer";
 import { redactSecrets } from "../learn/secrets.js";
 
-/** The five things a provider's failure can be, for a person: its key refused; its account out of quota or credit;
- *  the provider down or not reached; the machine refused or gone; anything else. */
-export type ProviderErrorClass = "key" | "quota" | "down" | "machine" | "other";
+/** The six things a provider's failure can be, for a person: its key refused; its account out of quota or credit;
+ *  the provider down or not reached; the machine refused or gone; this server's own computerd build missing, which the
+ *  provider reads to start every computer (code no_daemon, never its text); anything else. */
+export type ProviderErrorClass = "key" | "quota" | "down" | "machine" | "daemon" | "other";
 
 /** Where a provider's failure is said: the provider by its product name (its descriptor's label: "Docker", "E2B",
  *  "Archil"), the kind of thing it failed to give ("sandbox", "desktop", "disk"), and the site (a short tag the runner
@@ -35,6 +36,10 @@ const WORDS: Readonly<Record<ProviderErrorClass, (provider: string, kind: string
   quota: (provider) => `${provider} says the account is out of quota or credit. Check the ${provider} account's plan and billing, then try again.`,
   down: (provider) => `${provider} couldn't be reached. Try again, or pick another place in Settings.`,
   machine: (provider, kind) => `${provider} refused the ${kind}, or no longer has it. Try again, and a new one starts.`,
+  // This server's, not the provider's, so the site's lead names the provider and this names it no more. Serve can't say
+  // which fix this install needs (a checkout builds it, an installed package is reinstalled): the provider's words on the
+  // log line do. The build is read at each create, so the next try after the fix finds it.
+  daemon: (_provider, kind) => `this server has no computerd build for it (the daemon every ${kind} computer runs); the server log says how to build or reinstall it, then try again.`,
   other: (provider) => `${provider} answered with an error. The server log has the details.`,
 };
 
@@ -57,6 +62,7 @@ const CODE_CLASS: Readonly<Record<string, ProviderErrorClass>> = {
   not_found: "machine",
   refused: "machine",
   stale: "machine",
+  no_daemon: "daemon",
 };
 
 /** The class an HTTP status reads as, or undefined. */
@@ -113,7 +119,7 @@ export function providerErrorWords(error: unknown, at: Pick<ProviderAt, "provide
 
 /** The one runner log line a provider's failure leaves: `run <id> <site>: <class>: <provider's words>`, the words cut of
  *  every secret shape and of `secrets` (the provider's keys, where the site holds them). `held`: a folder another client
- *  held past the wait, said in serve's own words (archil.ts FolderHeld), not one of the five classes. */
+ *  held past the wait, said in serve's own words (archil.ts FolderHeld), not one of the six classes. */
 export function providerErrorLine(runId: string, site: string, sorted: ProviderErrorClass | "held", error: unknown, secrets: readonly string[] = []): string {
   return `run ${runId} ${site}: ${sorted}: ${redactSecrets(providerText(error), secrets, Number.POSITIVE_INFINITY)}`;
 }
@@ -154,7 +160,7 @@ export const saidAlready = (answer: unknown): boolean => typeof answer === "obje
 
 /** The computer package's code that says each class again (a Result a store answers, the class sorted already), so a
  *  later site sorts it the same. */
-export const CLASS_CODE: Readonly<Record<ProviderErrorClass, ComputerErrorCode>> ={ key: "denied", quota: "limit", down: "unreachable", machine: "gone", other: "vendor" };
+export const CLASS_CODE: Readonly<Record<ProviderErrorClass, ComputerErrorCode>> ={ key: "denied", quota: "limit", down: "unreachable", machine: "gone", daemon: "no_daemon", other: "vendor" };
 
 /** Whether `error`'s words are serve's own (ownWords, or one of serve's own codes), not a provider's. */
 export const isOwnWords = (error: unknown): error is Error =>
