@@ -61,9 +61,10 @@ test("each reason firstChoice gives, from the facts it is told", () => {
     ["promoted, at or over it over the platform's calls", facts({ promotion: "none", money: true, past: past("a", dA, COST_WINDOW, 2, 1, "platform") }), "cost_stop"],
   ];
   for (const [why, told, reason] of rows) assert.equal(reasonOf(firstChoice(told)), reason, why);
-  // Every reason the chooser gives is named once (`held` is the spec builders', for a claim a check refused).
+  // Every reason the chooser gives is named once (`held` is the spec builders', for a claim a check refused; `withheld`
+  // is servedLearning's, for a choice whose workflow the launch hook's host did not keep).
   const given = new Set(rows.map(([, , reason]) => reason).filter((reason) => !reason.startsWith("ask:")));
-  assert.deepEqual([...FIRST_REASONS].filter((reason) => !given.has(reason)), ["held"]);
+  assert.deepEqual([...FIRST_REASONS].filter((reason) => !given.has(reason)), ["held", "withheld"]);
 });
 
 test("what firstChoice serves: the one that fits at its digest and promotion, a champion in its place, the replay alone; the money rule's stop names its two numbers", () => {
