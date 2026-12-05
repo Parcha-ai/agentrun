@@ -62,6 +62,7 @@ test("a package's samples are listed and served byte for byte, a run on a sample
   assert.deepEqual([named.status, named.headers.get("content-disposition"), await named.text()], [200, "attachment; filename=\"__.txt\"; filename*=UTF-8''%E8%AF%81%E4%B9%A6.txt", "Certificate.\n"]);
   assert.equal((await fetch(`${server.baseUrl}/templates/notes-check/samples/c.txt`, auth)).status, 404, "a file no sample names");
   assert.equal((await fetch(`${server.baseUrl}/templates/notes-check/samples/agent.md`, auth)).status, 404, "never a file outside samples/");
+  for (const bad of ["%", "%ZZ"]) assert.equal((await fetch(`${server.baseUrl}/templates/notes-check/samples/${bad}`, auth)).status, 404, `a name that is not percent-encoding (${bad}) names no file`);
 
   // A run as a person starts one on the sample: its files uploaded and attached, its input as written.
   const applied = await server.api("POST", "/templates/notes-check/apply", { parameters: {} });

@@ -8024,7 +8024,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A file one of the package's samples names, as the package holds it, under the read's own scope (a package
         // another workspace imported reads as missing). A download, never a page: its type by its name, and nosniff.
         const pkg = registry.get(id);
-        const path = `samples/${decodeURIComponent(second!)}`;
+        // A name that is not percent-encoding (`%`, `%ZZ`) names no file: the route's 404, never a server fault.
+        const path = `samples/${(() => { try { return decodeURIComponent(second!); } catch { return second!; } })()}`;
         if (!pkg?.readSample || !pkg.samples?.some((sample) => sample.files.some((file) => file.path === path))) throw new ApiError("not_found", `no sample file ${path} in template ${id}: GET /v2/templates/{template} lists its samples`);
         const bytes = pkg.readSample(path);
         // An ASCII stand-in for old clients, and the real name as filename* (RFC 6266), so a header never carries a raw non-Latin-1 byte.
