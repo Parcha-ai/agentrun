@@ -546,6 +546,7 @@ __all__ = [
     "GetRunLearningResponseObjectProblemsItem",
     "GetRunLearningResponseObjectUsed",
     "GetRunLearningResponseObjectUsedWorkflowsItem",
+    "GetRunLearningResponseObjectWithheldItem",
     "GetRunLearningResponseObjectWorkflowsItem",
     "GetRunResponse",
     "GetRunTraceResponse",
@@ -3641,7 +3642,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunSummaryWorkflow | None
     workflow_calls: list[RunSummaryWorkflowCallsItem] | None
-    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held"] | None
+    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
 
 
 RunStatus: TypeAlias = "Literal[\"queued\", \"working\", \"paused\", \"input_required\", \"completed\", \"failed\", \"cancelled\"]"
@@ -6212,7 +6213,7 @@ class Run(_RunRequired, total=False):
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
-    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held"] | None
+    first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
 
 
 class _RunResultRequired(TypedDict):
@@ -8592,6 +8593,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     seed_failed: Literal["unreadable", "not_copied", "other_disk"] | None
     seed_waited: Literal["ended", "timed_out"] | None
     learned_chars: int
+    withheld: list[GetRunLearningResponseObjectWithheldItem]
     merged: str | None
     workflows: list[GetRunLearningResponseObjectWorkflowsItem]
     corrections: int
@@ -8605,6 +8607,11 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
 
 class GetRunLearningResponseObject(_GetRunLearningResponseObjectRequired, total=False):
     graded: GetRunLearningResponseObjectGraded
+
+
+class GetRunLearningResponseObjectWithheldItem(TypedDict):
+    item: str
+    why: Literal["refused", "unjudged"]
 
 
 class _GetRunLearningResponseObjectWorkflowsItemRequired(TypedDict):
