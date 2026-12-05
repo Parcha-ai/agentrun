@@ -1527,6 +1527,34 @@ for (const [how, instructions, ends, rule] of [
   });
 }
 
+test("a capped pane's request its CLI drops part way, with no reasoning it did not stream, is booked at what it can have streamed, priced as its admission prices it, well below its hold: the request that waited for its room is sent", { timeout: 120_000 }, async (t) => {
+  // As above: the first answer starts and is held open until the CLI drops it a second in; the second waits for its room.
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+  };
+  const instructions = "Code. [fake: 2 requests together] [fake: the first request dropped after 1000 ms] [fake: no reasoning]";
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 0.02 } });
+  const said = () => logged.join("\n");
+  const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length === 1, "the first request reached the model");
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs: ${JSON.stringify(first.data)}`);
+  await until(() => requests.length === 2, "the waiting request sent once the first was booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+  const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn);
+  assert.equal(booked?.data.rule, "stopped", `booked as a stop: ${JSON.stringify(booked?.data)}`);
+  assert.ok(booked.data.bookedUsd < first.data.heldUsd / 2 && !booked.data.atMost, `at what it can have streamed, well below its hold: ${JSON.stringify(booked.data)}`);
+  // Marked as a stop priced by what streamed (turnCostOf), so the run's cost reads that figure, never unknown.
+  assert.equal(booked.data.streamed, true, `marked streamed: ${JSON.stringify(booked.data)}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request was refused");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const row = await server.runs.get(RUN);
+  assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
+});
+
 test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {
   // The first request's gateway times out; every later one is answered whole.
   const answer = (res, n) => (n === 1 ? void res.writeHead(504, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "upstream timed out" } })) : false);
