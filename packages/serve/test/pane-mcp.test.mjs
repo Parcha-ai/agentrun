@@ -195,6 +195,31 @@ test("a pane's web_fetch is the run's own, its public-host guard included: a loo
   }
 });
 
+test("a pane's web_fetch takes offset and max_chars as a headless run's does: the part asked for, never a refusal of the options' shape", async () => {
+  const { paneFetch } = await import("../dist/runner/pane-web.js");
+  const { fetchFor, fetchAskOf, WEB_FETCH_TOOL } = await import("../dist/web-fetch.js");
+  const { fetchOptions, FAUX_WEB_ENV } = await import("../dist/web-run.js");
+  const { FAUX_ENV } = await import("../dist/model.js");
+  const { webFetchText } = await import("@parcha/agentrun-web");
+  const { FAUX } = await import("./support.mjs");
+  // The run's network under faux (fixtures/faux-web.mjs): public.example's long notes, 1,200 short paragraphs.
+  const env = { PATH: process.env.PATH, [FAUX_ENV]: FAUX, [FAUX_WEB_ENV]: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname };
+  const url = "http://public.example/long.txt";
+  const signal = new AbortController().signal;
+  for (const part of [{ offset: 20_000, max_chars: 1_500 }, { max_chars: 300 }, { offset: 500 }]) {
+    const pane = await paneFetch(env, { url, ...part }, signal);
+    const headless = webFetchText(await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), ...fetchAskOf({ offset: part.offset, maxChars: part.max_chars }), signal }), WEB_FETCH_TOOL);
+    assert.equal(pane.ok, true, `${JSON.stringify(part)}: ${pane.text.slice(0, 200)}`);
+    assert.equal(pane.text, headless, `${JSON.stringify(part)}: the pane's answer is the headless web_fetch's`);
+    assert.doesNotMatch(pane.text, /is now \{ part/, "no refusal of the options' shape");
+  }
+  // The part is the one asked for: past the offset, no longer than max_chars.
+  const page = JSON.parse((await paneFetch(env, { url, offset: 20_000, max_chars: 1_500 }, signal)).text.split("\n")[0]);
+  assert.equal(page.ok, true);
+  assert.doesNotMatch(page.text, /Paragraph 1 of the long notes/);
+  assert.ok(page.text.length <= 1_500, `${page.text.length} chars`);
+});
+
 test("a push runs inside pushFrom, told where to read the workspace at each push: through the session's live sandbox (a copy), never over a disk its mount holds; with none live, the repository's own way", { timeout: 120_000 }, async (t) => {
   // The disk, held by the sandbox's mount: a command on it never comes back in a push's time.
   const execs = [];
