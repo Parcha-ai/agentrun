@@ -62,6 +62,12 @@ test('the stylesheet scopes every rule under the root class and resets nothing o
     assert.ok(selectors.includes(`.${ROOT_CLASS} ${selector}`), `${selector}, which the views draw with`);
   }
   assert.ok(!selectors.some(selector => /^\.agentrun-wf (?:html|body)\b/.test(selector)), 'no preflight');
+  // A host with no reset: the views' buttons draw no browser background and take their text's colour, scoped.
+  assert.ok(selectors.includes(`.${ROOT_CLASS} button`), 'button defaults under the root class');
+  // Less motion when the user asks for it, as the console has it.
+  const reduced = [];
+  sheet.walkAtRules('media', rule => { if (/prefers-reduced-motion:\s*reduce/.test(rule.params)) rule.walkRules(inner => reduced.push(...inner.selectors)); });
+  assert.deepEqual(reduced, [`.${ROOT_CLASS} *`, `.${ROOT_CLASS} ::before`, `.${ROOT_CLASS} ::after`], 'reduced motion, scoped');
 });
 
 test("the colour defaults are the console's tokens, in the light theme and under .dark", () => {

@@ -49,7 +49,9 @@ reaches its own server its own way:
 
 Every rule is scoped under `.agentrun-wf`: put that class on an element around the views. Nothing else on the page is
 styled, and there is no reset of the host's elements (no Tailwind preflight). The colour defaults are the one exception:
-they are set on `:root` and `.dark` at no specificity, so a host that sets the variables itself wins.
+they are set on `:root` and `.dark` at no specificity, so a host that sets the variables itself wins. A host that
+sets them for its light theme sets its dark values under its own `.dark` selector too: the `.dark` defaults apply on the
+`.dark` element, so they would hide values it inherits from `:root`.
 
 The host provides:
 
