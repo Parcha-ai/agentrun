@@ -5,6 +5,9 @@ import type { WorkflowGraph } from "@dsl/graph";
 import type { GraphMarks, ItemMark } from "./wfGraph";
 import { nodeMeta, type NodeMeta } from "./workflowDoc";
 
+/** The value at JSON Pointer `path` in `doc`. */
+const nodeAt = (doc: unknown, path: string): unknown => path.split("/").slice(1).reduce<unknown>((at, part) => (at && typeof at === "object" ? (at as Record<string, unknown>)[part.replace(/~1/g, "/").replace(/~0/g, "~")] : undefined), doc);
+
 export type NodeRunStatus = "pending" | "working" | "done" | "failed" | "stopped" | "escalated" | "not_run" | "needs_review";
 /** `branches`: each route inside the map's body that ran for this item, and the branch it took (by its graph path). */
 export type RunItem = { index: number; status: NodeRunStatus; executionPath: string; label?: string; branches?: Record<string, string> };
@@ -83,6 +86,16 @@ export const isFinal = (status: string) => ["completed", "failed", "cancelled", 
 /** A run that stands still with work begun: paused, or parked at its cap waiting for more budget (input_required, which
  *  the server serves with `paused` false). Its begun nodes and items show the server's "working" with nothing in flight. */
 export const isHeld = (run: RunGraph["run"]) => run.paused || run.status === "paused" || run.status === "input_required";
+
+/** A workflow run's status as its header says it, so the header and the graph agree. The graph's `paused` is the pause's or
+ *  the resume's answer as soon as it lands; the run's status changes only once the calls in flight have ended (a pause)
+ *  or the run is claimed again (a resume). Until then a paused working run reads paused, and a resumed paused one working. */
+export function headerStatus(status: string, graph: Pick<RunGraph["run"], "paused"> | null | undefined): string {
+  if (!graph) return status;
+  if (graph.paused && status === "working") return "paused";
+  if (!graph.paused && status === "paused") return "working";
+  return status;
+}
 
 /** Every node's meta, from the graph node when it carries it, else from the workflow. */
 export function metaOf(workflow: unknown, graph: WorkflowGraph): Record<string, NodeMeta> {
@@ -235,22 +248,26 @@ export const toneOf = (outcome: string | undefined) => {
 
 /** How sure a decision is of what it decided, as a probability: a route's or a choice's confidence, else that of its least
  *  sure yes/no (the probability of the answer it took). With the question it belongs to, for the cell's title. */
-function decidingP(d: Decision): { p: number; note: string } | undefined {
+function decidingP(d: Decision): { p: number; note: string; answer: string } | undefined {
   if (d.status !== "answered" || !d.answers) return undefined;
   const a = d.action as { taken?: string } | null;
   const branch = d.answers.branch;
-  if (a && typeof a === "object" && a.taken && branch?.type === "choice") return { p: branch.confidence, note: `${d.kind} confidence` };
-  let worst: { p: number; note: string; sure: number } | undefined;
+  if (a && typeof a === "object" && a.taken && branch?.type === "choice") return { p: branch.confidence, note: `${d.kind} confidence`, answer: a.taken };
+  let worst: { p: number; note: string; sure: number; answer: string } | undefined;
   for (const [id, x] of Object.entries(d.answers)) {
-    const v = x.type === "noul" ? { p: Math.max(x.noul, 1 - x.noul), note: `${id}: ${x.noul >= 0.5 ? "yes" : "no"}, P(yes) ${x.noul.toFixed(2)}`, sure: Math.abs(x.noul - 0.5) } : x.type === "choice" || x.type === "score" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5 } : undefined;
+    const yes = x.type === "noul" ? (x.noul >= 0.5 ? "yes" : "no") : "";
+    const v = x.type === "noul" ? { p: Math.max(x.noul, 1 - x.noul), note: `${id}: ${yes}, P(yes) ${x.noul.toFixed(2)}`, sure: Math.abs(x.noul - 0.5), answer: yes }
+      : x.type === "choice" ? { p: x.probabilities[x.choice] ?? x.confidence, note: `${id}: ${optionName(d, id, x.choice)}, P ${(x.probabilities[x.choice] ?? x.confidence).toFixed(2)}`, sure: x.confidence - 0.5, answer: optionName(d, id, x.choice) }
+      : x.type === "score" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5, answer: String(x.score) } : undefined;
     if (v && (!worst || v.sure < worst.sure)) worst = v;
   }
-  return worst && { p: worst.p, note: `least sure: ${worst.note}` };
+  return worst && { p: worst.p, note: `least sure: ${worst.note}`, answer: worst.answer };
 }
 
 /** A map item's outcome: the branch its last route took (the server's per-item branches, else a judged route's own
- *  decision), the probability behind it, and its tone; a failed or held item is bad or warn whatever it decided. */
-export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMark, "outcome" | "p" | "pNote" | "tone"> {
+ *  decision), the probability behind it, and its tone; a failed or held item is bad or warn whatever it decided. With
+ *  no outcome, `pAnswer` is the answer the probability is of (a judge's "no"), so it never reads alone. */
+export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMark, "outcome" | "p" | "pNote" | "pAnswer" | "tone"> {
   const order = bodyOf(g.graph, map);
   const rank = (p: string | null) => (p ? order.indexOf(p) : -1);
   const mine = g.decisions.filter((d) => d.item === it.index && !!d.node?.startsWith(`${map}/body`)).sort((a, b) => rank(a.node) - rank(b.node));
@@ -265,7 +282,7 @@ export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMar
   const deciding = (from && mine.filter((d) => d.node === from).at(-1)) || mine.filter((d) => d.status === "answered").at(-1);
   const dp = deciding ? decidingP(deciding) : undefined;
   const tone = it.status === "failed" ? "bad" : it.status === "needs_review" || it.status === "escalated" ? "warn" : toneOf(outcome);
-  return { ...(outcome ? { outcome } : {}), ...(dp ? { p: dp.p, pNote: dp.note } : {}), ...(tone ? { tone } : {}) };
+  return { ...(outcome ? { outcome } : {}), ...(dp ? { p: dp.p, pNote: dp.note } : {}), ...(dp && !outcome && dp.answer ? { pAnswer: dp.answer } : {}), ...(tone ? { tone } : {}) };
 }
 
 /** A map item's name: the server's label, else what its first tool call was given (a file's path, a page's URL). */
@@ -276,6 +293,35 @@ export function itemLabel(g: RunGraph, map: string, index: number): string | und
   const input = e?.input as { path?: unknown; url?: unknown } | null | undefined;
   const named = input?.path ?? input?.url;
   return typeof named === "string" ? named : undefined;
+}
+
+/** What a cut (stopped) call's run says failed beside it, in words: a failed item of the call's own map (`item 3
+ *  (no-such-file.pdf)`), else another node's failed call or decision (`"pages" on item 3`). Undefined when the graph
+ *  shows no failure that could have stopped it (the run was stopped or cancelled; a map collected another item's failure), and for
+ *  a call that was not cut. */
+export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
+  if (e.status !== "stopped") return undefined;
+  const item = (map: string, index: number) => { const label = itemLabel(g, map, index); return `item ${index + 1}${label ? ` (${label})` : ""}`; };
+  const mapOf = (node: string | null) => (node ? g.graph.nodes.find((n) => n.kind === "map" && node.startsWith(`${n.path}/body`))?.path : undefined);
+  // A map that collects its items' failures (`onItemFailure: "collect"`) runs its other items on: none of its failures
+  // stopped anything.
+  const collects = (map: string | undefined) => !!map && (nodeAt(g.workflow, map) as { onItemFailure?: unknown } | undefined)?.onItemFailure === "collect";
+  const map = mapOf(e.node);
+  const sibling = map && !collects(map) && e.item !== null ? g.nodes[map]?.items?.find((it) => it.status === "failed" && it.index !== e.item) : undefined;
+  if (map && sibling) return item(map, sibling.index);
+  // Within the cut call's own item a failure did stop it (a parallel's failed branch cuts its sibling before the map
+  // collects the item), so only a collecting map's other items are passed over. The same item is the same run of it:
+  // its execution path up to its `/items/N`, so an earlier loop turn's failure of the same index is not this one's.
+  const itemRun = (x: { executionPath: string; item: number | null }) => {
+    const at = x.item === null ? undefined : [...x.executionPath.matchAll(/\/items\/(\d+)(?=\/|$)/g)].filter((m) => Number(m[1]) === x.item).pop();
+    return at ? x.executionPath.slice(0, at.index + at[0].length) : undefined;
+  };
+  const mine = itemRun(e);
+  const failed = [...g.effects.filter((x) => x !== e && x.status === "failed"), ...g.decisions.filter((d) => d.status === "failed")]
+    .find((x) => { if (!x.node) return false; const m = mapOf(x.node); return !collects(m) || (m === map && mine !== undefined && itemRun(x) === mine); });
+  if (!failed) return undefined;
+  const label = g.graph.nodes.find((n) => n.path === failed.node)?.label ?? failed.node!;
+  return `"${label}"${failed.item !== null ? ` on item ${failed.item + 1}` : ""}`;
 }
 
 /** Counts of a map's items by state. */

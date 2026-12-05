@@ -8,7 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { applyBodyOf, compiled, filledPins, PackageError, packageModel, pickComputer, readPackage, readPackages, TEMPLATES_DIR } from "../dist/templates.js";
+import { applyBodyOf, checkWorkflowPackage, compiled, filledPins, memoryFiles, PackageError, packageModel, pickComputer, readPackage, readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { FINDINGS } from "./fixtures/faux-review.mjs";
 
 /** An apply's warnings that a granted tool needs a key this server lacks (runnable.ts: "The tool <t> needs <key>"). */
@@ -140,7 +140,7 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   await refused(({ dir }) => rmSync(join(dir, "evals", "null-name", "prompt.md")), /evals\/null-name: has no prompt\.md/);
   await refused(({ dir }) => symlinkSync("/etc/hostname", join(dir, "skills", "review", "host.md")), /skills\/review\/host\.md: is not a regular file or a folder \(links are refused\)/);
   await refused(({ dir }) => writeFileSync(join(dir, "skills", "review", "CODEREVIEW.md"), "mine"), /rules\/CODEREVIEW\.md: skills\/review\/CODEREVIEW\.md has the same name/);
-  await refused(({ dir }) => mkdirSync(join(dir, "scripts")), /scripts\/: a package's folders are skills\/, rules\/ and evals\//);
+  await refused(({ dir }) => mkdirSync(join(dir, "scripts")), /scripts\/: a package's folders are skills\/, rules\/, evals\/ and samples\//);
   await refused(({ edit }) => edit("learning: false", "learning: false\nlearning: true"), /front matter is not YAML/);
   await refused(({ edit }) => edit("toolkit: github", "toolkit: GitHub_Server"), /mcp\[0\]\.toolkit "GitHub_Server" is not a toolkit name: .*the MCP server name rule/);
   await refused(({ edit }) => edit("source: github", "source: gitlab"), /mcp\[0\] is \{source: composio \| github \| url, toolkit/);
@@ -1197,4 +1197,54 @@ test("a package's fal models are refused where they could not hold: no fal in it
   assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": 0.003 }, key: x } }' }), /tool_policy\.fal is \{models/);
   assert.match(await problems({ policy: "{ web_search: off }" }), /tool_policy is \{bash\?/);
   assert.equal(await problems({}), "", "a well-formed one reads");
+});
+
+// A package's samples: files under samples/, each named by a sample in agent.md's `samples` with its run's input, a file
+// attached landing at inputs/<file>. Outside the agent's bytes, as evals/ is; named, never inferred.
+const NOTES_WORKFLOW = {
+  v: 2, name: "notes-check", input: { schemaId: "Input" }, output: { schemaId: "Count", path: "count" },
+  schemas: { Input: { type: "object", required: ["documents"], properties: { documents: { type: "array", minItems: 1, items: { type: "string" } } } }, Count: { type: "object", required: ["documents"], properties: { documents: { type: "integer" } } } },
+  root: { node: "code", label: "count", as: "count", code: "(s) => ({ documents: s.documents.length })" },
+};
+const TWO_NOTES = { name: "two-notes", title: "Two short notes", files: ["samples/a.txt", "samples/b.txt"], input: { documents: ["inputs/a.txt", "inputs/b.txt"] } };
+
+/** A package `name` in `root` (a workflow one unless `agentic`) with `samples` (as JSON, which YAML reads) and `files`. */
+function notesPackage(root, { name, samples, agentic = false, files = { "samples/a.txt": "Buy milk.\n", "samples/b.txt": "Call the bank.\n" } }) {
+  const dir = join(root, name);
+  mkdirSync(join(dir, "samples"), { recursive: true });
+  writeFileSync(join(dir, "agent.md"), `---\nname: ${name}\nversion: 0.1.0\ndescription: Counts the notes it is given.\n${agentic ? "" : "workflow: notes.workflow.json\n"}samples: ${JSON.stringify(samples)}\n---\n${agentic ? "Count the notes you are given.\n" : ""}`);
+  if (!agentic) writeFileSync(join(dir, "notes.workflow.json"), JSON.stringify({ ...NOTES_WORKFLOW, name }));
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(join(dir, path, ".."), { recursive: true });
+    writeFileSync(join(dir, path), content);
+  }
+  return dir;
+}
+
+test("a package's samples are read with each file's size; a missing, unnamed, nested, oversize, message.md or unuploadable file, too many files, and an input the agent does not take are refused", async (t) => {
+  const root = await scratch(t);
+  const refusal = async (dir) => {
+    try {
+      await checkWorkflowPackage(readPackage(dir), dir);
+    } catch (error) {
+      return error.message;
+    }
+    assert.fail(`${dir} checked`);
+  };
+  assert.deepEqual(readPackage(notesPackage(root, { name: "notes-check", samples: [TWO_NOTES] })).samples, [{ name: "two-notes", title: "Two short notes", files: [{ path: "samples/a.txt", size: 10 }, { path: "samples/b.txt", size: 15 }], input: TWO_NOTES.input }]);
+  assert.deepEqual(readPackage(notesPackage(root, { name: "agentic-notes", agentic: true, samples: [{ ...TWO_NOTES, input: { content: "Count these." } }] })).samples[0].input, { content: "Count these." });
+  assert.match(await refusal(notesPackage(root, { name: "missing", samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/c.txt"] }] })), /agent\.md: samples\[0\]\.files: samples\/c\.txt is not a file under samples\//);
+  assert.match(await refusal(notesPackage(root, { name: "unnamed", samples: [{ ...TWO_NOTES, files: ["samples/a.txt"], input: { documents: ["inputs/a.txt"] } }] })), /samples\/b\.txt: no sample names it/);
+  assert.match(await refusal(notesPackage(root, { name: "nested", samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/x/b.txt"] }], files: { "samples/a.txt": "a", "samples/x/b.txt": "b" } })), /samples\/x\/b\.txt: samples\/ holds files alone, no folders/);
+  const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`samples/n${i}.txt`, `${i}`]));
+  assert.match(await refusal(notesPackage(root, { name: "many", files: many, samples: [{ ...TWO_NOTES, files: Object.keys(many), input: { documents: ["inputs/n0.txt"] } }] })), /samples\[0\]\.files is a list of 1 to 20 files/);
+  assert.match(await refusal(notesPackage(root, { name: "oversize", files: { "samples/a.txt": "a", "samples/b.txt": Buffer.alloc((8 << 20) + 1) }, samples: [TWO_NOTES] })), /samples\/b\.txt: is over 8388608 bytes, a sample file's limit/);
+  assert.match(await refusal(notesPackage(root, { name: "message", files: { "samples/a.txt": "a", "samples/message.md": "b" }, samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/message.md"] }] })), /samples\/message\.md: inputs\/message\.md is a run's opening message, so a sample file takes another name/);
+  // An import is read from memory, where a name no disk or upload takes (past 255 bytes) can arrive.
+  const long = `samples/${"n".repeat(252)}.txt`;
+  const dir = notesPackage(root, { name: "long-name", samples: [{ ...TWO_NOTES, files: [long], input: { documents: [`inputs/${long.slice(8)}`] } }], files: {} });
+  const inMemory = new Map([["agent.md", readFileSync(join(dir, "agent.md"))], ["notes.workflow.json", readFileSync(join(dir, "notes.workflow.json"))], [long, Buffer.from("a")]]);
+  assert.throws(() => readPackage(memoryFiles("long-name", "an upload", inMemory)), /samples\/n{252}\.txt: a run takes it as inputs\/n{252}\.txt, and the upload refuses that: path has a segment longer than 255 bytes/);
+  assert.match(await refusal(notesPackage(root, { name: "not-taken", samples: [{ ...TWO_NOTES, input: { documents: [] } }] })), /samples\[0\]\.input: the workflow does not take it/);
+  assert.match(await refusal(notesPackage(root, { name: "agentic-not-taken", agentic: true, samples: [TWO_NOTES] })), /samples\[0\]\.input/);
 });

@@ -2547,6 +2547,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       try {
         usd = refusedIn !== undefined ? 0 : unread ? null : options.price?.(asked, usage) ?? null;
         if (refusedIn !== undefined) own = true;
+        // A price that is not a number (NaN from a usage it could not sum) is no price: said, and booked as unknown.
+        if (typeof usd === "number" && !Number.isFinite(usd)) {
+          say(`model proxy (${policy.id}): the price is not a number; the request is booked at an unknown cost`, { usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? null } });
+          usd = null;
+        }
       } catch (error) {
         say(`model proxy (${policy.id}): the price could not be computed; the request is booked at an unknown cost`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         usd = null;

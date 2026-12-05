@@ -134,10 +134,12 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // And the folders under this machine's temporary folder that workflow runs which ended left (runner/workflow-temp.ts).
   const { sweepEndedWorkflowTemp } = await import("./workflow-temp.js");
   await sweepEndedWorkflowTemp(store, tmpdir(), { log: runnerLog });
-  // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
-  // load (adapters.ts startCodexStateSeed). A Codex run claimed before it is made starts without it, as without one.
-  // Only for runs of a uid of their own: a run of this runner's own user could rewrite it for the runs after it.
-  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, { runsAs: isolation?.kind ?? "process" });
+  // The seed of Codex's state databases, made once for the binary its Codex runs load (adapters.ts startCodexStateSeed).
+  // For runs of a uid of their own, on disk beside its claims: a Codex run claimed before it is made starts without it. For
+  // runs in processes of this runner's own user, held in memory and made before its first claim (waited for at most
+  // CODEX_SEED_WAIT_MS), as a run of that user could write any seed on disk. None for runs in this process.
+  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, isolation ? { runsAs: isolation.kind } : {});
+  if (isolation?.kind === "process") await seeding.ready();
   // Its run start and end lines go where the server's lines do (print.ts runLine), the one stdout; `onLine` is where a
   // launcher in this process (a test) reads them instead. A claim it lost and an error (a renew or a stop that failed)
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on

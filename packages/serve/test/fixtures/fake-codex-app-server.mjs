@@ -49,12 +49,27 @@ const config = readFileSync(join(home, "config.toml"), "utf8");
 const base = /base_url = "([^"]+)"/.exec(config)[1];
 const model = /^model = "([^"]+)"/m.exec(config)[1];
 const key = process.env[/env_key = "([^"]+)"/.exec(config)[1]];
-const answer = await fetch(`${base}/responses`, {
+const ask = (signal) => fetch(`${base}/responses`, {
   method: "POST",
+  signal,
   headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
   body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true }),
-}).then(async (r) => `${r.status} ${(await r.text()).length}`, (error) => `failed ${error.message}`);
-report(`model answered ${answer}`);
+}).then(async (r) => `${r.status} ${(await r.text()).length}`).catch((error) => `failed ${error.message}`);
+// `[fake: N requests together]` in the agent's instructions: N requests, each sent 50 ms after the one before and before
+// it is answered, as a CLI sends a turn's side request beside its answer.
+const together = Number(/\[fake: (\d+) requests together\]/.exec(config)?.[1] ?? 1);
+// `[fake: the first request dropped after N ms]`: the CLI lets its first request go part way (an Esc, a side request
+// it no longer needs), the request's connection closed under the answer.
+const dropAfter = /\[fake: the first request dropped after (\d+) ms\]/.exec(config)?.[1];
+const asked = [];
+for (let i = 0; i < together; i++) {
+  if (i > 0) await new Promise((resolve) => setTimeout(resolve, 50));
+  asked.push(ask(i === 0 && dropAfter !== undefined ? AbortSignal.timeout(Number(dropAfter)) : undefined));
+}
+// `[fake: web call while the request is out]`: the web tool is called before the requests are answered, as Codex calls a
+// tool the model asked for while that response is still open.
+const during = /\[fake: web call while the request is out\]/.test(config);
+if (!during) for (const answer of await Promise.all(asked)) report(`model answered ${answer}`);
 // The agentrun MCP server (pane-mcp.ts), when the config names one: listed as Codex lists it (its URL, the bearer token
 // from the variable the config names), and what it offers, with the words every thread is given, kept as a thread line.
 const mcp = /^\[mcp_servers\."agentrun"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/m.exec(config);
@@ -80,6 +95,7 @@ if (mcp) {
     appendFileSync(thread, `${JSON.stringify({ called: asked[1], answer: called.slice(0, 2000) })}\n`);
   }
 }
+if (during) for (const answer of await Promise.all(asked)) report(`model answered ${answer}`);
 // The agent's own MCP servers the pane serves (pane-mcp.ts `servers`), each its own [mcp_servers."<name>"] on the same
 // token: listed, and its add called once with {a: 2, b: 3} where it offers one, kept as a thread line of its own.
 for (const [, name, url, tokenEnv] of config.matchAll(/^\[mcp_servers\."([^"]+)"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/gm)) {

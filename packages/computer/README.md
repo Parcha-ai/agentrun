@@ -3473,8 +3473,10 @@ What Groundbox refuses or this host works around:
   `"default"` for kind desktop; the box image has both, and Xfce's terminal, text editor and file manager (Thunar),
   Firefox ESR and xdotool as its apps.
 - Groundbox's own image keeps toolchains under `/opt` (corepack's pnpm under
-  `/opt/corepack/v1/pnpm/<version>/dist/node_modules/...`, and `/opt/hostedtoolcache`), deeper than the isolation probe's
-  8 levels, so `isolation.vendor-agent` can't prove the socket fence on it. That is why the box image is the default.
+  `/opt/corepack/v1/pnpm/<version>/dist/node_modules/...`, and `/opt/hostedtoolcache`). The isolation probe once
+  stopped 8 levels below each root, so `isolation.vendor-agent` couldn't prove the socket fence there, which is why the
+  box image is the default. The probe now walks to any depth within its 50,000-entry budget per root; whether this
+  image's `/opt` fits that budget has not been run since.
 - A refused WebSocket upgrade hides its status from the client, so when a stream does not open the host reads the
   sandbox to say why (`not_found` for one that is gone).
 - Sizes are whole CPUs (1 to 16) and whole GB of memory (at most 4 a CPU); `check()` refuses any other. A team's plan
@@ -3523,7 +3525,7 @@ cases and Full 14/27, in 17 minutes; the exec pre-check passed all ten checks ag
 `{"swept":0,"gone":0,"stillThere":[],"leftAlone":0}`.
 
 On 2026-11-18, on Groundbox's own image, two `--long` runs passed Core 66/67: `isolation.vendor-agent` failed both
-times on folders under `/opt` deeper than the probe's 8 levels (above). On the same image, a command was held for 65
+times on folders under `/opt` deeper than the probe's 8 levels, its depth bound then (above). On the same image, a command was held for 65
 minutes, past the hour any one connection may last: Groundbox closed its socket four times meanwhile (code 1013), the
 host attached again each time, the command's 1950 lines came back once each and in order, and a write made after the
 hour reached it. A command read across sockets dropped mid-output (close code 4000) also came back whole.

@@ -276,10 +276,13 @@ async function installedClaude(host: PaneHost): Promise<string> {
   return (checked as { path: string }).path;
 }
 
+/** A Claude pane's model: the run's route, and the output bound its CLI is started with (claudePaneOutputTokens). */
+type ClaudePaneModel = { readonly route: ModelRoute; readonly outputTokens: number };
+
 /** Claude Code (claude-attach.ts): the CLI whole on the runner under the pane's terminal host, `agentrun claude` a
  *  terminal of it, on the run's route on Anthropic's Messages. Its conversations are its home's
  *  .claude/projects/<its working directory>/<id>.jsonl; a new terminal goes on with the last one that grew. */
-export const claudeDriver: PaneDriver<ModelRoute, string> = {
+export const claudeDriver: PaneDriver<ClaudePaneModel, string> = {
   cli: CLAUDE_CLI,
   name: "Claude Code",
   home: "claude-home",
@@ -289,7 +292,8 @@ export const claudeDriver: PaneDriver<ModelRoute, string> = {
   prepare: async (host) => host.paneClaude?.binary ?? installedClaude(host),
   model: async ({ launch, revisionModel, env, host, redact }) => {
     const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", ["anthropic-messages"], undefined, redact);
-    return { model: route, name: route.model, plan: Boolean(route.provider.plan), route };
+    const { claudePaneOutputTokens } = await import("./claude-attach.js");
+    return { model: { route, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
   },
   start: async ({ common, home, previous, restored, model, prepared, mcp, host, run }) => {
     const { startClaudeAttach } = await import("./claude-attach.js");
@@ -300,7 +304,8 @@ export const claudeDriver: PaneDriver<ModelRoute, string> = {
       home,
       cwd: claudeCwd(host, run),
       ...(latest ? { latest } : {}),
-      route: model,
+      route: model.route,
+      outputTokens: model.outputTokens,
       binary: prepared,
       ...(host.paneClaude?.spawn ? { spawn: host.paneClaude.spawn as never } : {}),
       ...(mcp ? { mcp: claudeMcpOf(mcp) } : {}),
@@ -345,9 +350,18 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
     const chosen = launch.model ? { model: launch.model } : agyModel(env, revisionModel, { route: true });
     if ("why" in chosen) throw new Error(chosen.why);
     const provider = providerFor("gemini-generate", env, chosen.model, AGY_CLI, { forwardsRoute: true });
-    // Priced as the catalog prices the model of whoever bills it; a model it has no price for is booked at an unknown
-    // cost. The cap prices the session's one model by the same route, on the id its proxy sends.
-    const priced = await host.routeOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`, env, "default", PI_WIRES, undefined, redact).catch(() => undefined);
+    // Priced as the catalog prices the model of whoever bills it. The cap prices the session's one model by the same
+    // route, on the id its proxy sends. Under a cap, a model with no price here is refused now, in words: started, its
+    // first answer would be booked at an unknown cost and the cap would refuse every request after it.
+    const named = `${provider.priceModel.provider}/${provider.priceModel.modelId}`;
+    let unpricedWhy: string | undefined;
+    const priced = await host.routeOf(named, env, "default", PI_WIRES, undefined, redact).catch((error: unknown) => {
+      unpricedWhy = String((error as Error)?.message ?? error);
+      return undefined;
+    });
+    if (launch.maxCostUsd !== undefined && (!priced?.price || priced.unpriced)) {
+      throw new Error(`agy can't run ${named} under this run's spend cap: the model has no price on this server, so the cap can't be kept${unpricedWhy ? ` (${unpricedWhy})` : ""}.`);
+    }
     const route: AgyRoute = {
       model: provider.modelId,
       ...(priced?.price ? { price: priced.price } : {}),

@@ -1,6 +1,10 @@
 // web_fetch's budget of new pages from one host: how many reads one run, and one workspace's runs together, may send to
-// a destination host in a minute and in an hour. It bounds a fan-out shaped like a flood (a script or a wide map
-// fetching one host as fast as it can) and a crawl of one site, while sitting far above what a run reading the web does.
+// a destination host in a minute and in an hour. A run in no workspace whose start named a fetch group (fetch-group.ts)
+// is counted with that group's runs as a workspace's are, under the same name: a backend names there the tenant whose
+// run it starts on its own agent, and the tenant's runs and its workspace's share one budget. A refusal names whose
+// budget it was: the run's, its workspace's runs', or, for a grouped run, its account's runs'. It bounds a fan-out
+// shaped like a flood (a script or a wide map fetching one host as fast as it can) and a crawl of one site, while
+// sitting far above what a run reading the web does.
 // Only a read that would be sent counts: a part of a page the run's pages hold sends nothing and is never counted (web's
 // Admit). Past a budget the read is refused unsent, and web_fetch answers a failed page whose words name the limit and
 // when it lifts; the run goes on, and other hosts are fetched as before.
@@ -8,8 +12,9 @@
 // The counts are this process's: the server's, for a run whose tools run in it; the runner's, for each run's own process,
 // which asks its runner (askBudgetsVia, run-child.ts) and is never told its workspace, so a run cannot name another.
 // Known limits: a runner in a process of its own counts its own runs alone, as its keyless holds are its own
-// (web-holds.ts); a host is its whole hostname, so a site's subdomains are counted apart; a run in no workspace is held
-// to its own budget alone; and the counters held are bounded (FETCH_COUNTERS_HELD), the least recently used going first.
+// (web-holds.ts); a host is its whole hostname, so a site's subdomains are counted apart; a run in no workspace and no
+// fetch group is held to its own budget alone; and the counters held are bounded (FETCH_COUNTERS_HELD), the least
+// recently used going first.
 // What it refuses is logged, `web_fetch_budget`, with ids and figures only: never the host or the URL asked.
 import { logLine } from "./print.js";
 
@@ -39,13 +44,18 @@ const MINUTES = 60;
  *  or under a budget's `minute`, so 16 bits hold it. */
 type Counter = { last: number; counts: Uint16Array; refusing: number };
 
-/** Who a read is counted for: its run, and the run's workspace where it has one. */
-export type FetchScope = { run: string; workspace?: string };
+/** Who a read is counted for: its run, and the run's workspace (else its fetch group, under the same counters) where it
+ *  has one. `grouped`: that name is the run's fetch group, not a workspace, so a refusal says it is its account's runs'
+ *  budget; the counter is the same. */
+export type FetchScope = { run: string; workspace?: string; grouped?: true };
 /** The budgets a process keeps: `admit` counts a read of `host` for `scope` and answers undefined, or refuses it in words
  *  that name the limit and when it lifts, counting nothing. */
 export type FetchBudgets = { admit(scope: FetchScope, host: string): string | undefined };
 /** A refusal as admit weighs it: whose budget, which window, its limit, and when a read fits again (epoch ms). */
-type Over = { whose: "run" | "workspace"; window: "minute" | "hour"; limit: number; lift: number };
+type Over = { whose: "run" | "workspace" | "group"; window: "minute" | "hour"; limit: number; lift: number };
+
+/** Whose budget a refusal names, as the model reads it. */
+const WHOSE: Readonly<Record<Over["whose"], string>> = { run: "this run", workspace: "this workspace's runs together", group: "this account's runs together" };
 
 /** When a read at `now` fits `limit` in `counter`'s last minute, or undefined when it fits now. The minute is a sliding
  *  one: this minute's count, and the last minute's weighted by how much of it is still within 60 s of `now`. */
@@ -82,8 +92,7 @@ function inWords(ms: number): string {
 
 /** What a refusal says on the page: whose limit, its figure and window, the host, and when it lifts. */
 function refusalWords(over: Over, host: string, now: number): string {
-  const whose = over.whose === "run" ? "this run" : "this workspace's runs together";
-  return `${whose} reached web_fetch's limit of ${over.limit.toLocaleString("en-US")} new pages a${over.window === "hour" ? "n hour" : " minute"} from ${host}, so this page was not fetched. ${host} can be fetched again in ${inWords(over.lift - now)}. A part of a page this run already holds is still read, and other hosts are fetched as before.`;
+  return `${WHOSE[over.whose]} reached web_fetch's limit of ${over.limit.toLocaleString("en-US")} new pages a${over.window === "hour" ? "n hour" : " minute"} from ${host}, so this page was not fetched. ${host} can be fetched again in ${inWords(over.lift - now)}. A part of a page this run already holds is still read, and other hosts are fetched as before.`;
 }
 
 /** Budgets kept in memory: `run` for each run, `workspace` for each workspace's runs together, at most `held` counters,
@@ -116,7 +125,8 @@ export function fetchBudgets({ now = Date.now, run = RUN_FETCH_BUDGET, workspace
       const minute = Math.floor(at / MINUTE_MS);
       const checks = [
         { whose: "run" as const, budget: run, counter: counterOf(`run\n${scope.run}\n${host}`, minute) },
-        ...(scope.workspace === undefined ? [] : [{ whose: "workspace" as const, budget: workspace, counter: counterOf(`workspace\n${scope.workspace}\n${host}`, minute) }]),
+        // A group's runs and the workspace of its name share one counter; only the words differ.
+        ...(scope.workspace === undefined ? [] : [{ whose: scope.grouped ? ("group" as const) : ("workspace" as const), budget: workspace, counter: counterOf(`workspace\n${scope.workspace}\n${host}`, minute) }]),
       ];
       let over: (Over & { counter: Counter }) | undefined;
       for (const { whose, budget, counter } of checks) {
@@ -126,7 +136,7 @@ export function fetchBudgets({ now = Date.now, run = RUN_FETCH_BUDGET, workspace
       }
       if (over) {
         if (at >= over.counter.refusing) {
-          log(logLine(FETCH_BUDGET_EVENT, { run: scope.run, ...(over.whose === "workspace" && scope.workspace !== undefined ? { workspace: scope.workspace } : {}), scope: over.whose, window: over.window, limit: over.limit, until: new Date(over.lift).toISOString() }));
+          log(logLine(FETCH_BUDGET_EVENT, { run: scope.run, ...(over.whose !== "run" && scope.workspace !== undefined ? { [over.whose]: scope.workspace } : {}), scope: over.whose, window: over.window, limit: over.limit, until: new Date(over.lift).toISOString() }));
         }
         over.counter.refusing = over.lift;
         return refusalWords(over, host, at);
@@ -179,18 +189,19 @@ export function askBudgetsVia(ask: (host: string) => Promise<unknown>): void {
 export const admitFetchOf = (run: string) => (host: string): Promise<string | undefined> => asker(host, run);
 
 /** A runner's answer to its run's process asking for `host` (run-child-host.ts "fetchBudget"): counted for the claim's
- *  run, `runId`, and its workspace, read once from the store by the runner (`workspace`); a run in none is held to its
- *  own budget alone. A host that is not a hostname's length of text, or a workspace that could not be read, throws, and
- *  the read is refused. */
-export function runnerAdmit(runId: string, workspace: () => Promise<string | null | undefined>): (host: unknown) => Promise<string | undefined> {
-  let read: Promise<string | null | undefined> | undefined;
+ *  run, `runId`, and its workspace, else its fetch group, read once from the store by the runner (`scopeOf`,
+ *  Runs.fetchScope: the name and whether a workspace or a group gave it); a run in neither is held to its own budget
+ *  alone. A host that is not a hostname's length of text, or a scope that could not be read, throws, and the read is
+ *  refused. */
+export function runnerAdmit(runId: string, scopeOf: () => Promise<{ readonly name: string; readonly by: "workspace" | "group" } | null | undefined>): (host: unknown) => Promise<string | undefined> {
+  let read: Promise<{ readonly name: string; readonly by: "workspace" | "group" } | null | undefined> | undefined;
   return async (host) => {
     if (typeof host !== "string" || host === "" || host.length > 255) throw new Error("web_fetch's budget was asked for no host");
-    read ??= workspace().catch((error: unknown) => {
+    read ??= scopeOf().catch((error: unknown) => {
       read = undefined;
       throw error;
     });
     const named = await read;
-    return budgets.admit({ run: runId, ...(typeof named === "string" ? { workspace: named } : {}) }, host);
+    return budgets.admit({ run: runId, ...(named ? { workspace: named.name, ...(named.by === "group" ? { grouped: true as const } : {}) } : {}) }, host);
   };
 }
