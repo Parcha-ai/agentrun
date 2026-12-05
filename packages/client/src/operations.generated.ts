@@ -341,7 +341,7 @@ export type SecretMeta = {
 
 export type InputIssue = {
   field: string;
-  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "built_in_web" | "not_granted" | "fallback_metadata";
+  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
   expected?: string;
   message: string;
   fix?: string;
@@ -1079,6 +1079,10 @@ export type MessageCreate = {
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
+  trigger_firing?: {
+    trigger_id: string;
+    firing_id: string;
+  };
   keys?: Record<string, string>;
 };
 
@@ -3964,6 +3968,13 @@ export type ListComposioToolkitsResponse = {
   toolkits: Array<{
     slug: string;
     name: string;
+  }>;
+  connected?: Array<{
+    toolkit: string;
+    user_id: string;
+    auth_config_id: string;
+    account_id: string;
+    label?: string;
   }>;
 };
 

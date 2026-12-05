@@ -26,7 +26,7 @@ const ROOT = process.getuid?.() === 0 && "root reads every file";
  *  saves it, built as a run's own process builds it: no seal key, its runner asked over `held` (a stand-in that answers
  *  `claudeLogin` with `handed()` and every other ask with nothing), the data folder shut as the run's user finds it.
  *  Resolves to the spec; rejects as the claim fails. `asked`: what the process asked its runner, in order. */
-async function childClaim(t, handed, asked) {
+async function childClaim(t, handed, asked, redact = heldRedactor((text) => text)) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "login-child-store-"));
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "login-child-data-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -65,7 +65,7 @@ async function childClaim(t, handed, asked) {
   let models = createModels();
   harness = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
   const deps = { env: { PATH: process.env.PATH }, data, journal: (c) => store.journal(c), store, sealKey: undefined, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }), installSettled: async () => "installed" };
-  built = await cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness, registry, setModels: (given) => (models = given) }, deps, claim);
+  built = await cliRunSpecFromLaunch(launch, { redact, harness, registry, setModels: (given) => (models = given) }, deps, claim);
   return built;
 }
 
@@ -88,6 +88,16 @@ test("a run's own process whose runner hands it no login (a claim the runner doe
     return true;
   });
   assert.ok(asked.includes("claudeLogin"), `the runner was asked: ${asked.join(", ")}`);
+});
+
+test("a run's own process carries each login token its runner hands into the run's journal cut, as its runner carries it", { skip: ROOT }, async (t) => {
+  // Made here, never real.
+  const token = ["not-a-secret", "login", "token", "Qe83Vn5Lp"].join("-");
+  const redact = heldRedactor((text) => text);
+  await assert.rejects(childClaim(t, () => ({ token: async () => token, refused: async () => {} }), [], redact), (error) => /^Claude Code \(\S+\) is not installed in /.test(error.message));
+  const carried = redact.carried("run-1");
+  assert.ok(carried, "the run carries the token");
+  assert.equal(carried(`Authorization: Bearer ${token}`), "Authorization: Bearer [redacted]");
 });
 
 /** A claim of a claude-agent run in the runner itself (a seal key), with AgentRun's own login folder turned on for this

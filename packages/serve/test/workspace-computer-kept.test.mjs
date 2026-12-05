@@ -1824,7 +1824,7 @@ test("a synced folder's park whose delta does not land keeps nothing: the comput
   one.account.computer.plant.file("/workspace/late.log", "x");
   one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
   // Archil's failure in serve's words (its own, "the disk is away", on the runner log line).
-  await assert.rejects(first.park("approval"), /^Error: the run's folder was not let go cleanly: the final sync failed \(.*late\.log: put "late\.log": Archil couldn't be reached\. Try again, or pick another place in Settings\.\), so writes since the last sync may be lost$/, "not kept; the runner logs why");
+  await assert.rejects(first.park("approval"), /^Error: the run's folder was not let go cleanly: the final sync failed \(.*late\.log: put "late\.log": Archil answered with an error \(HTTP 503\)\. Try again in a minute\. The server log has its answer\.\), so writes since the last sync may be lost$/, "not kept; the runner logs why");
   assert.deepEqual(deletes(one.account), ["c1"]);
   assert.equal(await readKept(one.store.settings, "run-1"), undefined);
   assert.equal(one.mounts.revoked, 1);

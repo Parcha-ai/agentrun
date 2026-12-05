@@ -119,7 +119,7 @@ import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, modeOf, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
@@ -323,6 +323,8 @@ const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
 const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
+/** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
+export const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -3043,7 +3045,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refuseHarness,
     // Read when a firing's message is sent (declared below, with the delete turn).
     runWrite: (agentId, runId, work) => runWrite(agentId, runId, work),
-    cutHeld: (runId, text) => cutHeld(runId, text),
+    cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
     completedOutput: async (runId: string) => {
       const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()));
@@ -3099,6 +3101,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const named = req.headers[CALLER_HEADER];
     return tokenCaller(id, typeof named === "string" ? named : undefined);
   };
+  /** Whether the launch hook's host sent this request: a server token (AGENTRUN_TOKENS) opened it, and it names no person
+   *  (no AgentRun-Caller). A key made in the console, the owner's or the console's session, or a server token sent for a
+   *  person is not the host. MessageCreate's `trigger_firing` is taken only from it (HOST_FIRING_ONLY). */
+  const byHost = (req: IncomingMessage): boolean =>
+    tokenUsed.has(req) && !keyUsed.has(req) && !byOwnerSession(req) && !byConsoleSession(req) && req.headers[CALLER_HEADER] === undefined;
   // The share host's routes (share-host.ts), with its own store under DIR/shares: a token's id owns each share, and the
   // values it holds (its keys, its tokens) refuse an upload that carries one.
   const shareRoute = options.shareHost ? shareHost({
@@ -4441,7 +4448,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const before = previous?.kind === "agentic" ? { grants: (previous.body as AgenticBody).tools ?? [], pin: previous.monidPin } : undefined;
     // The key as the server reads it (env: what it was started with, its handed secrets and its saved keys).
     const pinned = await pinMonid(tools, { key: env[MONID_KEY_ENV]?.trim(), fetch: send ?? (async () => { throw new Error("no fake of monid's API under faux"); }), signal: stopping.signal, shared: monidShared, ...(before ? { previous: before } : {}) });
-    if (pinned && "refused" in pinned) throw invalid(pinned.refused.map(({ tool, message }) => ({ field: tools.includes(tool) ? `definition.tools[${tools.indexOf(tool)}]` : "definition.tools", reason: "not_an_option", message })));
+    // A grant refused for what monid's read of it said has that cause as its reason (monid.ts): `unread`, the same save
+    // sent again may pin it; `refused`, monid refused it. One refused by this server's own rule is `not_an_option`.
+    if (pinned && "refused" in pinned) throw invalid(pinned.refused.map(({ tool, message, cause }) => ({ field: tools.includes(tool) ? `definition.tools[${tools.indexOf(tool)}]` : "definition.tools", reason: cause ?? "not_an_option", message })));
     return pinned && { monid: pinned.pin, warnings: pinned.warnings.map(({ tool, reason, message }) => ({ field: `definition.tools[${tools.indexOf(tool)}]`, reason, message })) };
   }
 
@@ -6701,11 +6710,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
         await refuseHarness(run.harness ?? DEFAULT_HARNESS);
         const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+        // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
+        // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
+        const hostFiring = body.trigger_firing !== undefined;
+        // Only the host's own request carries it (byHost): the message is written as the trigger's, into a run the caller
+        // need not own, so a key a person made, their session, or a token sent for a person never does.
+        if (hostFiring && !byHost(req)) throw new ApiError("forbidden", HOST_FIRING_ONLY, { fields: [{ field: "trigger_firing", reason: "forbidden", message: HOST_FIRING_ONLY }] });
+        if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
         const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
           const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
           const seal = await messageSeal(run, secrets);
-          const extra = unknownFields(body, MESSAGE_FIELDS);
+          const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
           if (extra.length) throw invalid(extra);
           const given = body.content;
           if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
@@ -6724,6 +6740,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const learn = body.learn;
           if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
           if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
+          if (hostFiring) {
+            // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
+            // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
+            // answers the same id, the firing's. Its launch secrets ride as a message's do.
+            const mode = modeOf(run);
+            const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
+              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
+            );
+            const { status, state } = await runStatusState(run.id);
+            return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
+          }
           // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
           // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
           // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
@@ -7418,7 +7445,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listComposioToolkits": {
         const done = new AbortController();
         res.once("close", () => done.abort());
-        return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal])), { "cache-control": "no-store" });
+        // The project's connected accounts go only to the console's page (the owner's session, or the accounts-off console
+        // session), never to an API token (one an API-only server lets list the toolkits), as every account of the
+        // project may be someone else's.
+        const asOwner = byOwnerSession(req) || byConsoleSession(req);
+        return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal]), asOwner), { "cache-control": "no-store" });
       }
       case "saveComposioServer": {
         // The name is checked before Composio is called: a refused name leaves nothing made there.

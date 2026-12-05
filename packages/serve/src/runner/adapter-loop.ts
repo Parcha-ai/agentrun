@@ -58,7 +58,7 @@ const outputRetried = (entries: readonly { readonly kind?: string; readonly data
   return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
 };
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
-import { type HeldRedact, mustHold, requestCut } from "./redact.js";
+import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
@@ -2081,6 +2081,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (deps.signal.aborted) ledgerAbort.abort(deps.signal.reason);
     deps.signal.addEventListener("abort", signalAbort, { once: true });
     let fault: KernelFault | undefined;
+    /** A turn its harness ended failed, on the run's log with the run's id, cut and bounded as its summary is: a CLI
+     *  harness's own log (its process's stderr) may never reach the runner's, and its error says why the run failed. */
+    const turnFailedLine = (harnessId: string, said: string, then: string): void =>
+      options.log?.(`run ${claim.runId}: its ${harnessId} turn failed (${then}): ${said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "no error given"}`);
     /** The run's own computer was recorded in its journal on this claim (AdapterRun.computerMade): once per claim. */
     let computerTold = false;
     try {
@@ -2126,7 +2130,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // What was spent beside them on the run's behalf (its spec's runCap.beside) is read with them at each admission
         // (runBooking), the spec's once it is known.
         const besideNow = async (): Promise<number | null> => (specNow?.runCap?.beside ? await specNow.runCap.beside() : 0);
-        const sessions = Object.assign(journalSessions(harness, withAbortSignal(ledgerAbort.signal, BACKGROUND_CONTEXT), { flush: () => deps.flush(), claim }), { beside: besideNow });
+        // A CLI's native journal on these sessions cuts what the run carries before it names a record (carriedRecordCut).
+        const sessions = Object.assign(journalSessions(harness, withAbortSignal(ledgerAbort.signal, BACKGROUND_CONTEXT), { flush: () => deps.flush(), claim, cut: carriedRecordCut(deps.redact, claim.runId) }), { beside: besideNow });
         // The same sessions as the run's cap reads them, for the readers of the spend it judges beside it (the end past the
         // cap, a paid call's pause as it lands, the wrap-up's gate and its note's rest): on a run with rates (its spec's runCap.rateOf, limits.rates), each charge
         // at its provider's rate and what was spent beside them at the rate of a charge naming none (the kernel's
@@ -3349,7 +3354,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [journalOf, rootOf] = [harness, root];
           if (!named || !journalOf || !rootOf || !gate || gate.sealed) return;
           const [kind, data] = answer === "allow"
-            ? [LEARNED_ALLOWED, { call: call.callId }]
+            ? [LEARNED_ALLOWED, { call: call.callId, workflow: named.workflow, digest: named.digest }]
             : [LEARNED_NODES, (learnedCallRan(await entriesOf(gate.journal, rootOf.id, context), call.callId, call.replayed === true) ? failedRecord : refusedRecord)(call.callId, named.workflow, named.digest, "agent")];
           await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind, data: data as unknown as JsonValue }), context).catch(unlessSealed);
         };
@@ -3938,6 +3943,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // queued message's turn runs, and the failure stays in the timeline as the error row a chat keeps before a good
             // answer (the same row the run's end would have written).
             const said = outcome.error?.trim() ?? "";
+            turnFailedLine(spec.adapter.id, said, "its queued message runs next");
             const rootId = root.id;
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
@@ -3952,6 +3958,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the run in those words, bounded; serve redacts a run's summary as it serves it, as every summary. With none,
             // the loop's own words.
             const said = outcome.error?.trim();
+            turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : `the run gave no answer (${outcome.status})` };
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.

@@ -185,6 +185,22 @@ test("a tool whose schema Codex would drop or retype (a not) is refused on codex
   assert.equal((await retried(api)("POST", "/agents",agent("codex-name", { harness: "codex", tools: ["mcp:fake/name"] }))).status, 201, "codex takes a bound it only strips");
 });
 
+test("a tool whose schema holds two shapes Codex would drop or retype is refused with both named, in one save, and the server's read says both", async (t) => {
+  const { api } = await serve(t);
+  const fake = await startFakeMcp({ token: TOKEN });
+  const twice = { type: "object", properties: { name: { type: "string", not: { const: "root" } }, tags: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } }, required: ["name"] };
+  fake.tools.tag = { description: "Tags anyone but root.", input: twice, run: () => ({ content: [{ type: "text", text: "tagged" }] }) };
+  await addFake(t, api, "fake", fake);
+  const refused = await retried(api)("POST", "/agents", agent("codex-tag", { harness: "codex", tools: ["mcp:fake/tag"] }));
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  const [issue, ...more] = refused.body.error.fields;
+  assert.deepEqual(more, [], "one blocker for the one grant");
+  const both = "The tool mcp:fake/tag cannot be offered on codex: /properties/name/not: not is not supported by Codex 0.164.0 (it drops or retypes it); /properties/tags/patternProperties: patternProperties is not supported by Codex 0.164.0 (it drops or retypes it).";
+  assert.equal(issue.message, both);
+  const listed = (await api("GET", "/settings/mcp-servers/fake")).body.tools.find((tool) => tool.name === "tag");
+  assert.equal(listed.grant_problems.codex, both, "the saved server's read names both, in the save's words");
+});
+
 test("a tool whose header declaration the server made unsendable since: saving the agent again is refused in words, naming it, the revision keeps its pin, and nothing is sent", { timeout: 90_000 }, async (t) => {
   const { api } = await serve(t, { faux: FAUX_MCP, harnesses: true });
   const fake = await startFakeMcp({ token: TOKEN });

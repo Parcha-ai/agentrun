@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { EffectFailure, Fatal, foldSession, INTERRUPTED_TEXT, KERNEL_RECORDS, openDrive, readBlobs, Restart, sha256Hex, writeBlob } from '@parcha/agentrun-kernel/kernel';
 import { SessionFenced } from '@parcha/agentrun-kernel';
 import { BuiltinCalls, NativeJournal, placeSubmissions, readJournal, recoveryNote, toolBridge, toolKey, transcriptOf } from '@parcha/agentrun-kernel/process';
+import { serialWriter } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
 /** One process's drive: it takes the session (every earlier drive's writer is fenced from now on), then opens on it. */
@@ -91,6 +92,75 @@ test('the copied journal keeps native records across drives, a large one as a bl
   assert.deepEqual(transcriptOf(next.state()).map((r) => r.data.text), ['hello']);
   // The journal resumes where the log left off.
   assert.equal(new NativeJournal(next).length('rollout:t'), 2);
+});
+
+test('a journal blob whose pieces were changed after the write, or never written, fails the read in words that tell the two apart', async () => {
+  /** The store, its writes of blob pieces passed through `change` (each piece's record, or undefined to write none). */
+  const changing = (change) => {
+    const store = memorySessionStore();
+    return {
+      ...store,
+      async open(key) {
+        const writer = await store.open(key);
+        return { ...writer, append: (records) => writer.append(records.map((r) => (r.kind === 'kernel.blob' ? change(r) : r)).filter(Boolean)) };
+      },
+    };
+  };
+  const big = 'y'.repeat(40_000);
+  const readAfter = async (store) => {
+    const journal = new NativeJournal(await open(store));
+    journal.append('rollout:t', { line: big });
+    await journal.flush();
+    return readJournal(await open(store), 'rollout:t');
+  };
+  const name = /journal blob [0-9a-f]{64} \(rollout:t #0\)/;
+  // A writer below the journal cut a piece's text after it was named (as a runner's cut of a run's own keys may).
+  const cut = changing((r) => ({ ...r, data: { ...r.data, text: '[redacted]' } }));
+  await assert.rejects(readAfter(cut), (error) => error instanceof Fatal && name.test(error.message) && /is in run-1 \(kernel\.blob records\), but its pieces no longer join to text with that hash: they were changed after the journal wrote them/.test(error.message));
+  const dropped = changing(() => undefined);
+  await assert.rejects(readAfter(dropped), (error) => error instanceof Fatal && name.test(error.message) && /is missing from run-1 \(kernel\.blob records\)$/.test(error.message));
+});
+
+test('a session writer\'s cut reaches every native journal on its drives, serialized or not, before a record is named', async () => {
+  // A store that cuts what it is handed, as a runner cuts a run's own keys from every commit, and hands the same cut to
+  // the journal on its writers: the stored pieces are then the text the record was named by.
+  const KEY_TEXT = 'not-a-secret-carried-0123456789';
+  const cutText = (text) => text.split(KEY_TEXT).join('[redacted]');
+  const cutData = (data) => (typeof data === 'string' ? cutText(data) : Array.isArray(data) ? data.map(cutData) : data && typeof data === 'object' ? Object.fromEntries(Object.entries(data).map(([k, v]) => [k, cutData(v)])) : data);
+  const cutting = (wrap) => {
+    const store = memorySessionStore();
+    return {
+      ...store,
+      async open(key) {
+        const writer = await store.open(key);
+        return wrap({ ...writer, cut: cutData, append: (records) => writer.append(records.map((r) => ({ ...r, data: cutData(r.data) }))) });
+      },
+    };
+  };
+  const big = `${'y'.repeat(40_000)} key=${KEY_TEXT}`;
+  for (const [how, wrap] of [['as opened', (writer) => writer], ['serialized', serialWriter]]) {
+    const store = cutting(wrap);
+    const drive = await open(store);
+    assert.equal(typeof drive.cut, 'function', `${how}: the drive carries its writer's cut`);
+    const journal = new NativeJournal(drive);
+    journal.append('rollout:t', { line: big });
+    journal.append('rollout:t', { line: `short key=${KEY_TEXT}` });
+    await journal.flush();
+    const [blob] = journal.records('rollout:t').filter((r) => r.blob);
+    assert.equal(blob.blob, await sha256Hex(JSON.stringify({ line: cutText(big) })), `${how}: named by its cut text`);
+    const read = await readJournal(await open(store), 'rollout:t');
+    assert.deepEqual(read.map((r) => r.data.line), [cutText(big), 'short key=[redacted]'], `${how}: read back cut, no Fatal`);
+  }
+  // A journal handed its own cut uses it over the drive's; a drive with none writes records as they come.
+  const plain = memorySessionStore();
+  const own = new NativeJournal(await open(plain), { cut: cutData });
+  own.append('rollout:t', { line: big });
+  await own.flush();
+  assert.equal((await readJournal(await open(plain), 'rollout:t'))[0].data.line, cutText(big));
+  const none = new NativeJournal(await open(plain));
+  none.append('rollout:u', { line: big });
+  await none.flush();
+  assert.equal((await readJournal(await open(plain), 'rollout:u'))[0].data.line, big);
 });
 
 test('the copied tool bridge runs a never call once, and after a crash the recovery note says it may have taken effect', async () => {
