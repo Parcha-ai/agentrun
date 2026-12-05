@@ -740,6 +740,35 @@ test("a Claude Code pane on the same loop: its CLI started by a person's termina
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+for (const [given, bound, why] of [
+  [undefined, "32000", "none set: the pane's own bound"],
+  ["8000", "8000", "a lower one set wins"],
+  ["64000", "32000", "a higher one set is held to the pane's"],
+  ["many", "32000", "one that is no number is not read"],
+]) {
+  test(`a Claude Code pane's CLI asks for at most 32000 output tokens a request (CLAUDE_CODE_MAX_OUTPUT_TOKENS), so each request's hold on the run's cap is at most that much output: ${why}`, { timeout: 120_000 }, async (t) => {
+    const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+    const { WebSocket } = await import("ws");
+    const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
+    const { server, logged } = await paneRun(t, {
+      launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+      hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
+      ...(given === undefined ? {} : { hostEnv: { CLAUDE_CODE_MAX_OUTPUT_TOKENS: given } }),
+    });
+    const said = () => logged.join("\n");
+    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+    const [, told] = await until(() => /NEW conv-\d+ OUTPUT (\S+)/.exec(screen.written), `the CLI's start on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    await done;
+    assert.equal(told, bound, `the CLI's CLAUDE_CODE_MAX_OUTPUT_TOKENS, ${given ?? "none"} set`);
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
+
 test("an agy pane on the same loop: its conversation's state (its files under agy's home, not its -shm) kept in the run's journal; parked, an attach wakes it on a home rebuilt from the journal and the next terminal goes on with that conversation", { timeout: 120_000 }, async (t) => {
   const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
   const { WebSocket } = await import("ws");

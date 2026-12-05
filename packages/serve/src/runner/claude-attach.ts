@@ -61,6 +61,20 @@ export const PANE_SH = servePath("dist/runner/pane-sh.js");
  *  prefix's program imports nothing (a test holds the two equal). */
 export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
 
+/** The most output tokens a pane's Claude Code asks for in one request (its CLAUDE_CODE_MAX_OUTPUT_TOKENS). The run's cap
+ *  holds each request's output bound until the request is booked, and a request the CLI drops part way (an Esc) or whose
+ *  stream ends with no usage is booked at up to that hold: the CLI's own bound (128000 for a model that thinks) let one Esc
+ *  spend nearly all a capped run had left. */
+export const CLAUDE_PANE_OUTPUT_TOKENS = 32_000;
+
+/** The output bound a pane's Claude Code is started with: CLAUDE_CODE_MAX_OUTPUT_TOKENS as the claim's environment sets it
+ *  (the server's, or an agent's secret of that name) where it is a whole number below the pane's own, else the pane's. */
+export function claudePaneOutputTokens(env: NodeJS.ProcessEnv): number {
+  const set = env.CLAUDE_CODE_MAX_OUTPUT_TOKENS?.trim();
+  const tokens = set && /^\d+$/.test(set) ? Number(set) : Number.NaN;
+  return Number.isSafeInteger(tokens) && tokens >= 1 && tokens < CLAUDE_PANE_OUTPUT_TOKENS ? tokens : CLAUDE_PANE_OUTPUT_TOKENS;
+}
+
 export type ClaudeAttachOptions = PtyPaneCommon & {
   /** Claude Code's home (HOME): its conversations under claudeProjectFolder(cwd), kept by the caller. Its settings are
    *  written fresh here. Never removed here. */
@@ -71,6 +85,8 @@ export type ClaudeAttachOptions = PtyPaneCommon & {
   /** The conversation the journal's last piece grew (its id): the one a new terminal goes on with when no conversation
    *  has grown on this claim. */
   readonly latest?: string;
+  /** The most output tokens a request asks for (claudePaneOutputTokens): CLAUDE_PANE_OUTPUT_TOKENS when not given. */
+  readonly outputTokens?: number;
   /** The run's effort (low, medium, high): Claude Code's. */
   readonly effort?: string;
   /** What the model is told beside Claude Code's own system prompt (the agent's repository, as found or made). */
@@ -251,6 +267,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         ANTHROPIC_DEFAULT_SONNET_MODEL: opts.route.model,
         ANTHROPIC_DEFAULT_OPUS_MODEL: opts.route.model,
         CLAUDE_CODE_SUBAGENT_MODEL: opts.route.model,
+        CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.outputTokens ?? CLAUDE_PANE_OUTPUT_TOKENS),
         CLAUDE_CODE_SHELL_PREFIX: prefix,
         CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
