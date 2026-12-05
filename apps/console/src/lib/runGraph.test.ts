@@ -1,7 +1,7 @@
 import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchPausedRun, batchRunAt, kybRun } from "@/demo/dwf/runs";
-import { itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
+import { type Effect, itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, stoppedBy, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
 
 const MAP = "/root/steps/0";
 
@@ -136,5 +136,24 @@ describe("itemLabel", () => {
     for (const it of g.nodes[MAP].items!) delete it.label;
     expect(itemLabel(g, MAP, 0)).toBe("coi-bramblewood.pdf");
     expect(itemLabel(g, MAP, 19)).toBeUndefined();
+  });
+});
+
+describe("what stopped a cut call", () => {
+  const workflow = { v: 2, root: { node: "parallel", label: "both", branches: [
+    { node: "call", label: "fetch", via: "tool", tool: "t", args: {}, out: "O", as: "a", deadline_s: 9 },
+    { node: "call", label: "draw", via: "tool", tool: "t", args: {}, out: "O", as: "b", deadline_s: 9 },
+  ] } };
+  const graph = workflowGraph(workflow);
+  const call = (node: string, status: string): Effect => ({ node, executionPath: node, item: null, tool: "t", status, input: {}, output: null, error: "The operation was aborted" });
+  const run = (effects: Effect[]): RunGraph => ({ run: { id: "r", agent: "a", revision: "1", status: "failed", paused: false, startedAt: "2026-10-30T00:00:00Z", endedAt: "2026-10-30T00:00:09Z" },
+    workflow, graph, decisions: [], effects, nodes: {}, totals: { cost_usd: 0, decisions: 0, effects: effects.length, elapsed_ms: 9000 } });
+  it("names another node's failed call outside a map, and nothing when none failed or the call was not cut", () => {
+    const [a, b] = graph.nodes.filter((n) => n.kind === "call").map((n) => n.path);
+    const cut = call(a, "stopped");
+    expect(stoppedBy(run([cut, call(b, "failed")]), cut)).toBe('"draw"');
+    expect(stoppedBy(run([cut, call(b, "done")]), cut)).toBeUndefined();
+    const ok = call(a, "done");
+    expect(stoppedBy(run([ok, call(b, "failed")]), ok)).toBeUndefined();
   });
 });

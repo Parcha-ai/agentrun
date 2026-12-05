@@ -235,22 +235,26 @@ export const toneOf = (outcome: string | undefined) => {
 
 /** How sure a decision is of what it decided, as a probability: a route's or a choice's confidence, else that of its least
  *  sure yes/no (the probability of the answer it took). With the question it belongs to, for the cell's title. */
-function decidingP(d: Decision): { p: number; note: string } | undefined {
+function decidingP(d: Decision): { p: number; note: string; answer: string } | undefined {
   if (d.status !== "answered" || !d.answers) return undefined;
   const a = d.action as { taken?: string } | null;
   const branch = d.answers.branch;
-  if (a && typeof a === "object" && a.taken && branch?.type === "choice") return { p: branch.confidence, note: `${d.kind} confidence` };
-  let worst: { p: number; note: string; sure: number } | undefined;
+  if (a && typeof a === "object" && a.taken && branch?.type === "choice") return { p: branch.confidence, note: `${d.kind} confidence`, answer: a.taken };
+  let worst: { p: number; note: string; sure: number; answer: string } | undefined;
   for (const [id, x] of Object.entries(d.answers)) {
-    const v = x.type === "noul" ? { p: Math.max(x.noul, 1 - x.noul), note: `${id}: ${x.noul >= 0.5 ? "yes" : "no"}, P(yes) ${x.noul.toFixed(2)}`, sure: Math.abs(x.noul - 0.5) } : x.type === "choice" || x.type === "score" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5 } : undefined;
+    const yes = x.type === "noul" ? (x.noul >= 0.5 ? "yes" : "no") : "";
+    const v = x.type === "noul" ? { p: Math.max(x.noul, 1 - x.noul), note: `${id}: ${yes}, P(yes) ${x.noul.toFixed(2)}`, sure: Math.abs(x.noul - 0.5), answer: yes }
+      : x.type === "choice" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5, answer: optionName(d, id, x.choice) }
+      : x.type === "score" ? { p: x.confidence, note: `${id} confidence`, sure: x.confidence - 0.5, answer: String(x.score) } : undefined;
     if (v && (!worst || v.sure < worst.sure)) worst = v;
   }
-  return worst && { p: worst.p, note: `least sure: ${worst.note}` };
+  return worst && { p: worst.p, note: `least sure: ${worst.note}`, answer: worst.answer };
 }
 
 /** A map item's outcome: the branch its last route took (the server's per-item branches, else a judged route's own
- *  decision), the probability behind it, and its tone; a failed or held item is bad or warn whatever it decided. */
-export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMark, "outcome" | "p" | "pNote" | "tone"> {
+ *  decision), the probability behind it, and its tone; a failed or held item is bad or warn whatever it decided. With
+ *  no outcome, `pAnswer` is the answer the probability is of (a judge's "no"), so it never reads alone. */
+export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMark, "outcome" | "p" | "pNote" | "pAnswer" | "tone"> {
   const order = bodyOf(g.graph, map);
   const rank = (p: string | null) => (p ? order.indexOf(p) : -1);
   const mine = g.decisions.filter((d) => d.item === it.index && !!d.node?.startsWith(`${map}/body`)).sort((a, b) => rank(a.node) - rank(b.node));
@@ -265,7 +269,7 @@ export function itemOutcome(g: RunGraph, map: string, it: RunItem): Pick<ItemMar
   const deciding = (from && mine.filter((d) => d.node === from).at(-1)) || mine.filter((d) => d.status === "answered").at(-1);
   const dp = deciding ? decidingP(deciding) : undefined;
   const tone = it.status === "failed" ? "bad" : it.status === "needs_review" || it.status === "escalated" ? "warn" : toneOf(outcome);
-  return { ...(outcome ? { outcome } : {}), ...(dp ? { p: dp.p, pNote: dp.note } : {}), ...(tone ? { tone } : {}) };
+  return { ...(outcome ? { outcome } : {}), ...(dp ? { p: dp.p, pNote: dp.note } : {}), ...(dp && !outcome && dp.answer ? { pAnswer: dp.answer } : {}), ...(tone ? { tone } : {}) };
 }
 
 /** A map item's name: the server's label, else what its first tool call was given (a file's path, a page's URL). */
@@ -276,6 +280,21 @@ export function itemLabel(g: RunGraph, map: string, index: number): string | und
   const input = e?.input as { path?: unknown; url?: unknown } | null | undefined;
   const named = input?.path ?? input?.url;
   return typeof named === "string" ? named : undefined;
+}
+
+/** What a cut (stopped) call's run says failed beside it, in words: a failed item of the call's own map (`item 3
+ *  (no-such-file.pdf)`), else another node's failed call or decision (`"pages" on item 3`). Undefined when the graph
+ *  shows no failure (the run was stopped or cancelled), and for a call that was not cut. */
+export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
+  if (e.status !== "stopped") return undefined;
+  const item = (map: string, index: number) => { const label = itemLabel(g, map, index); return `item ${index + 1}${label ? ` (${label})` : ""}`; };
+  const map = e.node ? g.graph.nodes.find((n) => n.kind === "map" && e.node!.startsWith(`${n.path}/body`))?.path : undefined;
+  const sibling = map && e.item !== null ? g.nodes[map]?.items?.find((it) => it.status === "failed" && it.index !== e.item) : undefined;
+  if (map && sibling) return item(map, sibling.index);
+  const failed = [...g.effects.filter((x) => x !== e && x.status === "failed"), ...g.decisions.filter((d) => d.status === "failed")].find((x) => x.node);
+  if (!failed) return undefined;
+  const label = g.graph.nodes.find((n) => n.path === failed.node)?.label ?? failed.node!;
+  return `"${label}"${failed.item !== null ? ` on item ${failed.item + 1}` : ""}`;
 }
 
 /** Counts of a map's items by state. */
