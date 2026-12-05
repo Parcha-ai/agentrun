@@ -22,6 +22,7 @@ import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
 import { preRouteOf } from './pre-routes.js';
+import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, type LearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
@@ -140,6 +141,7 @@ import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelO
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
+import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
 import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
@@ -223,7 +225,7 @@ import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oa
 import { type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { appPermissionWarnings } from "./template-github-permissions.js";
-import { scopedShown, templateApplied, templateTriggerSecret, templateWebhookSecrets, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { scopedShown, templateApplied, templateTriggerGivenSecret, templateTriggerSecret, templateWebhookSecrets, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore } from "./server-secrets-store.js";
@@ -243,9 +245,9 @@ import { SCHEME_NAMES } from "./trigger-signatures.js";
 import { permissionFrom, pinnedEffect, toolEffect } from "./tool-gate.js";
 import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
-import type { LaunchHook } from "./trigger-launch-hook.js";
+import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { applyBodyOf, NOT_GRANTED, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TemplateRegistry, type TemplatesDeps } from "./templates.js";
+import { applyBodyOf, NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
@@ -1013,6 +1015,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/triggers\/([^/]+)\/conversations\/([^/]+)$/, name: "getTriggerConversation" },
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)\/release$/, name: "releaseTriggerFiring" },
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "rotateTriggerSecret" },
+  { method: "PUT", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "setTriggerSecret" },
   { method: "GET", pattern: /^\/templates$/, name: "listTemplates" },
   { method: "POST", pattern: /^\/templates\/import$/, name: "importTemplate" },
   { method: "GET", pattern: /^\/marketplace\/templates$/, name: "listMarketplaceTemplates" },
@@ -1277,7 +1280,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       runs: { stop: true, cancel: true, kill: false, list: true, kinds: ["agentic", "workflow"], pause_workflow_runs: true, graph: true },
       messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true },
       timeline: { long_poll: true, sse: true, live_rows: true, live_workflow_rows: false },
-      files: { upload: true, read: true, range: true, during_run: true },
+      /** `content`: a ready upload's bytes are read at GET /v2/files/{file_id}/content with a server token (file-content.ts). */
+      files: { upload: true, read: true, range: true, during_run: true, content: true },
       /** Whether a request's workspace keeps it to its own agents, runs, imported packages and files (workspace-scope.ts):
        *  the header that names it, `enforced` on an API-only server alone and `required_for_tokens` when a token must send
        *  it (both set at the answer, as api_keys.routes is), `echoed` where every answer served in a workspace names it in
@@ -1328,6 +1332,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
       tool_quotas: true,
+      /** A tool quota takes `check: true` (tool-quotas.ts): each call it covers is put to the launch hook's host, with its
+       *  arguments, once it would run, and runs only on the host's allow. Only on a server with a launch hook, which its
+       *  answer says (the capabilities route); false here, where no server's options are read. */
+      tool_quota_check: false as boolean,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** DELETE /caller (caller/1): the key that carries the request revokes itself, as `agentrun logout` does. */
@@ -1539,8 +1547,10 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // that is no number of ms stops the start, naming its variable.
   const listerTimes = listerTimesOf(process.env);
   if (typeof listerTimes === "string") throw new Error(listerTimes);
-  // The template packages, each checked whole (templates.ts readPackage): a broken one stops the start.
+  // The template packages, each checked whole (templates.ts readPackage, and a workflow package's workflow:
+  // checkWorkflowPackage): a broken one stops the start.
   const templates = readPackages(options.templates);
+  for (const pkg of templates) await checkWorkflowPackage(pkg, join(options.templates ?? TEMPLATES_DIR, pkg.name));
   // One server per data root: the store's owner lock (StoreOwned), then the data root's own (server-lock.ts), both taken
   // when startHolding opens the store; a data directory an earlier version wrote is refused there too
   // (StoreFromEarlierVersion), in words, to start fresh. No oldHomes/oldLayout checks, no migration.
@@ -1920,8 +1930,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined });
   // An API-only server with no hook keeps nothing its agents learn: its start's launch_hook_off line names it
   // (launch-hook-off.ts), and capabilities.learning says it too (kept: false), for the console.
+  // The same host answers a run's tool checks (tool-quotas.ts `check`) on any server with a launch hook, API-only or not:
+  // its relay and its in-process answer are kept wherever there is a hook.
   let learningJudgeStop: (() => Promise<void>) | undefined;
-  if (options.apiOnly && options.launchHook) {
+  if (options.launchHook) {
     const unbeside = besideLearningJudge(data, options.launchHook);
     const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
@@ -3091,6 +3103,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const key = apiKeys.used(header);
     if (key !== undefined && req) keyUsed.set(req, key);
     return started || key !== undefined;
+  };
+  /** A ready upload's bytes (file-content.ts), for the host's server token alone (byHost): a key made in the console, the
+   *  console's page session (whose cookie answerPage made the token's Bearer) and a server token sent for a person
+   *  (AgentRun-Caller) are refused there, and a credential that opens nothing is logged as any route's is. */
+  const fileContent = (req: IncomingMessage, res: ServerResponse, raw: string): Promise<void> => {
+    const header = req.headers.authorization;
+    const opener: ContentOpener = byOwnerSession(req) || byConsoleSession(req) ? "session" : startToken(header, req) ? (byHost(req) ? "token" : "person") : header === undefined ? "none" : bearer(header, req) ? "key" : "wrong";
+    if (opener === "none" || opener === "wrong") authFailed(raw, opener === "none" ? "no_credential" : "wrong_token");
+    return answerFileContent(req, res, raw, opener, uploadsHere);
   };
   /** Who a run this request starts is started for (run-caller.ts), read once its credential was checked: the console's
    *  sessions stand for the server's first token; then a key made in the console; then a server token, with the person
@@ -4466,11 +4487,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** The definition an apply with agent_id writes onto agent `entry` from its package's `definition`: its id and name are
    *  the agent's own, kept from its creation, and its description is the agent's as it is now (an edit may have changed
    *  it; the package's never overwrites it); a package that names no tools gets those its agent's place
-   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. */
-  const updateDefinition = (entry: AgentEntry, definition: Json): Json => {
+   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. An agent
+   *  whose workflow package became agentic again has no box of its own (its workflow ran on the runner): it is placed as a
+   *  fresh apply places a new agent (createAgentOf's fallbackPlace), with that place's tools. */
+  const updateDefinition = async (entry: AgentEntry, definition: Json): Promise<Json> => {
     const kept = Object.fromEntries(Object.entries(definition).filter(([key]) => key !== "name" && key !== "description"));
     const current = (entry.revision?.body ?? {}) as { place?: unknown };
-    const tools = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined ? defaultToolsAt(kept.place ?? current.place) : undefined;
+    const unnamed = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined;
+    if (unnamed && kept.place === undefined && entry.revision?.kind === "workflow") {
+      const place = await fallbackPlace("agentic", NEW_AGENT_TOOLS);
+      const tools = defaultToolsAt(place);
+      return tools ? { ...kept, place, tools: [...tools] } : kept;
+    }
+    const tools = unnamed ? defaultToolsAt(kept.place ?? current.place) : undefined;
     return tools ? { ...kept, tools: [...tools] } : kept;
   };
 
@@ -4634,12 +4663,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!missing.length && !p.unsaved.some((need) => need.required)) {
       let revision: NewRevision;
       if (p.onto) {
-        const edit = checkDefinitionBody({ ...p.made.agent, definition: updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
+        const edit = checkDefinitionBody({ ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
         revision = editOn(p.onto, edit.definition, edit.skills, edit.note, true);
       } else {
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
       }
+      // A workflow package's workflow, its parameters filled, is checked there as its save checks it (saveRefusals'
+      // workflowIssues): a parameter can make a workflow its save refuses (two nodes of one label), and the plan says so first.
       const workspace = p.onto ? (await store.agents.workspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
       await saveRefusals(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? false : p.toolsUnnamed, workspace, asker: "package" });
     }
@@ -4835,7 +4866,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return [[i, keptOn ? { ...skip, message: `${skip.message} The agent's trigger ${keptOn.id} of that name ${kept}.` } : skip] as const];
     }));
     const unmade = (i: number) => emptyFeeds.has(i) || hostless.has(i);
-    const refusedTriggers = madeTriggerIssues(made.triggers, options.triggerClock?.now() ?? Date.now(), pkg.inputSchema).filter((issue) => !unmade(Number(/^triggers\.(\d+)\./.exec(issue.field)?.[1])));
+    // A workflow package's triggers start its workflow's runs, so each input is checked against the workflow's own input,
+    // filled as the apply fills it.
+    const flowInputs = pkg.workflow ? await workflowTriggerInputIssues((made.agent.definition as Json).workflow as Json, made.triggers) : [];
+    const refusedTriggers = [...madeTriggerIssues(made.triggers, options.triggerClock?.now() ?? Date.now(), pkg.inputSchema, Boolean(pkg.workflow)), ...flowInputs].filter((issue) => !unmade(Number(/^triggers\.(\d+)\./.exec(issue.field)?.[1])));
     if (refusedTriggers.length) throw invalid(refusedTriggers);
     // POST /agents' and POST /triggers' own body limit: parameters filled in more than once can grow a package past it.
     for (const one of [made.agent, ...made.triggers]) if (Buffer.byteLength(JSON.stringify(one)) > MAX_BODY) throw new ApiError("payload_too_large", `the ${pkg.name} template, its parameters filled in, makes a body over ${MAX_BODY} bytes`, { details: { limit: "max_body_bytes" } });
@@ -4855,8 +4889,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Composio was made from that part. Read before the revision is written; neither holds a sealed value.
     const resent = new Map<number, Source>();
     const remade = new Set<number>();
+    // Whether a webhook source's secret is its sender's to give (Stream's), never made here.
+    const givesSecret = (source: unknown) => Boolean(adapters.find((one) => one.id === "webhook")?.givenSecret?.(source as Source));
     for (const [i, trigger] of made.triggers.entries()) {
       const was = unmade(i) ? undefined : hadByName.get(String(trigger.name).trim());
+      // A webhook whose secret moves between one made here and one its sender gives (standard or github to stream, or
+      // back): no PATCH moves it (triggers.ts), so it is made again, as a trigger of another kind is.
+      if (was && isObject(trigger.source) && trigger.source.kind === "webhook" && isObject(was.source) && was.source.kind === "webhook") {
+        if (givesSecret(trigger.source) !== givesSecret(was.source)) remade.add(i);
+        continue;
+      }
       if (!was || !isObject(trigger.source) || trigger.source.kind !== "composio" || !isObject(was.source) || was.source.kind !== "composio") continue;
       try {
         resent.set(i, composioTriggers.resent(was.source as Source, was.id, trigger.source as Source));
@@ -4879,7 +4921,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (was.templateId === null && kind === wasKind && !remade.has(i)) return [];
       const why = was.templateId !== null
         ? `is another template package's (${was.templateId}), not the ${pkg.name} template's`
-        : `is not the ${pkg.name} template's, and keeping it would mean removing it and making it again: ${kind === wasKind ? "its Composio server, event or config differs from the package's" : `it is a ${wasKind} trigger, and the package's is a ${kind} one`}`;
+        : `is not the ${pkg.name} template's, and keeping it would mean removing it and making it again: ${kind === wasKind ? (kind === "webhook" ? "its secret would move between one this server makes and one its sender gives" : "its Composio server, event or config differs from the package's") : `it is a ${wasKind} trigger, and the package's is a ${kind} one`}`;
       return [{ field: `triggers.${i}.name`, reason: "not_allowed", message: `The agent's trigger ${was.name} ${why}. Nothing was changed: rename or delete that trigger, then apply the template again.` }];
     });
     if (notOurs.length) throw new ApiError("name_taken", notOurs.length === 1 ? notOurs[0]!.message : `${notOurs.length} of the agent's triggers have the names of the ${pkg.name} template's and are not its own. Nothing was changed: rename or delete each, then apply the template again.`, { fields: notOurs });
@@ -4908,7 +4950,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // agent's own: the package's never replace them), but what the package owns and leaves out is gone (fromPackage); only onto the
     // revision it read, else 412 with nothing changed. A fresh apply makes the agent as POST /agents does.
     const { entry, warnings } = onto
-      ? await reviseAgentOf(onto, { ...made.agent, definition: updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null }).catch((error: unknown) => {
+      ? await reviseAgentOf(onto, { ...made.agent, definition: await updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null }).catch((error: unknown) => {
         if (error instanceof ApiError && error.code === "precondition_failed") throw new ApiError("precondition_failed", `The agent ${onto.agent.id} changed while this apply of the ${pkg.name} template read it (an edit, or another apply, wrote a revision): nothing was changed. Apply it with agent_id again to update the agent as it is now.`);
         throw error;
       })
@@ -5011,8 +5053,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // not the agent's, so nothing is said of it.
     const ticked = saved.map((need) => ({ ...need, tools: need.tools.filter((tool) => grants.includes(mcpToolName(need.server, tool))) }));
     const appShort = await appPermissionWarnings({ name: pkg.name, mcp: ticked }, (server) => metaOf(server, workspace)?.auth === "github_app", () => githubConnect.installationPermissions(stopping.signal));
-    // A webhook trigger's secret is in no apply answer: each one's warning sends the person to the console for it.
-    const hooks = made.triggers.flatMap((trigger, i) => (!hostless.has(i) && isObject(trigger.source) && trigger.source.kind === "webhook" ? [templateTriggerSecret(i)] : []));
+    // A webhook trigger's secret is in no apply answer: each one's warning sends the person to the console for it. One
+    // whose sender makes its secret (Stream's) has none until the owner gives it: its warning says to, and until then its
+    // hook refuses. One an update kept that already holds its sender's secret works as it is, so nothing is said of it.
+    const hooks: InputIssue[] = made.triggers.flatMap((trigger, i): InputIssue[] => {
+      if (hostless.has(i) || !isObject(trigger.source) || trigger.source.kind !== "webhook") return [];
+      const given = adapters.find((one) => one.id === "webhook")?.givenSecret?.(trigger.source as Source);
+      // Made again (its secret moved between one made here and its sender's): a new trigger, so its hook URL is new too.
+      const moved: InputIssue[] = remade.has(i) ? [{ field: `triggers.${i}`, reason: NOT_SET_UP, message: `The trigger ${String(trigger.name).trim()} was made again, since its secret now ${given ? `comes from ${given.sender}` : "is made here"}: its hook URL is new, so point its sender at the new one.` }] : [];
+      if (!given) return [...moved, templateTriggerSecret(i)];
+      const kept = answered.find((one) => one.name === String(trigger.name).trim());
+      const held = kept ? (withSecretOf({ id: kept.trigger_id, source: trigger.source as { kind: string } }) as { secret?: { set?: boolean } }).secret?.set === true : false;
+      return held ? moved : [...moved, templateTriggerGivenSecret(i, given)];
+    });
     // Each github trigger: what it runs on, when made (a note, never a lack); skipped, what to do about it.
     const githubTriggers: InputIssue[] = made.triggers.flatMap((trigger, i) => (!hostless.has(i) && isObject(trigger.source) && trigger.source.kind === "github"
       ? [unconnected.has(i) ? { field: `triggers.${i}`, reason: NOT_SET_UP, message: githubTriggerUnconnected(pkg.name, trigger.source) } : { field: `triggers.${i}`, reason: "not_an_option", message: githubTriggerWords(pkg.name, trigger.source) }]
@@ -5481,6 +5534,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     else if (body.learning !== undefined && body.learning !== RUN_LEARNING_USE) issues.push({ field: "learning", reason: "not_an_option", message: `learning is "${RUN_LEARNING_USE}" (the run starts from what its agent learned and keeps nothing), an object { settings } (the run learns for its agent with these loop numbers, on its own model_key inside its own max_cost_usd), or absent (its agent's own)` });
     issues.push(...labelsIssues(body.labels));
     issues.push(...toolQuotasIssues(body.tool_quotas));
+    // A quota's check is put to the launch hook's host: a server with none has no one to ask, and refuses it here rather
+    // than refuse every call it covers.
+    if (!options.launchHook && Array.isArray(body.tool_quotas)) {
+      body.tool_quotas.forEach((quota, i) => {
+        if (isObject(quota) && quota.check === true) issues.push({ field: `tool_quotas[${i}].check`, reason: "not_allowed", message: `tool_quotas[${i}].check puts each call to the launch hook's host, and this server has no launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}).`, fix: `Remove tool_quotas[${i}].check, or start a server with a launch hook (capabilities.features.tool_quota_check).` });
+      });
+    }
     return issues;
   }
 
@@ -6068,8 +6128,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.computers for a request in a workspace counts no paired computer's kind: none is its to use.
       // learning.kept and judged_by: whether what agents learn here is kept, and whether the launch hook's host judges it
       // first (learning-judge.ts learningKeptOf).
+      // features.tool_quota_check: whether a tool quota's `check` has a host to ask (the launch hook).
       // workflows.decisions: openrouter's models, from the catalog this server last read, never waited on.
-      return send(res, 200, { ...answer, harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
+      return send(res, 200, { ...answer, harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined } });
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
@@ -6575,7 +6636,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = (revision?.body ?? {}) as Json;
         const elsewhere = ownedElsewhere(agent) ? "another system's agent, which that system defines" : body.native ? "a native agent, which its project on its own machine defines" : body.cli_learning ? "a CLI learning agent, which its CLI's sessions define" : body.sdk ? "an SDK agent, which its application's code defines" : undefined;
         if (elsewhere) throw new ApiError("not_exportable", `The agent ${id} is ${elsewhere}: export it from there.`);
-        if (!revision || revision.kind !== "agentic") throw new ApiError("not_exportable", `The agent ${id} ${revision ? "is a workflow, and a template package holds an agent" : "has no revision to export"}.`);
+        if (!revision || revision.kind !== "agentic") throw new ApiError("not_exportable", `The agent ${id} ${revision ? "is a workflow, and an export writes an agentic package only: a workflow template's agent is its template, applied again" : "has no revision to export"}.`);
         // Its triggers: those that start its runs and those that message one of them (each row names the agent it runs as).
         const own = new Set((await store.triggers.list(id)).map((row) => row.id));
         const views = (await triggers.list()).triggers.filter((view) => own.has(view.id)) as unknown as Json[];
@@ -7108,12 +7169,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const restore = restoreIdsOf(url);
         const viewDeps = viewDepsFor(ownOriginOf());
         let bundle: { body: string };
+        // Its scrubs run in the export worker (export-pool.ts exportOffLoop), never on this loop: a large run's took 58 s.
         try {
-          bundle = await runExport(id, exportReadsOverStore(store, id, { view: viewDeps, timeline: servedTimelineDeps, runReads: runReadsDeps, cut: { serverSecrets, signIns, sealKey } }, ctx), { restore, version: VERSION, ...(options.shareScrub ? { scrub: options.shareScrub } : {}) });
+          bundle = await runExport(id, exportReadsOverStore(store, id, { view: viewDeps, timeline: servedTimelineDeps, runReads: runReadsDeps, cut: { serverSecrets, signIns, sealKey } }, ctx), { restore, version: VERSION, make: exportOffLoop, ...(options.shareScrub ? { scrub: options.shareScrub } : {}) });
         } catch (error) {
           if (error instanceof ApiError) throw error;
           // Fails closed: a scrub that failed, a read-back that found a value, or anything else that threw while the
-          // bundle was made. Not one byte of it: a 500 with an empty body. The log names why, never a word of the run.
+          // bundle was made. Not one byte of it: a 500 with an empty body. The log names why (what threw by its class),
+          // never a word of the run. A scrub past its budget is no failure here: 413 export_too_large, an ApiError.
           log?.(logLine("export_failed", { run: id, why: error instanceof ExportFailed ? error.message : (error as Error)?.name ?? "error", level: "error" }));
           res.writeHead(500, { "cache-control": "no-store", "content-length": "0" });
           return void res.end();
@@ -7877,8 +7940,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const answer = await idempotent(req, "/triggers", body, async () => {
           const { secret: shown, ...made } = await triggers.create(body);
           secret = shown;
-          // A secret the sender gave is not shown: the trigger answers its metadata, as a read does.
-          return { status: 201, body: shown ? { ...made, note: `Its secret was shown once, in the first answer; POST /v2/triggers/${made.id}/secret makes a new one.` } : withSecretOf(made), headers: { location: `/v2/triggers/${made.id}` } };
+          // A trigger whose sender makes its secret (Stream's) starts with none: it answers its metadata, as a read does,
+          // and says how to give it.
+          const given = shown ? undefined : adapters.find((a) => a.id === made.source.kind)?.givenSecret?.(made.source);
+          const unset = given ? { ...withSecretOf(made), note: `${given.sender} makes this trigger's secret: give it on the trigger's page in the console (Set secret), or with PUT /v2/triggers/${made.id}/secret ({"secret": "${given.prefix}..."}) from the owner's signed-in session: the API token can't write a secret. Until then every request to its hook_url is refused.` } : withSecretOf(made);
+          return { status: 201, body: shown ? { ...made, note: `Its secret was shown once, in the first answer; POST /v2/triggers/${made.id}/secret makes a new one.` } : unset, headers: { location: `/v2/triggers/${made.id}` } };
         });
         const replayed = answer.headers?.["idempotent-replayed"] === "true";
         const { note: _, ...first } = answer.body as Json;
@@ -7946,7 +8012,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const shown = replayed ? "replay" : mayHoldSecrets(req) ? "first" : "token";
         return send(res, answer.status, answer.status === 201 || answer.status === 200 ? templateApplied(answer.body as Json, minted, shown) : answer.body, answer.headers);
       }
-      case "rotateTriggerSecret":
+      case "rotateTriggerSecret": {
         // A secret write: the dispatch's one check let only the owner's session, or a request in a workspace for a trigger
         // of its own, this far (trigger-secrets-shown.ts).
         // It takes no body: the new secret is made here, never given. Any body is refused before it rotates, `{}` too: a
@@ -7954,7 +8020,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
           throw invalid([{ field: "body", reason: "not_allowed", message: "Rotating a trigger's secret takes no body: send none, and the new secret is made here." }]);
         }
+        // A trigger whose sender makes its secret (Stream's) has none made here: rotate refuses it, naming PUT.
         return send(res, 200, triggerRotated(id, (await triggers.rotate(id)).secret, new Date().toISOString()));
+      }
+      case "setTriggerSecret": {
+        // A secret write, as a rotation is (trigger-secrets-shown.ts): the owner's session alone. A trigger whose sender
+        // makes its secret (Stream's) takes that secret as the body's `secret`, alone; it is sealed and never answered.
+        // One whose secret is made here takes none (triggers.ts give): POST makes a new one. Every refusal comes before
+        // anything is written, so an empty or wrong body never touches the secret the trigger has.
+        const body = await bodyOf(req);
+        const extra = unknownFields(body, BODY_FIELDS.setTriggerSecret);
+        if (extra.length) throw invalid(extra);
+        await triggers.give(id, body.secret);
+        return send(res, 200, triggerRotated(id, undefined, new Date().toISOString()));
+      }
       case "getTrigger":
         return send(res, 200, withSecretOf(await triggers.get(id)));
       case "updateTrigger": {
@@ -8184,6 +8263,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // body (JSON, an event stream, a file's bytes): set before the route writes a byte, so a proxy in front can check
       // that the server it reached kept the request in the workspace it sent, not one that ignores the header.
       res.setHeader(WORKSPACE_NAME, named);
+      if (preRouteOf(raw) === "fileContent") return void inWorkspace(named, () => fileContent(req, res, raw)).catch(fail);
       return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
     }
     if (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "")) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));
@@ -8212,6 +8292,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (answerPage(req, res, raw, { token, authFailed, console: options.console, takesBytes, ...(owner ? { owner } : {}), ...(consoleSessions ? { sessions: consoleSessions } : {}), ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}) })) return;
     if (pre === "observations") return void observationHttp(req, res, url, new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")), (header) => bearer(header, req)).catch(fail);
     if (!raw.startsWith("/v2/")) return fail(new ApiError("not_found", `no route ${raw}; the API is under /v2`));
+    if (pre === "fileContent") return void fileContent(req, res, raw).catch(fail);
     // A run's id needs no decoding: one that is not an id as sent (a stray or malformed escape) is no run's, and is never
     // decoded here, where a throw would leave the request listener.
     const viewing = pre === "live" ? LIVE_PATH.exec(raw) : null;

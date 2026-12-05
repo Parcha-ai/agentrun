@@ -43,8 +43,9 @@ import { runDiskOf } from "./workspace/run-disk.js";
 import { isWorkspaceError, type Workspace, WorkspaceError } from "./workspace/index.js";
 import {
   answerOf, copyFilesInto, type FileRecord, fileSeen, type FileUploadAnswer, recordText, INPUTS_DIR, isUploadedFile, MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, mismatchOf, pathProblem, readyFilesOf, type Received, reservation, sentInOneCall, slots,
-  type UploadedFile, type UploadStore,
+  type UploadedFile, type UploadStore, CONTENT_PIECE, piecesOf,
 } from "./uploads.js";
+import { Readable } from "node:stream";
 import { uuidv7 } from "./ids.js";
 import { workspaceNow } from "./workspace-scope.js";
 
@@ -243,6 +244,21 @@ export class WorkspaceUploads implements UploadStore {
   /** File `file`'s bytes. */
   async bytes(file: UploadedFile): Promise<Uint8Array> {
     return await this.workspace.read(`${file.file_id}/${BYTES}`);
+  }
+
+  /** Ready file `file`'s bytes, read from the disk CONTENT_PIECE at a time and never past its `size_bytes`; null when they
+   *  are gone. The first piece is read here, before an answer starts. */
+  async content(file: UploadedFile): Promise<Readable | null> {
+    const path = `${file.file_id}/${BYTES}`;
+    const read = (offset: number, length: number) => this.workspace.read(path, { offset, length });
+    let first: Uint8Array;
+    try {
+      first = await read(0, Math.max(1, Math.min(CONTENT_PIECE, file.size_bytes)));
+    } catch (error) {
+      if (isWorkspaceError(error, "NOT_FOUND")) return null;
+      throw error;
+    }
+    return Readable.from(piecesOf(first, read, file.size_bytes), { objectMode: false });
   }
 
   /** Marks each of `ids` as named by run `runId`, at `now`. */
