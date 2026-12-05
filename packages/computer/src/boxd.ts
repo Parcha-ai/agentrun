@@ -47,6 +47,8 @@ export interface BoxdMachines {
 	waitUntilReady(id: string, params: { timeout: number }): Promise<BoxdMachine>;
 	setEgressAllow(id: string, entries: string[]): Promise<string[]>;
 	setAutoHibernateTimeout(id: string, seconds: number): Promise<void>;
+	/** Replaces the machine's delete timer: seconds from now. */
+	setDeleteAfter(id: string, seconds: number): Promise<Date | null>;
 	updateLabels(id: string, params: { set: Record<string, string> }): Promise<Record<string, string>>;
 }
 
@@ -223,21 +225,38 @@ class BoxdHost implements MachineHost {
 	 * create that made nothing, so the step deletes the machine by its id (best effort) and throws its own error, the
 	 * delete's outcome added in words. boxd's delete timer, written in the same call that makes the machine, ends it at
 	 * req.backstopAt, so it ends even when the server that made it is gone.
+	 *
+	 * The SDK's create can throw not found with the machine made: where boxd's answer doesn't show the timer applied, the
+	 * SDK sets it by the new id in a second call, which can read the machine not found (#madeAnyway). That machine is
+	 * found by its name and the create goes on, its timer set here once boxd reads it ready.
 	 */
 	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
 		if (req.egress) throw new HostError("invalid", "a boxd computer reaches nothing outside, and this request asks it to");
 		const { org, size } = this.options;
-		const made = await this.creator.create({
-			name: req.name,
-			...(org === undefined ? {} : { org }),
-			labels: req.labels,
-			isolated: true,
-			config: { autoSuspendTimeout: 0, ...size },
-			...(req.image === BOXD_DEFAULT_IMAGE ? {} : { fromSnapshot: req.image }),
-			deleteAfter: Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000),
-		});
+		const deleteAfter = () => Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000);
+		let made: { id: string };
+		let timer = true;
+		let ms = ctx.timeoutMs;
 		try {
-			await this.#ready(made.id, ctx.timeoutMs, ctx.signal);
+			made = await this.creator.create({
+				name: req.name,
+				...(org === undefined ? {} : { org }),
+				labels: req.labels,
+				isolated: true,
+				config: { autoSuspendTimeout: 0, ...size },
+				...(req.image === BOXD_DEFAULT_IMAGE ? {} : { fromSnapshot: req.image }),
+				deleteAfter: deleteAfter(),
+			});
+		} catch (error) {
+			if (codeOf(error) !== "not_found") throw error;
+			const end = Date.now() + ctx.timeoutMs;
+			made = await this.#madeAnyway(req, error, end, ctx.signal);
+			timer = false;
+			ms = Math.max(1, end - Date.now());
+		}
+		try {
+			await this.#ready(made.id, ms, ctx.signal);
+			if (!timer) await this.machines.setDeleteAfter(made.id, deleteAfter());
 			await this.machines.setEgressAllow(made.id, ["none"]);
 			await this.machines.setAutoHibernateTimeout(made.id, 0);
 		} catch (error) {
@@ -245,6 +264,41 @@ class BoxdHost implements MachineHost {
 			throw await this.#unmade(made.id, error);
 		}
 		return { id: made.id };
+	}
+
+	/**
+	 * The machine of a create the SDK threw not found from, found by its name in the org's list by the request's labels,
+	 * NOT_YET_MS apart until end. From a snapshot boxd no longer has, the not found is the create's own and made nothing:
+	 * it is thrown as it came, so the adapter evicts the baked image. Any other not found came after createVm answered
+	 * (the SDK's own call for the delete timer, by the new machine's id), so the machine is there and boxd lists it once
+	 * it reads it. One still unlisted at end is a timeout, with the SDK's words, for the adapter's sweep by name.
+	 */
+	async #madeAnyway(req: MachineRequest, error: unknown, end: number, signal?: AbortSignal): Promise<{ id: string }> {
+		const { org } = this.options;
+		const where = org === undefined ? {} : { org };
+		const words = error instanceof Error ? error.message : String(error);
+		if (req.image !== BOXD_DEFAULT_IMAGE) {
+			try {
+				await this.snapshots.get(req.image, where);
+			} catch (read) {
+				if (codeOf(read) === "not_found") throw error;
+			}
+		}
+		let last = "";
+		for (;;) {
+			if (signal?.aborted) throw new HostError("aborted", `the search for the machine ${req.name} boxd's create made was aborted`);
+			try {
+				const listed = [...(await this.machines.list({ ...where, labels: req.labels }))].find((machine) => machine.name === req.name && machineOf(machine).state !== "gone");
+				if (listed !== undefined) return { id: listed.id };
+				last = "";
+			} catch (failed) {
+				last = `; the last list failed (${failed instanceof Error ? failed.message : String(failed)})`;
+			}
+			if (Date.now() + NOT_YET_MS >= end) {
+				throw new HostError("timeout", `boxd's create of ${req.name} threw not found after making it (${words}), and boxd listed no machine by that name until the wait for it ended${last}`);
+			}
+			await pause(NOT_YET_MS, signal);
+		}
 	}
 
 	/**

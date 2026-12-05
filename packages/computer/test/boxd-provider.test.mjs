@@ -59,7 +59,7 @@ function recorder(answers = {}) {
 		return typeof answer === "function" ? answer(...args) : answer;
 	};
 	const machines = {
-		...Object.fromEntries(["create", "get", "list", "delete", "waitUntilReady", "setEgressAllow", "setAutoHibernateTimeout", "updateLabels"].map((name) => [name, call(name)])),
+		...Object.fromEntries(["create", "get", "list", "delete", "waitUntilReady", "setEgressAllow", "setAutoHibernateTimeout", "setDeleteAfter", "updateLabels"].map((name) => [name, call(name)])),
 		streamExec: (...args) => {
 			calls.push(["streamExec", ...args]);
 			return answers.streamExec();
@@ -268,6 +268,76 @@ test("a machine boxd reads not found for the whole of its create's bound is a ti
 	});
 	assert.equal(rec.calls.filter(([name]) => name === "waitUntilReady").length > 1, true, "waited for again");
 	assert.deepEqual(rec.calls.filter(([name]) => name === "delete"), [], "no delete by its id");
+});
+
+// The SDK's create (0.3.1, Machines.#complete) sets the delete timer itself, by the new machine's id, when boxd's answer
+// to createVm doesn't show it applied, and that call can read the machine not found too: a live create (conformance,
+// region fra, 12-05) threw "NotFoundError: vm not found: <id> (region fra)" out of create with the machine made and no
+// timer on it.
+const MADE_THEN_NOT_FOUND = () => named("NotFoundError", { message: "vm not found: m-1 (region fra)" });
+
+test("a create that throws not found after boxd made the machine finds it by its name, waits for it, and sets its delete timer before egress and hibernation", async () => {
+	let mine;
+	let lists = 0;
+	const { rec, host } = setup(
+		{},
+		{
+			create: (params) => {
+				mine = machine({ name: params.name, labels: params.labels });
+				return Promise.reject(MADE_THEN_NOT_FOUND());
+			},
+			// The first listing comes before boxd lists the machine.
+			list: () => (++lists === 1 ? [] : [mine]),
+			waitUntilReady: () => mine,
+		},
+	);
+	const req = request();
+	assert.deepEqual(await host.create(req, { timeoutMs: 5_000 }), { id: "m-1" });
+	assert.deepEqual(
+		rec.calls.map(([name]) => name),
+		["create", "list", "list", "waitUntilReady", "setDeleteAfter", "setEgressAllow", "setAutoHibernateTimeout"],
+		"no delete: the machine is the create's, and no second create",
+	);
+	for (const [, params] of rec.calls.filter(([name]) => name === "list")) assert.deepEqual(params, { org: "acme", labels: req.labels }, "listed by the request's labels, in the org");
+	const [, id, seconds] = rec.calls.find(([name]) => name === "setDeleteAfter");
+	assert.equal(id, "m-1");
+	assert.ok(Math.abs(seconds - (Date.parse(req.backstopAt) - Date.now()) / 1000) <= 2, `the timer create asked for, at the request's backstop: ${seconds}`);
+});
+
+test("a create that throws not found and lists no machine of its name for its whole bound is a timeout, left to the adapter's sweep by name", async () => {
+	const { rec, host } = setup({}, { create: () => Promise.reject(MADE_THEN_NOT_FOUND()), list: [] });
+	await assert.rejects(host.create(request(), { timeoutMs: 1_200 }), (error) => {
+		assert.equal(error.code, "timeout", `${error.name}: ${error.message}`);
+		assert.match(error.message, /computer-0123456789ab/);
+		assert.match(error.message, /vm not found: m-1 \(region fra\)/);
+		return true;
+	});
+	assert.ok(rec.calls.filter(([name]) => name === "list").length > 1, "listed again");
+	assert.deepEqual(rec.calls.filter(([name]) => ["delete", "create"].includes(name)).length, 1, "the one create; no delete by an id it never had");
+});
+
+test("a create from a snapshot boxd no longer has is the create's not found, which made nothing: no machine is looked for", async () => {
+	const gone = named("NotFoundError", { message: "snapshot not found: my-snapshot" });
+	const { rec, host } = setup({}, { create: () => Promise.reject(gone), "snapshots.get": () => Promise.reject(named("NotFoundError")) });
+	await assert.rejects(host.create({ ...request(), image: "my-snapshot" }, ctx), (error) => error === gone && host.errorCode(error) === "not_found");
+	assert.deepEqual(rec.calls.map(([name]) => name), ["create", "snapshots.get"]);
+	assert.deepEqual(rec.calls[1].slice(1), ["my-snapshot", { org: "acme" }]);
+	// The snapshot is there: the not found was the new machine's, so it is looked for.
+	let mine;
+	const there = setup(
+		{},
+		{
+			create: (params) => {
+				mine = machine({ name: params.name, labels: params.labels });
+				return Promise.reject(MADE_THEN_NOT_FOUND());
+			},
+			"snapshots.get": { name: "my-snapshot", status: "ready", archived: false, storage: "local" },
+			list: () => [mine],
+			waitUntilReady: () => mine,
+		},
+	);
+	assert.deepEqual(await there.host.create({ ...request(), image: "my-snapshot" }, { timeoutMs: 5_000 }), { id: "m-1" });
+	assert.ok(there.rec.calls.some(([name]) => name === "setDeleteAfter"));
 });
 
 // The first wait reads not found; any after it stays in flight, as boxd's own wait does, so a wait started after a
