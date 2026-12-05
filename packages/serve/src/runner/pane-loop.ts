@@ -25,7 +25,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
@@ -522,6 +522,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
+            // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
+            // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
+            const stoppedPrices = new Map<number, (streamedTokens: number) => number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
@@ -586,12 +589,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   turn = next;
+                  if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
                     await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
+                    stoppedPrices.delete(next);
                     clock.work.end(Date.now());
                     throw error;
                   }
@@ -604,13 +609,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 const at = (ticket as { turn?: number } | undefined)?.turn ?? turn;
                 try {
                   // Booked by the one rule every run's requests take (the kernel's bookRequest), at what the cap held for it:
-                  // one its client stopped part way (a person's Esc, the CLI gone) or lost counts at most its hold, never an
-                  // unknown, which would refuse every later request of a capped pane.
+                  // one its client stopped part way (a person's Esc, the CLI gone) counts what it can have streamed, priced
+                  // as its admission prices it, and one lost counts its hold: at most its hold, never an unknown, which would
+                  // refuse every later request of a capped pane.
                   const held = flying.get(at)?.holdUsd;
-                  const booking = ended ? bookRequest(ended, held === undefined ? {} : { hold: held }) : undefined;
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true, ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : {}) } : {}) });
+                  const stoppedPrice = stoppedPrices.get(at);
+                  const booking = ended ? bookRequest(ended, { ...(held === undefined ? {} : { hold: held }), ...(stoppedPrice ? { stoppedPrice } : {}) }) : undefined;
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true, ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
                 } finally {
                   flying.delete(at);
+                  stoppedPrices.delete(at);
                   clock.work.end(Date.now());
                 }
               },

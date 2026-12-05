@@ -260,3 +260,12 @@ test("the run's books keep both: the reported figure with the table's beside it,
     { turn: 2, usd: 0, tableUsd: undefined, bookedUsd: 0, rule: 'nothing:refused', refusal: 'Rate limit exceeded: [redacted] free-models-per-min' },
   ]);
 });
+
+test("an answer that said no usage but says what it can have streamed is priced by that as a stop is, never past its hold; without it, or without a price, the hold", () => {
+  const stoppedPrice = (tokens) => 0.01 + tokens * 15.5 / 1e6;
+  assert.deepEqual(bookRequest({ end: 'answered', usd: null, streamedTokens: 1_500 }, { hold: 1.994, stoppedPrice }), { usd: stoppedPrice(1_500), rule: 'answered' }, 'priced by what it can have streamed');
+  assert.deepEqual(bookRequest({ end: 'answered', usd: null, streamedTokens: 200_000 }, { hold: 1.994, stoppedPrice }), { usd: 1.994, rule: 'answered' }, 'never past its hold');
+  assert.deepEqual(bookRequest({ end: 'answered', usd: null }, { hold: 1.994, stoppedPrice }), { usd: 1.994, rule: 'answered' }, 'nothing said of what it streamed: the hold');
+  assert.deepEqual(bookRequest({ end: 'answered', usd: null, streamedTokens: 1_500 }, { hold: 1.994 }), { usd: 1.994, rule: 'answered' }, 'no price for what streamed: the hold');
+  assert.deepEqual(bookRequest({ end: 'answered', usd: 0.02, streamedTokens: 1_500 }, { hold: 1.994, stoppedPrice }), { usd: 0.02, rule: 'answered' }, 'a cost it reported stands');
+});
