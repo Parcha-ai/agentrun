@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -309,7 +310,7 @@ func TestASocketAnsweredWhileTheJailIsSignaledIsANewTCPSocket(t *testing.T) {
 			if err := ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&n)); err != nil {
 				continue // EINTR, or ENOENT: the caller went before the jail took the call
 			}
-			answerSocket(listener, n)
+			answerSocket(listener, n, io.Discard)
 		}
 	}()
 	jail := <-tid
@@ -573,6 +574,61 @@ func TestPaneRowsByThePortRuleAlone(t *testing.T) {
 	for _, need := range r.Needs {
 		if need.Blocked {
 			t.Errorf("not met: %s (%s)", need.Row, need.Answer)
+		}
+	}
+}
+
+// sendAs answers NOTIF_SEND for the test's length as the kernel would, from `answers` in turn (the last one again once
+// they run out), and keeps every answer the jail tried to send.
+func sendAs(t *testing.T, answers ...error) *[]seccompNotifResp {
+	t.Helper()
+	sent := &[]seccompNotifResp{}
+	real := notifSend
+	notifSend = func(_ int, resp *seccompNotifResp) error {
+		*sent = append(*sent, *resp)
+		if len(*sent) > 100 {
+			t.Fatal("NOTIF_SEND tried more than 100 times")
+		}
+		return answers[min(len(*sent), len(answers))-1]
+	}
+	t.Cleanup(func() { notifSend = real })
+	return sent
+}
+
+// A call the pane may not make is refused with EPERM. NOTIF_SEND takes the listener's lock interruptibly, so a signal
+// can end it with EINTR before the answer went: the jail sends it again, or the CLI's call waits forever.
+func TestARefusalASignalInterruptedIsSentAgain(t *testing.T) {
+	sent := sendAs(t, syscall.EINTR, syscall.EINTR, nil)
+	var said bytes.Buffer
+	answerSocket(-1, seccompNotif{id: 7, data: seccompData{arch: ^native.audit}}, &said)
+	if len(*sent) != 3 {
+		t.Fatalf("NOTIF_SEND tried %d times, want 3 (two EINTRs, then sent)", len(*sent))
+	}
+	for i, resp := range *sent {
+		if resp.id != 7 || resp.errno != -int32(syscall.EPERM) {
+			t.Errorf("try %d sent id %d errno %d, want id 7 errno %d", i+1, resp.id, resp.errno, -int32(syscall.EPERM))
+		}
+	}
+	if said.Len() != 0 {
+		t.Errorf("said %q for an answer that went, want nothing", said.String())
+	}
+}
+
+// An answer the kernel refuses for any reason but the caller being gone leaves the CLI's socket() waiting: the pane's
+// log says so. A caller gone (ENOENT) is no news.
+func TestAnAnswerThatCouldNotBeSentIsSaid(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		said bool
+	}{{syscall.EBADF, true}, {syscall.ENOENT, false}} {
+		sent := sendAs(t, c.err)
+		var said bytes.Buffer
+		answerSocket(-1, seccompNotif{id: 9, data: seccompData{arch: ^native.audit}}, &said)
+		if len(*sent) != 1 {
+			t.Errorf("%v: NOTIF_SEND tried %d times, want 1", c.err, len(*sent))
+		}
+		if got := strings.Contains(said.String(), "was not answered"); got != c.said {
+			t.Errorf("%v: said %q, want a line saying the call was not answered: %v", c.err, said.String(), c.said)
 		}
 	}
 }
