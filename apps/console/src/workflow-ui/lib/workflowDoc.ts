@@ -3,6 +3,7 @@
 // server's check on save is the one that counts; these are hints shown while typing.
 
 import { workflowGraph } from "@dsl/graph";
+import { drawnNodeCount, nodesWord } from "./wfGraph";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
@@ -286,11 +287,12 @@ export function isDecisionWorkflow(workflow: unknown): boolean {
 export const agentKindWords = (agent: { kind: string; definition: { workflow?: unknown } }): string =>
   agent.kind === "workflow" && isDecisionWorkflow(agent.definition.workflow) ? "decision" : agent.kind;
 
-/** A workflow in a few words: its nodes, its decisions and who answers them. */
+/** A workflow in a few words: its nodes, counted as the editor and the graph count them (drawnNodeCount), its decisions
+ *  and who answers them. */
 export function workflowShape(workflow: unknown): string {
   const g = workflowGraph(workflow);
   const metas = g.nodes.map((n) => nodeMeta(workflow, n.path, n as unknown as Record<string, unknown>));
   const decisions = metas.filter((m) => m.decision);
   const who = [...new Set(decisions.map((m) => m.provider ?? "jev"))];
-  return `${g.nodes.length} nodes · ${decisions.length} ${decisions.length === 1 ? "decision" : "decisions"}${who.length ? ` · ${who.join(", ")}` : ""}`;
+  return `${nodesWord(drawnNodeCount(g))} · ${decisions.length} ${decisions.length === 1 ? "decision" : "decisions"}${who.length ? ` · ${who.join(", ")}` : ""}`;
 }

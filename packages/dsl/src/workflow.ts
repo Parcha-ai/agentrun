@@ -1123,7 +1123,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     if (texts) for (const token of unusedImageTokens(images, texts)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): images token ${JSON.stringify(token)} appears in neither the node's state nor its questions; write it where the image belongs`);
   };
   const checkQuestionSchema = (schemaId: unknown, label: string, path: string): CompiledQuestions | null => {
-    if (typeof schemaId !== "string" || !Object.hasOwn(workflow.schemas, schemaId)) { fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema "${String(schemaId)}" not in workflow.schemas`); return null; }
+    if (typeof schemaId !== "string" || !Object.hasOwn(workflow.schemas, schemaId)) { fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): ${unknownOut(schemaId)}`); return null; }
     const compiled = compileQuestions(workflow.schemas[schemaId] as Record<string, unknown>, workflow.schemas as Record<string, unknown>);
     if (compiled.ok === false) { for (const e of compiled.errors) fail("SCHEMA_INVALID", `/schemas/${pointerKey(schemaId)}`, `${path} (${label}): schema "${schemaId}": ${e}`); return null; }
     return compiled.questions;
@@ -1226,7 +1226,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       case "report":
         checkStateMap(node.state, node.label, path);
         if (!node.instructions?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): instructions required`);
-        if (node.node !== "report" && !Object.hasOwn(workflow.schemas, node.out)) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${node.label}): out schema "${node.out}" not in workflow.schemas`);
+        if (node.node !== "report" && !Object.hasOwn(workflow.schemas, node.out)) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${node.label}): ${unknownOut(node.out)}`);
         if (node.thinking !== undefined && !(THINKING_LEVELS as readonly string[]).includes(String(node.thinking))) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): thinking must be low|medium|high — thinking is never off`);
         if (node.tools !== undefined && (!Array.isArray(node.tools) || node.tools.some((t: unknown) => typeof t !== "string" || !(t as string).trim()))) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): tools must be a list of non-empty tool names when present (an empty list disables tools)`);
         checkRequires(node, path);
@@ -1468,7 +1468,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       case "workflow": {
         const label = typeof node.label === "string" && node.label.trim() ? node.label : "workflow";
         if (typeof node.label !== "string" || !node.label.trim() || typeof node.as !== "string" || !node.as.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): a workflow invocation requires label and as`);
-        if (!Object.hasOwn(workflow.schemas, node.out)) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema "${String(node.out)}" not in workflow.schemas`);
+        if (!Object.hasOwn(workflow.schemas, node.out)) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): ${unknownOut(node.out)}`);
         if (!isRecord(node.input)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): input must be an object mapping onto the child's initial state`);
         else if (Object.hasOwn(node.input, HOST_STATE_KEY)) fail("STATE_KEY_RESERVED", ptrOf(path), `${path} (${label}): input must not contain the reserved "${HOST_STATE_KEY}" key`);
         const child = node.workflow;
@@ -1512,7 +1512,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         }
         if (node.via !== "shell") {
           if (!node.out) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema required for a ${node.via} call`);
-          else if (!Object.hasOwn(workflow.schemas, node.out)) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema "${node.out}" not in workflow.schemas`);
+          else if (!Object.hasOwn(workflow.schemas, node.out)) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): ${unknownOut(node.out)}`);
         }
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
         if (node.where !== undefined && node.where !== "sandbox") fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): where accepts only "sandbox"`);
@@ -3238,6 +3238,9 @@ function sliceSop(sop: string, section: string): string {
   const next = rest.search(boundary);
   return sop.slice(start, next < 0 ? undefined : start + 3 + next);
 }
+
+/** A node's `out` that names no schema in workflow.schemas, in words: one not given is required, never "undefined". */
+const unknownOut = (out: unknown): string => typeof out === "string" && out ? `out schema "${out}" not in workflow.schemas` : "out schema required (one of workflow.schemas)";
 
 export class WorkflowVerificationError extends Error {
   readonly code = "WORKFLOW_VERIFICATION_FAILED";
