@@ -331,3 +331,33 @@ test("a package that becomes a workflow package updates the agent its agentic ve
   assert.equal(after.place?.mode ?? "runner", "runner", "a workflow runs on the runner");
   assert.notEqual(after.harness, "claude-agent", "the agentic revision's harness is not carried");
 });
+
+test("a workflow package that becomes agentic again updates its agent to what a fresh apply gives: the box and its shell tools, not the workflow's runner with none", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t);
+  const owner = asOwner(server);
+  const upload = (files) => owner("POST", "/templates/import", { files: Object.entries(files).map(([path, content]) => ({ path, encoding: "utf8", content })) });
+  const id = encodeURIComponent("upload:triage");
+  const first = await upload({ "agent.md": MANIFEST(), "triage.workflow.json": JSON.stringify(FLOW) });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const made = await owner("POST", `/templates/${id}/apply`, {});
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const before = (await server.api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  assert.equal(before.workflow?.name, "triage", "the workflow version's agent is the workflow");
+  const agentic = "---\nname: triage\nversion: 0.2.0\ndescription: Answers each note that arrives.\nharness: [claude-agent]\nbudget: { per_run_usd: 0.5 }\napprovals: never\n---\nAnswer the note.\n";
+  const stored = await upload({ "agent.md": agentic });
+  assert.equal(stored.status, 201, JSON.stringify(stored.body));
+  const plan = await owner("POST", `/templates/${id}/apply`, { agent_id: made.body.agent_id, dry_run: true });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const updated = await owner("POST", `/templates/${id}/apply`, { agent_id: made.body.agent_id });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  const after = (await server.api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  assert.equal(after.workflow, undefined, "the agent is agentic again");
+  // What a fresh apply of the agentic package gives its agent, which the update matches.
+  const fresh = await owner("POST", `/templates/${id}/apply`, {});
+  assert.equal(fresh.status, 201, JSON.stringify(fresh.body));
+  const anew = (await server.api("GET", `/agents/${fresh.body.agent_id}`)).body.definition;
+  assert.deepEqual(anew.place, { mode: "sandbox", box: "docker" }, "a fresh apply puts the agentic agent in the box");
+  assert.deepEqual([after.place, after.computer, after.tools], [anew.place, anew.computer, anew.tools], "the update's place, computer and tools are a fresh apply's");
+});

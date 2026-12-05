@@ -4466,11 +4466,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** The definition an apply with agent_id writes onto agent `entry` from its package's `definition`: its id and name are
    *  the agent's own, kept from its creation, and its description is the agent's as it is now (an edit may have changed
    *  it; the package's never overwrites it); a package that names no tools gets those its agent's place
-   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. */
-  const updateDefinition = (entry: AgentEntry, definition: Json): Json => {
+   *  gives one (defaultToolsAt: the shell tools in the box its fresh apply put it in), as a fresh apply would. An agent
+   *  whose workflow package became agentic again has no box of its own (its workflow ran on the runner): it is placed as a
+   *  fresh apply places a new agent (createAgentOf's fallbackPlace), with that place's tools. */
+  const updateDefinition = async (entry: AgentEntry, definition: Json): Promise<Json> => {
     const kept = Object.fromEntries(Object.entries(definition).filter(([key]) => key !== "name" && key !== "description"));
     const current = (entry.revision?.body ?? {}) as { place?: unknown };
-    const tools = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined ? defaultToolsAt(kept.place ?? current.place) : undefined;
+    const unnamed = kept.tools === undefined && kept.workflow === undefined && kept.computer === undefined;
+    if (unnamed && kept.place === undefined && entry.revision?.kind === "workflow") {
+      const place = await fallbackPlace("agentic", NEW_AGENT_TOOLS);
+      const tools = defaultToolsAt(place);
+      return tools ? { ...kept, place, tools: [...tools] } : kept;
+    }
+    const tools = unnamed ? defaultToolsAt(kept.place ?? current.place) : undefined;
     return tools ? { ...kept, tools: [...tools] } : kept;
   };
 
@@ -4634,7 +4642,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!missing.length && !p.unsaved.some((need) => need.required)) {
       let revision: NewRevision;
       if (p.onto) {
-        const edit = checkDefinitionBody({ ...p.made.agent, definition: updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
+        const edit = checkDefinitionBody({ ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) }, { creating: false, harnesses });
         revision = editOn(p.onto, edit.definition, edit.skills, edit.note, true);
       } else {
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
@@ -4921,7 +4929,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // agent's own: the package's never replace them), but what the package owns and leaves out is gone (fromPackage); only onto the
     // revision it read, else 412 with nothing changed. A fresh apply makes the agent as POST /agents does.
     const { entry, warnings } = onto
-      ? await reviseAgentOf(onto, { ...made.agent, definition: updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null }).catch((error: unknown) => {
+      ? await reviseAgentOf(onto, { ...made.agent, definition: await updateDefinition(onto, made.agent.definition as Json) }, { template: origin, fromPackage: true, ifCurrent: onto.revision?.id ?? null }).catch((error: unknown) => {
         if (error instanceof ApiError && error.code === "precondition_failed") throw new ApiError("precondition_failed", `The agent ${onto.agent.id} changed while this apply of the ${pkg.name} template read it (an edit, or another apply, wrote a revision): nothing was changed. Apply it with agent_id again to update the agent as it is now.`);
         throw error;
       })
