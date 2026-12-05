@@ -18,7 +18,7 @@
 import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { ApiError } from "./errors.js";
-import { type Cut, SCRUB_BUDGET_MS, SCRUB_RULES, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
+import { type Cut, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
@@ -107,15 +107,9 @@ export class ExportFailed extends Error {
 const overBudget = (): ApiError =>
   new ApiError("export_too_large", `This run's bundle takes the scrubber longer than its time budget (${SCRUB_BUDGET_MS / 1000} s a scrub) to cut and read back; nothing of it is sent, so it does not export.`);
 
-/** What threw, for a log line: its class, and the scrubber's own words (each `scrub: ...`, none of them the text's). Never
- *  any other error's message, which may quote the text. */
-function whatThrew(error: unknown): string {
-  if (!(error instanceof Error)) return typeof error;
-  return error.message.startsWith("scrub: ") ? `${error.name}: ${error.message}` : error.name;
-}
-
-/** `why` and what threw as the export's failure: export_too_large for a scrub past its budget, else ExportFailed. */
-const failedOn = (why: string, error: unknown): Error => (error instanceof ScrubOverBudget ? overBudget() : new ExportFailed(`${why} (${whatThrew(error)})`));
+/** `why` and what threw (secret-cut.ts scrubFailure) as the export's failure: export_too_large for a scrub past its
+ *  budget, else ExportFailed. */
+const failedOn = (why: string, error: unknown): Error => (error instanceof ScrubOverBudget ? overBudget() : new ExportFailed(`${why} (${scrubFailure(error)})`));
 
 const RESTORE_ID = /^c_[0-9a-f]{16}$/;
 /** The most ids one `restore=` may name. */
@@ -329,7 +323,8 @@ export async function bundleOf(input: BundleInput): Promise<{ body: string; sha2
       } catch (error) {
         throw failedOn("a scrub threw", error);
       }
-      if (!result.ok) throw result.overBudget ? overBudget() : new ExportFailed("a scrub failed");
+      // A test's stand-in may answer no `why`.
+      if (!result.ok) throw result.overBudget ? overBudget() : new ExportFailed(result.why ? `a scrub failed (${result.why})` : "a scrub failed");
       // The dumps the scrubber found, whatever kind names the cut each falls in: a held value printed in a listing names
       // its cut held (ruling C), and its other assignments are still dumped values to hold.
       const { dumps } = result;

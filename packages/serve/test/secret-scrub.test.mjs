@@ -102,15 +102,15 @@ test("held: a marker the cut leaves between two halves of a held value still sep
   assert.equal(out.text, `printed ${head}[redacted:held-value]${rest} end`);
   // A control character between the halves, with no cut there, is nothing to the views: the value is left whole in a
   // form no cut finds, and the scrub fails closed.
-  assert.deepEqual(await scrub(`printed ${head}\u0000${rest} end`, { mode: "cut", held: [HELD] }), { ok: false, counts: {} });
+  assert.deepEqual(await scrub(`printed ${head}\u0000${rest} end`, { mode: "cut", held: [HELD] }), { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" });
 });
 
 test("held: U+FFFF in the imported text is no marker: between two halves of a held value, as it stands or escaped, the final check reads the value and the scrub fails closed", async () => {
   // Only the marker the cut leaves separates in the final check; a U+FFFF the text brought is nothing there, as it
   // shows as a box at most and a reader reads the value through it.
   const [head, rest] = [HELD.slice(0, 14), HELD.slice(14)];
-  assert.deepEqual(await scrub(`printed ${head}\uffff${rest} end`, { mode: "cut", held: [HELD] }), { ok: false, counts: {} });
-  assert.deepEqual(await scrub(`{"t":"printed ${head}\\uffff${rest} end"}`, { mode: "cut", held: [HELD] }), { ok: false, counts: {} });
+  assert.deepEqual(await scrub(`printed ${head}\uffff${rest} end`, { mode: "cut", held: [HELD] }), { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" });
+  assert.deepEqual(await scrub(`{"t":"printed ${head}\\uffff${rest} end"}`, { mode: "cut", held: [HELD] }), { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" });
   // Control: a marker between the halves still separates them with a U+FFFF elsewhere in the text.
   const other = ["Zq8V", "bN3x", "LmT6", "pR2w"].join("");
   const out = await cutOf(`printed ${head}${other}${rest} end \uffff`, [HELD, other]);
@@ -121,7 +121,7 @@ test("held: a terminal sequence or a backspace overstrike between two halves of 
   // A terminal renders the sequence as nothing and the struck-out character as gone, so the value reads whole there.
   const [head, rest] = [HELD.slice(0, 14), HELD.slice(14)];
   for (const between of ["\u001b[0m", "\u001b[1;31m", "\u001b]0;t\u0007", "Z\b"]) {
-    assert.deepEqual(await scrub(`printed ${head}${between}${rest} end`, { mode: "cut", held: [HELD] }), { ok: false, counts: {} }, JSON.stringify(between));
+    assert.deepEqual(await scrub(`printed ${head}${between}${rest} end`, { mode: "cut", held: [HELD] }), { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" }, JSON.stringify(between));
   }
   // Control: coloured output with no held value is kept as it came.
   await kept("\u001b[01;34mbin\u001b[0m  \u001b[01;32mrun.sh\u001b[0m", [HELD]);
@@ -131,7 +131,7 @@ test("held: a value left in the text in a form the pass cannot cut in place fail
   // Partly percent-encoded: valueMatcher's decoded view sees it, no held form stands in place (a split by a blank is
   // cut whole since ruling XIV).
   const out = await scrub(`printed ${partlyEncoded(HELD)}`, { mode: "cut", held: [HELD] });
-  assert.deepEqual(out, { ok: false, counts: {} });
+  assert.deepEqual(out, { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" });
 });
 
 test("label: a password typed beside its label is cut, the label kept, restorable", async () => {
@@ -309,7 +309,8 @@ test("cut mode: each cut's span is in the input, and replacing the spans gives t
 test("cut mode fails closed: a rule that throws gives {ok:false} and no text at all", async () => {
   const throwing = { id: "boom", kind: "label", restorable: true, find: () => { throw new Error(`leak ${SK}`); } };
   const out = await scrubWith([...SCRUB_RULES, throwing], `secret ${SK} here`, { mode: "cut" });
-  assert.deepEqual(out, { ok: false, counts: {} });
+  // Why names the error's class alone: its message quotes the text.
+  assert.deepEqual(out, { ok: false, counts: {}, why: "Error" });
   assert.ok(!JSON.stringify(out).includes(SK));
 });
 
@@ -365,7 +366,7 @@ test("amendment 1b: keep leaves a restorable cut's text in place, reported kept;
 
 test("amendment 1b: a keep that throws fails closed", async () => {
   const out = await scrub("mail erin.e@corp-mail.io", { mode: "cut", keep: () => { throw new Error("no"); } });
-  assert.deepEqual(out, { ok: false, counts: {} });
+  assert.deepEqual(out, { ok: false, counts: {}, why: "Error" });
 });
 
 // ---------- kind by anchor, placeholders, and the contract's amendment 2 rulings
@@ -590,10 +591,10 @@ test("P0 3 (ruling A): the final check reads every decoded view: a held value on
   // Each character written as the JSON escape of its full-width form: the raw text holds no letter of it, and the
   // decoded view's full-width text is the held value only after NFKC (valueMatcher's), which no held form is.
   const split = `"v=${[...held].map((c) => `\\u${(c.charCodeAt(0) + 0xfee0).toString(16)}`).join("")}"`;
-  assert.deepEqual(await scrub(split, { mode: "cut", held: [held] }), { ok: false, counts: {} });
+  assert.deepEqual(await scrub(split, { mode: "cut", held: [held] }), { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" });
   assert.equal((await scrub(split, { mode: "count", held: [held] })).blocked, true);
   const twice = JSON.stringify(split);
-  assert.deepEqual(await scrub(twice, { mode: "cut", held: [held] }), { ok: false, counts: {} });
+  assert.deepEqual(await scrub(twice, { mode: "cut", held: [held] }), { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" });
 });
 
 /** Each unbounded quantifier in a regex's source (`*`, `+`, `{n,}`), outside a character class and not escaped. */
@@ -676,7 +677,7 @@ test("P0 4 (ruling B): the time budget wraps the final check too, and fails clos
   } };
   const limits = { budgetMs: 5_000, now: () => clock };
   // Cut mode fails closed and says it was the budget (run-export.ts answers that 413, the run's size); count mode throws it.
-  assert.deepEqual(await scrubWith([plant], "a PLANT b", { mode: "cut" }, limits), { ok: false, counts: {}, overBudget: true });
+  assert.deepEqual(await scrubWith([plant], "a PLANT b", { mode: "cut" }, limits), { ok: false, counts: {}, why: "ScrubOverBudget: scrub: over its time budget", overBudget: true });
   clock = 0;
   await assert.rejects(scrubWith([plant], "a PLANT b", { mode: "count" }, limits), { name: "ScrubOverBudget" });
   clock = 0;

@@ -214,7 +214,7 @@ export type ScrubCount = { counts: Record<string, number>; cuts: Cut[]; blocked:
 export type Span = { start: number; end: number };
 /** Cut mode's answer: the cut text, its cuts and counts, and `dumps`, the spans of the input a dump rule found (a dump's
  *  cut may be named for a stronger kind that overlaps it: ruling C). */
-export type ScrubResult = { ok: true; text: string; cuts: Cut[]; counts: Record<string, number>; dumps: Span[] } | { ok: false; counts: Record<string, never>; overBudget?: true };
+export type ScrubResult = { ok: true; text: string; cuts: Cut[]; counts: Record<string, number>; dumps: Span[] } | { ok: false; counts: Record<string, never>; why: string; overBudget?: true };
 /** The engine's limits, for a test: the chunk length and the overlap between chunks, the time budget and its clock. */
 export type ScrubLimits = { readonly maxChars?: number; readonly overlap?: number; readonly budgetMs?: number; readonly now?: () => number };
 
@@ -263,6 +263,12 @@ export class ScrubOverBudget extends Error {
 const inTime = (run: Run): void => {
   if (run.now() > run.deadline) throw new ScrubOverBudget();
 };
+/** What made a scrub fail, for a log line: the error's class, and the scrubber's own words (each `scrub: ...`, none of
+ *  them the text's). Never any other error's message, which may quote the text. */
+export function scrubFailure(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error;
+  return error.message.startsWith("scrub: ") ? `${error.name}: ${error.message}` : error.name;
+}
 /** The [start, end) of each chunk of `text`: one chunk when it fits, else maxChars long each, each starting `overlap`
  *  before the last one's end; a bound that falls inside a JSON escape moves to the escape's start, so no chunk starts
  *  or ends inside one (ruling XV). */
@@ -445,8 +451,9 @@ export async function scrubWith(rules: readonly ScrubRule[], text: string, opts:
     if (!(await clean(rules, out, opts, run))) throw new Error("scrub: the cut text is not clean");
     return { ok: true, text: out, cuts: made, counts: countsOf(made), dumps };
   } catch (error) {
-    // Fails closed: whatever threw, no text, no cut, no count leaves. A scrub past its budget says so (and nothing else).
-    return error instanceof ScrubOverBudget ? { ok: false, counts: {}, overBudget: true } : { ok: false, counts: {} };
+    // Fails closed: whatever threw, no text, no cut, no count leaves; only why (scrubFailure: what threw, never the
+    // text), and whether it was the time budget.
+    return { ok: false, counts: {}, why: scrubFailure(error), ...(error instanceof ScrubOverBudget ? { overBudget: true as const } : {}) };
   }
 }
 

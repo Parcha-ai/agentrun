@@ -122,6 +122,19 @@ test("an export that fails closed names what threw by its class, never its words
   assert.ok(!failed.message.includes(secret), "the error's words stay out");
 });
 
+test("a cut pass the real scrubber fails names why: the final check's words, or a thrown error's class alone", async () => {
+  const { scrub } = await import("../dist/secret-cut.js");
+  const held = `held${randomBytes(12).toString("hex")}`;
+  // A held value split by a NUL: the cut pass can't cut it in place, and the final check still reads it (secret-scrub's).
+  const split = `printed ${held.slice(0, 8)}\u0000${held.slice(8)} end`;
+  const failed = await exportBundle(input([], { rows: [{ kind: "message", text: split }], held: [held] })).then(() => undefined, (error) => error);
+  assert.ok(failed instanceof ExportFailed, `failed closed, not ${failed?.name}`);
+  assert.equal(failed.message, "the export failed closed: a scrub failed (Error: scrub: the cut text is not clean)");
+  assert.ok(!failed.message.includes(held.slice(8)));
+  const answered = await scrub(split, { mode: "cut", held: [held] });
+  assert.deepEqual(answered, { ok: false, counts: {}, why: "Error: scrub: the cut text is not clean" });
+});
+
 test("the export worker answers a bundle as exportBundle does, and its refusals as the same errors", async () => {
   const { exportOffLoop } = await import("../dist/export-pool.js");
   const one = input([logText(20_000), "PGPASSWORD=hunter2hunter2 psql -h db\n"], { held: ["hunter2hunter2"] });
