@@ -262,6 +262,11 @@ export interface ClaudeCodeHarnessOptions {
   streamIdleMs?: number;
   /** Appended to Claude Code's own system prompt (the `claude_code` preset). */
   instructions?: string;
+  /** Whether a resumed session sends the system prompt the CLI recorded at the session's start (`snapshot`). Default
+   *  true. False: every launch sends its own `instructions`, and the CLI records none. A host sets it to false when the
+   *  instructions may lose text between launches, and a recorded copy must not keep sending that text. A learning run is
+   *  one: the launch hook's host judges its learned text at each claim. */
+  systemSnapshot?: boolean;
   /** The provider credential, read per model request, in the Function. Default `gatewayCredential`. */
   credential?: () => Promise<string>;
   /** The Gateway's base URL. Default `gatewayUrl()`. */
@@ -912,7 +917,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             type: 'preset',
             preset: 'claude_code',
             append: [builtinsOn ? DRIVE_NOTE : webSearch ? WEB_SEARCH_NOTE : bridge.tools.length ? TOOLS_NOTE : NO_TOOLS_NOTE, skills ? SKILLS_NOTE : undefined, options.instructions, recovered].filter(Boolean).join('\n\n'),
-            snapshot: !recovered,
+            snapshot: !recovered && options.systemSnapshot !== false,
           },
           ...(store.hasSession ? { resume: sessionId } : { sessionId }),
           ...(options.maxTurns ? { maxTurns: options.maxTurns } : {}),

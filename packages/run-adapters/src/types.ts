@@ -178,6 +178,10 @@ export interface SessionSpec {
   label: string;
   executionPath?: string;
   system: string[];
+  /** `system` may lose text from one claim to the next. A learning run's learned text is the case: the launch hook's host
+   *  judges it at each claim. A harness that would resend an earlier launch's system prompt on a resume sends this
+   *  claim's instead (claude-agent's `systemSnapshot: false`). */
+  systemEachClaim?: boolean;
   /** Exactly these tools (a run's remote MCP tools among them, as host tools); the harness's own stay off. */
   tools: HostTool[];
   context: "fresh" | "fork";

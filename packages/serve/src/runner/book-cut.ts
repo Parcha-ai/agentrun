@@ -11,7 +11,7 @@ import type { Journal } from "./loop-contract.js";
 import { journalSessions } from "./sessions.js";
 
 /** `journal` as its Harness sees it: every method its own, but close, which is the claim's to do. */
-function unclosed<T extends object>(journal: T): T {
+export function unclosed<T extends object>(journal: T): T {
   return new Proxy(journal, {
     get(target, key) {
       if (key === "close") return async () => undefined;

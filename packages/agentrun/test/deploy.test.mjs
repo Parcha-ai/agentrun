@@ -1468,3 +1468,22 @@ test("a caller or console read that never answers holds a deploy a few seconds a
   assert.doesNotMatch(done.err, /in the workspace|Open it:/);
   assert.ok(took < 60_000, `the deploy took ${took} ms`);
 });
+
+// A package's samples/ files are the package's, never the agent's: a deploy sends them, outside the limits an agent's
+// files are held to (two of 600 KB, together over 1 MiB), and the target lists the package's samples.
+test("a folder's deploy sends its samples/ files, counted apart from the agent's files, and the target lists its samples", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const sample = { name: "two-notes", title: "Two long notes", files: ["samples/a.txt", "samples/b.txt"], input: { content: "Count the attached notes." } };
+  const pkg = folder(dir, { extra: [`samples: ${JSON.stringify([sample])}`] });
+  mkdirSync(join(pkg, "samples"));
+  for (const name of ["a.txt", "b.txt"]) writeFileSync(join(pkg, "samples", name), "x".repeat(600 * 1024));
+  const fake = await fakeTarget(t, ACCEPTS);
+  const sent = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  assert.equal(sent.code, 0, sent.err);
+  assert.deepEqual(fake.bodies["POST /templates/import"].files.map((file) => file.path), ["agent.md", "samples/a.txt", "samples/b.txt", "skills/check/SKILL.md"]);
+  const b = await server(t, dir, env, "b");
+  const done = await cli(env, ["deploy", pkg, "--to", b.base, "--yes"], { AGENTRUN_API_KEY: b.token });
+  assert.equal(done.code, 0, done.err);
+  const listed = (await b.api("GET", "/templates")).body.templates.find((one) => !one.bundled);
+  assert.deepEqual(listed.samples, [{ ...sample, files: [{ path: "samples/a.txt", size: 600 * 1024 }, { path: "samples/b.txt", size: 600 * 1024 }] }]);
+});

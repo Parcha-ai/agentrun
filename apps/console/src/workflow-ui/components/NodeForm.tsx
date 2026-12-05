@@ -14,7 +14,7 @@ import { Picker } from "../ui/picker";
 import { Switch } from "../ui/switch";
 import { DraftText } from "./DraftText";
 import { SchemaEditor } from "./SchemaEditor";
-import { StateMapField, useRowFocus } from "./StateMapField";
+import { type MapWords, StateMapField, useRowFocus } from "./StateMapField";
 import { usePlaceholders } from "./usePlaceholders";
 
 // A workflow node's property form: a field for each field its kind lets an edit write, drawn from the workflow's schema
@@ -53,6 +53,10 @@ export function NodeForm(props: NodeFormProps) {
 
 // A node of these kinds given no state is given the workflow's whole state (a prose artifact runs as a report).
 const WHOLE_STATE: readonly string[] = [...GENERATIVE_NODE_KINDS, "pick", "artifact"];
+/** A decision node's images: a token its state or a question writes where the image belongs, and the image's path. */
+const IMAGE_WORDS: MapWords = { key: "image token", value: "image", add: "Add an image", hint: "The token, as the state or a question writes it" };
+const isTextMap = (value: unknown): value is Record<string, string> =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((one) => typeof one === "string");
 
 /** What the last rename of a key left behind: the code that still names the old key, which no edit rewrites. */
 type Renamed = { field: string; from: string; mentions: string[] };
@@ -227,6 +231,8 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const rule = answerRule(doc, path, field.name, value);
           // A node's state, the names its model is given, is a row for each key while it is an object of them.
           const state = field.name === "state" && !locked && (value === undefined || (typeof value === "object" && value !== null && !Array.isArray(value)));
+          // A decision node's images, a row for each token while each names its image as text.
+          const images = field.name === "images" && (value === undefined || isTextMap(value));
           const unset = reads.unset.get(field.name);
           // A tool call's args, a field for each argument, where its tool's input schema lists them and the args fit it.
           const argsSchema = field.name === "args" && node.via === "tool" && typeof node.tool === "string"
@@ -235,8 +241,8 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           return (
             <React.Fragment key={field.name}>
               <div data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
-                {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : state ? { "data-choice": "state" } : args ? { "data-choice": "args" } : {})}>
-                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule || state || args ? true : input.kind === "boolean" ? "heading" : undefined}
+                {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : state ? { "data-choice": "state" } : images ? { "data-choice": "images" } : args ? { "data-choice": "args" } : {})}>
+                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule || state || images || args ? true : input.kind === "boolean" ? "heading" : undefined}
                   hint={locked ? LABEL_KEY_HINT : undefined}
                   error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                   warning={unset || mentions ? <>
@@ -253,9 +259,15 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                         : state
                           ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
                             complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)} onValue={(next) => write(field, next)}
+                            extra={isTextMap(node.images) ? Object.keys(node.images).map((token) => ({ value: token, label: token, description: `The image ${token}, as the node sends it.` })) : []}
                             onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
+                          : images
+                            ? <StateMapField label={field.label} value={value as Record<string, string> | undefined} whole={false} words={IMAGE_WORDS} json={false}
+                              complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)}
+                              onValue={(next) => write(field, next && Object.keys(next).length ? next : undefined)}
+                              onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : args
-                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => completions(doc, path, field.name, prefix)}
+                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => completions(doc, path, field.name, prefix, true)}
                               onValue={(next) => write(field, next)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                             : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}

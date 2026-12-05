@@ -1216,7 +1216,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   RunCreate: {
     input: Record<string, unknown>;
@@ -1592,7 +1592,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   SecretMeta: {
     name: string;
@@ -3846,6 +3846,10 @@ export interface operations {
       seed_failed: "unreadable" | "not_copied" | "other_disk" | null;
       seed_waited: "ended" | "timed_out" | null;
       learned_chars: number;
+      withheld: {
+        item: string;
+        why: "refused" | "unjudged";
+      }[];
       merged: string | null;
       workflows: {
         file: string;
@@ -4414,12 +4418,25 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
       workflow: Record<string, unknown> | null;
       console_url: string;
     };
+  };
+  getTemplateSample: {
+    body: never;
+    answer: never;
   };
   getTimeline: {
     body: never;
@@ -5056,6 +5073,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
@@ -6052,6 +6078,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       }[];
     };
   };

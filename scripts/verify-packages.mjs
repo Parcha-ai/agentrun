@@ -492,6 +492,9 @@ import { z } from 'zod';
 import { supportTriage } from '@parcha/agentrun-dsl/demo';
 import { openRecovery, withRecovery, memoryStore } from '@parcha/agentrun-dsl/recovery';
 import { registerStoreConformance } from '@parcha/agentrun-dsl/recovery/testing';
+import { WORKFLOW_NODE_KINDS } from '@parcha/agentrun-dsl/vocabulary';
+import { formatPointerWarning, parsePointerWarning } from '@parcha/agentrun-dsl/pointer-warning';
+import { compileQuestions } from '@parcha/agentrun-dsl/system-one';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -557,6 +560,7 @@ assert.ok(loadAuthorReference('language').includes(authorContract()));
 { assert.equal(webServer.parallelExtractFee(1).usd,0.001); assert.ok(new web.PaidRefused('no price') instanceof Error); assert.equal(typeof web.createWeb,'function'); assert.equal(web.fetchPage,undefined,'a server piece is in ./server alone'); assert.deepEqual([...webUrls.linksOf('see https://example.org/a and more')],['https://example.org/a']); const page=await webServer.fetchPage('https://example.org/'); assert.equal(page.ok,false,'with no guard nothing is fetched'); assert.match(page.error,/no public-host guard/); }
 { const key='fake-test-key-0123456789'; const seen=[]; const fetch=async(url,init)=>{ seen.push([url,init.headers.authorization]); return new Response(JSON.stringify({error:{code:'bad_request',message:'echo '+key}}),{status:400,headers:{'content-type':'application/json'}}); }; const c=new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:key,fetch}); await assert.rejects(c.runs.get('..'),client.AgentRunUsage); assert.throws(()=>new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:'a\\nb'}),client.AgentRunAuthError); const refused=await c.agents.get('a b').catch((error)=>error); assert.ok(refused instanceof client.AgentRunRefused); assert.deepEqual([refused.status,refused.code,refused.error.message],[400,'bad_request','echo [hidden]']); assert.ok(!refused.message.includes(key)); assert.deepEqual(seen,[['https://agentrun.example.com/v2/agents/a%20b','Bearer '+key]]); }
 assert.equal(typeof agentrunEve,'function'); assert.ok(eveWorkflow);
+{ assert.ok(WORKFLOW_NODE_KINDS.includes('judge')); assert.deepEqual(parsePointerWarning(formatPointerWarning('X','/root','m')),{code:'X',pointer:'/root',message:'m'}); assert.equal(compileQuestions({type:'object',properties:{ok:{type:'boolean',description:'Okay?'}},required:['ok']}).ok,true,'the browser subpaths an editor reads: ./vocabulary, ./pointer-warning and ./system-one'); }
 console.log(JSON.stringify({core:true,jev:true,browser:true,serve:true,decisions:true,adapters:true,computer:true,import:true,web:true,client:true,eve:true,network:'prohibited'}));
 `);
   const smoke = JSON.parse((await offlineNode(['smoke.mjs'])).stdout);

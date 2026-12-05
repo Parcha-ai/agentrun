@@ -18,6 +18,7 @@ import { modelsOwn, runPathOf } from "../runner/learning-end.js";
 import { feedbackStatus } from "../runner/feedback-round.js";
 import { costStopOf, FIRST_REASONS, type FirstReason, meanOf, PAST_RUNS, type PastRuns, pathMetrics, servedAnswerOf, servedAnswerStands, servedOf, workflowCostsOf } from "../runner/workflow-first.js";
 import { workflowCallsOf } from "../runner/workflow-calls.js";
+import { CORRECTIONS_ITEM, type Withheld, withheldOf } from "../runner/learning-served.js";
 import { type Reflect, reflects } from "../reflect-range.js";
 import { correctionCount } from "../learn/corrections.js";
 import type { RunRow } from "../agent-rows.js";
@@ -713,16 +714,18 @@ function settledCache<T>(): (store: Store, runId: string, epoch: number, read: (
 const settledLaid = settledCache<Laid>();
 
 /** What a run's claim laid of its learning seed: the learned workflows it was given, by name. */
-type Laid = { readonly workflows: readonly string[] };
-/** What every claim of a run laid, from its learningLaid entries, each name once. None laid when it has no entry. */
+type Laid = { readonly workflows: readonly string[]; readonly withheld: readonly Withheld[] };
+/** What every claim of a run laid, from its learningLaid entries, each name once, and what the launch hook's host
+ *  withheld at any of them (runner/learning-served.ts), each item once, `refused` where any claim's host refused it. None
+ *  laid when it has no entry. */
 export function laidOf(entries: readonly Pick<EntryLike, "kind" | "data">[]): Laid {
   const workflows = new Set<string>();
   for (const entry of entries) {
     if (entry.kind !== KINDS.learningLaid) continue;
-    const list = ((entry.data ?? {}) as { workflows?: unknown }).workflows;
-    for (const name of Array.isArray(list) ? list : []) if (typeof name === "string") workflows.add(name);
+    const data = (entry.data ?? {}) as { workflows?: unknown };
+    for (const name of Array.isArray(data.workflows) ? data.workflows : []) if (typeof name === "string") workflows.add(name);
   }
-  return { workflows: [...workflows] };
+  return { workflows: [...workflows], withheld: withheldOf(entries) };
 }
 
 /** What every round of run `runId` spent when a follow-up opened it again (learn/ledger.ts roundsSpentIn): when its first
@@ -832,7 +835,10 @@ export async function runLearningOverStore(store: Store, runId: string, shown: S
   const used = !!started?.workflows?.length;
   const [reflect, rows, entries] = used ? await Promise.all([runReflect(store, runId, BACKGROUND_CONTEXT), runTimeline(store, runId, BACKGROUND_CONTEXT, { settled }), runEntries(store, runId, BACKGROUND_CONTEXT)]) : [undefined, [], []];
   const current = holdsForOk(end) && row && statuses ? currentLearning(end, await statuses(row.agentId)) : end;
-  const body = runLearningBody({ id: runId, learning: current, seed: started?.seed ?? null, seedFailed: started?.seedFailed ?? null, seedWaited: started?.waited ?? null, learnedChars: started?.section.length ?? 0, settled, used: learnedUseOf(reflect, rows, callArgsOf(entries)) }, shown, secrets);
+  // What the launch hook's host withheld of what the run would have been given (runner/learning-served.ts), at any claim.
+  const { withheld } = used ? laidOf(entries) : started && row ? await journalLaidOf(store, row) : { withheld: [] };
+  const learnedChars = withheld.some(({ item }) => item === CORRECTIONS_ITEM) ? 0 : (started?.section.length ?? 0);
+  const body = runLearningBody({ id: runId, learning: current, seed: started?.seed ?? null, seedFailed: started?.seedFailed ?? null, seedWaited: started?.waited ?? null, learnedChars, settled, used: learnedUseOf(reflect, rows, callArgsOf(entries)), withheld }, shown, secrets);
   // The run's own grade (PUT /runs/{id}/grade), as its agent keeps it and the PUT answered it, with the round it opened.
   // Never its `expected` (a person's words, uncut), nor its label (not kept). Its workflow's name is cut as every other
   // learning name is (`shown.name`): a secret registered after the grade never shows here.
