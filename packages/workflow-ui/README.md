@@ -53,6 +53,11 @@ they are set on `:root` and `.dark` at no specificity, so a host that sets the v
 sets them for its light theme sets its dark values under its own `.dark` selector too: the `.dark` defaults apply on the
 `.dark` element, so they would hide values it inherits from `:root`.
 
+A picker's open list and a dialog float above the page outside that element, at the end of the body, so they carry the
+class themselves: a dialog in Headless UI's portal, and a picker's list in a `div#agentrun-wf-portal-root` the views
+add to the body the first time they draw a picker. Elements under `.agentrun-wf` get Tailwind's `box-sizing:
+border-box` and its border defaults, which are what the views are drawn with.
+
 The host provides:
 
 - The design system's tokens as CSS variables, as the AgentRun consoles define them: `--background`, `--foreground`,

@@ -62,6 +62,11 @@ test('the stylesheet scopes every rule under the root class and resets nothing o
     assert.ok(selectors.includes(`.${ROOT_CLASS} ${selector}`), `${selector}, which the views draw with`);
   }
   assert.ok(!selectors.some(selector => /^\.agentrun-wf (?:html|body)\b/.test(selector)), 'no preflight');
+  // The views' floating parts (ui/scoped-portal.ts) carry the same class, and a field fits its panel with no host reset.
+  assert.match(readFileSync(join(root, 'src/ui/scoped-portal.ts'), 'utf8'), new RegExp(`export const ROOT_CLASS = "${ROOT_CLASS}";`));
+  let reset;
+  sheet.walkRules(`.${ROOT_CLASS} *, .${ROOT_CLASS} ::before, .${ROOT_CLASS} ::after`, rule => { if (rule.parent.type === 'root') reset = rule; });
+  assert.ok(reset?.nodes.some(node => node.prop === 'box-sizing' && node.value === 'border-box'), 'box-sizing: border-box under the root class');
   // A host with no reset: the views' buttons draw no browser background and take their text's colour, scoped.
   assert.ok(selectors.includes(`.${ROOT_CLASS} button`), 'button defaults under the root class');
   // And its lists and text blocks: no bullets, indent or margins of the browser's, scoped, and below a utility class.
