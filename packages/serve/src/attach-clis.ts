@@ -1,5 +1,6 @@
 // EXPERIMENTAL (agent-attach.ts, runner/pane-loop.ts): a pane, a run that is a person's own CLI session, its agent loop on
 // the runner and its tools in a sandbox, attached from the person's machine; and the server's switch for the experiment.
+import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import type { ComputerKind } from "./computer-setting.js";
 import type { InputIssue } from "./errors.js";
@@ -18,20 +19,35 @@ export const CODEX_WIRE = codexFacts.wire;
 
 /** pi's attach CLI: its harness's id (harness.ts HARNESSES). Its TUI is `agentrun pi`'s, built from pi's own components. */
 export const PI_CLI: AttachCli = "pi";
+/** Claude Code's attach CLI: `claude`, as the store's check takes it (0038_agent_panes). It has no protocol a TUI of ours
+ *  could draw: the CLI runs whole on the runner, under the pane's terminal host (runner/claude-attach.ts), and `agentrun
+ *  claude` is a terminal of it. */
+export const CLAUDE_CLI: AttachCli = "claude";
+/** The harness whose pinned Claude Code CLI a Claude Code pane runs: claude-agent's, read from its facts (its install,
+ *  harness-install.ts, and its model policy). */
+export const CLAUDE_HARNESS = claudeFacts.id;
 /** The CLIs a pane runs. */
-export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI];
+export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI, CLAUDE_CLI];
+
+/** Each CLI as a person says it, and the command on their machine that attaches to its pane. */
+export const PANE_CLI_WORDS: Readonly<Record<AttachCli, { readonly name: string; readonly command: string; readonly where: string }>> = {
+  [CODEX_CLI]: { name: "Codex", command: `agentrun ${CODEX_CLI}`, where: "in Codex" },
+  [PI_CLI]: { name: "pi", command: `agentrun ${PI_CLI}`, where: "in its pi session" },
+  [CLAUDE_CLI]: { name: "Claude Code", command: "agentrun claude", where: "in its Claude Code session" },
+} as Record<AttachCli, { name: string; command: string; where: string }>;
+/** A CLI's words, Codex's for one no pane runs (as before there were others). */
+const wordsOf = (cli: unknown) => (PANE_CLI_WORDS as Record<string, (typeof PANE_CLI_WORDS)[AttachCli] | undefined>)[String(cli)] ?? PANE_CLI_WORDS[CODEX_CLI];
 
 /** Where a pane of `cli` takes its messages: the words a message sent another way is refused with. */
-export const paneMessageRefusal = (cli: unknown): string =>
-  cli === PI_CLI ? "A pane takes its messages in its pi session: attach with `agentrun pi --run <run id>`." : "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`.";
+export const paneMessageRefusal = (cli: unknown): string => {
+  const words = wordsOf(cli);
+  return `A pane takes its messages ${words.where}: attach with \`${words.command} --run <run id>\`.`;
+};
 
 /** A pane start of `asked` on an agent whose live pane (run `runId`) is a session of `live`, another CLI: an agent has one
  *  pane, so the start is refused, in words that say which CLI joins the live one and how to stop it. */
-export const paneCliRefusal = (live: unknown, runId: string, asked: unknown): string => {
-  const name = (cli: unknown) => (cli === PI_CLI ? "pi" : "Codex");
-  const command = (cli: unknown) => `agentrun ${cli === PI_CLI ? PI_CLI : CODEX_CLI}`;
-  return `This agent's live pane is a ${name(live)} session (run ${runId}): \`${command(live)}\` joins it. To start a ${name(asked)} pane instead, stop it first: \`agentrun runs stop ${runId}\`.`;
-};
+export const paneCliRefusal = (live: unknown, runId: string, asked: unknown): string =>
+  `This agent's live pane is a ${wordsOf(live).name} session (run ${runId}): \`${wordsOf(live).command}\` joins it. To start a ${wordsOf(asked).name} pane instead, stop it first: \`agentrun runs stop ${runId}\`.`;
 
 /** A run create body's `pane`, each issue: the experiment on, a CLI a pane runs, no hold (a pane's sandbox is made when
  *  its session first runs a command, never held), and nothing a pane never applies. Its session works in the agent's

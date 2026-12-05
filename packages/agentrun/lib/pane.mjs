@@ -161,10 +161,12 @@ export async function startPane({ cli, target, io, agent, body, missing }) {
 }
 
 /** The server's socket for `base` (http or https). */
-export function dial(base) {
+export function dial(base, connectors = { tcp, tls }) {
   const secure = base.protocol === "https:";
   const port = Number(base.port || (secure ? 443 : 80));
-  const socket = secure ? tls({ host: base.hostname, port, servername: base.hostname }) : tcp({ host: base.hostname, port });
+  const socket = secure ? connectors.tls({ host: base.hostname, port, servername: base.hostname }) : connectors.tcp({ host: base.hostname, port });
+  // Nagle off: a keystroke or a frame is a few bytes, and one held for the last one's ACK is a round trip of lag.
+  socket.setNoDelay(true);
   return { socket, ready: secure ? "secureConnect" : "connect" };
 }
 

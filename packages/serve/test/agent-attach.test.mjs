@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
-import { paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
@@ -106,10 +106,17 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   const { store } = await storeOn(t);
   await queued(store, "run-1");
   const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
-  await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "claude", port: 1, token: token() }), /CLI/);
+  await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "cursor", port: 1, token: token() }), /CLI/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: "short" }), /token/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 70_000, token: token() }), /port/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
+});
+
+test("the attach route names a run and a CLI a run attaches: Codex's, pi's and a Claude Code pane's, nothing else", () => {
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/codex"), ["/v2/runs/r1/attach/codex", "r1", "codex"]);
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/pi")?.slice(1), ["r1", "pi"]);
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/claude")?.slice(1), ["r1", "claude"]);
+  for (const path of ["/v2/runs/r1/attach/cursor", "/v2/runs/r1/attach/", "/v2/runs/r1/attach/pi/x", "/v2/runs/a/b/attach/pi", "/runs/r1/attach/pi"]) assert.equal(attachRoute(path), undefined, path);
 });
 
 test("the server's proxy sends the session's token in place of the owner's bearer, drops Origin, and pipes both ways", async (t) => {
@@ -155,6 +162,33 @@ test("the server's proxy sends the session's token in place of the owner's beare
   const echoed = new Promise((resolve) => client.on("data", () => got.includes("ping") && resolve()));
   client.write("ping");
   await echoed;
+});
+
+test("the server's proxy turns Nagle off on both of its sockets, so a person's keystrokes cross at once, never held for an ACK", async (t) => {
+  // The stand-in session answers 101 and stays: only the sockets' options are looked at.
+  const upstream = createTcp((socket) => socket.once("data", () => socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => upstream.close());
+  const dialled = [];
+  const accepted = [];
+  const server = createHttp();
+  server.on("upgrade", (req, socket, head) => {
+    const set = socket.setNoDelay.bind(socket);
+    socket.setNoDelay = (on) => (accepted.push(on), set(on));
+    proxyAgentAttach(req, socket, head, { cli: "codex", port: upstream.address().port, token: token() }, undefined, undefined, (options) => (dialled.push(options), connect(options)));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const client = connect(server.address().port, "127.0.0.1");
+  await once(client, "connect");
+  t.after(() => client.destroy());
+  client.write(["GET /v2/runs/r1/attach/codex HTTP/1.1", "Host: x", "Authorization: Bearer OWNER-KEY", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+  await once(client, "data");
+  assert.equal(dialled.length, 1);
+  assert.equal(dialled[0].noDelay, true, "the session's socket is dialled with Nagle off");
+  assert.deepEqual(accepted, [true], "the person's socket has Nagle off");
 });
 
 test("the server's proxy refuses a bad handshake and a session host it does not know", async (t) => {
