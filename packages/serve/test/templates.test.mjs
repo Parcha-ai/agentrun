@@ -8,7 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { applyBodyOf, checkWorkflowPackage, compiled, filledPins, PackageError, packageModel, pickComputer, readPackage, readPackages, TEMPLATES_DIR } from "../dist/templates.js";
+import { applyBodyOf, checkWorkflowPackage, compiled, filledPins, memoryFiles, PackageError, packageModel, pickComputer, readPackage, readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { FINDINGS } from "./fixtures/faux-review.mjs";
 
 /** An apply's warnings that a granted tool needs a key this server lacks (runnable.ts: "The tool <t> needs <key>"). */
@@ -1221,7 +1221,7 @@ function notesPackage(root, { name, samples, agentic = false, files = { "samples
   return dir;
 }
 
-test("a package's samples are read with each file's size; a missing, unnamed, nested, oversize or message.md file, too many files, and an input the agent does not take are refused", async (t) => {
+test("a package's samples are read with each file's size; a missing, unnamed, nested, oversize, message.md or unuploadable file, too many files, and an input the agent does not take are refused", async (t) => {
   const root = await scratch(t);
   const refusal = async (dir) => {
     try {
@@ -1240,6 +1240,11 @@ test("a package's samples are read with each file's size; a missing, unnamed, ne
   assert.match(await refusal(notesPackage(root, { name: "many", files: many, samples: [{ ...TWO_NOTES, files: Object.keys(many), input: { documents: ["inputs/n0.txt"] } }] })), /samples\[0\]\.files is a list of 1 to 20 files/);
   assert.match(await refusal(notesPackage(root, { name: "oversize", files: { "samples/a.txt": "a", "samples/b.txt": Buffer.alloc((8 << 20) + 1) }, samples: [TWO_NOTES] })), /samples\/b\.txt: is over 8388608 bytes, a sample file's limit/);
   assert.match(await refusal(notesPackage(root, { name: "message", files: { "samples/a.txt": "a", "samples/message.md": "b" }, samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/message.md"] }] })), /samples\/message\.md: inputs\/message\.md is a run's opening message, so a sample file takes another name/);
+  // An import is read from memory, where a name no disk or upload takes (past 255 bytes) can arrive.
+  const long = `samples/${"n".repeat(252)}.txt`;
+  const dir = notesPackage(root, { name: "long-name", samples: [{ ...TWO_NOTES, files: [long], input: { documents: [`inputs/${long.slice(8)}`] } }], files: {} });
+  const inMemory = new Map([["agent.md", readFileSync(join(dir, "agent.md"))], ["notes.workflow.json", readFileSync(join(dir, "notes.workflow.json"))], [long, Buffer.from("a")]]);
+  assert.throws(() => readPackage(memoryFiles("long-name", "an upload", inMemory)), /samples\/n{252}\.txt: a run takes it as inputs\/n{252}\.txt, and the upload refuses that: path has a segment longer than 255 bytes/);
   assert.match(await refusal(notesPackage(root, { name: "not-taken", samples: [{ ...TWO_NOTES, input: { documents: [] } }] })), /samples\[0\]\.input: the workflow does not take it/);
   assert.match(await refusal(notesPackage(root, { name: "agentic-not-taken", agentic: true, samples: [TWO_NOTES] })), /samples\[0\]\.input/);
 });
