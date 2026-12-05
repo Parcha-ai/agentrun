@@ -1095,6 +1095,15 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
       return snapshot.escalation;
     },
     escalation(): EscalationRow | undefined { return snapshot.escalation; },
+    /** The run failed: its frame is committed once more, so the journal holds every node the run began and never
+     *  committed. A node's start is otherwise durable only with the next commit, and a step that failed before anything
+     *  under it was written (a read of a state path no node wrote) would leave no trace of where the run failed. A
+     *  stopped driver, or one whose commit failed, writes nothing; a failed write is thrown, as `flush` throws it. */
+    async failed(): Promise<void> {
+      if (fatal || stopping) return;
+      void save();
+      await flush();
+    },
     /** The driver's frame as it stands, serialized: what a host shows of a live run while its store is held. */
     pinJson(): string { return JSON.stringify(snapshot.pin); },
     /** How many effects the driver admitted. */

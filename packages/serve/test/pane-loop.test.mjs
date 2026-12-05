@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -492,7 +493,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {} } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -531,7 +532,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
   const logged = [];
   const host = {
     // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
-    env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin },
+    env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin, ...hostEnv },
     data: dir,
     journal: (claim) => store.journal(claim),
     store,
@@ -548,7 +549,11 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
   const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   const runner = startRunner({
     store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
-    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
+    // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
+    // in its runner is a process of its own; else the pane loop alone, in this process.
+    createLoop: ownProcesses
+      ? childLoops({ deps: host, isolation: { kind: "process", why: "a test's runner" }, log: host.log })
+      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
@@ -621,6 +626,8 @@ test("a pane on a host where the jail can't hold (neither tier) runs its CLI wit
   const failing = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: broken } } });
   await until(async () => (await failing.server.runs.get(RUN)).state === "failed", `the pane fails: ${failing.logged.join("\n")}`);
   assert.match((await failing.server.runs.get(RUN)).summary, /the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule/);
+  // Said in the runner's log too, with why, not only on the run's row.
+  assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
 
   const jailed = await paneRun(t, {});
@@ -1119,6 +1126,42 @@ test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as ev
   await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
   assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
 });
+
+/** Each pane CLI's launch and its runner's stand-ins (a fake CLI where the pane would fetch or install one). */
+const PANE_KINDS = {
+  codex: {},
+  pi: { launched: { pane: "pi" } },
+  claude: {
+    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+    hosted: { routeOf: async () => ({ provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" }), paneClaude: { binary: FAKE_CLAUDE } },
+  },
+  // agy is offered where the server lists it (a server that serves others drops it by default, harness-allow.ts).
+  agy: { agy: true, hostEnv: { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,agy" }, hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true } },
+};
+
+for (const [kind, given] of Object.entries(PANE_KINDS)) {
+  test(`a ${kind} pane of a Mode 2 (Archil) agent, claimed as a server's runner claims (each run that does not stay a process of its own), stays in its runner: its session is handed over, never refused for opening the agent's workspace`, { timeout: 120_000 }, async (t) => {
+    const disk = new FakeArchilDisk();
+    const control = archilControlFetch();
+    const setup = async (server) => {
+      await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+      await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+    };
+    let launched = given.launched ?? {};
+    if (given.agy) {
+      const { agyModels } = await import("../dist/harness-agy.js");
+      const { MODEL_PROVIDER } = await import("../dist/model.js");
+      launched = { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: agyModels()[0] } };
+    }
+    const { server, logged } = await paneRun(t, { setup, launched, ownProcesses: true, hostEnv: given.hostEnv ?? {}, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, ...given.hosted } });
+    const outcome = await until(async () => {
+      if (await readAgentAttach(server, SEAL_KEY, RUN, kind)) return "handed over";
+      const row = await server.runs.get(RUN);
+      return ["failed", "ended", "stopped"].includes(row.state) ? `${row.state}: ${JSON.stringify(row.error ?? row)}` : undefined;
+    }, `the ${kind} pane handed over or ended: ${logged.join("\n")}`, 60_000);
+    assert.equal(outcome, "handed over", `the ${kind} pane came up in its runner:\n${logged.join("\n")}`);
+  });
+}
 
 test("the session's environments.toml names the box alone: default = \"box\", include_local = false, its one environment the bridge on loopback, so Codex's model shell never runs on the runner", { timeout: 120_000 }, async (t) => {
   // With the pinned Codex's unified exec on, this file is what keeps the model's commands off the runner: Codex offers a

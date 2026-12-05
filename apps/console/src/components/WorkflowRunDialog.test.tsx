@@ -1,0 +1,103 @@
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WorkflowRunDialog } from "./WorkflowRunDialog";
+import type { Agent } from "@/lib/agentForm";
+import type { Client } from "@/lib/client";
+import type { Upload, UploadedFile } from "@/lib/uploads";
+import { pick, picker } from "@/test/picker";
+
+// A workflow's Run dialog: the files attached to it land in the run's inputs/ (at inputs/<name>, a name taken already
+// suffixed), and their paths go into the input's list-of-paths field: the one there is, or the one the person picks
+// when there are several. With none, the dialog says where the files land.
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: ReturnType<typeof createRoot> | undefined;
+afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; });
+
+const strings = { type: "array", items: { type: "string" } };
+const workflowWith = (properties: Record<string, unknown>, example: Record<string, unknown>) => ({
+  input: { schemaId: "Input" },
+  schemas: { Input: { type: "object", properties, examples: [example] } },
+});
+
+function open(workflow: unknown) {
+  const pending: { name: string; resolve: (f: UploadedFile) => void }[] = [];
+  const upload: Upload = (file) => new Promise((resolve) => { pending.push({ name: file.name, resolve }); });
+  const startRun = vi.fn(async () => ({ status: 202, run: { run_id: "run_1" } }));
+  const v2 = { startRun, deleteUpload: vi.fn(async () => "") } as unknown as Client;
+  const agent = { agent_id: "wf", revision: "wf-r1", definition: { name: "Judge", workflow } } as unknown as Agent;
+  const host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  act(() => root!.render(createElement(WorkflowRunDialog, { agent, v2, go: vi.fn(), onClose: vi.fn(), upload })));
+  const input = () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="The workflow\'s input, as JSON"]')!;
+  const attach = async (...names: string[]) => {
+    await act(async () => {
+      const picker = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+      Object.defineProperty(picker, "files", { value: names.map((n) => new File(["%PDF"], n, { type: "application/pdf" })), configurable: true });
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  let n = 0;
+  const sent = async (i: number) => {
+    const p = pending[i]!;
+    await act(async () => { p.resolve({ file_id: `file_${++n}`, path: p.name, size_bytes: 4, content_type: "application/pdf", sha256: "a".repeat(64), status: "ready" }); });
+  };
+  const text = () => document.body.textContent ?? "";
+  const click = async (label: RegExp) => {
+    const b = [...document.querySelectorAll<HTMLElement>("button")].find((x) => label.test((x.getAttribute("aria-label") ?? x.textContent ?? "").trim()));
+    expect(b, `a control ${label}`).toBeTruthy();
+    await act(async () => { b!.click(); });
+  };
+  return { input, attach, sent, text, click, startRun };
+}
+
+describe("WorkflowRunDialog", () => {
+  it("puts each attached file's path, as the run will find it, in the input's one list of paths, and starts with it", async () => {
+    const page = open(workflowWith({ task: { type: "string" }, documents: strings }, { task: "Check it.", documents: [] }));
+    await page.attach("coi.pdf", "coi.pdf");
+    await page.sent(0);
+    await page.sent(1);
+    expect(JSON.parse(page.input().value)).toEqual({ task: "Check it.", documents: ["inputs/coi.pdf", "inputs/coi-2.pdf"] });
+    expect(page.text()).toContain("inputs/coi.pdf");
+    await page.click(/^Start run$/);
+    expect(page.startRun).toHaveBeenCalledWith("wf", { input: { task: "Check it.", documents: ["inputs/coi.pdf", "inputs/coi-2.pdf"] }, revision: "wf-r1", file_ids: ["file_1", "file_2"] }, expect.any(String));
+  });
+
+  it("keeps what the person typed in the field, and takes a removed file's path out", async () => {
+    const page = open(workflowWith({ documents: strings }, { documents: ["https://example.com/a.pdf"] }));
+    await page.attach("a.pdf", "b.pdf", "message.md");
+    await page.sent(0);
+    await page.sent(1);
+    await page.sent(2);
+    expect(JSON.parse(page.input().value).documents).toEqual(["https://example.com/a.pdf", "inputs/a.pdf", "inputs/b.pdf", "inputs/message-2.md"]);
+    await page.click(/^Remove a\.pdf$/);
+    await act(async () => { await Promise.resolve(); });
+    expect(JSON.parse(page.input().value).documents).toEqual(["https://example.com/a.pdf", "inputs/b.pdf", "inputs/message-2.md"]);
+  });
+
+  it("asks which field takes the paths when the input has several lists of paths, and fills the one picked", async () => {
+    const page = open(workflowWith({ documents: strings, tags: strings }, { documents: [], tags: [] }));
+    await page.attach("a.pdf");
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ documents: [], tags: [] });
+    await pick(picker(document, "Field for the files' paths")!, "documents");
+    expect(JSON.parse(page.input().value)).toEqual({ documents: ["inputs/a.pdf"], tags: [] });
+  });
+
+  it("leaves the example as it is until a file is sent, a null list included", async () => {
+    const page = open(workflowWith({ documents: { type: ["array", "null"], items: { type: "string" } } }, { documents: null }));
+    expect(page.input().value).toBe(JSON.stringify({ documents: null }, null, 2));
+    await page.attach("a\nb.pdf");
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ documents: ["inputs/a\nb.pdf"] });
+  });
+
+  it("says where the files land when the input has no list of paths", async () => {
+    const page = open(workflowWith({ company: { type: "string" } }, { company: "Acme" }));
+    await page.attach("a.pdf");
+    await page.sent(0);
+    expect(JSON.parse(page.input().value)).toEqual({ company: "Acme" });
+    expect(page.text()).toContain("The run finds them at inputs/a.pdf");
+  });
+});
