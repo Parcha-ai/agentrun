@@ -1589,6 +1589,31 @@ for (const [how, instructions, ends, rule] of [
   });
 }
 
+test("a capped pane's codex request that reasons, dropped a second in, counts the reasoning any model can stream in that second (the proxy's own speed), not its whole budget: priced by what it can have streamed, below its hold, never at most", { timeout: 120_000 }, async (t) => {
+  // The answer starts and is held open until the CLI drops it a second in. Its request asks no effort, so its reasoning
+  // budget is its whole output bound (this route's 4,096 tokens), which its hold counts; no speed is stated for its model.
+  // The kernel's tests show the bound's size on a 128,000-token budget; this one, that a pane's stop is priced by it.
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+  };
+  const instructions = "Code. [fake: the first request dropped after 1000 ms]";
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 2 } });
+  const said = () => logged.join("\n");
+  const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length >= 1, "the request reached the model");
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  await until(async () => (await entries()).some((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn), "the dropped request booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+  const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn);
+  assert.equal(booked?.data.rule, "stopped", `booked as a stop: ${JSON.stringify(booked?.data)}`);
+  assert.ok(booked.data.bookedUsd < first.data.heldUsd && !booked.data.atMost, `a second's reasoning, below its $${first.data.heldUsd} hold and never at most: ${JSON.stringify(booked.data)}`);
+  assert.equal(booked.data.streamed, true, `marked streamed, so the run's cost reads that figure: ${JSON.stringify(booked.data)}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 test("a capped pane's request its CLI drops part way, with no reasoning it did not stream, is booked at what it can have streamed, priced as its admission prices it, well below its hold: the request that waited for its room is sent", { timeout: 120_000 }, async (t) => {
   // As above: the first answer starts and is held open until the CLI drops it a second in; the second waits for its room.
   const answer = (res, n) => {
