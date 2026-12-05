@@ -2,7 +2,7 @@ import { EditError, type EditResult, type RenameResult, renameBranch, setBranchC
 import { GENERATIVE_NODE_KINDS } from "@dsl/vocabulary";
 import * as React from "react";
 import { cn } from "../lib/cn";
-import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, routeBranches, schemaScope, schemasOf } from "../lib/nodeChoices";
+import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, OPEN_SCHEMA, routeBranches, schemaScope, schemasOf } from "../lib/nodeChoices";
 import { addQuestion } from "../lib/questions";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
@@ -112,11 +112,12 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
     const all = node.branches as Record<string, { criteria?: unknown }> | undefined;
     return typeof all?.[branch]?.criteria === "string" ? all[branch].criteria as string : "";
   };
-  /** Give the node a schema where its out names none: a judge or sift its first question, any other an empty schema. */
+  /** Give the node a schema where its out names none: a judge or sift its first question, a call an open schema (its
+   *  tool's result keeps the fields it has), any other an empty closed one. */
   const makeSchema = () => {
     let result: EditResult;
     try {
-      result = giveOutSchema(doc, path, reads.asked ? addQuestion({ ...EMPTY_SCHEMA }) : { ...EMPTY_SCHEMA });
+      result = giveOutSchema(doc, path, reads.asked ? addQuestion({ ...EMPTY_SCHEMA }) : { ...(node.node === "call" ? OPEN_SCHEMA : EMPTY_SCHEMA) });
     } catch (error) {
       if (!(error instanceof EditError)) throw error;
       setErrors((all) => ({ ...all, out: error.message }));
