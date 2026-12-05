@@ -164,6 +164,18 @@ describe("what stopped a cut call", () => {
     const c: RunGraph = { ...run([stopped, item(1, "failed")]), workflow: collected, graph: cg,
       nodes: { "/root/steps/0": { status: "stopped", items: [{ index: 0, status: "stopped", executionPath: "/root/steps/0/items/0" }, { index: 1, status: "failed", executionPath: "/root/steps/0/items/1" }] } } };
     expect(stoppedBy(c, stopped)).toBeUndefined();
+    // Inside one item of that map, a parallel's failed branch stops its sibling before the map collects the item: that
+    // failure is named.
+    const both = { v: 2, root: { node: "chain", steps: [
+      { node: "map", label: "each", itemsPath: "docs", as: "rows", onItemFailure: "collect", body: workflow.root },
+    ] } };
+    const bg = workflowGraph(both);
+    const [fetch, draw] = bg.nodes.filter((n) => n.kind === "call").map((n) => n.path);
+    const inItem = (node: string, index: number, status: string): Effect => ({ ...call(node, status), executionPath: node.replace("/body", `/items/${index}/body`), item: index });
+    const cutFetch = inItem(fetch, 0, "stopped");
+    const p: RunGraph = { ...run([cutFetch, inItem(draw, 1, "failed"), inItem(draw, 0, "failed")]), workflow: both, graph: bg,
+      nodes: { "/root/steps/0": { status: "done", items: [{ index: 0, status: "failed", executionPath: "/root/steps/0/items/0" }, { index: 1, status: "failed", executionPath: "/root/steps/0/items/1" }] } } };
+    expect(stoppedBy(p, cutFetch)).toBe('"draw" on item 1');
     const ok = call(a, "done");
     expect(stoppedBy(run([ok, call(b, "failed")]), ok)).toBeUndefined();
   });

@@ -287,7 +287,7 @@ export function itemLabel(g: RunGraph, map: string, index: number): string | und
 
 /** What a cut (stopped) call's run says failed beside it, in words: a failed item of the call's own map (`item 3
  *  (no-such-file.pdf)`), else another node's failed call or decision (`"pages" on item 3`). Undefined when the graph
- *  shows no failure that could have stopped it (the run was stopped or cancelled; a map collected the failure), and for
+ *  shows no failure that could have stopped it (the run was stopped or cancelled; a map collected another item's failure), and for
  *  a call that was not cut. */
 export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
   if (e.status !== "stopped") return undefined;
@@ -299,7 +299,10 @@ export function stoppedBy(g: RunGraph, e: Effect): string | undefined {
   const map = mapOf(e.node);
   const sibling = map && !collects(map) && e.item !== null ? g.nodes[map]?.items?.find((it) => it.status === "failed" && it.index !== e.item) : undefined;
   if (map && sibling) return item(map, sibling.index);
-  const failed = [...g.effects.filter((x) => x !== e && x.status === "failed"), ...g.decisions.filter((d) => d.status === "failed")].find((x) => x.node && !collects(mapOf(x.node)));
+  // Within the cut call's own item a failure did stop it (a parallel's failed branch cuts its sibling before the map
+  // collects the item), so only a collecting map's other items are passed over.
+  const failed = [...g.effects.filter((x) => x !== e && x.status === "failed"), ...g.decisions.filter((d) => d.status === "failed")]
+    .find((x) => { if (!x.node) return false; const m = mapOf(x.node); return !collects(m) || (m === map && e.item !== null && x.item === e.item); });
   if (!failed) return undefined;
   const label = g.graph.nodes.find((n) => n.path === failed.node)?.label ?? failed.node!;
   return `"${label}"${failed.item !== null ? ` on item ${failed.item + 1}` : ""}`;
