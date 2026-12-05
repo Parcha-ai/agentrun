@@ -30,7 +30,9 @@ test("the Gemini policy reads each event's content (text, thoughts, a function c
   assert.equal(policy.contentBytesOf(`data: ${JSON.stringify({ usageMetadata: { promptTokenCount: 1 } })}\r\n\r\n`), 0, 'usage alone is no content');
   assert.equal(policy.contentBytesOf('data: not json\r\n\r\n'), 0);
   assert.equal(policy.reasoningHidden(body()), 65_535, 'a model that thinks at a level: its output bound');
-  assert.equal(policy.reasoningHidden(body(undefined)), 65_535, 'no thinking config: Gemini thinks by default');
+  const unconfigured = body();
+  delete unconfigured.generationConfig.thinkingConfig;
+  assert.equal(policy.reasoningHidden(unconfigured), 65_535, 'no thinking config: Gemini thinks by default');
   assert.equal(policy.reasoningHidden(body({ thinkingBudget: 2_000 })), 2_000, 'a budget: that budget');
   assert.equal(policy.reasoningHidden(body({ thinkingBudget: 0 })), 0, 'thinking off: none');
   assert.equal(GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST, 1_000);
