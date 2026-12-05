@@ -1,0 +1,133 @@
+// A pane run's timeline shows the conversation its CLI wrote (store-reads/pane-transcript.ts): the transcript the runner
+// mirrors into the run's journal (ROLLOUT entries), read by the importer's reader of that CLI, among the journal's own
+// rows by time. A call the runner journaled itself (the pane's MCP tools) shows once, as the journal has it; a request's
+// cost is never the transcript's; a pane whose CLI writes no transcript a reader reads (agy) shows what it showed.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+
+const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { ROLLOUT } = await import("../dist/runner/pane-drivers.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+const { mcpCallName } = await import("../dist/store-reads/pane-transcript.js");
+
+const T0 = Date.UTC(2026, 0, 1);
+const at = (s) => new Date(T0 + s * 1000).toISOString();
+const lines = (records) => records.map((record) => `${JSON.stringify(record)}\n`).join("");
+
+// Claude Code's records, as its transcript (<project>/<session>.jsonl) holds them.
+const claudeBase = (s) => ({ sessionId: "s1", cwd: "/workspace", isSidechain: false, timestamp: at(s) });
+const claudeUser = (uuid, s, content) => ({ ...claudeBase(s), type: "user", uuid, message: { role: "user", content } });
+const claudeAnswer = (uuid, s, msg, block) => ({ ...claudeBase(s), type: "assistant", uuid, requestId: `r-${msg}`, message: { id: msg, role: "assistant", model: "claude-x", content: [block], usage: { input_tokens: 10, output_tokens: 2 } } });
+
+/** A pane run whose launch names `pane`, its timeline over `entries` (the journal, as the store reads it), with `options`. */
+async function paneTimeline(t, pane, entries, options = {}) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pane-transcript-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await store.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: {} });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: `${pane} session` }, pane } });
+  return (journal) => runTimeline(store, "run-1", ctx, { settled: true, ...options }, { entries: journal ?? entries });
+}
+
+const rollout = (id, path, text) => ({ id, conversationId: 1, kind: ROLLOUT, data: { path, text } });
+/** The pane's MCP server's call of agentrun.web_fetch, as the runner journals it (pane-mcp.ts). */
+const webFetch = (id, s) => [
+  { id, conversationId: 1, kind: KINDS.callStart, data: { callId: "agentrun-web_fetch-1", tool: "agentrun.web_fetch", input: { url: "https://example.com" }, at: T0 + s * 1000 } },
+  { id: id + 1, conversationId: 1, kind: KINDS.callEnd, data: { callId: "agentrun-web_fetch-1", status: "done", output: "page", at: T0 + s * 1000 + 500 } },
+];
+const said = (rows) => rows.filter((row) => row.kind !== "usage").map((row) => `${row.kind}${row.tool_name ? ` ${row.tool_name}` : ""}${row.kind === "user_message" || row.kind === "final_answer" || row.kind === "text_block" ? ` ${row.text}` : ""}`);
+
+// Claude Code: a prompt, a Bash call and its result, a web_fetch through the pane's MCP server (journaled by the runner
+// too), and the answer, mirrored in two pieces; a subagent's own file beside it.
+const CLAUDE_FIRST = lines([claudeUser("u1", 1, "Find the weather"), claudeAnswer("a1", 2, "m1", { type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "ls" } }), claudeUser("u2", 3, [{ type: "tool_result", tool_use_id: "toolu_1", content: "a.txt" }])]);
+const CLAUDE_SECOND = lines([
+  claudeAnswer("a2", 4, "m2", { type: "tool_use", id: "toolu_2", name: "mcp__agentrun__web_fetch", input: { url: "https://example.com" } }),
+  claudeUser("u3", 6, [{ type: "tool_result", tool_use_id: "toolu_2", content: "page" }]),
+  claudeAnswer("a3", 7, "m3", { type: "text", text: "It is sunny, says sk-pane-secret-0001." }),
+]);
+const CLAUDE_JOURNAL = [
+  rollout(3, "-workspace/s1.jsonl", CLAUDE_FIRST),
+  ...webFetch(4, 5),
+  rollout(6, "-workspace/s1.jsonl", CLAUDE_SECOND),
+  rollout(7, "-workspace/s1/subagents/agent-a.jsonl", lines([claudeUser("x1", 3, "the subagent's prompt")])),
+];
+
+test("a Claude Code pane's timeline shows its conversation from the mirrored transcript: the prompt, its own tool calls, the answer, among the journal's rows by time", async (t) => {
+  const timeline = await paneTimeline(t, "claude", CLAUDE_JOURNAL, { redact: (text) => String(text).replaceAll("sk-pane-secret-0001", "[cut]") });
+  const rows = await timeline();
+  assert.deepEqual(said(rows), [
+    "user_message Find the weather",
+    "tool_use Bash",
+    "tool_result Bash",
+    // The pane's MCP call once, as the runner journaled it (its input and output redacted there), not the transcript's copy.
+    "tool_use agentrun.web_fetch",
+    "tool_result agentrun.web_fetch",
+    "final_answer It is sunny, says [cut].",
+  ]);
+  assert.ok(!JSON.stringify(rows).includes("the subagent's prompt"), "a subagent's file is not the run's conversation");
+  assert.ok(!JSON.stringify(rows).includes("sk-pane-secret-0001"), "the run's cut cuts the transcript's words too");
+});
+
+test("a pane's transcript rows keep their ids as the transcript grows, so a live page only gains rows", async (t) => {
+  const timeline = await paneTimeline(t, "claude", CLAUDE_JOURNAL);
+  const early = (await timeline(CLAUDE_JOURNAL.slice(0, 1))).filter((row) => row.kind !== "usage");
+  const later = await timeline();
+  assert.equal(early.length, 3);
+  for (const row of early) assert.ok(later.some((each) => each.id === row.id && each.kind === row.kind), `${row.id} kept`);
+});
+
+test("a pi pane's timeline shows pi's session file; the transcript's own price is never the run's cost", async (t) => {
+  const pi = lines([
+    { type: "session", id: "pi-1", cwd: "/workspace", timestamp: at(0) },
+    { type: "message", timestamp: at(1), message: { role: "user", content: "List the files", timestamp: T0 + 1000 } },
+    { type: "message", timestamp: at(2), message: { role: "assistant", provider: "fixture", model: "fixture-model", content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } }], stopReason: "toolUse", usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 12, cost: { total: 5 } }, timestamp: T0 + 2000 } },
+    { type: "message", timestamp: at(3), message: { role: "toolResult", toolCallId: "call-1", toolName: "bash", content: [{ type: "text", text: "a.txt" }], isError: false, timestamp: T0 + 3000 } },
+    { type: "message", timestamp: at(4), message: { role: "assistant", provider: "fixture", model: "fixture-model", content: [{ type: "text", text: "One file: a.txt." }], stopReason: "stop", usage: { input: 20, output: 4, cacheRead: 0, cacheWrite: 0, totalTokens: 24, cost: { total: 5 } }, timestamp: T0 + 4000 } },
+  ]);
+  // The model proxy's booking of the session's two requests (pane-loop.ts), on the run's root.
+  const booked = [1, 2].flatMap((turn) => [
+    { id: 10 + turn * 2, conversationId: 1, kind: RUNNER_RECORDS.request, data: { turn, model: "fixture/fixture-model", at: at(turn * 2 - 1) } },
+    { id: 11 + turn * 2, conversationId: 1, kind: RUNNER_RECORDS.turn, data: { turn, usd: 0.01, at: at(turn * 2) } },
+  ]);
+  const rows = await (await paneTimeline(t, "pi", [rollout(3, "--workspace--/2026-01-01T00-00-00_pi-1.jsonl", pi), ...booked]))();
+  assert.deepEqual(said(rows), ["user_message List the files", "tool_use bash", "tool_result bash", "final_answer One file: a.txt."]);
+  // The run's cost is its booking's: two requests the model proxy booked at $0.01 each, not pi's $5 each.
+  const usage = rows.find((row) => row.kind === "usage");
+  assert.equal(usage?.usage?.usd, 0.02, usage?.summary);
+  assert.match(usage.summary, /\$0\.0200/);
+});
+
+test("a Codex pane's timeline shows its thread's rollout", async (t) => {
+  const codex = lines([
+    { type: "session_meta", timestamp: at(0), payload: { id: "thread-1", cwd: "/workspace", model_provider: "openai" } },
+    { type: "turn_context", timestamp: at(1), payload: { model: "gpt-x", cwd: "/workspace" } },
+    { type: "response_item", timestamp: at(2), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Say hi" }] } },
+    { type: "response_item", timestamp: at(3), payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Hi." }] } },
+  ]);
+  const rows = await (await paneTimeline(t, "codex", [rollout(3, "2026/01/01/rollout-2026-01-01T00-00-00-thread-1.jsonl", codex)]))();
+  assert.deepEqual(said(rows), ["user_message Say hi", "final_answer Hi."]);
+});
+
+test("a pane whose CLI writes no transcript a reader reads (agy), or a run that is no pane, shows the journal's rows as before", async (t) => {
+  for (const pane of ["agy", undefined]) {
+    const rows = await (await paneTimeline(t, pane, CLAUDE_JOURNAL))();
+    assert.deepEqual(said(rows), ["tool_use agentrun.web_fetch", "tool_result agentrun.web_fetch"], String(pane));
+  }
+});
+
+test("a transcript's MCP call is named as the runner journals it: server.tool", () => {
+  assert.equal(mcpCallName("mcp__agentrun__web_fetch"), "agentrun.web_fetch");
+  assert.equal(mcpCallName("mcp__github_tools__create_issue"), "github_tools.create_issue");
+  assert.equal(mcpCallName("agentrun__web_search"), "agentrun.web_search");
+  assert.equal(mcpCallName("agentrun.web_search"), "agentrun.web_search");
+  assert.equal(mcpCallName("Bash"), undefined);
+});

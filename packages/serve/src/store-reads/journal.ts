@@ -24,6 +24,8 @@ import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
+import { ROLLOUT } from "../runner/pane-rollout.js";
+import { withPaneTranscripts } from "./pane-transcript.js";
 
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
  *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. */
@@ -222,7 +224,11 @@ export function withoutFeedbackRounds<Row extends { readonly id: string; readonl
 export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}, given?: Records): Promise<TimelineEvent[]> {
   const records = given ?? (await journalRecords(store.readJournal(runId), context));
   const entries = inLogOrder(records.entries);
-  const cli = isCliRecord(entries);
+  // A pane's run shows the conversation its CLI wrote, read from the transcript mirrored into its journal
+  // (pane-transcript.ts), among the journal's own rows; its cost is its booking's, as a CLI harness's is.
+  const pane = entries.some((entry) => entry.kind === ROLLOUT) ? await paneOf(store, runId) : undefined;
+  const shown = pane === undefined ? entries : await withPaneTranscripts(entries, pane);
+  const cli = isCliRecord(shown);
   const reflect = reflectOf(records) as Reflect | undefined;
   // A CLI names a file by its absolute path under its working directory (CallStartData.cwd): the rows name it by its
   // name in the workspace, never a path on the runner's machine. Its arguments, as the harness sent them, stay.
@@ -233,7 +239,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // price, never one in flight: never the known sum as its cost while the run reads stopped.
   // A pi run's side calls join its usage row's count and cost in the renderer, by the rule its answers are counted by
   // (sideOf); a run whose cost is its booking's (costIsBooked) has its usage row from that booking (bookedUsage).
-  const booked = costIsBooked(entries, cli);
+  const booked = costIsBooked(entries, cli) || pane !== undefined;
   const side = booked ? undefined : sideOf(entries);
   const read = { ...options, ...(cwd ? { path: inWorkspace(cwd.cwd) } : {}), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
@@ -248,7 +254,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
     timelineRenders.seen?.(runId);
-    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(entries))), asked), entries);
+    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(shown))), asked), entries);
     if (slot && at !== undefined) keepRender(store, slot, at, rows);
     return rows;
   };
@@ -263,6 +269,13 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   const run = await store.runs.get(runId);
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
+}
+
+/** The CLI of run `runId`'s pane, as its launch names it; undefined for a run that is no pane, or whose launch is gone. */
+async function paneOf(store: Store, runId: string): Promise<string | undefined> {
+  const launch = await store.runs.launch(runId).catch(() => undefined);
+  const pane = (launch?.body as { pane?: unknown } | undefined)?.pane;
+  return typeof pane === "string" ? pane : undefined;
 }
 
 /** An imported run's `rows` with its usage row in its run's cost (store-reads/runs.ts costOfRun): what its source

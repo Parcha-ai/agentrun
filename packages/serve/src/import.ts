@@ -11,7 +11,7 @@ import { availableParallelism, homedir, tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { AssistantEntry, ROOT_CONVERSATION_ID, type StorageWrite, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import { type EntryLike, REQUEST_COST, type RunMetrics, runMetricsOf } from "./timeline/index.js";
 import { defaultData } from "./files.js";
 import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
@@ -33,6 +33,7 @@ import { journalEntries } from "./runner/journal-reader.js";
 import { bodyOf, type NewRevision, openStore, SchemaVersionUnknown, type Store, StoreFromEarlierVersion, StoreOwned, storeTarget } from "./store/index.js";
 import { STORE_FILE } from "./store/sqlite/store.js";
 import { foundOverStore } from "./store-reads/import-summary.js";
+import { entriesOf, message } from "./import-entries.js";
 
 /** What `runImport`, `planImport` and the CLI reach of the server's open store: the agents it reads and writes, the runs it
  *  lists, the one `importRun` write and the journal reads its dedup needs. A narrow view, so the setup worker can serve it
@@ -1161,86 +1162,6 @@ export async function projectFiles(
   }
   return { instructions, skills };
 }
-
-/** A turn's transcript entry, with the source's ids of the records it was read from (`record_uuids`) and of a request's
- *  later parts (`record_keys`, Turn.keys): a later import counts a copy of them once. */
-const message = (turn: Turn, model: string | undefined): { entry: typeof UserEntry; model: unknown; data?: unknown } => {
-  const written = entryOf(turn, model);
-  const ids = { ...(turn.uuids?.length ? { record_uuids: turn.uuids } : {}), ...(turn.role === "assistant" && turn.keys?.length ? { record_keys: turn.keys } : {}) };
-  return Object.keys(ids).length ? { ...written, data: { ...(written.data as object | undefined), ...ids } } : written;
-};
-
-const entryOf = (turn: Turn, model: string | undefined): { entry: typeof UserEntry; model: unknown; data?: unknown } => {
-  if (turn.role === "user")
-    return {
-      entry: UserEntry,
-      model: {
-        role: "user",
-        content: [{ type: "text", text: turn.text }],
-        timestamp: turn.at,
-      },
-    };
-  // The harness's own line, as an interrupt is written: a user's entry, by its author, so no request.
-  if (turn.role === "note")
-    return {
-      entry: UserEntry,
-      model: { role: "user", content: [{ type: "text", text: turn.text }], timestamp: turn.at },
-      data: { author: turn.author },
-    };
-  if (turn.role === "toolResult")
-    return {
-      entry: ToolResultEntry as unknown as typeof UserEntry,
-      model: {
-        role: "toolResult",
-        toolCallId: turn.callId,
-        toolName: turn.name,
-        content: [{ type: "text", text: turn.text }],
-        isError: turn.isError,
-        timestamp: turn.at,
-      },
-      data: { diagnostics: [] },
-    };
-  const [provider, ...id] = (turn.model ?? model ?? "imported/unknown").split("/");
-  const cost = turn.costUsd;
-  // A request the source gave no counts for keeps zeros, which a run's metrics read as unmetered, never as 0 tokens.
-  const { input, output, cacheRead, cacheWrite, cacheWrite1h } = turn.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  return {
-    entry: AssistantEntry as unknown as typeof UserEntry,
-    model: {
-      role: "assistant",
-      content: turn.error !== undefined ? [] : [...(turn.text ? [{ type: "text", text: turn.text }] : []), ...turn.calls],
-      api: "imported",
-      provider,
-      model: id.join("/") || provider,
-      // The source's own id for the response: a later import counts it once, whichever file holds it.
-      ...(turn.key ? { responseId: turn.key } : {}),
-      // No total when the source did not price the request: the timeline's sum is then unknown, never this request at 0.
-      usage: {
-        input,
-        output,
-        cacheRead,
-        cacheWrite,
-        ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
-        totalTokens: input + output + cacheRead + cacheWrite,
-        cost: cost === undefined ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
-        // Its zeros are counted in a later request of the session (the source wrote a total): known, never unmetered.
-        ...(turn.folded ? { folded: true } : {}),
-      },
-      // A failed request's zero counts are its counts, as a live run's failed request's are.
-      ...(turn.error !== undefined ? { stopReason: "error", errorMessage: turn.error } : { stopReason: turn.calls.length ? "toolUse" : "stop" }),
-      timestamp: turn.at,
-    },
-    // A request another run of the import counts (settled kept its `mirrors`): shown here, counted there.
-    ...(turn.mirrors ? { data: { mirrors: { source: turn.mirrors.source, session: turn.mirrors.sessionId } } } : {}),
-  };
-};
-
-/** The entries `message` makes of a session's turns, as a transcript holds them. */
-const entriesOf = (session: Session): EntryLike[] =>
-  session.turns.map((turn) => {
-    const { entry, model, data } = message(turn, session.model);
-    return { kind: entry.kind, model: [model], ...(data ? { data } : {}) } as EntryLike;
-  });
 
 /** What a session read whole used, its subagents' requests with it, and when it asked: its metrics and time at work,
  *  and its own requests by hour. */

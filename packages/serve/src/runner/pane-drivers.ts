@@ -20,11 +20,10 @@ import type { ModelRoute } from "./model-route.js";
 import { scratchFolder } from "../workspace/paths.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
+import { ROLLOUT } from "./pane-rollout.js";
 
 const MARK = "agentrun.pane";
-/** A piece of one of the session's files (a Codex thread, a pi session), as it grew: its path under the driver's
- *  `sessions` folder, and the text appended. */
-export const ROLLOUT = `${MARK}.rollout`;
+export { ROLLOUT };
 /** The pi session a pane was switched to (its path under sessions/), as pi said it at the switch: a woken claim goes on
  *  with it, the last one that grew when it has no file yet. */
 export const PI_SESSION = `${MARK}.pi_session`;
