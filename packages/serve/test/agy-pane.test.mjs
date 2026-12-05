@@ -514,3 +514,14 @@ test("agy's pane refuses, in words, a model it has no price for under the run's 
   // A priced one under a cap starts.
   assert.equal((await ask({ model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 })).name, "gemini-4-neon");
 });
+
+test("what agy is told: its working directory is the workspace, its tools the sandbox's; any system it was told of is the runner's, not the sandbox's, which uname in its shell reads", async () => {
+  const { agyTold } = await import("../dist/runner/agy-attach.js");
+  const told = agyTold("/srv/data/run-1/pane-agy/run-1", "sandbox", { name: "agentrun", servers: [{ name: "calc" }] }, "Be brief.");
+  assert.match(told, /Your working directory, \/srv\/data\/run-1\/pane-agy\/run-1, is the agent's workspace/);
+  assert.match(told, /Use the sandbox tools for files and commands; the agentrun tools search and fetch the web/);
+  assert.match(told, /The agent's own tools are on calc\./);
+  assert.match(told, /describes the machine that runs agy, not the agent's sandbox/, "the runner's system is not where its commands run");
+  assert.match(told, /`uname -a`/);
+  assert.match(told, /\n\nBe brief\.$/);
+});
