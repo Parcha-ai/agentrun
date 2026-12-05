@@ -675,9 +675,10 @@ test("P0 4 (ruling B): the time budget wraps the final check too, and fails clos
     return at < 0 ? [] : [{ start: at, end: at + 5 }];
   } };
   const limits = { budgetMs: 5_000, now: () => clock };
-  assert.deepEqual(await scrubWith([plant], "a PLANT b", { mode: "cut" }, limits), { ok: false, counts: {} });
+  // Cut mode fails closed and says it was the budget (run-export.ts answers that 413, the run's size); count mode throws it.
+  assert.deepEqual(await scrubWith([plant], "a PLANT b", { mode: "cut" }, limits), { ok: false, counts: {}, overBudget: true });
   clock = 0;
-  await assert.rejects(scrubWith([plant], "a PLANT b", { mode: "count" }, limits));
+  await assert.rejects(scrubWith([plant], "a PLANT b", { mode: "count" }, limits), { name: "ScrubOverBudget" });
   clock = 0;
   const fine = await scrubWith([plant], "a PLANT b", { mode: "cut" }, { budgetMs: 1e12, now: () => clock });
   assert.equal(fine.ok && fine.text, "a [redacted:plant] b");
