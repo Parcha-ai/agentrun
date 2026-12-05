@@ -247,7 +247,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                           onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                         : state
                           ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
-                            complete={(prefix) => completions(doc, path, field.name, prefix)} onValue={(next) => write(field, next)}
+                            complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep)} onValue={(next) => write(field, next)}
                             onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
                             complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
@@ -312,7 +312,8 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
       return <Switch checked={value === true} onChange={onValue} label={field.label} />;
     case "enum": {
       const options = input.options.map((option) => ({ value: option, label: option }));
-      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      // A field the node needs, empty, asks for a pick; one it may leave out reads as left out.
+      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
         options={field.required ? options : [{ value: "", label: "Not set" }, ...options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
     }
     case "number":
@@ -363,7 +364,7 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
   const done = () => { if (typed !== undefined) { setTyped(undefined); onValue(typed.trim() === "" ? undefined : typed.trim()); } };
   return (
     <div className="space-y-2">
-      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder={field.required ? "Pick one" : "Not set"} className="w-full"
         options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
         onChange={(next) => next === OTHER && choices.other ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
       {shown !== undefined && (
