@@ -126,6 +126,9 @@ export interface PaneMcpOptions {
   readonly api?: string;
   /** One journal entry on the run, written before the call goes on. */
   readonly journal: (kind: string, data: unknown) => Promise<unknown>;
+  /** The session's work (activity-clock.ts): held from each journaled call's start to its end, so a pane reads working
+   *  while one runs (a web call, a call of the agent's server), and its sandbox is kept. */
+  readonly work?: { start(): void; end(at: number): void };
   /** The run's one redactor: each input and output journaled passes through it. */
   readonly redact: (text: string) => string;
   /** The bearer token handed to the run's redactor before it is handed to Codex. */
@@ -213,10 +216,13 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       const callId = `${server}-${tool}-${now()}-${++calls}`;
       await opts.journal(KINDS.callStart, { callId, tool: `${server}.${tool}`, input: redactDeep(input, opts.redact), replaySafe: read, at: now() });
       let answer: Answer;
+      opts.work?.start();
       try {
         answer = await run(callId);
       } catch (error) {
         answer = { ok: false, text: signal.aborted ? "The call was stopped." : `The call failed: ${(error as Error)?.message ?? error}` };
+      } finally {
+        opts.work?.end(now());
       }
       const text = opts.redact(answer.text);
       await opts.journal(KINDS.callEnd, { callId, status: answer.ok ? "done" : answer.refused ? "refused" : "failed", output: text, at: now() });
