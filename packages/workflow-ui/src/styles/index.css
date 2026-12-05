@@ -31,6 +31,11 @@
    no reset. A class on the control still wins (it is more specific). */
 button, input, select, textarea { font-family: inherit; font-size: 100%; font-weight: inherit; line-height: inherit; letter-spacing: inherit; color: inherit; }
 button { background-color: transparent; background-image: none; }
+/* And its block defaults: a list draws no bullets or indent and the text blocks no margins of the browser's, so a list,
+   a definition list or a heading sits where its classes put it. Element selectors under the root class stay below a
+   utility class, so `ml-*`, `list-disc` and the like still win. */
+ul, ol, menu { list-style: none; margin: 0; padding: 0; }
+dl, dd, h1, h2, h3, h4, h5, h6, p, blockquote, figure, pre, hr { margin: 0; }
 
 /* The console's reduced motion: the graph's working nodes stop pulsing when the user asks for less motion. */
 @media (prefers-reduced-motion: reduce) {
