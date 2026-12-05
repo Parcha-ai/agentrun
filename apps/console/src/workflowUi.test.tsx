@@ -16,12 +16,12 @@ import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import escalated from "@/fixtures/run.escalated.graph.json";
 import manifest from "../package.json";
 
-// The workflow views (src/workflow-ui) are kept apart from the rest of the console, so that another console can render
+// The workflow views (packages/workflow-ui/src, @/workflow-ui here) are kept apart from the rest of the console, so that another console can render
 // them: they import nothing of this console's, only the DSL's sources and a few npm packages, and they ask nothing of a
 // server themselves; every request goes through a function the host passes them.
 
-const sources = import.meta.glob("./workflow-ui/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}", { query: "?raw", import: "default", eager: true, exhaustive: true }) as Record<string, string>;
-const files = Object.entries(sources).map(([path, text]) => ({ path: path.slice("./workflow-ui/".length), text }));
+const sources = import.meta.glob("../../../packages/workflow-ui/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}", { query: "?raw", import: "default", eager: true, exhaustive: true }) as Record<string, string>;
+const files = Object.entries(sources).map(([path, text]) => ({ path: path.slice("../../../packages/workflow-ui/src/".length), text }));
 
 /** A source as the TypeScript compiler reads it, so a comment, a string or a view's text is never taken for code. */
 const parse = ({ path, text }: { path: string; text: string }) =>

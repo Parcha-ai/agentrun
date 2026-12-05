@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 // The console's sources use the design system's names and no value of their own (docs/console-design-system.md). Each
 // rule below is one sentence of the guide; a line that breaks one is named with what to write instead. An exception is
 // listed in ALLOWED with its reason, and an entry that no longer matches anything fails too.
-const sources = import.meta.glob("./**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+// The workflow views, from @parcha/agentrun-workflow-ui's sources, read as workflow-ui/<path>.
+const views = import.meta.glob("../../../packages/workflow-ui/src/**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+const sources = { ...import.meta.glob("./**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>, ...Object.fromEntries(Object.entries(views).map(([path, text]) => [path.replace("../../../packages/workflow-ui/src/", "./workflow-ui/"), text])) };
 const files = Object.entries(sources)
   .filter(([path]) => !/\.test\.tsx?$/.test(path) && !path.startsWith("./fixtures/") && !path.startsWith("./design/") && path !== "./lib/api.generated.ts")
   .map(([path, text]) => ({ path: path.slice(2), lines: text.split("\n") }));
