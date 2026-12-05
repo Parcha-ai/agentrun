@@ -274,3 +274,38 @@ test("a start of a sequence held for a possible Ctrl-] reaches the CLI in order:
   term.type(String.fromCharCode(ESCAPE));
   assert.equal((await within(running)).left, "escape");
 });
+
+test("a start of a sequence held while the connection was down is not sent after the attach again, as no key typed then is", async (t) => {
+  const h = await host(t, "while read line; do printf 'got=%s\\n' \"$line\" | od -An -c | tr -d ' \\n'; echo; done");
+  const term = terminal();
+  const sockets = [];
+  class Tracked extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      sockets.push(this);
+    }
+  }
+  let end;
+  t.after(() => end("test over"));
+  // The attach again waits until the test lets it go: the keys below are typed while the connection is down, and the
+  // attach lands inside the hold (HOLD_MS), so a held key would be sent on it.
+  let letGo;
+  const waitUp = () => new Promise((resolve) => (letGo = resolve));
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: Tracked, pingMs: 20, waitUp, ended: new Promise((resolve) => (end = resolve)) });
+  term.type("before\r");
+  await term.sees("got=before");
+  const screens = () => term.written.split("\x1bc").length;
+  const before = screens();
+  sockets[0].terminate();
+  await until(() => letGo, "the drop");
+  term.type("Z\x1b");
+  letGo();
+  // Attached again once its screen came (after the host's ready), and past the hold.
+  await until(() => sockets.length === 2 && screens() > before, "the attach again and its screen");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  term.type("x\r");
+  await term.sees("got=x\\n");
+  assert.ok(!term.written.includes("got=033x") && !term.written.includes("got=Z"), "a key typed while down reached the CLI");
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await within(running)).left, "escape");
+});

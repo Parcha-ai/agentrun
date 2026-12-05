@@ -122,12 +122,16 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
     if (data.length && live && send(data)) stats.bytesOut += data.length;
     else if (data.length && early && early.length < 256) early.push(Buffer.from(data));
   };
-  // A start of a sequence that may be a Ctrl-] split across reads, held for the next read or HOLD_MS.
+  // Where a key typed now goes: the first attach (early), this attach, or nowhere (after a drop, until the next ready).
+  const where = () => (live ? stats.attaches : early ? "early" : "nowhere");
+  // A start of a sequence that may be a Ctrl-] split across reads, held for the next read or HOLD_MS, and sent only where
+  // it was typed: one typed while the connection was down is not sent after the attach again, as no key typed then is.
   let held;
+  let heldAt;
   let holding;
   const input = (chunk) => {
     clearTimeout(holding);
-    const bytes = held ? Buffer.concat([held, chunk]) : chunk;
+    const bytes = held && heldAt === where() ? Buffer.concat([held, chunk]) : chunk;
     held = undefined;
     const escape = leaveAt(bytes);
     if (escape !== -1) return forward(bytes.subarray(0, escape)), finished({ left: "escape" });
@@ -135,10 +139,11 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
     if (start === -1) return forward(bytes);
     forward(bytes.subarray(0, start));
     held = Buffer.from(bytes.subarray(start));
+    heldAt = where();
     holding = setTimeout(() => {
       const late = held;
       held = undefined;
-      forward(late);
+      if (heldAt === where()) forward(late);
     }, HOLD_MS);
   };
   const resize = () => send(JSON.stringify({ t: "resize", ...size() }));
