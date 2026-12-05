@@ -1114,6 +1114,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
     tools: inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted),
     context: "fresh",
+    // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
+    // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused.
+    ...(seeded(undefined)?.section ? { systemEachClaim: true } : {}),
     ...(thinking ? { thinking } : {}),
     // The run's model's window, from its catalog: the CLI adapter holds each tool result to its share (and Codex and
     // OpenCode are told it in place of their 272,000 guess).

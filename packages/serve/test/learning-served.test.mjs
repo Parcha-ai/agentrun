@@ -212,6 +212,84 @@ test("on claude-agent (a CLI's spec) the same: refused corrections are not in an
   assert.deepEqual((await server.api("GET", `/runs/${runId}/learning`)).body.withheld, [{ item: "corrections", why: "refused" }, { item: "workflow:invoice", why: "unjudged" }]);
 });
 
+const textOf = (content) => (typeof content === "string" ? content : (content ?? []).map((block) => block.text ?? "").join("\n"));
+const systemOf = ({ body }) => (typeof body.system === "string" ? body.system : textOf(body.system));
+const ZONES = ["UTC", "Pacific/Kiritimati"];
+
+/** One claude-agent run of `keeper`, claimed twice on one session: its start, then a follow-up (POST /runs/{id}/messages),
+ *  which the CLI resumes. The host answers `first`, then `second`, for the corrections (`learning`: the agent learns;
+ *  `corrected`: it has corrections). The server's zone moves between the claims, so each claim's environment line names
+ *  its own zone, and a request that sends a prompt saved at the first claim names the first zone. Returns the system
+ *  prompts of each claim's session requests (the environment line marks them), and how many asks the host had. */
+async function twoClaims(t, { first, second, learning = true, corrected = true }) {
+  const requests = [];
+  const fake = await fakeAnthropic({
+    reply: async (request) => {
+      if (request.path === "/v1/messages") requests.push(request);
+      return { text: "Done." };
+    },
+  });
+  t.after(() => fake.close());
+  withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${CLI_MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG"]);
+  const zone = process.env.TZ;
+  t.after(() => (zone === undefined ? delete process.env.TZ : (process.env.TZ = zone)));
+  process.env.TZ = ZONES[0];
+  let verdict = first;
+  const hook = await hookServer(t, (res, sent) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(sent.kind === "learning_served" ? { verdicts: sent.items.map(({ id }) => ({ id, verdict: id === "corrections" ? verdict : "keep" })) } : { verdict: "keep" }));
+  });
+  const server = await serve(t, { learning: "on", faux: undefined, launchHook: { url: hook.url, secret: mintSecret() } });
+  await runnerKnowsLearn(server.store);
+  await made(server.api, agent("keeper", { learning, harness: "claude-agent", model: `anthropic/${CLI_MODEL}`, instructions: "Answer the question." }));
+  if (learning && corrected) {
+    const etag = (await server.api("GET", "/agents/keeper/learning/corrections")).headers.get("etag");
+    assert.equal((await server.api("PUT", "/agents/keeper/learning/corrections", { text: CORRECTION }, { "if-match": etag })).status, 200);
+  }
+  await server.store.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: true, relay: true });
+  const runId = await started(server.api, "keeper");
+  assert.equal((await ended(server.api, runId, ["completed", "failed"])).view.status, "completed");
+  const atFirst = requests.length;
+  verdict = second;
+  process.env.TZ = ZONES[1];
+  const sent = await server.api("POST", `/runs/${runId}/messages`, { content: "And once more, please." });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await follow(server.api, runId, ["completed", "failed"], { deadlineMs: 90_000, done: () => requests.length > atFirst });
+  assert.equal((await ended(server.api, runId, ["completed", "failed"])).view.status, "completed");
+  const session = (list) => list.map(systemOf).filter((system) => system.includes("You are running on AgentRun"));
+  const claims = [session(requests.slice(0, atFirst)), session(requests.slice(atFirst))];
+  assert.ok(claims[0].length && claims[1].length, `each claim asked the model: ${claims.map((c) => c.length)}`);
+  return { claims, asks: served(hook).length };
+}
+const has = (claim, re) => claim.every((system) => re.test(system));
+const hasNone = (claim, re) => claim.every((system) => !re.test(system));
+
+test("claude-agent, one session claimed twice, the host keeps the corrections and then refuses them: the resumed requests do not carry them, and send the second claim's prompt", { timeout: 240_000 }, async (t) => {
+  const { claims, asks } = await twoClaims(t, { first: "keep", second: "refuse" });
+  assert.equal(asks, 2, "one ask a claim");
+  assert.ok(has(claims[0], /Answer in tables/), "the first claim's requests carry the kept corrections");
+  assert.ok(hasNone(claims[1], /Answer in tables/), `the refused corrections are in no request of the second claim: ${claims[1][0]?.slice(-400)}`);
+  assert.ok(has(claims[1], /\(Pacific\/Kiritimati\)/), "the second claim's own prompt, not the first's");
+});
+
+test("the same refused and then kept: the resumed requests carry the corrections", { timeout: 240_000 }, async (t) => {
+  const { claims } = await twoClaims(t, { first: "refuse", second: "keep" });
+  assert.ok(hasNone(claims[0], /Answer in tables/), "the first claim's requests do not carry the refused corrections");
+  assert.ok(has(claims[1], /Answer in tables/), `the second claim's requests carry the kept corrections: ${claims[1][0]?.slice(-400)}`);
+});
+
+test("the same kept at both claims: every request carries the corrections", { timeout: 240_000 }, async (t) => {
+  const { claims } = await twoClaims(t, { first: "keep", second: "keep" });
+  assert.ok(has(claims[0], /Answer in tables/) && has(claims[1], /Answer in tables/));
+});
+
+for (const [what, options] of [["an agent that does not learn", { learning: false }], ["an agent that learns and has learned nothing", { corrected: false }]]) test(`claude-agent, one session claimed twice, ${what}: the resumed requests send the prompt the CLI saved at the first claim, as before`, { timeout: 240_000 }, async (t) => {
+  const { claims, asks } = await twoClaims(t, { first: "keep", second: "keep", ...options });
+  assert.equal(asks, 0, "nothing to ask about");
+  assert.ok(has(claims[0], /\(UTC\)/));
+  assert.ok(has(claims[1], /\(UTC\)/) && hasNone(claims[1], /Kiritimati/), `the resumed requests send the first claim's saved prompt: ${claims[1][0]?.slice(0, 300)}`);
+});
+
 test("a native run's refused corrections are not in its task: it answers as with no learning, and its learning says what was withheld", { timeout: 120_000 }, async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "agentrun-native-served-"));
   const bin = join(fixture, "bin"), home = join(fixture, "codex-home"), project = join(fixture, "project");
