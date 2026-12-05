@@ -155,6 +155,70 @@ test("a rate limit inside OpenRouter's 200 stream is booked as refused at $0, in
   assert.match(text, /Rate limit exceeded: free-models-per-min/, "in the provider's words");
 });
 
+// OpenRouter's refusal by status (a 400 for a request it will not take, a 429 before it began), before any stream: the
+// model never ran. Booked as refused at $0, in the provider's words, and its client reads the error as Messages writes
+// one (an error event of JSON, which Claude Code reads), never words it cannot parse.
+const statusUpstream = (status, body) => async (input) => {
+  const url = String(input instanceof Request ? input.url : input);
+  if (url !== "https://openrouter.ai/api/v1/chat/completions") return new Response("not here", { status: 404 });
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+};
+const REFUSED_WORDS = "messages.2: this request is not one the provider takes";
+
+test("OpenRouter's refusal by status before any stream is booked as refused at $0, in its words, and its client reads a Messages error event", async (t) => {
+  const { usage, ended, text } = await bookedOn(t, await routeOf(MODEL, OR_ALONE, "default", undefined, statusUpstream(400, { error: { code: 400, message: REFUSED_WORDS } })));
+  assert.equal(usage.usd, 0, `nothing ran: ${JSON.stringify({ usage, ended })}`);
+  assert.equal(ended.end, "nothing", JSON.stringify(ended));
+  assert.equal(ended.label, "refused");
+  assert.match(ended.reason, /not one the provider takes/);
+  const error = text.split("\n\n").find((event) => /^event: error$/m.test(event));
+  assert.ok(error, `an error event: ${text}`);
+  const data = JSON.parse(error.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("\n"));
+  assert.equal(data.type, "error");
+  assert.equal(data.error.type, "invalid_request_error", `a request error, which a client does not ask again: ${JSON.stringify(data)}`);
+  assert.match(data.error.message, /not one the provider takes/, "in the provider's words");
+});
+
+test("a Messages client's request with no stream, refused by OpenRouter's status, is answered whole as that request error (a 400), never a 500 it asks again", async () => {
+  const { forMessagesClients } = await import("../dist/runner/model-route.js");
+  const route = await routeOf(MODEL, OR_ALONE, "default", undefined, statusUpstream(400, { error: { code: 400, message: REFUSED_WORDS } }));
+  const answer = await forMessagesClients(route.fetch)(`${route.provider.origin}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: route.model, max_tokens: 100, messages: [{ role: "user", content: "hi" }] }) });
+  const read = await answer.json();
+  assert.equal(answer.status, 400, JSON.stringify(read));
+  assert.equal(read.error?.type, "invalid_request_error");
+  assert.match(read.error?.message ?? "", /not one the provider takes/);
+});
+
+test("a rate limit OpenRouter answers by status (429) is booked as refused at $0 and read as Messages' rate limit", async (t) => {
+  const { usage, ended, text } = await bookedOn(t, await routeOf(MODEL, OR_ALONE, "default", undefined, statusUpstream(429, { error: { code: 429, message: LIMITED } })));
+  assert.equal(usage.usd, 0, `nothing ran: ${JSON.stringify({ usage, ended })}`);
+  assert.equal(ended.end, "nothing", JSON.stringify(ended));
+  assert.match(text, /rate_limit_error/, "the client reads a rate limit, as Messages writes one");
+});
+
+test("a gateway timeout or a server error OpenRouter answers by status (a 504, a 524, a 500) is not refused: the model may have run, so its cost stays unknown", async (t) => {
+  for (const status of [504, 524, 500]) {
+    const { usage, ended } = await bookedOn(t, await routeOf(MODEL, OR_ALONE, "default", undefined, statusUpstream(status, { error: { code: status, message: "upstream gave up" } })));
+    assert.notEqual(ended.end, "nothing", `${status}: never refused at $0: ${JSON.stringify(ended)}`);
+    assert.equal(usage.usd, null, `${status}: an unknown cost: ${JSON.stringify(usage)}`);
+  }
+});
+
+test("a Messages client's request with no stream whose answer failed after it began (content, or a failure in words) is handed back as the stream it came as, so the proxy books it as a stream, never joined into an error of $0", async () => {
+  const { forMessagesClients } = await import("../dist/runner/model-route.js");
+  const ev = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+  const start = ev("message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 0, output_tokens: 0 } } });
+  const began = start + ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) + ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "Hel" } }) + ev("error", { message: "Provider disconnected", error: { type: "api_error", message: "Provider disconnected" } });
+  const worded = start + "event: error\ndata: socket hang up\n\n";
+  for (const [what, sse] of [["after content", began], ["in words", worded]]) {
+    const route = async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    const answer = await forMessagesClients(route)("https://model-route.invalid/v1/messages", { method: "POST", body: JSON.stringify({ model: "m", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }) });
+    assert.equal(answer.status, 200, what);
+    assert.match(answer.headers.get("content-type") ?? "", /text\/event-stream/, `${what}: the stream as it came`);
+    assert.equal(await answer.text(), sse, what);
+  }
+});
+
 // An error with no usage is refused at $0 only when the provider generated nothing. The route's translation holds some of
 // what the model generates before it sends it (a text-tools model's whole reply, a thinking block until its end): an
 // error that comes while it holds some must not read as "nothing generated" to the proxy. The model ran; its cost is
