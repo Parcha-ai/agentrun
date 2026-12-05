@@ -21,7 +21,8 @@ export function DraftText({ value, onCommit, onRevert, one = false, label, place
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setDraft(event.target.value), onBlur: commit,
     onKeyDown: (event: React.KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); revert(); }
-      else if (event.key === "Enter" && (one || event.metaKey || event.ctrlKey || (enterSaves && !event.shiftKey))) { event.preventDefault(); commit(); }
+      // An input method's Enter that confirms a word (Chinese, Japanese, Korean) is the word's, never a save.
+      else if (event.key === "Enter" && (one || event.metaKey || event.ctrlKey || (enterSaves && !event.shiftKey && !(event.nativeEvent as KeyboardEvent).isComposing))) { event.preventDefault(); commit(); }
     },
   };
   return one ? <Input {...props} /> : <Textarea {...props} className={code ? "text-small" : undefined} rows={Math.min(10, Math.max(2, text.split("\n").length))} />;

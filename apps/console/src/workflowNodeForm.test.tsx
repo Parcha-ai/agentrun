@@ -661,6 +661,10 @@ describe("NodeForm, choices from the server", () => {
     const path = labelled(host, "path argument, typed") as HTMLTextAreaElement;
     // A line break that got in (a paste, a Shift+Enter) before Enter.
     await type(path, "inputs/x.pdf\n");
+    // An input method's Enter confirms a word: it neither saves nor loses its default.
+    const composing = await keyDown(path, { key: "Enter", isComposing: true });
+    expect(composing.defaultPrevented, "an input method's Enter is its own").toBe(false);
+    expect(onDoc).not.toHaveBeenCalled();
     const pressed = await keyDown(path, { key: "Enter" });
     expect(pressed.defaultPrevented, "Enter writes no line break").toBe(true);
     const next = setField(doc, CALL, "args", { path: "inputs/x.pdf" });
