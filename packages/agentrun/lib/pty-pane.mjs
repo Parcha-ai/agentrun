@@ -114,7 +114,11 @@ export function processTerminal(stdin = process.stdin, stdout = process.stdout) 
     get rows() {
       return stdout.rows || 24;
     },
-    write: (bytes) => (modes.write(bytes), stdout.write(bytes)),
+    // Each line feed of the CLI's as IND (ESC D): node's raw mode keeps the tty's ONLCR, which would send it as \r\n, and
+    // a CLI that moves down a row by line feed and then by columns from where it was (agy streaming a reply) would be
+    // drawn that many columns early, over itself. IND is the line feed the CLI meant (its own tty on the runner is raw):
+    // down a row, scrolling at the bottom, in the same column; the tty leaves it alone.
+    write: (bytes) => (modes.write(bytes), stdout.write(Buffer.from(Buffer.from(bytes).toString("latin1").replaceAll("\n", "\x1bD"), "latin1"))),
     start(input, resize) {
       onData = (chunk) => input(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       onResize = () => resize();

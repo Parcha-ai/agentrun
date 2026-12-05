@@ -469,3 +469,16 @@ test("a drop the run's end explains says nothing of attaching again; a wait says
   assert.equal(said, true);
   assert.ok(!slow.written.includes("late"), JSON.stringify(slow.written.slice(-200)));
 });
+
+test("the CLI's line feed reaches this terminal as one: down a row in the same column, never also back to its start", async () => {
+  // A raw terminal of node's keeps its tty's ONLCR (libuv's raw mode sets it), which sends a bare \n as \r\n. agy streams
+  // a reply with bare line feeds and cursor moves relative to the column it stayed in; a carriage return the tty added
+  // put each next word that many columns early, over the last ("teletypehalf a century"). IND (ESC D) is a line feed
+  // the tty leaves alone: down a row, scrolling at the bottom, in the same column.
+  const { stdin, stdout } = tty();
+  const term = processTerminal(stdin, stdout);
+  term.start(() => undefined, () => undefined);
+  term.write(Buffer.from("\x1b[4A\x1b[12Cg teletypes\n\n\n\n\x1b[23D\x1b[4A\x1b[24Chalf\r\n> ", "latin1"));
+  assert.equal(stdout.out, "\x1b[4A\x1b[12Cg teletypes\x1bD\x1bD\x1bD\x1bD\x1b[23D\x1b[4A\x1b[24Chalf\r\x1bD> ");
+  await term.stop();
+});
