@@ -4,10 +4,11 @@
 // next attach shows its screen at once, a dropped connection attaches again to the same terminal, one that ended
 // meanwhile attaches the pane's latest, the CLI's end ends this, and the round trip is measured.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import { startPtyHost } from "../../serve/dist/runner/pty-host.js";
-import { ESCAPE, RESTORE, runPtyPane, statsLine } from "../lib/pty-pane.mjs";
+import { ESCAPE, processTerminal, runPtyPane, statsLine } from "../lib/pty-pane.mjs";
 
 const ENV = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
 
@@ -77,7 +78,6 @@ test("keys reach the CLI and its screen is written here; a resize is the CLI's; 
   assert.ok(!next.written.includes("not-sent"));
   next.type(String.fromCharCode(ESCAPE));
   await again;
-  assert.ok(RESTORE.includes("\x1b[?1049l") && RESTORE.includes("\x1b[?2004l"));
 });
 
 test("an attach to a pane that is up is one handshake; to one not up, waitUp is asked between tries", async (t) => {
@@ -335,4 +335,197 @@ test("a start of a sequence typed before the first attach is held into it: an ar
   await term.sees("got=q033[A\\n");
   term.type(String.fromCharCode(ESCAPE));
   assert.equal((await within(running)).left, "escape");
+});
+
+/** A tty of the test's for processTerminal: what it is written (`out`), its raw mode, the keys it types, and the
+ *  terminal's answer to a device-attributes query (`\x1b[c`), which a real terminal sends after its earlier answers. */
+function tty({ answers = true } = {}) {
+  const stdin = Object.assign(new EventEmitter(), { raw: false, setRawMode: (on) => void (stdin.raw = on), resume() {}, pause() {} });
+  const stdout = Object.assign(new EventEmitter(), { columns: 80, rows: 24, out: "" });
+  stdout.write = (bytes) => {
+    stdout.out += Buffer.from(bytes).toString("latin1");
+    if (answers && String(bytes).endsWith("\x1b[c")) setImmediate(() => stdin.emit("data", Buffer.from("\x1b[?62;22c")));
+    return true;
+  };
+  return { stdin, stdout };
+}
+
+/** What processTerminal writes at its stop after the CLI's screen wrote `chunks`. */
+async function leaveAfter(chunks, how) {
+  const { stdin, stdout } = tty();
+  const term = processTerminal(stdin, stdout);
+  term.start(() => undefined, () => undefined);
+  for (const chunk of chunks) term.write(Buffer.from(chunk, "latin1"));
+  stdout.out = "";
+  await term.stop(how);
+  assert.equal(stdin.raw, false);
+  return stdout.out;
+}
+
+// agy's own bytes (recorded): its keyboard modes and the alternate screen as it starts, and its undoing of both as it ends.
+const AGY_START = "\x1b[>q\x1b[c\x1b[?2026$p\x1b]11;?\x07\x1b[>4m\x1b[?1049h\x1b[?25l\x1b[?5W\x1b[?2004h\x1b[>4;2m\x1b[>5u\x1b[?u\x1b[H\x1b[2J";
+const AGY_END = "\x1b[>4m\x1b[<1u\r\x1b[24d\x1b[?1049l\x1b[?25h\x1b[?2004l";
+const ALT_OFF = "\x1b[?1049l";
+const BOTTOM = "\x1b[999;1H\r\n";
+
+test("leaving a CLI that draws on the primary screen (agy's conversation, Claude Code) leaves no alternate screen it never entered, and goes below its frame", async () => {
+  // The attach's first frame is the host's screen (a full reset, then the screen); the CLI draws inline, keys in the kitty protocol.
+  const out = await leaveAfter(["\x1bc\x1b[>4;2m\x1b[>5u\x1b[?25l\x1b[?2004h", "  Antigravity CLI\r\n> Run uname -a\r\n", "\x1b[2A\x1b[?2026h> \x1b[?2026l"]);
+  // A ?1049l off the alternate screen restores a cursor never saved (the top row): what follows is written over the
+  // CLI's last frame, and the terminal looks frozen on it until `reset`.
+  assert.ok(!out.includes(ALT_OFF), JSON.stringify(out));
+  for (const undo of ["\x1b[<1u", "\x1b[>4m", "\x1b[?25h", "\x1b[?2004l", "\x1b[?2026l", "\x1b[0m"]) assert.ok(out.includes(undo), `${JSON.stringify(undo)} in ${JSON.stringify(out)}`);
+  assert.ok(out.includes(BOTTOM), "below the frame, so the next line is no overprint of it");
+  assert.ok(out.endsWith("\x1b[c"), "the terminal is asked its attributes last, so its answers are read here");
+});
+
+test("leaving a CLI on the alternate screen pops its keyboard modes there, then leaves it; one that left it itself is not left again", async () => {
+  const live = await leaveAfter([AGY_START.slice(0, 40), AGY_START.slice(40), "frame\r\n"]);
+  assert.ok(live.includes(ALT_OFF), JSON.stringify(live));
+  assert.ok(live.indexOf("\x1b[<1u") < live.indexOf(ALT_OFF), "popped on the screen it was pushed on");
+  assert.ok(!live.includes(BOTTOM), "the primary screen's cursor is the one the alternate screen saved");
+
+  const split = await leaveAfter(["\x1b[?10", "49hframe"]);
+  assert.ok(split.includes(ALT_OFF), "a mode split across writes is read whole");
+
+  const ended = await leaveAfter([AGY_START, "frame\r\n", AGY_END], { cliEnded: true });
+  assert.ok(!ended.includes(ALT_OFF) && !ended.includes("\x1b[<") && !ended.includes(BOTTOM), JSON.stringify(ended));
+
+  // An attach again starts with a full reset: what the screen before it set is gone.
+  const again = await leaveAfter([AGY_START, "frame", "\x1bc", "the conversation\r\n"]);
+  assert.ok(!again.includes(ALT_OFF) && !again.includes("\x1b[<"), JSON.stringify(again));
+  assert.ok(again.includes(BOTTOM));
+
+  // A query's text (an OSC) is not a frame drawn.
+  const quiet = await leaveAfter(["\x1b]11;?\x07\x1b[c"]);
+  assert.ok(!quiet.includes(BOTTOM), JSON.stringify(quiet));
+});
+
+test("the stop reads the terminal's answers to the CLI's last queries before it lets the terminal go, so none reaches the shell", async () => {
+  const { stdin, stdout } = tty({ answers: false });
+  const typed = [];
+  const term = processTerminal(stdin, stdout);
+  term.start((bytes) => typed.push(bytes), () => undefined);
+  let stopped = false;
+  const stopping = term.stop().then(() => (stopped = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  stdin.emit("data", Buffer.from("\x1b[?0u\x1b]11;rgb:0000/0000/0000\x1b\\"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stopped, false, "still reading: its own query's answer has not come");
+  assert.equal(stdin.raw, true);
+  stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await stopping;
+  assert.equal(stdin.raw, false);
+  assert.deepEqual(typed, [], "the answers were not sent to the CLI as keys");
+
+  // The CLI asked the terminal's attributes itself (agy does as it starts), and its answer had not come at the leave: that
+  // answer does not end the reading, the stop's own does.
+  const asked = tty({ answers: false });
+  const cli = processTerminal(asked.stdin, asked.stdout);
+  cli.start(() => undefined, () => undefined);
+  cli.write(Buffer.from("\x1b[>q\x1b[c\x1b[?2026$p", "latin1"));
+  let left = false;
+  const leaving = cli.stop().then(() => (left = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  asked.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(left, false, "the CLI's own answer came first: still reading");
+  asked.stdin.emit("data", Buffer.from("\x1b[?2026;2$y"));
+  asked.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await leaving;
+
+  // One answered while attached is not waited for again.
+  const answered = tty({ answers: false });
+  const typed2 = [];
+  const other2 = processTerminal(answered.stdin, answered.stdout);
+  other2.start((bytes) => typed2.push(bytes), () => undefined);
+  other2.write(Buffer.from("\x1b[c", "latin1"));
+  answered.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  assert.equal(typed2.length, 1, "the answer went to the CLI");
+  let done2 = false;
+  const leaving2 = other2.stop().then(() => (done2 = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  answered.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done2, true, "its own answer alone ends the reading");
+  await leaving2;
+
+  // One answered while attached in two reads (the terminal's answer cut between them) is counted all the same.
+  const split = tty({ answers: false });
+  const other3 = processTerminal(split.stdin, split.stdout);
+  other3.start(() => undefined, () => undefined);
+  other3.write(Buffer.from("\x1b[c", "latin1"));
+  split.stdin.emit("data", Buffer.from("\x1b[?62;"));
+  split.stdin.emit("data", Buffer.from("22c"));
+  let done3 = false;
+  const leaving3 = other3.stop().then(() => (done3 = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  split.stdin.emit("data", Buffer.from("\x1b[?62;22c"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done3, true, "the answer cut in two was counted: only the stop's own is waited for");
+  await leaving3;
+
+  // A terminal that never answers is let go all the same.
+  const mute = tty({ answers: false });
+  const other = processTerminal(mute.stdin, mute.stdout);
+  other.start(() => undefined, () => undefined);
+  await other.stop();
+  assert.equal(mute.stdin.raw, false);
+});
+
+test("a drop the run's end explains says nothing of attaching again; a wait says it before its phase; nothing is written once it has ended", async (t) => {
+  const h = await host(t, "echo UP; exec cat");
+  const sockets = [];
+  class Tracked extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      sockets.push(this);
+    }
+  }
+  // The run stopped: the socket closes, and the wait finds the run ended.
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  const term = terminal();
+  const stopped = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: Tracked, ended, waitUp: async () => end("cancelled") });
+  await term.sees("UP");
+  sockets.at(-1).terminate();
+  assert.equal((await stopped).ended, "cancelled");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(!term.written.includes("attaching again"), JSON.stringify(term.written));
+
+  // A wait that says its phase: the drop is said first.
+  const waiting = terminal();
+  const back = runPtyPane({ url: urlOf(h), token: h.token, terminal: waiting, WebSocketImpl: Tracked, waitUp: async (say) => say("starting") });
+  await waiting.sees("UP");
+  sockets.at(-1).terminate();
+  await waiting.sees("[agentrun: starting]");
+  assert.ok(waiting.written.indexOf("connection lost; attaching again") < waiting.written.indexOf("[agentrun: starting]"));
+  await until(() => waiting.written.split("\x1bc").length === 3, "the attach again");
+  waiting.type(String.fromCharCode(ESCAPE));
+  await back;
+
+  // A wait that says nothing: the drop is said after a moment. A phase said after the leave is not written.
+  const slow = terminal();
+  let said;
+  const hung = runPtyPane({ url: urlOf(h), token: h.token, terminal: slow, WebSocketImpl: Tracked, lostSayMs: 50, waitUp: (say, signal) => new Promise((resolve) => signal.addEventListener("abort", () => (say("late"), (said = true), resolve()))) });
+  await slow.sees("UP");
+  sockets.at(-1).terminate();
+  await slow.sees("connection lost; attaching again");
+  slow.type(String.fromCharCode(ESCAPE));
+  assert.equal((await hung).left, "escape");
+  assert.equal(said, true);
+  assert.ok(!slow.written.includes("late"), JSON.stringify(slow.written.slice(-200)));
+});
+
+test("the CLI's line feed reaches this terminal as one: down a row in the same column, never also back to its start", async () => {
+  // A raw terminal of node's keeps its tty's ONLCR (libuv's raw mode sets it), which sends a bare \n as \r\n. agy streams
+  // a reply with bare line feeds and cursor moves relative to the column it stayed in; a carriage return the tty added
+  // put each next word that many columns early, over the last ("teletypehalf a century"). IND (ESC D) is a line feed
+  // the tty leaves alone: down a row, scrolling at the bottom, in the same column.
+  const { stdin, stdout } = tty();
+  const term = processTerminal(stdin, stdout);
+  term.start(() => undefined, () => undefined);
+  term.write(Buffer.from("\x1b[4A\x1b[12Cg teletypes\n\n\n\n\x1b[23D\x1b[4A\x1b[24Chalf\r\n> ", "latin1"));
+  assert.equal(stdout.out, "\x1b[4A\x1b[12Cg teletypes\x1bD\x1bD\x1bD\x1bD\x1b[23D\x1b[4A\x1b[24Chalf\r\x1bD> ");
+  await term.stop();
 });
