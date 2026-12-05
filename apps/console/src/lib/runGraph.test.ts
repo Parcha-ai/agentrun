@@ -94,6 +94,19 @@ describe("itemStates", () => {
     expect(failed[`${MAP}/body/steps/0`]).toBe("failed");
     expect(failed[`${MAP}/body/steps/1`]).toBe("not-run");
   });
+  it("reads a call the run cut as stopped, whether or not its end was logged; a later attempt in flight or done wins", () => {
+    const workflow = { v: 2, root: { node: "map", label: "each", itemsPath: "docs", as: "rows", body: { node: "call", label: "ask", via: "tool", tool: "llm", args: {}, deadline_s: 60 } } };
+    const call = (status: string, endedAt: string | null) => ({ node: "/root/body", executionPath: "/root/items/0/body", item: 0, tool: "llm", status, input: {}, output: null, error: null, startedAt: "2026-12-04T00:00:01Z", endedAt });
+    const at = (status: string, ...effects: ReturnType<typeof call>[]) => itemStates({
+      run: { id: "r", agent: "a", revision: "1", status, paused: false, startedAt: "2026-12-04T00:00:00Z", endedAt: status === "running" ? null : "2026-12-04T00:00:09Z" },
+      workflow, graph: workflowGraph(workflow), decisions: [], effects, totals: { cost_usd: null, decisions: 0, effects: effects.length, elapsed_ms: 9000 },
+      nodes: { "/root": { status: "failed", items: [{ index: 0, status: status === "running" ? "working" : "stopped", executionPath: "/root/items/0" }] } },
+    }, "/root", 0)["/root/body"];
+    expect(at("failed", call("stopped", "2026-12-04T00:00:02Z"))).toBe("stopped");
+    expect(at("failed", call("stopped", null))).toBe("stopped");
+    expect(at("running", call("stopped", "2026-12-04T00:00:02Z"), call("working", null))).toBe("working");
+    expect(at("completed", call("stopped", "2026-12-04T00:00:02Z"), call("done", "2026-12-04T00:00:03Z"))).toBe("done");
+  });
 });
 
 describe("the batch fixture", () => {

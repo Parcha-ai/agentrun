@@ -3,7 +3,8 @@
 // through WebConfig (createWeb) or as arguments, as data or injected functions.
 //
 // This entry is what a caller of createWeb names: createWeb, the Jev decider, a search breaker, PaidRefused, the tools'
-// words and schemas, and every type those reach. The pieces createWeb is built from, and the bounds, prices and helpers
+// words and schemas, the text a model reads for each tool's answer (searchText, webFetchText), and every type those
+// reach. The pieces createWeb is built from, and the bounds, prices and helpers
 // AgentRun's server reads, are in "@parcha/agentrun-web/server" (server.ts); the link finder is in
 // "@parcha/agentrun-web/text-urls". Anything else in src is internal and may change in any release.
 export {
@@ -30,7 +31,7 @@ export type {
   ProviderSettings,
   SearchProvider,
 } from "./providers/registry.js";
-export { type Fee, type Pay, PaidRefused } from "./fees.js";
+export { type Charge, type Fee, type Pay, PaidRefused, type Sent } from "./fees.js";
 export {
   type Breaker,
   type Failure,
@@ -44,8 +45,9 @@ export {
   type Try,
   breakers,
   searchBreaker,
+  searchText,
 } from "./search.js";
-export type { Admit, Via, WebLog, WebPage } from "./fetch.js";
+export { type Admit, type Via, type WebLog, type WebPage, webFetchText } from "./fetch.js";
 export type { Page, Part } from "./page.js";
 export {
   WEB_FETCH_DESCRIPTION,

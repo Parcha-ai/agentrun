@@ -489,13 +489,20 @@ test('npx @parcha/agentrun installs the server it was released with: @parcha/age
 /** A pnpm-lock.yaml whose root installs pi-ai at `version`, and nothing else. */
 const piAiLock = (version) => `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    devDependencies:\n      '@earendil-works/pi-ai':\n        specifier: '*'\n        version: ${version}\n\npackages:\n\n  '@earendil-works/pi-ai@${version}':\n    resolution: {integrity: sha512-AAAA}\n\nsnapshots:\n\n  '@earendil-works/pi-ai@${version}': {}\n`;
 
-test('npx @parcha/agentrun pins each pi package the server takes by a range, at the version the lockfile installs', () => fixture(async root => {
-  const lock = { 'node_modules/@earendil-works/pi-ai': { version: '1.5.2' }, 'node_modules/@earendil-works/pi-durable': { version: '1.5.2' } };
+test('npx @parcha/agentrun pins each pi package the server takes by a range, and each its pi TUI draws with, at the version the lockfile installs', () => fixture(async root => {
+  const lock = { 'node_modules/@earendil-works/pi-ai': { version: '1.5.2' }, 'node_modules/@earendil-works/pi-durable': { version: '1.5.2' }, 'node_modules/@earendil-works/pi-coding-agent': { version: '1.5.2' }, 'node_modules/@earendil-works/pi-tui': { version: '1.5.2' } };
   const peers = { '@earendil-works/pi-ai': '*', '@earendil-works/pi-durable': '1.5.2', 'opencode-ai': '1.19.5' };
   // A ranged pi peer is pinned at the lock's version; an exact one installs as it is, and a peer outside pi is not ours to pin.
   assert.deepEqual(launcherPins({ peerDependencies: peers }, lock), { '@earendil-works/pi-ai': '1.5.2' });
   assert.deepEqual(launcherPins({ peerDependencies: { ...peers, '@earendil-works/pi-ai': '^1.5.0' } }, lock), { '@earendil-works/pi-ai': '1.5.2' });
   assert.deepEqual(launcherPins({}, lock), {});
+  // A server that runs pi: the TUI's pi packages pinned too, pi-coding-agent at the server's own version, or two copies
+  // would install; each one the lockfile installs.
+  const tui = { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-tui': '1.5.2' };
+  assert.deepEqual(launcherPins({ peerDependencies: peers, dependencies: { '@earendil-works/pi-coding-agent': '1.5.2' } }, lock), { '@earendil-works/pi-ai': '1.5.2', ...tui });
+  assert.throws(() => launcherPins({ dependencies: { '@earendil-works/pi-coding-agent': '1.5.1' } }, lock), /depends on @earendil-works\/pi-coding-agent at 1\.5\.1, and pnpm-lock\.yaml installs 1\.5\.2/);
+  const { 'node_modules/@earendil-works/pi-tui': _tui, ...noTui } = lock;
+  assert.throws(() => launcherPins({ dependencies: { '@earendil-works/pi-coding-agent': '1.5.2' } }, noTui), /@earendil-works\/pi-tui draws agentrun pi's TUI, and pnpm-lock\.yaml installs no @earendil-works\/pi-tui/);
   assert.throws(() => launcherPins({ peerDependencies: peers }, {}), /@earendil-works\/pi-ai is a peer of @parcha\/agentrun-serve at \*, and pnpm-lock\.yaml installs no @earendil-works\/pi-ai/);
   assert.throws(() => launcherPins({ peerDependencies: peers }, undefined), /pnpm-lock\.yaml installs no @earendil-works\/pi-ai/);
 

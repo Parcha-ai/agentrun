@@ -8,20 +8,25 @@ import type { RunGraph } from "@/workflow-ui/lib/runGraph";
  *  page's `in_flight`). */
 export type InFlightItem = NonNullable<TimelinePage["in_flight"]>[number];
 
-/** A workflow decision in flight by where the run asks it (its `execution_path`): its node's label, and the map item it is
- *  asked for, if any. Undefined: the run's graph does not say. */
-export type DecisionAt = (executionPath: string) => { label: string; item?: number } | undefined;
+/** A workflow decision in flight by where the run asks it (its `execution_path`): its node's label, the map item it is
+ *  asked for, if any, and `done` when the graph already reads that place done. Undefined: the run's graph does not say. */
+export type DecisionAt = (executionPath: string) => { label: string; item?: number; done?: true } | undefined;
 
 /** Where a workflow run asks its decisions, as its graph (GET /v2/runs/{id}/graph) draws them: the node the DSL resolves
- *  the path to, and the innermost map item on the way. None before the graph is read. */
+ *  the path to, and the innermost map item on the way. Done as the graph's own cells read it: the node (done only once
+ *  each item and iteration of it is), or a map item cell the path is inside, by the cell's path (cells are drawn for an
+ *  outer map's items alone). None before the graph is read; never done when its node states are withheld. */
 export function decisionIn(graph: RunGraph | null | undefined): DecisionAt | undefined {
   if (!graph?.graph?.nodes) return undefined;
+  const runs: RunGraph["nodes"] = typeof graph.nodes === "object" && graph.nodes !== null ? graph.nodes : {};
+  const doneCells = Object.values(runs).flatMap((run) => (run?.items ?? []).filter((cell) => cell.status === "done").map((cell) => cell.executionPath));
   return (executionPath) => {
     const at = graphNodeOf(graph.graph, executionPath);
     const node = at && graph.graph.nodes.find((n) => n.path === at.path);
     if (!at || !node) return undefined;
     const item = at.at.filter((step) => step.kind === "item").at(-1);
-    return { label: node.label, ...(item ? { item: item.index } : {}) };
+    const done = runs[node.path]?.status === "done" || doneCells.some((cell) => executionPath === cell || executionPath.startsWith(`${cell}/`));
+    return { label: node.label, ...(item ? { item: item.index } : {}), ...(done ? { done: true as const } : {}) };
   };
 }
 
@@ -50,7 +55,10 @@ export function inFlightWords(f: InFlightItem, decisionAt?: DecisionAt): string 
 /** A run's requests in flight, each with how long it has waited, the clock ticking each second: what a run waits on is
  *  on its page while it waits (a local model reading a long prompt, a slow web fetch), not only once it answers. Nothing
  *  when it waits on nothing. */
-export function InFlight({ items, decisionAt, now: given }: { items: readonly InFlightItem[]; decisionAt?: DecisionAt; now?: number }) {
+export function InFlight({ items: listed, decisionAt, now: given }: { items: readonly InFlightItem[]; decisionAt?: DecisionAt; now?: number }) {
+  // The page and the graph are read on their own clocks: a decision whose place the graph already reads done was
+  // answered, and leaves with the render that draws its cell done, not one page read later.
+  const items = listed.filter((f) => !(f.kind === "model" && f.execution_path !== undefined && decisionAt?.(f.execution_path)?.done));
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
     if (!items.length || given !== undefined) return;

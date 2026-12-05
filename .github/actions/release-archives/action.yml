@@ -51,14 +51,15 @@ runs:
       run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"
     # A tag cut off main whose tree the merge queue's run of its parent cut, built and verified. The queue merges on the jobs main
     # requires, and its release-archives, release-sign and release-smoke jobs are not among them, so they may still run: they are waited for, for
-    # no longer than 6 minutes. The smoke smokes each cut in turn, about 110 s each, and ended up to 202 s into this wait in the
+    # 6 minutes (longer only for a smoke already on this tree's archives, below). The smoke smokes each cut in turn, about 110 s each, and ended up to 202 s into this wait in the
     # releases measured (beta.180 to beta.213): beta.204's and beta.209's ended 10 s and 31 s past a 3-minute wait, and the verify
-    # job built for minutes what the queue had smoked. A job that fails ends the wait at once; a run that packed another tree is
-    # waited for too, and none ran past 3 minutes there (the longest, 155 s). A job the run does not list yet (release-sign and
-    # release-smoke are listed only once release-archives ends) is waited for while the run goes on, and this tree's receipts are
-    # taken as soon as the smoke kept them, while it smokes the run's other cuts. Anything else (no such run or
-    # artifact, a job that failed or still runs then, a lookup that fails) is prebuilt=false, and this checkout is built, checked
-    # and verified. Never a reason to stop the release.
+    # job built for minutes what the queue had smoked. A job that fails ends the wait at once, and so does a run that kept no
+    # archives of this tree once release-archives ended. A job the run does not list yet (release-sign and release-smoke are
+    # listed only once release-archives ends) is waited for while the run goes on, and this tree's receipts are taken as soon as
+    # the smoke kept them, while it smokes the run's other cuts; a smoke already running on this tree's packed and signed
+    # archives is waited for past the 6 minutes, up to 9 from its start. Anything else (no such run or artifact, a job that
+    # failed or still runs then, a lookup that fails) is prebuilt=false, and this checkout is built, checked and verified.
+    # Never a reason to stop the release.
     - name: The archives the merge queue built for this tree, if it did
       id: find
       if: inputs.find-prebuilt == 'true'

@@ -174,6 +174,7 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
     world: { store: { key: writer.key, read: () => writer.read(), append: (written) => append([...written]), sync: () => queue.then(() => writer.sync()) } },
     attempt: options.attempt ?? 0,
     ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+    ...(writer.cut ? { cut: (data: unknown) => writer.cut!(data) } : {}),
     signal,
     state: () => state,
     isMemoized: (k) => {

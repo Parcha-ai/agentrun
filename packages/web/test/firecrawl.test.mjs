@@ -24,7 +24,7 @@ async function firecrawlWeb(t, answer, { settings, order = { search: ["firecrawl
   const fees = [];
   const logs = [];
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const w = web.createWeb({ order, ...(key ? { keys: { firecrawl: key } } : {}), ...(settings ? { settings: { firecrawl: settings } } : {}), endpoints: { firecrawl: fc.url }, guard, pay: async (fee, send) => (fees.push(fee), send()), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
+  const w = web.createWeb({ order, ...(key ? { keys: { firecrawl: key } } : {}), ...(settings ? { settings: { firecrawl: settings } } : {}), endpoints: { firecrawl: fc.url }, guard, pay: async (fee, send) => (fees.push(fee), web.settledCharge(await send(fee.usd), fee.usd)), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
   return { fc, w, clock, fees, logs };
 }
 
@@ -51,6 +51,17 @@ test("Firecrawl's search settings shape the request and its fee: freshness, doma
   await w.search({ objective: "widgets" }, { n: 25 });
   assert.deepEqual(fc.got[0].body, { query: "widgets", limit: 25, tbs: "qdr:w", includeDomains: ["first.example"], country: "DE", highlights: false });
   assert.deepEqual(fees.map((fee) => fee.usd), [Math.round(6 * CREDIT * 1e6) / 1e6]);
+});
+
+test("a search of 10 results and three queries is three requests of limit 4, each held at 2 credits ($0.00594 in all); one query is one request of limit 10 at 2 ($0.00198); excludeDomains is sent as excludeDomains", async (t) => {
+  const { fc, w, fees } = await firecrawlWeb(t, () => firecrawlResults(FIRECRAWL_HITS), { settings: { excludeDomains: ["spam.example"] } });
+  await w.search({ objective: "widgets", queries: ["widgets", "widget uses", "widget makers", "widget history"] }, { n: 10 });
+  assert.deepEqual(fc.got.map((one) => one.body).sort((a, b) => a.query.localeCompare(b.query)), ["widget makers", "widget uses", "widgets"].map((query) => ({ query, limit: 4, excludeDomains: ["spam.example"] })), "the first 3 queries, each limit ceil(10/3)");
+  assert.deepEqual(fees.map((fee) => fee.usd), Array(3).fill(Math.round(2 * CREDIT * 1e6) / 1e6));
+  assert.equal(Math.round(fees.reduce((sum, fee) => sum + fee.usd, 0) * 1e6) / 1e6, 0.00594);
+  await w.search({ objective: "widgets" }, { n: 10 });
+  assert.deepEqual(fc.got[3].body, { query: "widgets", limit: 10, excludeDomains: ["spam.example"] });
+  assert.equal(fees[3].usd, 0.00198);
 });
 
 test("settings Firecrawl does not take are refused when the Web is made, never sent: include and exclude domains together among them", () => {

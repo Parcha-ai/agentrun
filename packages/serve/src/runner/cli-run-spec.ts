@@ -804,7 +804,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A run that sends no model key (claim-secrets.ts sendsNoModelKey: a held run its model kept from running, any run on a
   // --faux runner, a faux-pinned one) asks for no login, here or of its runner: the login is a model credential like any
   // key.
-  const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, hold);
+  // In a run's own process (no seal key) each login token its runner hands is carried too, as the runner carries it
+  // (run-child-host.ts claudeLogin): the native journals of the run's sessions cut it before they name a record.
+  const holdLogin = deps.sealKey ? hold : (values: string[]) => { hold(values); run.redact.carry(claim.runId, values); };
+  const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
   const env = withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login);
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the

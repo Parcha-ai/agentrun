@@ -4,7 +4,7 @@
 // scripts; process calls answer ok (realProcesses, in workspace-fake-processes.mjs, runs them for real). A handler
 // may answer a promise. It records every call, in order, as [method, params], so a test can show what an
 // attached Workspace asked the computer for, without the computer module's daemon.
-import { appendFileSync, closeSync, fchmodSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, fchmodSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { untar } from "@parcha/agentrun-computer";
@@ -64,7 +64,11 @@ export function fakeComputer(root, options = {}) {
     "files.list": ({ path, offset = 0 }) => {
       const names = readdirSync(host(path)).sort();
       const page = options.page ?? names.length;
-      const entries = names.slice(offset, offset + page).map((name) => ({ path: `${path}/${name}`, ...statOf(lstatSync(join(host(path), name))) }));
+      // A link's target, as computerd's listing gives it (entry.go), never followed.
+      const entries = names.slice(offset, offset + page).map((name) => {
+        const stats = lstatSync(join(host(path), name));
+        return { path: `${path}/${name}`, ...statOf(stats), ...(stats.isSymbolicLink() ? { target: readlinkSync(join(host(path), name)) } : {}) };
+      });
       return { entries, truncated: offset + page < names.length };
     },
     "files.mkdir": ({ path, parents }) => { mkdirSync(host(path), { recursive: Boolean(parents) }); return {}; },

@@ -75,7 +75,7 @@ test("a paid search answering no results stays booked when the next backend answ
   resetFauxExa();
   const empty = async (url, init) => (new URL(String(url)).pathname === "/v1/search" ? new Response(JSON.stringify({ search_id: "s-empty", results: [] }), { status: 200, headers: { "content-type": "application/json" } }) : fakeParallel(url, init));
   const fees = [];
-  const w = web.createWeb({ order: { search: ["parallel", "exa-keyless"], fetch: [] }, keys: { parallel: CANARY }, send: { parallel: empty, "exa-keyless": fakeExa }, pay: async (fee, send) => (fees.push(fee), send()), now: () => START });
+  const w = web.createWeb({ order: { search: ["parallel", "exa-keyless"], fetch: [] }, keys: { parallel: CANARY }, send: { parallel: empty, "exa-keyless": fakeExa }, pay: async (fee, send) => (fees.push(fee), web.settledCharge(await send(fee.usd), fee.usd)), now: () => START });
   const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.equal(answer.provider, "exa-keyless");
   assert.deepEqual(turns(receipt), [["parallel", "empty"], ["exa-keyless", "ok"]]);
@@ -128,7 +128,7 @@ test("a search's receipt keeps the fees of its own call: a sift stopped by the c
     },
   };
   const native = async () => ({ answer: { provider: "native", query: "q", results: [{ url: "https://native.example/1", title: "Native", snippet: "found natively" }] } });
-  const w = web.createWeb({ order: { search: ["native"], fetch: [] }, native, judge: { decider }, pay: async (_fee, send) => send(), now: () => START });
+  const w = web.createWeb({ order: { search: ["native"], fetch: [] }, native, judge: { decider }, pay: async (fee, send) => web.settledCharge(await send(fee.usd), fee.usd), now: () => START });
   const { receipt } = await w.search({ objective: "widgets" }, { signal: controller.signal });
   assert.deepEqual(receipt.cost, { usd: 0, lines: [] });
   release();

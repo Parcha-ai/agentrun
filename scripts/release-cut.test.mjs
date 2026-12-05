@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, commitsSinceRelease, createCommitOnGitHub, earlierLauncherTag, forgetReleasesAfter, githubSaid, launcherTag, cutAfter, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, newerLaunchers, NEWER_READ_RETRY_MS, NEWER_READ_TRIES, post, prepareCut, publishCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, commitsSinceRelease, createCommitOnGitHub, cutRunning, earlierLauncherTag, forgetReleasesAfter, githubSaid, launcherTag, cutAfter, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, newerLaunchers, NEWER_READ_RETRY_MS, NEWER_READ_TRIES, post, prepareCut, publishCut, runningCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -896,6 +896,172 @@ test('the command takes --after for the third cut, and one of --alone and --afte
   assert.equal(after.stdout, `tag=v0.1.0-beta.15\ncommit=${repo.git('rev-parse', 'v0.1.0-beta.15')}\nparent=${next}\ntree=${tree}\nprevious=v0.1.0-beta.14\n`);
   assert.match(after.stderr, /, cut here first: v0\.1\.0-beta\.14\. Tagged here only\.\n$/);
   assert.equal(repo.git('rev-parse', 'v0.1.0-beta.14^1'), third);
+});
+
+// beta.228, 230, 234, 235 and 237: release-cut.yml was cutting the commit before (its run in progress, holding on an earlier release's
+// uploads before it pushes the tag), and the queue, which reads the tags, cut on the release before that: none of its three cuts was
+// the release's tree. The queue reads that run and tags its commit's release here first (runningCut, cutRunning).
+const cutRuns = (runs, { status = 200, body } = {}) => {
+  const asked = [];
+  const fetchImpl = async (url, init) => {
+    asked.push({ url, init });
+    if (status instanceof Error) throw status;
+    return { ok: status >= 200 && status < 300, status, json: async () => (body === undefined ? { total_count: runs.length, workflow_runs: runs } : typeof body === 'function' ? body() : body) };
+  };
+  return { asked, fetchImpl };
+};
+const cutRun = (id, sha, more = {}) => ({ id, head_sha: sha, head_branch: 'main', event: 'push', status: 'in_progress', path: '.github/workflows/release-cut.yml', run_started_at: '2026-12-04T23:52:10Z', ...more });
+
+test('the commit release-cut.yml is cutting is the head of its one run in progress on main, read once', async () => {
+  const one = cutRuns([cutRun(7, A)]);
+  assert.deepEqual(await runningCut({ repository: 'o/r', token: 't', fetchImpl: one.fetchImpl }), { sha: A, run: 7, date: '2026-12-04' }, 'the day it started: its cut dates the release then');
+  assert.equal(one.asked.length, 1);
+  assert.equal(one.asked[0].url, 'https://api.github.com/repos/o/r/actions/workflows/release-cut.yml/runs?branch=main&event=push&status=in_progress&per_page=10');
+  assert.equal(one.asked[0].init.headers.authorization, 'Bearer t');
+  assert.ok(one.asked[0].init.signal, 'a read that hangs ends');
+  assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([]).fetchImpl }), { reason: 'no release-cut.yml runs are in progress on main' });
+  // Cut runs go one at a time: two is a state it cannot tell from, so no guess.
+  assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([cutRun(7, A), cutRun(8, 'b'.repeat(40))]).fetchImpl }), { reason: '2 release-cut.yml runs are in progress on main' });
+});
+
+test('a run that is not release-cut.yml\'s push run in progress on main is not the one, and a read that fails gives no commit', async () => {
+  const others = [cutRun(1, A, { status: 'queued' }), cutRun(2, A, { event: 'workflow_dispatch' }), cutRun(3, A, { head_branch: 'side' }), cutRun(4, A, { path: '.github/workflows/release.yml' }), cutRun(5, 'main'), cutRun(6, A.toUpperCase()), null];
+  assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns(others).fetchImpl }), { reason: 'no release-cut.yml runs are in progress on main' });
+  assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([...others, cutRun(9, A)]).fetchImpl }), { sha: A, run: 9, date: '2026-12-04' });
+  for (const started of [undefined, null, 'soon']) assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([cutRun(9, A, { run_started_at: started })]).fetchImpl }), { sha: A, run: 9 }, 'no day: the cut\'s own');
+  assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([], { status: 403 }).fetchImpl }), { reason: 'release-cut.yml\'s runs could not be read: 403' });
+  assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([], { status: Object.assign(new Error('x'), { name: 'TimeoutError' }) }).fetchImpl }), { reason: 'release-cut.yml\'s runs could not be read: TimeoutError' });
+  assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([], { body: () => { throw new SyntaxError('not JSON'); } }).fetchImpl }), { reason: 'release-cut.yml\'s runs could not be read: SyntaxError' });
+  for (const body of [{}, { workflow_runs: 'none' }, null]) assert.deepEqual(await runningCut({ repository: 'o/r', fetchImpl: cutRuns([], { body }).fetchImpl }), { reason: 'no release-cut.yml runs are in progress on main' });
+});
+
+// beta.230: beta.229 (through the running commit) was tagged on GitHub only after the queue cut, and beta.230 released the commits after it.
+test('with the commit release-cut.yml is cutting tagged here first, the queue\'s first cut is the release\'s, the cuts it would make otherwise are not', async t => {
+  const repo = repository(t);
+  const running = repo.sha;
+  const third = repo.commit('feat: a third (#4)', { 'changes/c-feature.md': '---\npackages: repo\nkind: feature\n---\nA third.\n' });
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  const day = { date: '2026-12-02', when: '2026-12-02T09:00:00Z' };
+  // release-cut.yml: the running commit's release, then the commits after it together.
+  assert.equal((await prepareCut({ root: repo.dir, sha: running, ...day, when: '2026-12-02T08:00:00Z', ...fake() })).tag, 'v0.1.0-beta.14');
+  const real = await prepareCut({ root: repo.dir, sha: next, ...day, ...fake() });
+  assert.equal(real.tag, 'v0.1.0-beta.15');
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  // The queue on beta.13 alone: none of its three cuts is the release's tree.
+  const trees = [];
+  for (const cut of [cutHere, cutAlone, cutAfter]) {
+    const made = await cut({ root: repo.dir, sha: next, ...day });
+    trees.push(made.tree);
+    for (const tag of [...(made.before ?? []), made.tag]) repo.git('tag', '-d', tag);
+  }
+  assert.ok(!trees.includes(real.tree), 'beta.230 built its archives');
+  // With the running commit's release tagged here first.
+  const first = await cutRunning({ root: repo.dir, sha: next, running, ...day });
+  assert.deepEqual([first.tag, first.parent, first.previous], ['v0.1.0-beta.14', running, 'v0.1.0-beta.13']);
+  const here = await cutHere({ root: repo.dir, sha: next, ...day });
+  assert.deepEqual([here.tag, here.tree, here.previous], [real.tag, real.tree, 'v0.1.0-beta.14']);
+  // The later cuts are on it too: alone, the third commit is cut first on beta.14.
+  repo.git('tag', '-d', here.tag);
+  const alone = await cutAlone({ root: repo.dir, sha: next, ...day });
+  assert.deepEqual(alone.before, ['v0.1.0-beta.15']);
+  assert.equal(repo.git('rev-parse', 'v0.1.0-beta.15^1'), third);
+  assert.equal(alone.previous, 'v0.1.0-beta.15');
+});
+
+test('a commit that is not before the cut since the last release is not cut first, and one that releases nothing tags nothing', async t => {
+  const repo = repository(t);
+  const bare = repo.commit('docs: nothing to release', { 'src/b.js': 'b\n' });
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  const day = { date: '2026-12-02', when: '2026-12-02T09:00:00Z' };
+  const tags = () => repo.git('tag', '--list').split('\n');
+  assert.deepEqual(await cutRunning({ root: repo.dir, sha: next, running: 'f'.repeat(40), ...day }), { ignored: `${'f'.repeat(40)} is not a commit here` });
+  assert.deepEqual(await cutRunning({ root: repo.dir, sha: next, running: next, ...day }), { ignored: `${next} is not a commit before ${next} since the last release` }, 'its own commit: a later push of main');
+  repo.git('checkout', '-q', '-b', 'side', repo.sha);
+  const side = repo.commit('fix: on a side branch', { 'changes/c-fix.md': '---\npackages: repo\nkind: fix\n---\nSide.\n' });
+  repo.git('checkout', '-q', 'main');
+  assert.deepEqual(await cutRunning({ root: repo.dir, sha: next, running: side, ...day }), { ignored: `${side} is not a commit before ${next} since the last release` }, 'not under it');
+  assert.deepEqual(tags(), ['v0.1.0-beta.13']);
+  // Tagged on GitHub by now (the run in progress after its tag): the commits since are after it.
+  assert.equal((await prepareCut({ root: repo.dir, sha: repo.sha, ...day, ...fake() })).tag, 'v0.1.0-beta.14');
+  assert.deepEqual(await cutRunning({ root: repo.dir, sha: next, running: repo.sha.slice(0, 12), ...day }), { ignored: `${repo.sha} is not a commit before ${next} since the last release` });
+  // A commit with no fragment since: release-cut.yml tags nothing for it either.
+  const skipped = await cutRunning({ root: repo.dir, sha: next, running: bare, ...day });
+  assert.equal(skipped.skip, true);
+  assert.match(skipped.reason, /has no changes\/ fragment that v0\.1\.0-beta\.14 did not ship: nothing to release$/);
+  assert.deepEqual(tags(), ['v0.1.0-beta.13', 'v0.1.0-beta.14']);
+});
+
+// A cut run that started before midnight UTC dates its release that day, though it waits past midnight to tag it.
+test('the running commit\'s release is dated the day its cut run started, not the queue\'s', async t => {
+  const repo = repository(t);
+  const running = repo.sha;
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  // release-cut.yml: the running commit cut on the 4th, then the next commit on the 5th.
+  assert.equal((await prepareCut({ root: repo.dir, sha: running, date: '2026-12-04', when: '2026-12-04T23:52:10Z', ...fake() })).tag, 'v0.1.0-beta.14');
+  const real = await prepareCut({ root: repo.dir, sha: next, date: '2026-12-05', when: '2026-12-05T00:09:00Z', ...fake() });
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  // The queue on the 5th: dated the 5th, the running release is another tree, and so is every cut on it.
+  const day = { date: '2026-12-05', when: '2026-12-05T00:02:00Z' };
+  await cutRunning({ root: repo.dir, sha: next, running, ...day });
+  assert.notEqual((await cutHere({ root: repo.dir, sha: next, ...day })).tree, real.tree);
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  // Dated the 4th, as that run cut it.
+  await cutRunning({ root: repo.dir, sha: next, running, ...day, date: '2026-12-04' });
+  assert.equal((await cutHere({ root: repo.dir, sha: next, ...day })).tree, real.tree);
+});
+
+test('the command tags the running commit\'s release before --previous: the smoke cuts as packed whether GitHub has that tag by now or not', async t => {
+  const repo = repository(t);
+  const running = repo.sha;
+  repo.commit('feat: a third (#4)', { 'changes/c-feature.md': '---\npackages: repo\nkind: feature\n---\nA third.\n' });
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  const day = { date: '2026-12-02' };
+  mkdirSync(join(repo.dir, 'scripts'));
+  for (const file of ['release-cut.mjs', 'changes.mjs', 'release-ci-gate.mjs', 'release-gated-cut.mjs', 'release-version.mjs', 'is-main.mjs']) copyFileSync(join(here, 'scripts', file), join(repo.dir, 'scripts', file));
+  const cli = (...args) => spawnSync(process.execPath, [join(repo.dir, 'scripts/release-cut.mjs'), '--sha', next, '--date', day.date, ...args], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: '', GH_TOKEN: '', GITHUB_STEP_SUMMARY: '' } });
+  const tags = () => repo.git('tag', '--list').split('\n');
+  const outputs = said => Object.fromEntries(said.stdout.trim().split('\n').map(line => line.split('=')));
+  // release-archives: the first cut, on the running commit's release.
+  const packed = cli('--local', '--running', running);
+  assert.equal(packed.status, 0, packed.stderr);
+  const cut = outputs(packed);
+  assert.deepEqual([cut.tag, cut.parent, cut.previous], ['v0.1.0-beta.15', next, 'v0.1.0-beta.14']);
+  assert.match(packed.stderr, new RegExp(`^Cut first, as release-cut\\.yml is cutting it: v0\\.1\\.0-beta\\.14 on ${running}, tagged here only\\.\\n`));
+  // release-smoke, before GitHub has beta.14: tagged here again, then cut on it.
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  const early = cli('--local', '--running', running, '--previous', cut.previous);
+  assert.equal(early.status, 0, early.stderr);
+  assert.deepEqual([outputs(early).tag, outputs(early).tree], [cut.tag, cut.tree]);
+  assert.match(early.stderr, /^Cut first, as release-cut\.yml is cutting it: v0\.1\.0-beta\.14 on [0-9a-f]{40}, tagged here only\.\nCut on v0\.1\.0-beta\.14, as before\.\n/);
+  // release-smoke once GitHub has beta.14, and a beta.15 of the commit after it: not cut first; the tags after beta.14 deleted here.
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  assert.equal((await prepareCut({ root: repo.dir, sha: running, ...day, when: '2026-12-02T08:00:00Z', ...fake() })).tag, 'v0.1.0-beta.14');
+  assert.equal((await prepareCut({ root: repo.dir, sha: repo.git('rev-parse', `${next}^`), ...day, when: '2026-12-02T08:10:00Z', ...fake() })).tag, 'v0.1.0-beta.15');
+  const late = cli('--local', '--running', running, '--previous', cut.previous);
+  assert.equal(late.status, 0, late.stderr);
+  assert.deepEqual([outputs(late).tag, outputs(late).tree], [cut.tag, cut.tree]);
+  assert.match(late.stderr, new RegExp(`^Not cut first: ${running} is not a commit before ${next} since the last release\\.\\nCut on v0\\.1\\.0-beta\\.14, as before: deleted here the tags made since, v0\\.1\\.0-beta\\.15\\.\\n`));
+  assert.deepEqual(tags(), ['v0.1.0-beta.13', 'v0.1.0-beta.14', 'v0.1.0-beta.15'], 'the cut\'s beta.15 is the only one now');
+  // --running-date dates the running release: another day, another tree for the cut on it; empty, the cut's own day.
+  repo.git('tag', '-d', 'v0.1.0-beta.15');
+  for (const tag of ['v0.1.0-beta.14']) repo.git('tag', '-d', tag);
+  const dated = cli('--local', '--running', running, '--running-date', '2026-12-01');
+  assert.equal(dated.status, 0, dated.stderr);
+  assert.notEqual(outputs(dated).tree, cut.tree);
+  assert.match(repo.git('show', 'v0.1.0-beta.14:CHANGELOG.md'), /## 0\.1\.0-beta\.14 \(2026-12-01\)/);
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  const undated = cli('--local', '--running', running, '--running-date', '');
+  assert.equal(outputs(undated).tree, cut.tree);
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  assert.equal((await prepareCut({ root: repo.dir, sha: running, ...day, when: '2026-12-02T08:00:00Z', ...fake() })).tag, 'v0.1.0-beta.14');
+  // None in progress: an empty one cuts nothing first.
+  const none = cli('--local', '--running', '');
+  assert.equal(none.status, 0, none.stderr);
+  assert.doesNotMatch(none.stderr, /cut first/i);
+  // release-cut.yml's own cut never tags another commit.
+  const refused = cli('--running', running);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /::error::--running tags in this checkout: it goes with --local only/);
 });
 
 // A re-run's verify step reads the tag its launcher went out under from the earlier attempts' publish logs (release.yml): attempt
