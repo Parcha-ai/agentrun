@@ -45,7 +45,7 @@ import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, toolCalls } from "./journal-kinds.js";
+import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -72,6 +72,9 @@ const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: e
 
 /** How long a pane goes with nothing using it before it parks. */
 export const PANE_IDLE_MS = 30 * 60_000;
+/** How long a pane's session goes with nothing working before its turn reads ended: past the gap between a model's
+ *  answer and the tool call it asks for, or the CLI's next request. */
+export const PANE_TURN_SETTLE_MS = 1_500;
 /** How long a runner's shutdown waits for the threads' last mirror. */
 const LAST_MIRROR_MS = 10_000;
 /** How often the home's thread files are read for what they gained. */
@@ -492,6 +495,24 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // TUI has been attached for idleMs.
             const clock = activityClock();
 
+            // The turn, told to the run's view (PANE_TURN): busy as its work starts, idle once nothing has worked for the
+            // settle time. A pane let go mid-turn (parked, its runner lost) said busy last: it starts between turns.
+            const settleMs = host.paneTimes?.turnSettleMs ?? PANE_TURN_SETTLE_MS;
+            let turnBusy = (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true;
+            const tellTurn = (busy: boolean) => {
+              if (busy === turnBusy) return;
+              turnBusy = busy;
+              void append(PANE_TURN, { busy }).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`));
+            };
+            tellTurn(false);
+            let settling: ReturnType<typeof setTimeout> | undefined;
+            const stopTelling = clock.onWork((working) => {
+              clearTimeout(settling);
+              if (working) return tellTurn(true);
+              settling = setTimeout(() => tellTurn(false), settleMs);
+              settling.unref?.();
+            });
+
             // Each model request judged by the cap's one rule, through the run's booking (runCap, below): its input bound and
             // the output it asks priced at the session's model, beside what the run spent and what its requests in flight
             // hold, its output limited to what the cap has left. Admitted one at a time, so two requests at once never both
@@ -709,6 +730,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
 
             // The session stopped first, so its files are whole; then their last growth mirrored. Its attached clients are
             // told why: a person's stop ends the run, anything else leaves it to attach to again.
+            // Its turn is told no more: the session's end, parked or stopped, is the run's state now.
+            stopTelling();
+            clearTimeout(settling);
             await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });

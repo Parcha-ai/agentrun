@@ -496,7 +496,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -546,7 +546,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     computerForClaim: sandbox.computerForClaim,
     computerDeps: {},
     log: (line) => logged.push(line),
-    paneTimes: { idleMs, mirrorMs },
+    paneTimes: { idleMs, mirrorMs, ...(turnSettleMs !== undefined ? { turnSettleMs } : {}) },
     paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL },
     ...hosted,
   };
@@ -566,7 +566,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
 }
 
 test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
-  const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500 });
+  const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500, turnSettleMs: 100 });
   const said = () => logged.join("\n");
   const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
   // The thread's lines as mirrored, in order, whatever the mirror's batches: the stand-in's count of what it found at
@@ -579,7 +579,8 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
     return `${now.status}/${now.state}`;
   };
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over"));
-  assert.equal(await status(), "working/idle", "a live pane reads working, waiting on its person");
+  // Its session's first model request is its turn; once it settles, the pane is between turns, waiting on its person.
+  await until(async () => (await status()) === "working/idle", `a live pane reads between turns once its turn ends: ${await status()}`);
   await until(async () => (await lines()).length === 2, `its first thread lines mirrored: ${said()}`);
   assert.deepEqual((await rollouts()).map((r) => r.path), (await rollouts()).map(() => "2026/11/30/rollout-pane.jsonl"));
   assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "a pane with no repository is given the agentrun MCP server for its web tools alone");
@@ -869,6 +870,67 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   // Gemini 4 Neon at Google's list price, which OpenRouter bills: $3 in, $15 out per million tokens.
   for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
   assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
+});
+
+test("a live pane's run reads working while its turn works and between turns once it ends, for a codex pane and an agy pane", { timeout: 120_000 }, async (t) => {
+  const statusOf = async (server) => {
+    const now = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    return `${now.status}/${now.state}`;
+  };
+
+  // Codex: its session's first model request is held until the test lets it answer.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const codex = await paneRun(t, { turnSettleMs: 200, answer: (res, n) => (n === 1 ? (void held.then(() => res.writeHead(500).end()), true) : false) });
+  await until(() => readAgentAttach(codex.server, SEAL_KEY, RUN, "codex"), `the codex session handed over: ${codex.logged.join("\n")}`);
+  await until(() => codex.requests.length === 1, "its model request is in flight");
+  assert.equal(await until(async () => ((await statusOf(codex.server)) === "working/working" ? "working/working" : undefined), "working mid-turn", 5_000).catch(async () => statusOf(codex.server)), "working/working", "a codex pane mid-turn reads working");
+  release();
+  assert.equal(await until(async () => ((await statusOf(codex.server)) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf(codex.server)), "working/idle", "the turn's end reaches the run: between turns");
+});
+
+test("an agy pane's run reads working while its turn asks its model and between turns once it ends", { timeout: 120_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let asked = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    if (++asked === 1) await held;
+    const chunks = [
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 20, completion_tokens: 1, total_tokens: 21 } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const { server, logged } = await paneRun(t, {
+    turnSettleMs: 200,
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  const statusOf = async () => {
+    const now = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    return `${now.status}/${now.state}`;
+  };
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  assert.equal(await statusOf(), "working/idle", "a live pane nobody has asked anything reads between turns");
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await until(() => asked === 1, `agy asked its model: ${JSON.stringify(screen.written)} ${said()}`);
+  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "working mid-turn", 5_000).catch(async () => statusOf()), "working/working", "an agy pane mid-turn reads working");
+  release();
+  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written), `both turns answered: ${JSON.stringify(screen.written)}`);
+  assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf()), "working/idle", "the turn's end reaches the run: between turns");
+  input(Buffer.from([0x1d]));
+  await done;
 });
 
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
