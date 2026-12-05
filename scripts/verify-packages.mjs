@@ -705,7 +705,12 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   // advisory no exception accepts. Either way the advisories are written to .release/audit-advisories.md.
   const reportOnly = process.env.AGENTRUN_AUDIT === 'report';
   receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed: auditedVersions, exitCode: auditRun.exitCode, mode: reportOnly ? 'report' : 'block' };
-  await writeFile(join(receiptDir, 'audit-advisories.md'), advisoryReport(audit, accepted, blocking));
+  // The views' apps (workflowUiSmoke) follow, so the release notes and the nightly issue read their advisories as well.
+  const views = await Promise.all(Object.entries(receipt.workflowUiAudit ?? {}).map(async ([app, result]) => {
+    const viewsAudit = JSON.parse(await readFile(join(receiptDir, `npm-audit-workflow-ui-react-${app.slice('react'.length)}.json`), 'utf8'));
+    return `\nThe workflow views in a React ${app.slice('react'.length)} app: ${advisoryReport(viewsAudit, result.accepted, result.blocking)}`;
+  }));
+  await writeFile(join(receiptDir, 'audit-advisories.md'), [advisoryReport(audit, accepted, blocking), ...views].join(''));
   const unlisted = accepted.length + blocking.length !== audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical;
   const problems = [
     ...(unlisted ? ['npm audit counts high or critical advisories it does not list; see .release/npm-audit.json'] : []),
