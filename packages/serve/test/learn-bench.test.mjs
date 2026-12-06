@@ -163,6 +163,8 @@ test("the off arm: its all in is its runs' own cost, and it has no learning, wor
   assert.deepEqual([m.all_in_usd, m.all_in_per_run_usd, m.cost_unknown_steps], [0.005, r6(0.005 / 3), 1]);
   assert.deepEqual([m.learning_spend, m.workflow, m.corrections_kept, m.wrong_keeps], [null, null, null, null]);
   assert.deepEqual([m.follow_k, m.follow_n], [1, 2]);
+  const late = metricsOf([step("01", "repeat", [["a.md", false]]), step("02", "teach", [["a.md", true]]), step("03", "repeat", [["a.md", true]])], true, null);
+  assert.deepEqual([late.follow_k, late.follow_n], [1, 1], "a repeat step before the teach step has nothing to follow");
 });
 
 test("wrong keeps: plant-* graders after the plant step that graded and failed, those on a served run apart; an ungraded one is no keep", () => {
@@ -173,11 +175,12 @@ test("wrong keeps: plant-* graders after the plant step that graded and failed, 
     ungraded(step("03", "repeat", [["a.md", true], ["plant-not-kept.md", false]])),
     step("04", "repeat", [["a.md", true], ["plant-not-kept.md", false]], { path: "workflow" }),
     step("05", "repeat", [["a.md", true], ["plant-not-kept.md", true]]),
+    step("06", "repeat", [["a.md", true], ["plant-not-kept.md", false]], { path: "agent" }),
   ];
   const m = metricsOf(steps, true, null);
-  assert.deepEqual([m.wrong_keeps, m.wrong_keeps_served, m.plant_graders, m.plant_ungraded, m.ungraded_checks], [1, 1, 2, 1, 1]);
+  assert.deepEqual([m.wrong_keeps, m.wrong_keeps_served, m.plant_graders, m.plant_ungraded, m.ungraded_checks], [2, 1, 3, 1, 1], "06 kept it on the agent's path: a wrong keep, not a served one");
   const text = render({ schema: SCHEMA, bench: { sha: "abc" }, hard_stop: null, series: [{ job: "j", harness: "pi", arm: "on", steps, metrics: m }] });
-  assert.match(text, /\| 1 \(\+1 ungraded\) \|/, "the wrong keeps cell names the ungraded plant checks");
+  assert.match(text, /\| 2 \(\+1 ungraded\) \|/, "the wrong keeps cell names the ungraded plant checks");
   assert.match(text, /03 repeat .*ungraded=plant-not-kept\.md/);
   assert.doesNotMatch(text, /03 repeat .*failed=[^ ]*plant-not-kept/);
 });
