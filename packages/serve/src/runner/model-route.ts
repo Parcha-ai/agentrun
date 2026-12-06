@@ -236,30 +236,6 @@ function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept
   return { fetch: fetcher, kept: () => kept, status: () => status };
 }
 
-/** The provider's own error, read by its fields, from what the tap kept of its last answer: the error event its 200
- *  stream ended in (streamErrorOf), or its refusal by status (a 4xx before any stream: a request it will not take, a rate
- *  limit), whose body is its error object (OpenRouter's `{error: {code, message}}`, Messages' error) or, unread, no words
- *  of its own. The model never ran on a refusal. A 5xx is none (a gateway's timeout, 504 or 524, gave up on a model that
- *  may still run and be billed; a server's error may come after it ran): its cost stays unknown. Undefined, too, for a
- *  failure the provider did not say (a transport's). */
-function statusErrorOf(tap: { kept: () => string; status: () => number | undefined }): (StreamError & { status?: number }) | undefined {
-  const streamed = streamErrorOf(tap.kept());
-  if (streamed) return streamed;
-  const status = tap.status();
-  if (status === undefined || status < 400 || status >= 500) return undefined;
-  const read = streamErrorOf(`${tap.kept().trim().split(/\r?\n/).map((line) => `data: ${line}`).join("\n")}\n\n`);
-  return { words: read?.words ?? "", rateLimit: status === 429 || read?.rateLimit === true, status };
-}
-
-/** The Messages error type of a provider's error: a rate limit's, a request error's (a 4xx refusal by status: the request
- *  is not one the provider takes, so a client that reads it does not ask again), else `api_error`. */
-const errorTypeOf = (failed: StreamError & { status?: number }): string =>
-  failed.rateLimit ? "rate_limit_error" : failed.status !== undefined && failed.status >= 400 && failed.status < 500 ? "invalid_request_error" : "api_error";
-
-/** The status a Messages error of `type` is answered with (Anthropic's errors page): a request error's 400, a rate limit's
- *  429, else 500. */
-const STATUS_OF_ERROR: Readonly<Record<string, number>> = { invalid_request_error: 400, rate_limit_error: 429 };
-
 /** A model's refusal, read from the end of its answer the tap kept (`kept`): the last message_delta, when its stop_reason
  *  is `refusal` (an Anthropic model's classifier declined the request, which OpenRouter's Messages passes on), with its
  *  stop_details, their explanation through `redact`. pi-ai reads a refusal as an error in the explanation's words; a
@@ -283,6 +259,30 @@ function refusalOf(kept: string, redact: Redact): { details?: unknown } | undefi
   }
   return undefined;
 }
+
+/** The provider's own error, read by its fields, from what the tap kept of its last answer: the error event its 200
+ *  stream ended in (streamErrorOf), or its refusal by status (a 4xx before any stream: a request it will not take, a rate
+ *  limit), whose body is its error object (OpenRouter's `{error: {code, message}}`, Messages' error) or, unread, no words
+ *  of its own. The model never ran on a refusal. A 5xx is none (a gateway's timeout, 504 or 524, gave up on a model that
+ *  may still run and be billed; a server's error may come after it ran): its cost stays unknown. Undefined, too, for a
+ *  failure the provider did not say (a transport's). */
+function statusErrorOf(tap: { kept: () => string; status: () => number | undefined }): (StreamError & { status?: number }) | undefined {
+  const streamed = streamErrorOf(tap.kept());
+  if (streamed) return streamed;
+  const status = tap.status();
+  if (status === undefined || status < 400 || status >= 500) return undefined;
+  const read = streamErrorOf(`${tap.kept().trim().split(/\r?\n/).map((line) => `data: ${line}`).join("\n")}\n\n`);
+  return { words: read?.words ?? "", rateLimit: status === 429 || read?.rateLimit === true, status };
+}
+
+/** The Messages error type of a provider's error: a rate limit's, a request error's (a 4xx refusal by status: the request
+ *  is not one the provider takes, so a client that reads it does not ask again), else `api_error`. */
+const errorTypeOf = (failed: StreamError & { status?: number }): string =>
+  failed.rateLimit ? "rate_limit_error" : failed.status !== undefined && failed.status >= 400 && failed.status < 500 ? "invalid_request_error" : "api_error";
+
+/** The status a Messages error of `type` is answered with (Anthropic's errors page): a request error's 400, a rate limit's
+ *  429, else 500. */
+const STATUS_OF_ERROR: Readonly<Record<string, number>> = { invalid_request_error: 400, rate_limit_error: 429 };
 
 /** The network for a model on the host's own machine, which says nothing while it loads or reads a long prompt: without
  *  the transport's own bounds (uncut-fetch.ts), so the session's model proxy's stall bound (LOCAL_MODEL_STALL_MS) ends a
