@@ -3372,6 +3372,71 @@ read, so a server with no 1Password never loads it. `AGENTRUN_1PASSWORD_FAKE=<fi
 the SDK's own shapes and error classes instead (`src/onepassword/fake.ts` documents the fixture): for tests and for
 trying it with no vault. Swapping the fake for 1Password is unsetting that variable and saving a real token.
 
+#### References in an MCP server's headers
+
+An MCP server's saved headers (`auth.type` `headers`, or a `bearer` token) may hold 1Password references in place of
+values. The server keeps the references, never a value, and resolves them each time it sends them:
+
+```sh
+curl -X PUT "$BASE/v2/settings/mcp-servers/linear" -H 'content-type: application/json' --cookie "$OWNER" \
+  -d '{"url": "https://mcp.linear.app/mcp", "auth": {"type": "headers", "headers": {
+        "Authorization": "Bearer op://Agents/Linear/credential",
+        "X-Region-Key": "op-env://<environment-id>/REGION_KEY"}}}'
+```
+
+- A header's value is a reference whole (`op://vault/item[/section]/field`, 1Password's own syntax with its
+  `?attribute=` and `?ssh-format=` queries, or `op-env://<environment-id>/<VARIABLE>` for a variable of a 1Password
+  Environment), or `Bearer ` and a reference. Anything else is a value, sent as it is.
+- Only the owner's session saves a reference, on a shared server. The API token, a workspace's server, a `per_run`
+  server, a `github_app` server's headers and a run's `mcp_auth` are refused one in words: there, it would let whoever
+  sends it read the vault.
+- The save and a preview list the server's tools with the values, resolved on the server for that one listing. A
+  reference 1Password refuses refuses the save, by header name.
+- A run's claim resolves them as it opens the server, then again at each call. Values are held in the runner's memory
+  for that claim alone, at most 5 minutes before they are read again, and dropped when the claim ends; each is cut from
+  the run's journal and what it shows from the first byte. An Environment is read once a claim, and only the variables
+  named are kept.
+- The run's timeline has one row per header the first time it is granted or refused, by name only:
+  `Granted authorization from 1Password (mcp:linear)`, or `Refused …: <why>`.
+- Fail closed: a token 1Password refuses (revoked, expired) or 1Password out of reach drops every value the claim
+  holds, and the server's next call is refused unsent, naming each header and why; it is tried again 30 s later. A
+  rate limit refuses what the claim does not hold yet and keeps what it does. A value shorter than 8 characters is
+  refused: it could not be cut from what the run writes.
+
+#### Keys for a pane's commands
+
+The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/secret-grants` with
+`{"grants": [{"agent": "<agent id, or *>", "name": "GH_TOKEN", "reference": "op://Agents/GitHub/token"}]}`, or the
+**Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
+changes the list. An agent's own grant of a name wins over one to every agent.
+
+In a pane (pi, Claude Code, agy), a command asks for granted names:
+
+```sh
+agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
+agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- ./sync.sh | tee out.txt
+agentrun-secret ls        # the names granted to this agent
+```
+
+The pane's tool bridge finds `agentrun-secret exec --keys … --` in the command it is sent, reads the values through the
+run's claim, and runs the command in the sandbox with them in that process's environment alone: never in the CLI's
+environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
+run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
+(`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
+`agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
+and are not covered yet.
+
+What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
+every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's
+workspace (which outlives the claim) is cut too. No command gets a value it did not ask for, and the timeline names only
+what commands were given. The bridge puts each value as `*`s of its own length in what it shows the CLI: a command's
+output and a file the CLI reads to show its model. So neither the CLI nor its model gets it. A read the CLI makes to edit
+or write a file gets the file as it is, so an edit never writes `*`s over a key. A terminal pane's screen (Claude Code,
+agy) and pi's lines to a person's pi are cut the same way before any viewer, or the screen kept for the next viewer,
+gets them, and a dialog a person answers is answered with what it hid. That cut also finds a value the CLI colours,
+wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
+and the next command that asks for the key gets it again.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of

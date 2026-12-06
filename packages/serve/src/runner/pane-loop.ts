@@ -18,6 +18,10 @@
 // The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
 // (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
+import { auditData } from "../onepassword/audit.js";
+import { leaseFor } from "../onepassword/lease.js";
+import { paneSecrets } from "../onepassword/pane-secrets.js";
+import { SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -117,6 +121,8 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 /** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
  *  open at its hold itself. */
 const PAID_SETTLE_MS = 10_000;
+/** How long a claim waits for the values granted to its agent (pane-secrets.ts prime) before it serves the pane anyway. */
+const PRIME_MS = 10_000;
 
 /** The run's workspace as a section source is told it: none where the run and its agent have none. */
 async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{ workspace?: string }> {
@@ -682,8 +688,31 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               drop: () => host.store.agentAttaches.drop(claim, cli),
             };
             const paneLog = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
+            // The keys the owner granted this agent, for a command that asks for them: read through the claim's one lease
+            // (shared with its MCP servers'), each value carried into the run's redactor before the command starts, each
+            // grant or refusal on the run's root by name.
+            const sealKey = host.sealKey;
+            const secrets = sealKey
+              ? paneSecrets({
+                  agentId: run.agentId,
+                  settings: host.store.settings,
+                  lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env }),
+                  carry: (values) => deps.redact.carry(claim.runId, values),
+                  audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
+                })
+              : undefined;
+            // Every value granted to the agent, cut from the start (pane-secrets.ts prime): one an earlier claim's command
+            // saved in the agent's workspace is shown to no one. Bounded, so a slow 1Password never holds the pane back.
+            if (secrets) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              clearTimeout(timer);
+              if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
+              else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+            }
             const common = {
               runId: claim.runId,
+              ...(secrets ? { secrets } : {}),
               makeBox,
               dir: join(home, "private"),
               hooks,

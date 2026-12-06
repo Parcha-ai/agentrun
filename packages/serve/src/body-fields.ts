@@ -63,6 +63,7 @@ export const BODY_FIELDS = {
   saveComposioServer: ["api_key", "api_key_env", "toolkit", "tools", "user_id", "auth_config_id", "price_usd"],
   startMcpOAuth: ["url", "scopes", "client_id", "client_secret", "toolkit"],
   putMcpPrivateHosts: ["hosts"],
+  putSecretGrants: ["grants"],
   connectGitHub: ["org", "contents"],
   scanForSuggestions: ["repo", "start", "run_id", "scan"],
   createSuggestedAgent: ["name"],

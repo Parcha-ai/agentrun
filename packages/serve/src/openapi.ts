@@ -57,6 +57,7 @@ import { MAX_KEY as MAX_RUN_KEY } from "./run-keys.js";
 import { MCP_AUTH_TYPES } from "./mcp-probe.js";
 import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME, MONID_WEB } from "./tool-names.js";
 import { MAX_PRIVATE_HOSTS } from "./mcp-private-hosts.js";
+import { MAX_GRANTS } from "./onepassword/grants.js";
 import { COMPOSIO_KEY_ENVS, COMPOSIO_ORIGIN } from "./composio-made.js";
 import { COMPOSIO_AUTH_CONFIG_ID, COMPOSIO_USER_ID } from "./composio-preset.js";
 // The predicate of MCP's fields this document marks x-agentrun-secret, registered with the one gate as it loads.
@@ -823,6 +824,12 @@ const MCP_SIGN_IN_CLIENT = closed({
   registration: { type: "boolean", description: "Whether its sign-in can start with no Client ID entered: its authorization server's metadata names a registration endpoint (or takes a client metadata document this server publishes). False when it publishes no metadata or offers neither: a sign-in then needs a Client ID and Secret, and POST .../oauth/start without `client_id` is 422 on `client_id`, reason `registration_unavailable`." },
   callback: { type: "string", format: "uri", description: "Where this server's sign-in sends the browser back (AGENTRUN_PUBLIC_URL's address when set, never the address a request came to): the callback URL an OAuth app made by hand must name." },
 });
+/** secretgrants/1: the owner's grants of 1Password values to agents' panes (onepassword/grants.ts). */
+const SECRET_GRANTS = closed({ grants: { type: "array", maxItems: MAX_GRANTS, items: closed({
+  agent: { type: "string", minLength: 1, maxLength: 128, description: "An agent's id, or `*` for every agent: an agent's own grant of a name wins over one to every agent." },
+  name: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", description: "The environment variable a pane's command gets the value in." },
+  reference: { type: "string", minLength: 1, maxLength: 512, description: "Where the value is read: a 1Password reference, `op://vault/item[/section]/field` or `op-env://<environment-id>/<VARIABLE>`. Never a value." },
+}), description: "Each grant; none by default, so a pane gets no key until its owner grants one." } });
 /** The private-network hosts an MCP server's authorization server may be on (mcp-private-hosts.ts). */
 const PRIVATE_HOSTS = closed({ hosts: { type: "array", maxItems: MAX_PRIVATE_HOSTS, items: { type: "string", minLength: 1, maxLength: 253 }, description: "Host names or IP addresses, as kept: lowercase, every final dot dropped, an IPv6 address in brackets." } });
 const PRIVATE_HOSTS_RULE = "A listed host may resolve to private-network addresses (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7), and still only over https; every address it resolves to is checked, and the request goes to an address checked. Loopback, link-local (cloud metadata among them), unspecified, multicast and broadcast addresses, this machine's and this server's own are refused whatever the list says. The server's sign-in and a runner's token refresh read the list at each use.";
@@ -910,7 +917,7 @@ const MCP_AUTH = {
   properties: {
     type: { enum: [...MCP_AUTH_TYPES], description: `\`none\`; \`bearer\` (\`token\`, sent as \`Authorization: Bearer <token>\`); \`headers\` (each named header and its value); \`oauth\`, with no credential in the body: the server is signed in to first (POST /settings/mcp-servers/{name}/oauth/start), and a PUT keeps the sealed token set; \`github_app\`: the connected GitHub App's installation token, minted for each run; \`per_run\`: nothing kept, each run's caller hands the run its credential (\`mcp_auth\` on POST /runs, POST /agents/{agent_id}/runs and POST /runs/{run_id}/messages), and \`headers\`, when sent, only list the server's tools now.` },
     token: { type: "string", minLength: 1, maxLength: 8192, "x-agentrun-secret": true },
-    headers: { type: "object", minProperties: 1, maxProperties: 8, additionalProperties: { type: "string", minLength: 1, maxLength: 8192, "x-agentrun-secret": true }, description: "Header names a credential may go in: not Host, Content-Type, Accept, Content-Length, Connection, Transfer-Encoding, Last-Event-ID or an Mcp- header the transport sets." },
+    headers: { type: "object", minProperties: 1, maxProperties: 8, additionalProperties: { type: "string", minLength: 1, maxLength: 8192, "x-agentrun-secret": true }, description: "Header names a credential may go in: not Host, Content-Type, Accept, Content-Length, Connection, Transfer-Encoding, Last-Event-ID or an Mcp- header the transport sets. On a `headers` or `bearer` server the owner's session saves, a value (or `token`) may be a 1Password reference instead, `op://vault/item[/section]/field` or `op-env://<environment-id>/<VARIABLE>`, alone or after `Bearer `: kept as written, and resolved with the connected service account each time it is sent (a listing, a run's claim). The API token, a workspace, `per_run`, `github_app` and `mcp_auth` are refused one." },
   },
   description: "Absent: none. A PUT that sends no `token` (no `headers`) keeps the sealed credential, when the type and the URL's origin are unchanged.",
 };
@@ -3912,6 +3919,22 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       requestBody: { required: true, content: { "application/json": { schema: PRIVATE_HOSTS } } },
       responses: { "200": json(PRIVATE_HOSTS, "The list, as kept."), ...errors(400, 401, 403, 415, 422, 429, 500, 503) },
       "x-agentrun-serve": "mcpservers/1",
+    },
+  },
+  "/settings/secret-grants": {
+    get: {
+      operationId: "getSecretGrants", tags: ["local"], summary: "The keys granted to agents' panes from 1Password: names and references, never a value",
+      description: "A pane's command asks for a granted name with `agentrun-secret exec --keys NAME -- cmd`: the server reads its value with the connected 1Password service account (Settings → API Keys → 1Password) and hands it to that command's process in the sandbox alone, never to the CLI's environment. Each grant or refusal shows on the run's timeline by name.",
+      responses: { "200": json(SECRET_GRANTS, "The grants."), ...errors(401, 429, 500) },
+      "x-agentrun-serve": "secretgrants/1",
+    },
+    put: {
+      operationId: "putSecretGrants", tags: ["local"], summary: "Replace the keys granted to agents' panes from 1Password",
+      description: `Replaces the list whole; an empty list grants nothing. Each grant is {agent, name, reference}: at most ${MAX_GRANTS}, each name once per agent. 422 names every grant that is not one; a reference is checked for its form here and read only when a pane asks for it. A grant reads the operator's vault, so only the owner, signed in with their password, changes it: the route takes the console's password session alone and answers 403 \`forbidden\` to every token.`,
+      security: [{ ownerSession: [] }],
+      requestBody: { required: true, content: { "application/json": { schema: SECRET_GRANTS } } },
+      responses: { "200": json(SECRET_GRANTS, "The grants, as kept."), ...errors(400, 401, 403, 415, 422, 429, 500, 503) },
+      "x-agentrun-serve": "secretgrants/1",
     },
   },
   "/settings/tools": {

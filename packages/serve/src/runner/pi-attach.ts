@@ -28,6 +28,7 @@
 // runner's user, and its commands that name a runner path are not a client's), and every line pi writes goes to every
 // client, get_state's session file path taken out. The bridge's token sits in this process's
 // private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -51,6 +52,7 @@ import { bearerIs, boxWork, startPaneBridge } from "./pane-bridge.js";
 import { boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
 import { SESSION_STATUS } from "./pi-session-status.js";
+import { dialogAnswer, lineMask } from "../onepassword/screen-mask.js";
 
 /** The tools the session's pi offers its model: pi's own four, every one run in the sandbox through the bridge. */
 export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
@@ -118,6 +120,8 @@ export const PI_PANE_EXTENSION = servePath("dist/runner/pi-pane-extension.js");
 
 export type PiAttachOptions = {
   readonly runId: string;
+  /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
+  readonly secrets?: PaneSecrets;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool call needs one and the session has
    *  none (the pane loop's makeBox, Codex's too). `lost` is told, with serve's words, when its provider is found to have
    *  lost it: the session lets it go then, so the next tool call makes a new one. */
@@ -385,7 +389,9 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     };
     // The bridge (pane-bridge.ts): pi's tool operations, on loopback behind their own token (pi is this process's child),
     // and its output files kept in the sandbox by keepOutput.
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput, ...(opts.secrets ? { secrets: opts.secrets } : {}) });
+    const secrets = opts.secrets;
+    const shownLine = secrets ? lineMask(() => secrets.shown()) : (line: string) => line;
     stops.push(() => bridge.close());
 
     // The run's model proxy: the pane's booking admits and books each request, under the policy that admits the tools
@@ -555,8 +561,10 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
             continue;
           }
         }
-        const sent = clientLine(line);
-        if (sent === undefined) continue;
+        const forClient = clientLine(line);
+        if (forClient === undefined) continue;
+        // pi draws a person's screen from these lines: a value a command of the pane was given is cut from each.
+        const sent = shownLine(forClient);
         toClients(sent.includes('"fullOutputPath"') ? withSandboxOutputs(sent, spill, keepOutput) : sent);
       }
     });
@@ -581,7 +589,8 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
       if (!bearerIs(req.headers.authorization, token)) return void socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       wss.handleUpgrade(req, socket, head, (client) => {
         clients.add(client);
-        for (const line of asking.values()) client.send(line);
+        // A dialog still open, masked as it goes (with what is granted now: a value granted since it was asked too).
+        for (const line of asking.values()) client.send(shownLine(line));
         clock.attach.start();
         let gone = false;
         const close = () => {
@@ -613,9 +622,12 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
           };
           if ("refuse" in taken) return refuse(taken.refuse);
           // One command a frame, written as one line: whatever it held, re-serialised, so no frame can split into two.
+          // An answer to a dialog that went out masked, with what the mask hid put back, so pi can match it.
+          const request = type === "extension_ui_response" && typeof id === "string" && secrets ? asking.get(id) : undefined;
+          const send = request !== undefined ? dialogAnswer(request, taken.send, secrets!.shown()) : taken.send;
           let line: string;
           try {
-            line = JSON.stringify(taken.send);
+            line = JSON.stringify(send);
           } catch {
             return refuse(`${type as string} could not be read: it is nested too deep`);
           }
