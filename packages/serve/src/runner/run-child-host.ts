@@ -45,7 +45,7 @@ import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { CARRIED_NAMES_ENV, carriedNamesOf, cutDeep, type HeldRedact, mustHold, type Redact, requestCut, runnerSecrets } from "./redact.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
-import { GATEWAY_KEY_ENV } from "../model.js";
+import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";

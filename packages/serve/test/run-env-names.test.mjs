@@ -28,11 +28,11 @@ const DYNAMIC = {
   "computer/src/vendor-sdk.ts name": "a computer vendor's SDK, an npm package of its own",
   "serve/src/model.ts pathToFileURL(faux).href": "the faux model's module, a test's",
   "serve/src/model.ts pathToFileURL(env[FAUX_UPSTREAM_ENV]).href": "the faux upstream's module, a test's",
-  "serve/src/harness-install.ts pathToFileURL(inTree(dir, specifier)!).href": "an installed harness's own module (its npm package)",
+  "serve/src/harness-install.ts pathToFileURL(inTree(root, specifier)!).href": "an installed harness's own module (its npm package)",
+  "run-adapters/src/schema-check.ts ./metaschema-2020.js": "ajv's compiled JSON Schema 2020-12 check, written into dist at the build (scripts/build-metaschema.mjs), with no source here; it reads no variable",
   "serve/src/decisions.ts pathToFileURL(env[name]).href": "a faux decision provider's module, a test's",
   "serve/src/tools.ts pathToFileURL(faux).href": "a faux tool's module, a test's",
   "serve/src/web-run.ts pathToFileURL(faux).href": "the faux web's module, a test's",
-  "serve/src/server.ts pathToFileURL(resolve(fake)).href": "a fake's module, a test's (two such)",
   "serve/src/runner/meta-tools.ts new URL(\"./search.js\", import.meta.resolve(\"@earendil-works/pi-durable\")).href": "pi-durable's search module, an npm package",
 };
 
@@ -143,12 +143,23 @@ const NOT_FOR_RUN = {
   OTEL_EXPORTER_OTLP_TIMEOUT: "as OTEL_EXPORTER_OTLP_ENDPOINT",
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "as OTEL_EXPORTER_OTLP_ENDPOINT",
   OTEL_EXPORTER_OTLP_TRACES_HEADERS: "as OTEL_EXPORTER_OTLP_HEADERS",
-  OTEL_EXPORTER_OTLP_TRACES_TIMEOUT: "as OTEL_EXPORTER_OTLP_ENDPOINT",
   OTEL_RESOURCE_ATTRIBUTES: "as OTEL_EXPORTER_OTLP_ENDPOINT",
   OTEL_SDK_DISABLED: "as OTEL_EXPORTER_OTLP_ENDPOINT",
   OTEL_SERVICE_NAME: "as OTEL_EXPORTER_OTLP_ENDPOINT",
   OTEL_TRACES_SAMPLER: "as OTEL_EXPORTER_OTLP_ENDPOINT",
   OTEL_TRACES_SAMPLER_ARG: "as OTEL_EXPORTER_OTLP_ENDPOINT",
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "the runner's own log export (otel/logs-on.ts): as OTEL_EXPORTER_OTLP_ENDPOINT",
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: "as OTEL_EXPORTER_OTLP_HEADERS",
+  OTEL_LOGS_EXPORTER: "as OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "as OTEL_EXPORTER_OTLP_ENDPOINT: the runner exports a run's trace (otel/tracer.ts tracePosts)",
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "as OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT",
+  SENTRY_ENVIRONMENT: "the runner's own error reporting: run-env.ts RUNNER_ONLY keeps every SENTRY_* to the runner",
+  AGENTRUN_CARRIED_KEYS: "which keys a run carries: childEnv sets it for the run (redact.ts CARRIED_NAMES_ENV), never from the runner's",
+  AGENTRUN_VIEWER_FD: "the live viewer's descriptor: childEnv sets it for the run (browser-live.ts VIEWER_FD_ENV), never from the runner's",
+  AGENTRUN_PANE_BRIDGE: "a pane's tool bridge: its driver sets it for the pane's own process (pane-bridge.ts), never from the runner's",
+  AGENTRUN_PANE_RUNNER_CWD: "a pane's working folder: its driver sets it for the pane's own process (claude-attach.ts, agy-attach.ts), never from the runner's",
+  AGENTRUN_MCP_COMPUTERS: "the server's MCP endpoint's computer tools (cli.ts, mcp-computers.ts): env-switch.ts, which a run's code loads, only names it",
+  AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
 };
 
 /** A Kubernetes service's link variables' names: <SERVICE>_SERVICE_HOST, _SERVICE_PORT[_NAME], _PORT_<n>_<PROTO>[...]. */

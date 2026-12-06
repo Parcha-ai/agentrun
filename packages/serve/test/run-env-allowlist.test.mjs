@@ -141,7 +141,7 @@ test("the list's rule: the named settings pass; a platform's variable, a pointer
 });
 
 test("a faux run (its runner on a test's faux model) also passes the names a test's faux modules read, none key-shaped; no other run passes them", () => {
-  for (const name of ["AGENTRUN_TEST_FAUX_CALLS", "FAUX_MCP_HOLD_AFTER_CALL"]) {
+  for (const name of ["AGENTRUN_TEST_FAUX_CALLS", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "FAUX_MCP_HOLD_AFTER_CALL"]) {
     assert.equal(forRun(name, "x", true), true, `${name} passes on a faux run`);
     assert.equal(forRun(name, "x"), false, `${name} does not pass on any other`);
   }
