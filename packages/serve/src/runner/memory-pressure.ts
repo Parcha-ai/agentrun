@@ -6,7 +6,7 @@
 // the runner claims nothing until it is below MEMORY_RECLAIM_PCT: the runs it holds keep running, and the runs waiting wait
 // for a runner with room. It is a pause, not a refusal (runner.ts claimPause): nothing goes on the runner's presence row,
 // so the server never fails the runs queued or refuses a launch for it.
-import { readdirSync, readFileSync } from "node:fs";
+import { type FSWatcher, readdirSync, readFileSync, watch } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { logLine } from "../print.js";
 
@@ -152,20 +152,157 @@ export function memoryGate(read: () => ContainerMemory | undefined = containerMe
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The claim reserve. The gate above reads what the container holds now, and a run holds little of what it will as its
+// claim lands: its process, its harness's CLI and its first turn come seconds later. A burst of claims made before any of
+// them grew (a batch queued at once) all pass the gate, and grow together past the limit. So each run claimed reserves
+// its weight (what its harness reserves, memory-claim.ts) for MEMORY_RESERVE_MS, and a claim is made only while what the
+// container holds, with what the runs still starting will grow by, stays under MEMORY_REFUSE_PCT.
+
+/** How long a claimed run's weight is reserved against the container's memory, ms: its process's start, its harness's
+ *  CLI and its first turns, slow on a runner of one CPU starting several at once. */
+export const MEMORY_RESERVE_MS = 60_000;
+
+/** The claim reserve (runner.ts claimByMemory): `room` reads the container's memory (`read`) and answers how many MiB the
+ *  runner may still claim before MEMORY_REFUSE_PCT of its limit, once the runs it claimed in the last `holdMs` (and still
+ *  holds, `held`) grew by their weight; `claimed` reserves a run's weight as its claim lands. What the runs claimed since
+ *  a read have grown by already is in the container's memory: the runs claimed from a read on are expected to add their
+ *  weights to what the container held at that read, never twice what they hold now. Undefined (no reserve) when the memory
+ *  cannot be read. */
+export function claimReserve({ read = containerMemory, now = Date.now, holdMs = MEMORY_RESERVE_MS }: { read?: () => ContainerMemory | undefined; now?: () => number; holdMs?: number } = {}): {
+  room(held: ReadonlySet<string>): number | undefined;
+  claimed(runId: string, mib: number): void;
+} {
+  /** Each run claimed in the last holdMs, in the order claimed: its weight (bytes), when, and what the container held at
+   *  the last read before its claim. */
+  const starting: { runId: string; bytes: number; at: number; base: number }[] = [];
+  let lastUsed: number | undefined;
+  return {
+    room(held) {
+      let memory: ContainerMemory | undefined;
+      try {
+        memory = read();
+      } catch {
+        memory = undefined;
+      }
+      lastUsed = memory?.usedBytes;
+      if (memory === undefined) return undefined;
+      const cutoff = now() - holdMs;
+      for (let i = starting.length - 1; i >= 0; i--) if (starting[i]!.at <= cutoff || !held.has(starting[i]!.runId)) starting.splice(i, 1);
+      // What the container will hold once the runs still starting grew: of each claim on, what it held before that claim
+      // and the weights of the runs claimed from it; the most of those, and of what it holds now.
+      let expected = memory.usedBytes;
+      let after = 0;
+      for (let i = starting.length - 1; i >= 0; i--) {
+        after += starting[i]!.bytes;
+        expected = Math.max(expected, starting[i]!.base + after);
+      }
+      return ((MEMORY_REFUSE_PCT / 100) * memory.limitBytes - expected) / MIB;
+    },
+    claimed(runId, mib) {
+      if (lastUsed === undefined || !(mib > 0)) return;
+      starting.push({ runId, bytes: mib * MIB, at: now(), base: lastUsed });
+    },
+  };
+}
+
+/** The cgroup v2 memory.events files the runner's memory is told in, under the mount `root`: its own cgroup's (oom_kill
+ *  counts a process of its own killed by the OOM kill, wherever its limit was reached) and each parent's with a limit of
+ *  its own (max counts each time a charge reached that limit). None under cgroup v1. */
+export function memoryEventFiles(root: string = CGROUP_ROOT, read: (path: string) => string = (path) => readFileSync(path, "utf8"), membership: () => string = () => readFileSync(SELF_CGROUP, "utf8")): string[] {
+  let path: string | undefined;
+  try {
+    path = cgroupPaths(membership()).v2;
+  } catch {
+    return [];
+  }
+  if (path === undefined) return [];
+  const files: string[] = [];
+  for (const [i, dir] of cgroupDirs(path).entries()) {
+    try {
+      read(`${root}${dir}/memory.events`);
+      if (i === 0 || bytesOf(read(`${root}${dir}/memory.max`)) !== undefined) files.push(`${root}${dir}/memory.events`);
+    } catch {
+      // No such file at this level: none to watch there.
+    }
+  }
+  return files;
+}
+
+/** How many of its own processes the OOM kill has ended in the runner's cgroup: memory.events' oom_kill (cgroup v2, its
+ *  cgroup's and below), else memory.oom_control's (cgroup v1); undefined where neither can be read. */
+export function oomKills(root: string = CGROUP_ROOT, read: (path: string) => string = (path) => readFileSync(path, "utf8"), membership: () => string = () => readFileSync(SELF_CGROUP, "utf8")): number | undefined {
+  let paths: { v2?: string; v1?: string } = {};
+  try {
+    paths = cgroupPaths(membership());
+  } catch {
+    // No membership: the mount alone.
+  }
+  const field = (file: string): number | undefined => {
+    try {
+      const value = /^oom_kill (\d+)$/m.exec(read(file))?.[1];
+      return value === undefined ? undefined : Number(value);
+    } catch {
+      return undefined;
+    }
+  };
+  if (paths.v2 !== undefined || paths.v1 === undefined) {
+    const v2 = field(`${root}${cgroupDirs(paths.v2)[0]}/memory.events`);
+    if (v2 !== undefined) return v2;
+  }
+  return field(`${root}/memory${cgroupDirs(paths.v1)[0]}/memory.oom_control`);
+}
+
+/** Whether the OOM kill at the runner's limit ends every process of its cgroup at once (cgroup v2 memory.oom.group 1 at
+ *  its own cgroup or a parent's with a limit; Kubernetes sets it on each container since 1.28): then no score keeps the
+ *  runner, and only the claim reserve and the end at MEMORY_END_PCT do. Undefined where it cannot be read. */
+export function oomGroup(root: string = CGROUP_ROOT, read: (path: string) => string = (path) => readFileSync(path, "utf8"), membership: () => string = () => readFileSync(SELF_CGROUP, "utf8")): boolean | undefined {
+  let path: string | undefined;
+  try {
+    path = cgroupPaths(membership()).v2;
+  } catch {
+    return undefined;
+  }
+  if (path === undefined) return undefined;
+  let seen: boolean | undefined;
+  for (const dir of cgroupDirs(path)) {
+    try {
+      const group = read(`${root}${dir}/memory.oom.group`).trim() === "1";
+      seen = (seen ?? false) || group;
+    } catch {
+      // None at this level.
+    }
+  }
+  return seen;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The end at MEMORY_END_PCT. The claim pause keeps new runs off a full runner, but the runs it holds still grow, and at its
 // limit the container's OOM kill ends every one of them at once. From MEMORY_END_PCT the runner ends one run itself, the
-// one whose harness holds the most memory, so the rest go on: at most one each MEMORY_END_PACE_MS, never while the last
-// one ended is still going (its processes exiting, their memory being freed), and only on a fresh read of the container's
-// memory after it.
+// one whose harness holds the most memory, so the rest go on: never while the last one ended is still going (its
+// processes exiting, their memory being freed), and only on a fresh read of the container's memory after it; the next
+// once that read saw the last end's memory freed, else MEMORY_END_PACE_MS after it.
 
 /** From this share of its limit, in percent, a runner ends the run using the most memory (memoryEnder). */
 export const MEMORY_END_PCT = 92;
 
-/** At most one run ended for memory in this long, ms: the memory a run's end frees takes time to show in the cgroup. */
+/** At most one run ended for memory in this long, ms, unless the last end's memory was seen freed (memoryEnder): the
+ *  memory a run's end frees takes time to show in the cgroup. */
 export const MEMORY_END_PACE_MS = 60_000;
 
-/** How often a runner reads its container's memory for the end, ms. */
+/** How often a runner reads its container's memory for the end while it holds less than MEMORY_WATCH_PCT, ms. */
 export const MEMORY_END_EVERY_MS = 5_000;
+
+/** From this share of its limit, in percent, a runner reads its container's memory for the end every
+ *  MEMORY_WATCH_EVERY_MS: a harness's CLI grows by hundreds of MiB in a few seconds as it starts, faster than the
+ *  MEMORY_END_EVERY_MS poll sees it from 75% to the limit. */
+export const MEMORY_WATCH_PCT = 75;
+
+/** How often a runner reads its container's memory for the end from MEMORY_WATCH_PCT, ms: three small files a read. */
+export const MEMORY_WATCH_EVERY_MS = 250;
+
+/** The least time between two reads a memory.events change starts (startMemoryEnder), ms: at its limit the kernel
+ *  changes the file at each charge it reclaims for. */
+export const MEMORY_EVENT_GAP_MS = 100;
 
 /** A process on this machine as its runner reads it for a run's memory (procRows): its pid, its parent's, its process
  *  group, its uid, and the memory it holds that a run's end frees, bytes (`memBytes`: its anonymous and shared memory, as
@@ -377,13 +514,16 @@ export type MemoryEndHeld = "not_freed" | "none_covers" | "none_seen";
  *  run among `runs` whose processes (`procs`, processesOf each run's) hold the most, when that is at least the memory over
  *  MEMORY_END_PCT; a `runner_memory_end` line once its processes were killed so (`as`: failed, or the person's stop or
  *  cancel that took its end; none when it ended on its own terms first), and `ends`, how many ended failed so. It ends
- *  none while the last one is still ending, none within `paceMs` of the last one's end, and none once an end freed less
- *  than MEMORY_END_FREED_SHARE of its run's memory (the least of the first MEMORY_END_FREED_READS reads after it), until
- *  the memory is below MEMORY_END_PCT again; a `runner_memory_end_held` line says why it holds, once per reason. It reads
- *  no process while no run has processes of its own, while an end that freed nothing holds it, and at most once each
- *  `paceMs` while no run's processes can be read or none covers the memory over MEMORY_END_PCT. A read that throws ends
- *  nothing. */
-export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) => memOf(row), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; mem?: (row: ProcRow) => number; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number } {
+ *  none while the last one is still ending; none within `paceMs` of the last one's end until the first
+ *  MEMORY_END_FREED_READS reads after it saw MEMORY_END_FREED_SHARE of its run's memory freed (the pace is over then);
+ *  and none once an end freed less than that, until the memory is below MEMORY_END_PCT again; a
+ *  `runner_memory_end_held` line says why it holds, once per reason. It reads no process while no run has processes of
+ *  its own, while an end that freed nothing holds it, and at most once each `paceMs` while no run's processes can be read
+ *  or none covers the memory over MEMORY_END_PCT. A read that throws ends nothing. `last` is the memory it read last
+ *  (startMemoryEnder's pace). */
+export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) => memOf(row), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; mem?: (row: ProcRow) => number; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number; last(): ContainerMemory | undefined } {
+  let lastRead: ContainerMemory | undefined;
+  const fresh = (): ContainerMemory | undefined => (lastRead = read());
   let ending: Promise<void> | undefined;
   let lastAt: number | undefined;
   let ended = 0;
@@ -418,7 +558,7 @@ export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) 
     if (used !== undefined && (freeing.lowest === undefined || used < freeing.lowest)) freeing.lowest = used;
   };
   const pick = (): { run: EndableRun; memBytes: number; memory: ContainerMemory } | undefined => {
-    const memory = read();
+    const memory = fresh();
     if (memory === undefined) return undefined;
     keepFreed(memory);
     const last = freeing;
@@ -455,17 +595,24 @@ export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) 
     }
     return most;
   };
+  /** Whether the last end's memory was seen freed: its first MEMORY_END_FREED_READS reads read, and the least of them at
+   *  least MEMORY_END_FREED_SHARE of its run's memory under what was held at its choice. */
+  const seenFreed = (): boolean => freeing !== undefined && freeing.reads >= MEMORY_END_FREED_READS && freeing.lowest !== undefined && freeing.usedBytes - freeing.lowest >= MEMORY_END_FREED_SHARE * freeing.memBytes;
   return {
     ends: () => ended,
+    last: () => lastRead,
     check() {
       if (ending) return Promise.resolve();
       if (lastAt !== undefined && now() - lastAt < paceMs) {
         try {
-          if (freeing && freeing.reads < MEMORY_END_FREED_READS) keepFreed(read());
+          if (freeing && freeing.reads < MEMORY_END_FREED_READS) keepFreed(fresh());
         } catch {
           // A read that failed keeps nothing.
         }
-        return Promise.resolve();
+        // The last end's memory seen freed: the pace is over, so a burst that grows on past it gets the next end now, not
+        // the OOM kill a minute's wait would leave it to.
+        if (!seenFreed()) return Promise.resolve();
+        lastAt = undefined;
       }
       let most: ReturnType<typeof pick>;
       try {
@@ -497,10 +644,72 @@ export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) 
   };
 }
 
-/** memoryEnder, checked every `everyMs` until stopped. */
-export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { everyMs?: number }): { stop(): void; ends(): number } {
+/** A watch of `files` (memoryEventFiles) that calls `changed` at each change the kernel tells (inotify: cgroup v2 tells a
+ *  memory.events change as a modification). A file that can't be watched is left out: the poll still reads it. */
+export type WatchFiles = (files: readonly string[], changed: () => void) => { close(): void };
+
+const watchFiles: WatchFiles = (files, changed) => {
+  const watchers: FSWatcher[] = [];
+  for (const file of files) {
+    try {
+      const watcher = watch(file, { persistent: false }, () => changed());
+      watcher.on("error", () => watcher.close());
+      watchers.push(watcher);
+    } catch {
+      // Not watchable here (no inotify, a cgroup v1 file): polled alone.
+    }
+  }
+  return { close: () => watchers.forEach((watcher) => watcher.close()) };
+};
+
+/** memoryEnder, checked every `everyMs` while the container holds less than MEMORY_WATCH_PCT of its limit (or its memory
+ *  can't be read) and every `watchMs` from it; and at once (at most once each MEMORY_EVENT_GAP_MS) when the kernel changes
+ *  one of `events` (memoryEventFiles: a charge that reached a limit, an OOM kill), until stopped. One check at a time:
+ *  the next is timed from the last one's close. */
+export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { everyMs?: number; watchMs?: number; events?: readonly string[]; watcher?: WatchFiles; onEvent?: () => void }): { stop(): void; ends(): number } {
   const ender = memoryEnder(options);
-  const timer = setInterval(() => void ender.check().catch(() => undefined), options.everyMs ?? MEMORY_END_EVERY_MS);
-  timer.unref?.();
-  return { stop: () => clearInterval(timer), ends: ender.ends };
+  const everyMs = options.everyMs ?? MEMORY_END_EVERY_MS;
+  const watchMs = options.watchMs ?? MEMORY_WATCH_EVERY_MS;
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  let running: Promise<void> | undefined;
+  let lastEventAt = -Infinity;
+  const next = () => {
+    if (stopped) return;
+    const last = ender.last();
+    const fast = last !== undefined && memoryPct(last) >= MEMORY_WATCH_PCT;
+    clearTimeout(timer);
+    timer = setTimeout(run, fast ? watchMs : everyMs);
+    timer.unref?.();
+  };
+  function run(): void {
+    if (stopped || running) return;
+    running = ender
+      .check()
+      .catch(() => undefined)
+      .finally(() => {
+        running = undefined;
+        next();
+      });
+  }
+  const watched = (options.watcher ?? watchFiles)(options.events ?? [], () => {
+    try {
+      options.onEvent?.();
+    } catch {
+      // A caller's hook never holds the check back.
+    }
+    const at = Date.now();
+    if (at - lastEventAt < MEMORY_EVENT_GAP_MS) return;
+    lastEventAt = at;
+    run();
+  });
+  next();
+  return {
+    stop: () => {
+      stopped = true;
+      clearTimeout(timer);
+      watched.close();
+    },
+    ends: ender.ends,
+  };
 }

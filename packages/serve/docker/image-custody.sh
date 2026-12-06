@@ -15,7 +15,9 @@
 #     its environment;
 #   - the run's process, or a program it starts, runs as the uid that owns the data directory (the server's) or one
 #     outside the helper's range, holds a group but its slot's, a capability in any set, or no no_new_privs; lists that
-#     directory or reads a file of it (seal/seal.key, the store), or opens the memory of a process of that uid;
+#     directory or reads a file of it (seal/seal.key, the store), or opens the memory of a process of that uid; scores
+#     no higher for the OOM kill than the container's PID 1 (oom_score_adj), or takes its score under that one's, or
+#     (the program) scores other than its run's process;
 #   - of two live runs, one (or a program it starts) shares the other's uid, lists or reads the other's folder, reads its
 #     process's environment or descriptors, opens its memory, or connects to a socket of the group the container gives;
 #   - a slot's uid lists or reads any entry of the data directory (its harnesses aside, which runs execute);

@@ -97,7 +97,8 @@ import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
 import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
-import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
+import { oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
+import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { serialize } from "node:v8";
@@ -1478,7 +1479,28 @@ export interface ChildLoopsOptions {
   /** The runs' GenAI tracing: this runner's (otel/tracer.ts), from its OTEL_* env, by default. A run's process posts its
    *  trace's calls here (tracePosts) and exports nothing itself. A test gives its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
+  /** The oom_score_adj each run's process raises itself to as it starts (oom-score.ts): by default the runner's own
+   *  raised by RUN_OOM_SCORE_RAISE (none where the runner's can't be read); false for none. */
+  readonly oomScore?: number | false;
+  /** How many processes of the runner's cgroup the kernel's OOM kill has ended (memory-pressure.ts oomKills, by default):
+   *  a run's process killed by SIGKILL while that count rose is a run the OOM kill ended, said so on its timeline. */
+  readonly oomKills?: () => number | undefined;
 }
+
+/** The words a run ends in when the kernel's OOM kill took its process: the machine's, never the run's own failure. */
+export const OOM_KILLED =
+  "ended by the platform: this run's machine ran out of memory, and the kernel ended this run's process to free it (an OOM kill). Its runner and the other runs on it go on.";
+
+/** How long a run's process whose channel closed is waited for to exit, to read whether the OOM kill took it, ms. */
+const OOM_EXIT_WAIT_MS = 2_000;
+
+/** The oom_score_adj a run's process takes under `options` (ChildLoopsOptions.oomScore), or undefined for none. */
+const runScoreOf = (options: ChildLoopsOptions): number | undefined => {
+  if (options.oomScore === false) return undefined;
+  if (options.oomScore !== undefined) return options.oomScore;
+  const own = oomScoreOf();
+  return own === undefined ? undefined : runOomScore(own);
+};
 
 /** The node and module a run's process starts with. */
 export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
@@ -1695,7 +1717,20 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let hold: SlotHold | undefined;
   /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
   let endedFor: string | undefined;
-  const walk = options.walk ?? (() => treeRows(undefined, undefined, undefined, (line) => log(`runner: a run's process tree read for its kill: ${line}; the kill may miss those processes`)));
+  /** The cgroup's count of OOM kills as the run's process was spawned (ChildLoopsOptions.oomKills). */
+  let oomKillsAtSpawn: number | undefined;
+  /** Whether the run's process was the kernel's OOM kill's: it exited on SIGKILL (waited for a moment, as its channel may
+   *  close first) while the cgroup's count of OOM kills rose past the one at its spawn. */
+  const oomKilled = async (): Promise<boolean> => {
+    if (oomKillsAtSpawn === undefined || !exited) return false;
+    let timer: NodeJS.Timeout | undefined;
+    const how = await Promise.race([exited, new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), OOM_EXIT_WAIT_MS)))]);
+    clearTimeout(timer);
+    if (how?.signal !== "SIGKILL") return false;
+    const now = (options.oomKills ?? oomKills)();
+    return now !== undefined && now > oomKillsAtSpawn;
+  };
+  const walk = options.walk ??(() => treeRows(undefined, undefined, undefined, (line) => log(`runner: a run's process tree read for its kill: ${line}; the kill may miss those processes`)));
   /** Kills the run's process and every process it started: under process isolation its group, and every process and
    *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
    *  the tools that CLI starts are in that CLI's group, and an orphan is the run's process's child, its subreaper), all
@@ -1943,12 +1978,20 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           }
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}) });
+          // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
+          // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
+          const score = runScoreOf(options);
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) });
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
           at = stepNow();
+          oomKillsAtSpawn = (options.oomKills ?? oomKills)();
           child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          // Under process isolation the runner raises it too, now, before the process has started anything: the run's
+          // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no
+          // one's to write): there the process's own first line is the one.
+          if (score !== undefined && isolation.kind !== "uid" && child.pid !== undefined) raiseOomScore(score, child.pid);
           // The spawn call alone; the process's own start to its first line is its `child.import` (run-child.ts).
           mark("child.spawn", at);
           // The process holds the viewer's socket now: the runner's own copy goes, so only the run's viewer takes its
@@ -2064,6 +2107,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
             // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
             if (endedFor !== undefined) throw new PlatformEnded(endedFor);
+            // Killed by the kernel's OOM kill (SIGKILL, from no one of the runner's, while the cgroup's count of OOM kills
+            // rose): the machine's cause, in its words, for good, as an end for memory is.
+            if (stopping === undefined && (error instanceof ChannelClosed || (error as { died?: boolean }).died) && (await oomKilled())) throw new PlatformEnded(OOM_KILLED);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
             // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
             if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));

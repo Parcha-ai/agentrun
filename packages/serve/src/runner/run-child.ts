@@ -7,6 +7,8 @@
 // claim (bound to it by the runner), and what the seal key opens for the claim (held.ts). It holds no seal key, no store
 // connection and no other run's anything. It ends when its loop ended and the runner closed the channel, or at once when
 // the channel closes under it (its runner gone).
+// First: its OOM score raised above its runner's (run-child-oom.ts), before any module that starts a process loads.
+import "./run-child-oom.js";
 import { Socket } from "node:net";
 import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";

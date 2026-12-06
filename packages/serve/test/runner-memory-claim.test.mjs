@@ -59,13 +59,13 @@ function heldTurns() {
   return { loops, createLoop, most: () => most };
 }
 
-async function memoryRunner(t, budgetMib, ids) {
+async function memoryRunner(t, budgetMib, ids, reserve = {}) {
   const { server, runners: [store] } = await stores();
   for (const id of ids) await queue(server, id);
   const turns = heldTurns();
   const events = [];
   let beats = 0;
-  const runner = startRunner({ store: observed(store, recorder()), createLoop: turns.createLoop, name: "runner-a", loops: 10, memory: { budgetMib, weigh }, onEvent: (event) => events.push(event), onBeat: () => void beats++, ...TIMING });
+  const runner = startRunner({ store: observed(store, recorder()), createLoop: turns.createLoop, name: "runner-a", loops: 10, memory: { budgetMib, weigh, ...reserve }, onEvent: (event) => events.push(event), onBeat: () => void beats++, ...TIMING });
   t.after(() => {
     for (const loop of turns.loops.values()) loop.finishTurn();
     return runner.close();
@@ -181,4 +181,70 @@ test("a claim that throws after others landed keeps those: the runs already clai
   await until(() => turns.loops.has("run-2"), "run-2 claimed at a later poll");
   assert.ok(thrown, "the claim threw once");
   assert.ok(errors.some((event) => event.step === "claim" && /busy/.test(event.message)), JSON.stringify(errors));
+});
+
+// The claim reserve (memory-pressure.ts claimReserve): the budget above is what the harnesses reserve, and a container
+// can hold less than the runner thinks (a limit hidden from it, runs that grow past their weight). So a claim is made
+// only while what the container holds, with the weight of every run claimed in the last minute that has not had the
+// time to grow, stays under 85% of its limit. A burst of claims made before any of them grew can't take the container
+// past the claim pause's line once they do.
+
+/** A container of `limitMib` holding `used.mib` (a test moves it), as containerMemory reads it. */
+const container = (limitMib, used) => () => ({ usedBytes: used.mib * 2 ** 20, limitBytes: limitMib * 2 ** 20 });
+
+test("a burst of claims reserves each run's weight against what the container holds: four claude-agent runs fit under 85% of 2000 MiB beside 400 held, the fifth waits for one to end", async (t) => {
+  const { claimReserve } = await import("../dist/runner/memory-pressure.js");
+  const used = { mib: 400 };
+  const reserve = claimReserve({ read: container(2000, used) });
+  const ids = ["run-1-heavy", "run-2-heavy", "run-3-heavy", "run-4-heavy", "run-5-heavy"];
+  const { turns, polls, held, state, released } = await memoryRunner(t, 100_000, ids, { room: reserve.room, claimed: reserve.claimed });
+  await until(() => turns.loops.size === 4, "four heavy runs claimed");
+  await polls();
+  // 400 + 4 x 288 = 1552 of the 1700 under 85%; a fifth would be 1840. The budget (100 GB) never binds.
+  assert.deepEqual(held(), ids.slice(0, 4));
+  assert.equal(await state("run-5-heavy"), "queued");
+  // The four grew as they were weighed: what the container holds now is theirs, never counted twice.
+  used.mib = 400 + 4 * 288;
+  await polls();
+  assert.equal(await state("run-5-heavy"), "queued", "still no room: 1552 held");
+  turns.loops.get("run-1-heavy").finishTurn();
+  await released("run-1-heavy");
+  used.mib = 400 + 3 * 288;
+  await until(() => turns.loops.has("run-5-heavy"), "the fifth claimed once one ended");
+});
+
+test("claimReserve: what the container will hold is the most of what it holds now and, from each claim on, what it held at that claim and the weights claimed since; a run reserves for a minute while held, and nothing where the memory can't be read", async () => {
+  const { claimReserve, MEMORY_REFUSE_PCT, MEMORY_RESERVE_MS } = await import("../dist/runner/memory-pressure.js");
+  assert.equal(MEMORY_RESERVE_MS, 60_000);
+  assert.equal(MEMORY_REFUSE_PCT, 85);
+  const used = { mib: 300 };
+  const clock = { now: 0 };
+  const reserve = claimReserve({ read: container(1000, used), now: () => clock.now });
+  const line = 850;
+  assert.equal(reserve.room(new Set()), line - 300, "no run starting: 85% less what it holds");
+  reserve.claimed("a", 200);
+  reserve.claimed("b", 200);
+  const held = new Set(["a", "b"]);
+  assert.equal(reserve.room(held), line - 700, "two runs claimed at 300: 300 + 400");
+  // They grow: 100 of their 400 shows; still 700 expected, never 300 + 100 + 400.
+  used.mib = 400;
+  assert.equal(reserve.room(held), line - 700);
+  // A third claimed at 400 (a and b grown 100 between them): 400 + 200 = 600 is less than 300 + 600 = 900 from a's claim.
+  reserve.claimed("c", 200);
+  held.add("c");
+  assert.equal(reserve.room(held), line - 900);
+  // They grew past their weights: what it holds is the most.
+  used.mib = 950;
+  assert.equal(reserve.room(held), line - 950);
+  // A run ended (no longer held) reserves nothing; a minute after its claim, neither does a run still held.
+  used.mib = 300;
+  held.delete("a");
+  assert.equal(reserve.room(held), line - 700, "b and c from a base of 300");
+  clock.now = 60_000;
+  assert.equal(reserve.room(held), line - 300, "a minute on: grown, or never to grow to its weight");
+  const blind = claimReserve({ read: () => undefined });
+  assert.equal(blind.room(new Set()), undefined);
+  blind.claimed("x", 100);
+  assert.equal(blind.room(new Set(["x"])), undefined);
+  assert.equal(claimReserve({ read: () => { throw new Error("cgroup gone"); } }).room(new Set()), undefined);
 });

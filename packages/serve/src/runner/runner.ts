@@ -320,10 +320,15 @@ export interface RunnerOptions {
 }
 
 /** A runner's memory budget and its runs' weights, in MiB (RunnerOptions.memory). `weigh` answers each id it is given; an
- *  id it leaves out weighs nothing. */
+ *  id it leaves out weighs nothing. `room` and `claimed`, the claim reserve (memory-pressure.ts claimReserve): read once a
+ *  poll, `room` is how many MiB the runner may still claim against what its container holds, its runs still starting
+ *  counted at their weight (`held`: the runs it holds; undefined when it can't tell), and each run claimed is told to
+ *  `claimed` with its weight. A claim past that room waits as one past the budget does, unless the runner holds nothing. */
 export interface RunnerMemory {
   readonly budgetMib: number;
   weigh(runIds: readonly string[]): Promise<ReadonlyMap<string, number>>;
+  room?(held: ReadonlySet<string>): number | undefined;
+  claimed?(runId: string, mib: number): void;
 }
 
 export type RunnerEvent =
@@ -1822,12 +1827,16 @@ export function startRunner(options: RunnerOptions): Runner {
     const weighed = await budget.weigh(waiting);
     let heldMib = [...runs.values(), ...replaced].reduce((sum, held) => sum + held.mib, 0);
     let holding = runs.size + replaced.size;
+    // What its container may still take, the runs it claimed lately counted at their weight: a burst of claims made before
+    // any of them grew never takes it past the claim pause's line once they do.
+    let room = budget.room?.(new Set([...runs.keys(), ...[...replaced].map((held) => held.claim.runId)]));
     const claims: Claim[] = [];
     for (const runId of waiting) {
       const mib = weighed.get(runId) ?? 0;
       // A run this runner still holds, its lease run out while this process was held (claimMore): never claimed here.
       if (liveHold(runs.get(runId))) continue;
       if (holding > 0 && heldMib + mib > budget.budgetMib) break;
+      if (holding > 0 && room !== undefined && mib > room) break;
       if (closed || killed) break;
       // Another runner may have taken it since the read: then it is not this one's, and the next is tried. A claim that
       // throws ends this poll's claims, keeping those that landed: they are held below, never left claimed and unstarted.
@@ -1844,6 +1853,8 @@ export function startRunner(options: RunnerOptions): Runner {
       weights.set(runId, mib);
       heldMib += mib;
       holding += 1;
+      if (room !== undefined) room -= mib;
+      budget.claimed?.(runId, mib);
     }
     return claims;
   };
