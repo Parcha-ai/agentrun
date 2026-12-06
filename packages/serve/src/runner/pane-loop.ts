@@ -29,7 +29,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { composePaneInstructions, generatedSections } from "./pane-instructions.js";
@@ -578,7 +578,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
-            const stoppedPrices = new Map<number, (streamedTokens: number) => number>();
+            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead) => number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's

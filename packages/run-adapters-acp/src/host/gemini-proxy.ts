@@ -432,6 +432,18 @@ export function geminiUsage(text: string): ProxyUsage | undefined {
   return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(thoughts ? { reasoning: thoughts } : {}) };
 }
 
+/** The input an answer reported before its end (its last `usageMetadata`, which Gemini writes on every piece): the prompt
+ *  less the tokens read from the provider's cache, and those, for a stop's price. Undefined when it counts no prompt (a
+ *  gateway's translation writes every count as 0, or none until its end). */
+export function geminiInputRead(text: string): { input: number; cacheRead: number } | undefined {
+  const usage = answerFields(text).usage;
+  if (!usage) return undefined;
+  const prompt = tokenCount(usage.promptTokenCount);
+  if (prompt === undefined || prompt === 0) return undefined;
+  const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
+  return { input: prompt - cached, cacheRead: cached };
+}
+
 /** Whether an answer was stopped by the provider's content filter: a filter finish reason, or a blocked prompt. */
 function filtered(text: string): boolean {
   const { finish, blocked } = answerFields(text);
@@ -760,6 +772,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     limitOutput: limitGeminiOutput,
     addNote,
     usageOf: geminiUsage,
+    inputReadOf: geminiInputRead,
     // A stop has no usage (Gemini says it once a candidate finished): it counts the content that streamed, never the
     // framing, and the thinking it was not shown, at most a Gemini model's speed for the time it was open.
     contentBytesOf: geminiContentBytes,

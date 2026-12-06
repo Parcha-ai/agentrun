@@ -3,6 +3,7 @@
 // is the one rule, capRule.judge, once per request (a request carrying the wrap-up's note: once without it, and once with
 // it when that fits); the ledger is the runner's (its runner.request and runner.turn
 // records) until the cutover binds CapMarks to those records and createCap's own ledger goes.
+import type { InputRead } from "../../booking.js";
 import type { BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
@@ -235,7 +236,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
           : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
-        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number) => judged.stoppedUsd(streamed) / modelRate };
+        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead) => judged.stoppedUsd(streamed, read) / modelRate };
         return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.
