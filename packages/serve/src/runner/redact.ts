@@ -660,20 +660,28 @@ export const bytesOf = (text: string): number => Buffer.byteLength(text, "utf8")
  *  a value that starts in a stretch of text ends within this many characters past it, in every form a cut finds. */
 export const widestForm = (values: readonly string[]): number => 6 * values.reduce((most, value) => Math.max(most, value.length), 0) + 16;
 
-/** `text` cut by `cut`, read no further than `keep` characters and the widest form of a value `cut` holds past them.
- *  Within that: as `cut` makes it, whole. Past it: what the cut makes of that window, as far as it comes from text before
- *  `keep`, then leftOutNote. Every value that starts before `keep` ends inside the window, so it is found whole and cut;
+/** The most characters past a shown head's bound that a secret found by its shape alone, with no value held for it
+ *  (redact/match.ts SECRET_SHAPES: a key by its prefix and fixed length, a JWT, a URL's password), needs read for its
+ *  shape to be found: a fixed-length key whole, a JWT's first two parts and a head of its third, a URL's password to its
+ *  "@". A shape that starts before the bound and ends past the read is not found, and a head of it would show. A private
+ *  key block needs none of it: one with no END line in reach is cut through its body's lines. */
+export const SHAPE_REACH = 8_192;
+
+/** `text` cut by `cut`, read no further than `keep` characters and the wider of SHAPE_REACH and the widest form of a
+ *  value `cut` holds past them. Text within `keep` and that widest form: as `cut` makes it, whole. Longer: what the cut
+ *  makes of the read, as far as it comes from text before `keep`, then leftOutNote. Every value that starts before `keep`
+ *  ends inside the read, so it is found whole and cut, and so is every secret found by its shape alone (SHAPE_REACH);
  *  and each "[redacted]" put in moves what follows by at most two characters right (a value is MIN_SECRET long at
  *  least) or left by what it took, so the output's first `keep - shift` characters come from text before `keep` (the
  *  rule redactedLive keeps a streamed tail back by). A `cut` that does not know its values (no heldValues) cuts text of
  *  at most `keep` characters and shows only leftOutNote for a longer one: with no widest form known, no head of it is
- *  shown. Cuts at most `keep` plus the widest form of characters, however long `text` is. */
+ *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. */
 export function headCut(cut: Redact, text: string, keep: number): string {
   const values = cut.heldValues?.();
   if (values === undefined) return text.length <= keep ? cut(text) : leftOutNote(bytesOf(text));
-  const window = keep + widestForm(values);
-  if (text.length <= window) return cut(text);
-  const read = text.slice(0, window);
+  const widest = widestForm(values);
+  if (text.length <= keep + widest) return cut(text);
+  const read = text.slice(0, keep + Math.max(widest, SHAPE_REACH));
   const out = cut(read);
   const shift = read.length - out.length + 2 * (out.split("[redacted]").length - 1);
   let shown = Math.max(0, Math.min(out.length, keep - shift));
