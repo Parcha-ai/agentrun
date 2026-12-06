@@ -40,7 +40,7 @@ async function open(v2: ReturnType<typeof createClient>, writable = true) {
   return { host, input, type, click, button };
 }
 
-const GRANT = { agent: "triage", name: "GH_TOKEN", ref: "op://Agents/GitHub/token" };
+const GRANT = { agent: "triage", name: "GH_TOKEN", reference: "op://Agents/GitHub/token" };
 
 describe("SecretGrants", () => {
   it("says none is granted by default, grants a key to every agent by name and reference, and removes it", async () => {
@@ -49,9 +49,9 @@ describe("SecretGrants", () => {
     expect(page.host.textContent).toContain("No key is granted");
     expect(page.input("grant-agent").value).toBe("*");
     await page.type("grant-name", "LINEAR_API_KEY");
-    await page.type("grant-ref", "op-env://envpanes01/LINEAR_API_KEY");
+    await page.type("grant-reference", "op-env://envpanes01/LINEAR_API_KEY");
     await page.click(page.button(/^Grant$/));
-    expect(calls.filter((c) => c.method === "PUT")).toEqual([{ method: "PUT", path: "/v2/settings/secret-grants", body: { grants: [{ agent: "*", name: "LINEAR_API_KEY", ref: "op-env://envpanes01/LINEAR_API_KEY" }] } }]);
+    expect(calls.filter((c) => c.method === "PUT")).toEqual([{ method: "PUT", path: "/v2/settings/secret-grants", body: { grants: [{ agent: "*", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" }] } }]);
     const row = page.host.querySelector('[data-grant="*:LINEAR_API_KEY"]')!;
     expect(row.textContent).toContain("every agent");
     expect(page.input("grant-name").value).toBe("");
@@ -61,12 +61,12 @@ describe("SecretGrants", () => {
   });
 
   it("shows the server's words for a grant it refuses, and keeps what was there", async () => {
-    const { v2 } = server([GRANT], { error: { code: "input_invalid", message: "grants[1].ref is not a 1Password reference: it starts op:// or op-env://.", retryable: false, fields: [{ field: "grants[1].ref", reason: "invalid", message: "grants[1].ref is not a 1Password reference: it starts op:// or op-env://." }] } });
+    const { v2 } = server([GRANT], { error: { code: "input_invalid", message: "grants[1].reference is not a 1Password reference: it starts op:// or op-env://.", retryable: false, fields: [{ field: "grants[1].reference", reason: "invalid", message: "grants[1].reference is not a 1Password reference: it starts op:// or op-env://." }] } });
     const page = await open(v2);
     await page.type("grant-name", "X");
-    await page.type("grant-ref", "a literal");
+    await page.type("grant-reference", "a literal");
     await page.click(page.button(/^Grant$/));
-    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("grants[1].ref is not a 1Password reference");
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("grants[1].reference is not a 1Password reference");
     expect(page.host.querySelector('[data-grant="triage:GH_TOKEN"]')).not.toBeNull();
   });
 

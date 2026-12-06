@@ -428,10 +428,10 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
 test("a pi pane's bash asks for 1Password keys as the model wrote the command: quoted text and a heredoc go through the grant check, two uses get the union of granted names, each command's environment is its own, and no value reaches the journal or the session's mirror", { timeout: 180_000 }, async (t) => {
   const fx = onePasswordFixture(scratch(t, "op-fixture"));
   const grants = [
-    { agent: "agent-1", name: "GH_TOKEN", ref: "op://Panes/GitHub Token/password" },
-    { agent: "agent-1", name: "LINEAR_API_KEY", ref: "op-env://envpanes01/LINEAR_API_KEY" },
-    { agent: "agent-1", name: "SENTRY_TOKEN", ref: "op-env://envpanes01/SENTRY_TOKEN" },
-    { agent: "someone-else", name: "OPS_KEY", ref: "op://Ops/Deploy Host/credential" },
+    { agent: "agent-1", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" },
+    { agent: "agent-1", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" },
+    { agent: "agent-1", name: "SENTRY_TOKEN", reference: "op-env://envpanes01/SENTRY_TOKEN" },
+    { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
   ];
   // Connected as the owner connects it: the token sealed in the store; the grants in Settings.
   const revised = async (server) => {

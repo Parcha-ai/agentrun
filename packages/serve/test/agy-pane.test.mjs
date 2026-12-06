@@ -153,10 +153,10 @@ test("the pinned agy's bash asks for 1Password keys as its model wrote the comma
   const base = scratch(t, "agy-keys");
   const fx = onePasswordFixture(scratch(t, "agy-keys-op"));
   const grants = [
-    { agent: "agent-1", name: "GH_TOKEN", ref: "op://Panes/GitHub Token/password" },
-    { agent: "agent-1", name: "LINEAR_API_KEY", ref: "op-env://envpanes01/LINEAR_API_KEY" },
-    { agent: "agent-1", name: "SENTRY_TOKEN", ref: "op-env://envpanes01/SENTRY_TOKEN" },
-    { agent: "someone-else", name: "OPS_KEY", ref: "op://Ops/Deploy Host/credential" },
+    { agent: "agent-1", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" },
+    { agent: "agent-1", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" },
+    { agent: "agent-1", name: "SENTRY_TOKEN", reference: "op-env://envpanes01/SENTRY_TOKEN" },
+    { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
   ];
   const carried = [];
   const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });

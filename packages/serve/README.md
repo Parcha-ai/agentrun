@@ -3406,7 +3406,7 @@ curl -X PUT "$BASE/v2/settings/mcp-servers/linear" -H 'content-type: application
 #### Keys for a pane's commands
 
 The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/secret-grants` with
-`{"grants": [{"agent": "<agent id, or *>", "name": "GH_TOKEN", "ref": "op://Agents/GitHub/token"}]}`, or the
+`{"grants": [{"agent": "<agent id, or *>", "name": "GH_TOKEN", "reference": "op://Agents/GitHub/token"}]}`, or the
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 

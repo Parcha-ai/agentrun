@@ -25,7 +25,7 @@ const { sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 
 /** Claude Code's whole invocation around the model's command, as its shell prefix is handed it. */
-const claudeWrapped = (command) => `source /home/someone/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && { shopt -u extglob; } >/dev/null 2>&1 || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null && pwd -P >| /tmp/claude-cwd`;
+const claudeWrapped = (command) => `source ~/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && { shopt -u extglob; } >/dev/null 2>&1 || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null && pwd -P >| /tmp/claude-cwd`;
 
 test("agentrun-secret is found in a command's text as pi sends it and inside Claude Code's wrapped invocation; any other use is refused with the usage", () => {
   assert.equal(secretAsk("gh api user"), undefined);
@@ -39,11 +39,11 @@ test("agentrun-secret is found in a command's text as pi sends it and inside Cla
   }
 });
 
-test("grants: each {agent, name, ref} checked in words; an agent's own grant of a name wins over one to every agent", () => {
+test("grants: each {agent, name, reference} checked in words; an agent's own grant of a name wins over one to every agent", () => {
   const grants = checkGrants({ grants: [
-    { agent: "*", name: "GH_TOKEN", ref: "op://Shared/Sentry/credential" },
-    { agent: "triage", name: "GH_TOKEN", ref: "op://Panes/GitHub Token/password" },
-    { agent: "triage", name: "LINEAR_API_KEY", ref: "op-env://envpanes01/LINEAR_API_KEY" },
+    { agent: "*", name: "GH_TOKEN", reference: "op://Shared/Sentry/credential" },
+    { agent: "triage", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" },
+    { agent: "triage", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" },
   ] });
   assert.deepEqual([...grantedTo(grants, "triage")], [["GH_TOKEN", "op://Panes/GitHub Token/password"], ["LINEAR_API_KEY", "op-env://envpanes01/LINEAR_API_KEY"]]);
   assert.deepEqual([...grantedTo(grants, "other")], [["GH_TOKEN", "op://Shared/Sentry/credential"]]);
@@ -55,10 +55,10 @@ test("grants: each {agent, name, ref} checked in words; an agent's own grant of 
     }
     return "accepted";
   };
-  assert.deepEqual(refused({ grants: [{ agent: "a", name: "1X", ref: "op://V/I/f" }] }), [["grants[0].name", "invalid"]]);
-  assert.deepEqual(refused({ grants: [{ agent: "a b", name: "X", ref: "op://V/I/f" }] }), [["grants[0].agent", "invalid"]]);
-  assert.deepEqual(refused({ grants: [{ agent: "a", name: "X", ref: "ghp_literal_value" }] }), [["grants[0].ref", "invalid"]], "a value is never a grant");
-  assert.deepEqual(refused({ grants: [{ agent: "a", name: "X", ref: "op://V/I/f" }, { agent: "a", name: "X", ref: "op://V/I/g" }] }), [["grants[1].name", "duplicate"]]);
+  assert.deepEqual(refused({ grants: [{ agent: "a", name: "1X", reference: "op://V/I/f" }] }), [["grants[0].name", "invalid"]]);
+  assert.deepEqual(refused({ grants: [{ agent: "a b", name: "X", reference: "op://V/I/f" }] }), [["grants[0].agent", "invalid"]]);
+  assert.deepEqual(refused({ grants: [{ agent: "a", name: "X", reference: "ghp_literal_value" }] }), [["grants[0].reference", "invalid"]], "a value is never a grant");
+  assert.deepEqual(refused({ grants: [{ agent: "a", name: "X", reference: "op://V/I/f" }, { agent: "a", name: "X", reference: "op://V/I/g" }] }), [["grants[1].name", "duplicate"]]);
   assert.deepEqual(refused({}), [["grants", "missing"]]);
 });
 
@@ -93,9 +93,9 @@ async function paneKeys(t, grants, events = []) {
 }
 
 const GRANTS = [
-  { agent: "triage", name: "GH_TOKEN", ref: "op://Panes/GitHub Token/password" },
-  { agent: "*", name: "LINEAR_API_KEY", ref: "op-env://envpanes01/LINEAR_API_KEY" },
-  { agent: "someone-else", name: "OPS_KEY", ref: "op://Ops/Deploy Host/credential" },
+  { agent: "triage", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" },
+  { agent: "*", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" },
+  { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
 ];
 
 test("a pane's command gets its granted keys in its own process's environment, bare or in Claude Code's invocation, pipes included; ls lists the names", async (t) => {
@@ -115,7 +115,7 @@ test("a pane's command gets its granted keys in its own process's environment, b
 });
 
 test("the syntax inside a quoted string or a heredoc still asks: each name through the grant check, the union of every use in one command, granted names only, and the keys in that one command's environment alone", async (t) => {
-  const grants = [...GRANTS, { agent: "triage", name: "SENTRY_TOKEN", ref: "op-env://envpanes01/SENTRY_TOKEN" }];
+  const grants = [...GRANTS, { agent: "triage", name: "SENTRY_TOKEN", reference: "op-env://envpanes01/SENTRY_TOKEN" }];
   const { fx, secrets } = await paneKeys(t, grants);
   const { sh, made, root } = await bridged(t, secrets);
   // Text that only names the command (an echo's quoted argument, a heredoc's body) is a use of it: a name not granted
@@ -207,8 +207,8 @@ test("the owner's grants: saved and read whole through the API, 422 in words for
   assert.deepEqual(saved.body, { grants: GRANTS });
   assert.deepEqual((await api("GET", "/settings/secret-grants")).body, { grants: GRANTS });
   assert.deepEqual(await readGrants(store.settings), GRANTS);
-  const bad = await api("PUT", "/settings/secret-grants", { grants: [{ agent: "triage", name: "GH_TOKEN", ref: "a literal token" }] });
+  const bad = await api("PUT", "/settings/secret-grants", { grants: [{ agent: "triage", name: "GH_TOKEN", reference: "a literal token" }] });
   assert.equal(bad.status, 422);
-  assert.match(JSON.stringify(bad.body), /grants\[0\]\.ref is not a 1Password reference/);
+  assert.match(JSON.stringify(bad.body), /grants\[0\]\.reference is not a 1Password reference/);
   assert.deepEqual(await readGrants(store.settings), GRANTS, "a refused PUT changes nothing");
 });
