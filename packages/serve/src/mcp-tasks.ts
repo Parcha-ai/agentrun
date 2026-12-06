@@ -5,6 +5,7 @@
 // client that declares the extension gets a task from runs_start in place of the queued run. Another kind of long work
 // (a held computer's start, a long exec on it) is another entry in KINDS, with its own prefix.
 import type { Context, Extension, Failure } from "./mcp.js";
+import { sentence } from "./errors.js";
 import { isObject, type Json } from "./validate.js";
 
 export const TASKS = "io.modelcontextprotocol/tasks";
@@ -36,18 +37,22 @@ type TaskKind = {
 // runs_get's answer; a failed one is a completed task too, its result runs_get's answer marked isError, since a run's
 // failure is the work's, not a JSON-RPC error (the extension keeps `failed` for those). A run that waits on a question
 // is input_required with a form for the answer when the client can show one; one that waits on a person in the console
-// (an approval, its spend cap) asks the client to open the run's page when it can show a URL. A wait the client can
-// show neither way stays working, its statusMessage saying what it waits on and where.
+// (an approval, its spend cap, a hand-back in its browser or on its computer) asks the client to open the run's page
+// when it can show a URL. A wait the client can show neither way stays working, its statusMessage saying what it waits
+// on and where. A paused workflow run is working too: its pause is a person's, so it asks for nothing, and its
+// statusMessage says how it is resumed.
 
 const runPath = (id: string) => `/runs/${encodeURIComponent(id)}`;
-const routeError = (bytes: Buffer): string => {
+/** A route's refusal, from its error body: its code, words and details. */
+const refusalOf = (bytes: Buffer): { code: string; message: string; details?: Json } => {
   try {
-    const body = JSON.parse(bytes.toString("utf8")) as { error?: { message?: string } };
-    return body.error?.message ?? "no message";
+    const error = (JSON.parse(bytes.toString("utf8")) as { error?: Json }).error ?? {};
+    return { code: String(error.code ?? "unknown"), message: String(error.message ?? "no message"), ...(isObject(error.details) ? { details: error.details } : {}) };
   } catch {
-    return "no message";
+    return { code: "unknown", message: "no message" };
   }
 };
+const routeError = (bytes: Buffer): string => refusalOf(bytes).message;
 
 /** The run as runs_get answers it: its tool result, and the run in it. Not found is the task's error. */
 async function readRun(id: string, context: Context): Promise<{ result: Json; run: Json }> {
@@ -97,7 +102,17 @@ function waitOf(run: Json, client: Json): { requests: Json; said: string } {
     const message = `The run is paused at its spend cap of $${String(pending.cap_usd)}: a person raises it on its page.`;
     return { requests: can.url ? { [`budget:${String(pending.at)}`]: { method: "elicitation/create", params: { mode: "url", message, url: page } } } : {}, said: `${message} ${page}` };
   }
-  return { requests: {}, said: `The run's turn was stopped: it goes on with a message (runs_respond), or cancel it. ${page}` };
+  // The agent asked for the person in its browser or on its desktop or phone: a message does not hand control back. The
+  // person does it in the run's live view and hands back there, or a program answers the hand-back route.
+  if (pending?.kind === "browser" || pending?.kind === "computer") {
+    const where = pending.kind === "browser" ? "its browser" : pending.computer === "phone" ? "its phone" : "its desktop";
+    const route = `POST /v2${runPath(String(run.run_id))}/${pending.kind}/hand-back`;
+    const message = `The run asks a person to do this in ${where}: ${sentence(String(pending.instruction))} It is done when: ${sentence(String(pending.completion_condition))} On the run's page they take over its live view, do it, then hand back (done, or cancelled if they will not); the ask expires at ${String(pending.expires_at)}.`;
+    const requests = can.url ? { [`${pending.kind}:${String(pending.asked_at)}`]: { method: "elicitation/create", params: { mode: "url", message, url: page } } } : {};
+    return { requests, said: `${message} A program answers it with ${route}, outcome done or cancelled. ${page}` };
+  }
+  if (pending?.kind === "stopped") return { requests: {}, said: `The run's turn was stopped: it goes on with a message (runs_respond), or cancel it. ${page}` };
+  return { requests: {}, said: `The run waits on a person: see its page. ${page}` };
 }
 
 const RUNS: TaskKind = {
@@ -116,13 +131,17 @@ const RUNS: TaskKind = {
         const { requests, said } = waitOf(run, client);
         return Object.keys(requests).length ? { ...runTask(run, "input_required"), statusMessage: said, inputRequests: requests } : { ...runTask(run, "working"), statusMessage: said };
       }
+      // A workflow run a person paused (POST /runs/{id}/pause): nothing new starts until it is resumed.
+      case "paused":
+        return { ...runTask(run, "working"), statusMessage: `The run is paused: nothing new starts in it until it is resumed, on its page or with POST /v2${runPath(id)}/resume. ${String(run.console_url ?? "")}` };
       default:
         return runTask(run, "working");
     }
   },
-  // Only the outstanding question's key is taken, accepted with an answer: it is sent as the run's message. Any other
-  // key (an approval's or a spend cap's, which a person settles on the run's page; one answered or never asked) is
-  // ignored, and so is a declined or cancelled form, which leaves the question waiting.
+  // Only the outstanding question's key is taken, accepted with an answer: it is sent as the answer to that question
+  // alone (question_asked_at), so it never lands as a steer or a follow-up, and a question is answered once. Any other
+  // key (an approval's, a spend cap's or a hand-back's, which a person settles on the run's page; one answered or never
+  // asked) is ignored, and so is a declined or cancelled form, which leaves the question waiting.
   async update(id, responses, context) {
     const { run } = await readRun(id, context);
     const pending = isObject(run.pending) ? run.pending : undefined;
@@ -132,10 +151,15 @@ const RUNS: TaskKind = {
     if (!isObject(response) || response.action !== "accept") return;
     const answer = isObject(response.content) ? response.content.answer : undefined;
     if (typeof answer !== "string" || !answer) throw new TaskError(INVALID_PARAMS, `inputResponses["${key}"] accepts with content.answer, a non-empty string`);
-    const sent = await context.call({ method: "POST", path: `${runPath(id)}/messages`, body: { content: answer } });
+    const sent = await context.call({ method: "POST", path: `${runPath(id)}/messages`, body: { content: answer, question_asked_at: String(pending.asked_at) } });
     if (sent.status === 404) throw notFound(`run:${id}`);
-    // Refused for a run no longer waiting on it (answered meanwhile): the key is not outstanding, so it is ignored.
-    if (sent.status >= 500) throw new TaskError(INTERNAL, `the answer could not be sent: ${routeError(sent.bytes)}`);
+    if (sent.status < 400) return;
+    const refusal = refusalOf(sent.bytes);
+    // The question is no longer the one the run waits on (answered meanwhile, here or on its page): the key is not
+    // outstanding, so the response is ignored. Every other refusal is the caller's to see.
+    if (sent.status === 412 && refusal.details?.reason === "question_not_pending") return;
+    const data = { status: sent.status, code: refusal.code, ...(refusal.details ? { details: refusal.details } : {}) };
+    throw new TaskError(sent.status >= 500 ? INTERNAL : INVALID_PARAMS, `the answer was not sent: ${refusal.message}`, data);
   },
   // The run's cancel route; a run that already ended is acknowledged as it is (the extension's cancel is cooperative).
   async cancel(id, context) {

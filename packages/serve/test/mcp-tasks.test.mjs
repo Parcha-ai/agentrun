@@ -1,7 +1,8 @@
 // The MCP Tasks extension (io.modelcontextprotocol/tasks, 2026-07-28) on the MCP endpoint, with runs as its tasks, on
 // the faux model: advertised in server/discover alone; runs_start answers a task to a 2026-07-28 caller that declares
 // the extension and the queued run to any other; tasks/get follows the run to its answer, its question (a form the
-// caller answers with tasks/update) and its end; tasks/cancel cancels it; an unknown task, an undeclared extension and an
+// caller answers with tasks/update, once, or is told why the answer was refused), a hand-back, a pause and its end;
+// tasks/cancel cancels it; an unknown task, an undeclared extension and an
 // Mcp-Name that is not the task id are refused as the extension says. Every tasks/* result is checked against the
 // extension's JSON schema, vendored at test/fixtures/ext-tasks-2026-07-28.schema.json from
 // https://github.com/modelcontextprotocol/ext-tasks (commit 0d0a6bd4c258b35caa3c810a1dd506cf105b1501,
@@ -139,6 +140,140 @@ test("a run's question: input_required with a form for its answer to a caller th
   holds("UpdateTaskResult", await mcp.result("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer: "eu" } } } }));
   const done = await mcp.until(taskId, ["completed"]);
   assert.deepEqual(JSON.parse(done.result.structuredContent.result.final_answer), { region: "eu" });
+});
+
+test("an answer reaches only its question: two tasks/update at once send one answer, and the other is acknowledged and dropped", { timeout: 120_000 }, async (t) => {
+  // Each answer is held at its door (beforeSubmit) until `release`, so the second update reads the question still
+  // outstanding and sends its answer behind the first.
+  const submits = [];
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const server = await serve(t, { beforeSubmit: async (_runId, content) => (submits.push(content), held) });
+  await agent(server, "asker", ["ask_person"]);
+  const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
+  const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
+  const [key] = Object.keys((await mcp.until(taskId, ["input_required"])).inputRequests);
+  const update = (answer) => mcp.post("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer } } } });
+  const first = update("eu");
+  for (const end = Date.now() + 10_000; !submits.length; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "the first answer reached its door");
+  const second = update("us");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  release();
+  for (const res of await Promise.all([first, second])) {
+    assert.deepEqual([res.status, res.body.error], [200, undefined], res.text);
+    holds("UpdateTaskResult", res.body.result);
+  }
+  assert.deepEqual(submits, ["eu"], "one answer sent, never the other as a steer or a follow-up");
+  const done = await mcp.until(taskId, ["completed"]);
+  assert.deepEqual(JSON.parse(done.result.structuredContent.result.final_answer), { region: "eu" });
+  // The question answered: its key is no longer outstanding, so a late response is ignored too.
+  holds("UpdateTaskResult", (await update("us")).body.result);
+  assert.deepEqual(submits, ["eu"]);
+});
+
+test("an answer the message route refuses is the caller's error, the question still outstanding: blank, or over the route's length", { timeout: 120_000 }, async (t) => {
+  const server = await serve(t);
+  await agent(server, "asker", ["ask_person"]);
+  const mcp = caller(server, { capabilities: { extensions: { [TASKS]: {} }, elicitation: {} } });
+  const { taskId } = await mcp.tool("runs_start", { agent_id: "asker", input: { content: "Pick a region." } });
+  const [key] = Object.keys((await mcp.until(taskId, ["input_required"])).inputRequests);
+  for (const [answer, reason] of [[" \n\t", "wrong_type"], ["x".repeat(20_001), "too_long"]]) {
+    const res = await mcp.post("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer } } } });
+    assert.equal(res.status, 200, res.text);
+    const { code, message, data } = res.body.error;
+    assert.deepEqual([code, data.status, data.code], [-32602, 422, "input_invalid"], res.text);
+    assert.match(message, /^the answer was not sent: content is /);
+    assert.equal(reason === "too_long" ? /at most/.test(message) : /non-empty/.test(message), true, message);
+  }
+  const still = await mcp.result("tasks/get", { taskId }, "GetTaskResult");
+  assert.deepEqual([still.status, Object.keys(still.inputRequests)], ["input_required", [key]]);
+  holds("UpdateTaskResult", await mcp.result("tasks/update", { taskId, inputResponses: { [key]: { action: "accept", content: { answer: "eu" } } } }));
+  await mcp.until(taskId, ["completed"]);
+});
+
+/** A context the tasks extension reads a run through (mcp.ts Context), scripted: runs_get answers `run`, and each route
+ *  call is kept and answered by `answer`. */
+function scripted(run, answer = () => ({ status: 202, body: {} })) {
+  const calls = [];
+  const context = {
+    client: {}, origin: "http://agentrun.test", version: "2026-07-28", requestId: "req-1",
+    tool: async () => ({ content: [], structuredContent: run }),
+    call: async (call) => {
+      calls.push(call);
+      const { status, body } = answer(call);
+      return { status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false };
+    },
+  };
+  return { context, calls };
+}
+const { TASKS_EXTENSION } = await import("../dist/mcp-tasks.js");
+const PAGE = "http://agentrun.test/#/runs/run-1";
+const waitingOn = (pending) => ({ run_id: "run-1", status: "input_required", state: "waiting", created_at: "2026-12-06T00:00:00.000Z", updated_at: "2026-12-06T00:00:01.000Z", console_url: PAGE, pending });
+const declared = (more = {}) => ({ extensions: { [TASKS]: {} }, ...more });
+
+test("a hand-back in the run's browser or on its computer: a link to its page for a caller that can show a URL, else working, saying what to do and the hand-back route; a response to it sends nothing", async () => {
+  const asks = [
+    [{ kind: "browser", instruction: "Sign in to the bank.", completion_condition: "The dashboard shows", asked_at: "2026-12-06T00:00:02.000Z", expires_at: "2026-12-06T00:30:02.000Z" }, "its browser", "browser"],
+    [{ kind: "computer", computer: "desktop", instruction: "Approve the dialog", completion_condition: "The dialog is gone.", asked_at: "2026-12-06T00:00:03.000Z", expires_at: "2026-12-06T00:30:03.000Z" }, "its desktop", "computer"],
+    [{ kind: "computer", computer: "phone", instruction: "Enter the code", completion_condition: "The app opens", asked_at: "2026-12-06T00:00:04.000Z", expires_at: "2026-12-06T00:30:04.000Z" }, "its phone", "computer"],
+  ];
+  for (const [pending, where, route] of asks) {
+    const { context, calls } = scripted(waitingOn(pending));
+    const words = `The run asks a person to do this in ${where}: ${pending.instruction.replace(/\.$/, "")}. It is done when: ${pending.completion_condition.replace(/\.$/, "")}. On the run's page they take over its live view, do it, then hand back (done, or cancelled if they will not); the ask expires at ${pending.expires_at}.`;
+    const linked = (await TASKS_EXTENSION.answer("tasks/get", { taskId: "run:run-1" }, context, declared({ elicitation: { url: {} } }))).result;
+    holds("GetTaskResult", { resultType: "complete", ...linked });
+    const key = `${pending.kind}:${pending.asked_at}`;
+    assert.deepEqual([linked.status, Object.keys(linked.inputRequests)], ["input_required", [key]]);
+    assert.deepEqual(linked.inputRequests[key], { method: "elicitation/create", params: { mode: "url", message: words, url: PAGE } });
+    const blind = (await TASKS_EXTENSION.answer("tasks/get", { taskId: "run:run-1" }, context, declared({ elicitation: {} }))).result;
+    holds("GetTaskResult", { resultType: "complete", ...blind });
+    assert.deepEqual([blind.status, blind.inputRequests], ["working", undefined]);
+    assert.equal(blind.statusMessage, `${words} A program answers it with POST /v2/runs/run-1/${route}/hand-back, outcome done or cancelled. ${PAGE}`);
+    assert.doesNotMatch(blind.statusMessage, /runs_respond/, "a message does not hand control back");
+    // The person hands back on the page: the client's accept of the link sends nothing.
+    assert.deepEqual(await TASKS_EXTENSION.answer("tasks/update", { taskId: "run:run-1", inputResponses: { [key]: { action: "accept" } } }, context, declared()), { result: {} });
+    assert.deepEqual(calls, []);
+  }
+  // A stopped turn still says a message goes on with it.
+  const stopped = (await TASKS_EXTENSION.answer("tasks/get", { taskId: "run:run-1" }, scripted({ ...waitingOn({ kind: "stopped" }), state: "idle" }).context, declared())).result;
+  assert.match(stopped.statusMessage, /^The run's turn was stopped: it goes on with a message \(runs_respond\)/);
+});
+
+test("a workflow run a person paused is working, saying it is paused and how it is resumed; resumed, it says nothing more", async () => {
+  const run = { ...waitingOn(null), status: "paused", state: "idle" };
+  const paused = (await TASKS_EXTENSION.answer("tasks/get", { taskId: "run:run-1" }, scripted(run).context, declared({ elicitation: { url: {} } }))).result;
+  holds("GetTaskResult", { resultType: "complete", ...paused });
+  assert.deepEqual([paused.status, paused.inputRequests], ["working", undefined]);
+  assert.equal(paused.statusMessage, `The run is paused: nothing new starts in it until it is resumed, on its page or with POST /v2/runs/run-1/resume. ${PAGE}`);
+  const resumed = (await TASKS_EXTENSION.answer("tasks/get", { taskId: "run:run-1" }, scripted({ ...run, status: "working", state: "working" }).context, declared())).result;
+  assert.deepEqual([resumed.status, resumed.statusMessage], ["working", undefined]);
+});
+
+test("tasks/update sends its answer as the answer to its question alone, ignores the route's refusal of a question no longer pending, and returns every other refusal", async () => {
+  const pending = { kind: "question", question: "Which region?", asked_at: "2026-12-06T00:00:05.000Z" };
+  const key = `question:${pending.asked_at}`;
+  const accept = { [key]: { action: "accept", content: { answer: "eu" } } };
+  const refused = (status, error) => () => ({ status, body: { error: { message: "no", retryable: false, ...error } } });
+  const update = (answer) => {
+    const { context, calls } = scripted(waitingOn(pending), answer);
+    return TASKS_EXTENSION.answer("tasks/update", { taskId: "run:run-1", inputResponses: accept }, context, declared()).then((answered) => ({ answered, calls }));
+  };
+  const sent = await update();
+  assert.deepEqual(sent.answered, { result: {} });
+  assert.deepEqual(sent.calls, [{ method: "POST", path: "/runs/run-1/messages", body: { content: "eu", question_asked_at: pending.asked_at } }]);
+  // Answered meanwhile (another update, or a person on the page): the key is not outstanding, so it is ignored.
+  assert.deepEqual((await update(refused(412, { code: "precondition_failed", details: { reason: "question_not_pending", question_asked_at: null } }))).answered, { result: {} });
+  const cases = [
+    [refused(409, { code: "budget_reached", message: "The run is paused at its $1.00 cap: raise the cap first." }), -32602, 409, "budget_reached"],
+    [refused(412, { code: "precondition_failed", details: { reason: "something_else" } }), -32602, 412, "precondition_failed"],
+    [refused(503, { code: "unavailable" }), -32603, 503, "unavailable"],
+  ];
+  for (const [answer, code, status, routeCode] of cases) {
+    const { error } = (await update(answer)).answered;
+    assert.deepEqual([error.code, error.data.status, error.data.code], [code, status, routeCode], JSON.stringify(error));
+    assert.match(error.message, /^the answer was not sent: /);
+  }
+  assert.deepEqual((await update(() => ({ status: 404, body: { error: { code: "not_found" } } }))).answered.error.code, -32602);
 });
 
 test("tasks/cancel cancels the run and is acknowledged again once it ended; a failed run is a completed task whose result is an error", async (t) => {

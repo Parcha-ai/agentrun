@@ -865,6 +865,7 @@ export interface components {
   };
   MessageCreate: {
     content: string;
+    question_asked_at?: string;
     said?: string;
     learn?: boolean;
     model_key?: string;
