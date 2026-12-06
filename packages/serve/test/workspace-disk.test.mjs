@@ -4,7 +4,9 @@
 // the fake control plane (archil-control-fake.mjs, a fetch with no port) and the fake disk (fixtures/archil-fake.mjs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { saveArchilSettings, serverIdOf } from "../dist/archil-settings.js";
+import { launchDiskHolder, saveArchilSettings, serverIdOf, workspaceOfDisk } from "../dist/archil-settings.js";
+import { ArchilClaimRefused } from "../dist/workspace/archil-claim.js";
+import { runDiskOf } from "../dist/workspace/run-disk.js";
 import { archilRoute, createArchilRoutes } from "../dist/archil-routes.js";
 import { ApiError } from "../dist/errors.js";
 import { agentFolderKey, agentInstructionsKey, DESK_INSTRUCTIONS, DESK_SEED, ensureWorkspaceDisk, workspaceDiskKey, workspaceDiskNameOf, workspaceDiskOf } from "../dist/workspace/workspace-disk.js";
@@ -91,7 +93,55 @@ test("two workspaces get two disks, and the requests with no workspace a third; 
   assert.notEqual(workspaceDiskNameOf(id, "acme:prod"), workspaceDiskNameOf(id, "acme_prod"), "a workspace with a colon is hashed, never the one with an underscore");
 });
 
-test("an ensure cut off after the make finds the disk by its name, stored as pending, and finishes it", async (t) => {
+test("an ensure cut off while it waits for the disk leaves it stored as pending, and the next one finishes it with no new make", async (t) => {
+  const env = await setup(t);
+  // Archil reads the new disk as `creating` until `ready`.
+  let ready = false;
+  const slow = async (url, init) => {
+    const answer = await env.control.fetch(url, init);
+    const path = new URL(url).pathname;
+    if (ready || init?.method !== "GET" || !/^\/api\/disks\/dsk-[0-9a-f]{16}$/.test(path)) return answer;
+    const body = await answer.json();
+    return Response.json({ ...body, data: { ...body.data, status: "creating" } }, { status: answer.status });
+  };
+  const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: slow };
+  const disk = (id) => Object.assign(new FakeArchilDisk(), { id });
+  await assert.rejects(ensureWorkspaceDisk({ store: env.store, workspace: "team-a", agents: [], control, disk, availableMs: 50 }), /can't be made or read in region aws-us-east-1/);
+  const stored = await workspaceDiskOf(env.store, "team-a");
+  assert.equal(stored?.pending, true, "stored as pending while Archil reads it creating");
+  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: { disk_id: stored.diskId, pending: true, folders: ["wt/", "repos/", "desk/", "agents/"], desk: DESK_INSTRUCTIONS } });
+  const makes = () => env.control.requests.filter((one) => one.method === "POST" && one.path === "/api/disks").length;
+  assert.equal(makes(), 1);
+  ready = true;
+  const again = await ensureWorkspaceDisk({ store: env.store, workspace: "team-a", agents: [], control, disk });
+  assert.equal(again.diskId, stored.diskId);
+  assert.equal(makes(), 1, "the stored disk is waited for, never made again");
+  assert.deepEqual(await workspaceDiskOf(env.store, "team-a"), { diskId: stored.diskId }, "pending cleared once Archil reads it available");
+});
+
+test("a workspace's disk is its own: another workspace, or a request with none, that names it in archil_disk is refused at the launch check and the claim", async (t) => {
+  const env = await setup(t);
+  const ours = (await env.call("ensureWorkspaceDisk", "team-a")).workspace_disk.disk_id;
+  const theirs = (await env.call("ensureWorkspaceDisk", null)).workspace_disk.disk_id;
+  assert.equal(await workspaceOfDisk(env.store, ours), "team-a");
+  assert.equal(await workspaceOfDisk(env.store, theirs), null);
+  assert.equal(await workspaceOfDisk(env.store, "dsk-0000000000000bad"), undefined);
+  assert.equal(await launchDiskHolder(env.store, ours, "team-a"), "yours");
+  assert.equal(await launchDiskHolder(env.store, ours, "team-b"), "theirs", "naming it first binds nothing");
+  assert.equal(await launchDiskHolder(env.store, ours, null), "theirs");
+  assert.equal(await launchDiskHolder(env.store, theirs, null), "yours");
+  assert.equal(await launchDiskHolder(env.store, theirs, "team-b"), "theirs");
+  assert.equal(await launchDiskHolder(env.store, ours, "team-b"), "theirs", "and still not, asked again");
+
+  await assert.rejects(env.routes.checkLaunchDisk(ours, { launch: { workspace: "team-b" } }), (error) => error instanceof ApiError && error.code === "input_invalid" && /Archil has no disk/.test(JSON.stringify(error.extra)));
+  await env.routes.checkLaunchDisk(ours, { launch: { workspace: "team-a" } });
+
+  const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: env.control.fetch };
+  const claimStore = { settings: env.store.settings, runs: { list: async () => [], workspace: async () => "team-b" }, agents: { workspace: async () => "team-b" } };
+  await assert.rejects(runDiskOf({ store: claimStore, agentId: "agent-b", runId: "run-b", launch: { diskId: ours, kind: "launch" }, control }), (error) => error instanceof ArchilClaimRefused && /Archil has no disk/.test(error.message));
+});
+
+test("an ensure whose layout fails keeps the disk the workspace's, and the next one lays it out", async (t) => {
   const env = await setup(t);
   const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: env.control.fetch };
   const failing = Object.assign(new FakeArchilDisk(), { putObject: async () => { throw Object.assign(new Error("the disk's endpoint was not reached"), { status: 503 }); } });

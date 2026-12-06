@@ -6,12 +6,14 @@
 // The disk is made on request (ensureWorkspaceDisk: POST /v2/workspace/disk, for a new workspace or one that has run for
 // a while), never as a side effect of a read. It is named agentrun-<server id>-<part> (workspaceDiskNameOf), idempotent by
 // that name, and stored on the workspace (workspaceDiskOf), as an agent's own disk is stored on the agent: made, stored
-// as pending, waited for until Archil reads it available, then stored plain. Its layout is made the same way every time:
+// as pending, waited for until Archil reads it available, then stored plain. It is stored before its id is answered
+// anywhere, and from then on it is that workspace's alone: a run of another workspace that names it in `archil_disk` is
+// refused at its launch and its claim as a disk Archil does not have (archil-settings.ts launchDiskHolder). Its layout is made the same way every time:
 // a folder that is there is left as it is, and an instruction file that is there is never replaced (a create that only
 // lands where nothing is), so an ensure run again on a workspace whose people edited desk/AGENTS.md keeps their words.
 // The plan's disk limit refuses in words. Neither the key nor a token is in any error.
 import { createHash } from "node:crypto";
-import { ARCHIL_DISK_ID, ARCHIL_SETTINGS_KEY, serverIdOf } from "../archil-settings.js";
+import { ARCHIL_DISK_ID, serverIdOf, workspaceDiskKey } from "../archil-settings.js";
 import type { Settings } from "../store/index.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import { ArchilDiskLimit, availableDisk, ensureDisk } from "./archil-disks.js";
@@ -53,8 +55,7 @@ export interface WorkspaceDisk {
   readonly pending?: true;
 }
 
-/** The settings key workspace `workspace`'s disk is stored under (null: the server's requests that carry no workspace). */
-export const workspaceDiskKey = (workspace: string | null): string => `${ARCHIL_SETTINGS_KEY}.workspace-disk${workspace === null ? "" : `.${workspace}`}`;
+export { workspaceDiskKey };
 
 /** The disk stored on `workspace`, or undefined when it has none yet. */
 export async function workspaceDiskOf(store: { settings: Pick<Settings, "get"> }, workspace: string | null): Promise<WorkspaceDisk | undefined> {
