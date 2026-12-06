@@ -12,6 +12,7 @@
 // off by default, and then on the agent's and tools' spans alone, redacted and capped); no attribute below carries any.
 // Nor is a name the model wrote, as written: a refused call is unnamed, and any other name is cut (tracedEvent,
 // tracedModel).
+import { headCut, type Redact } from "../runner/redact.js";
 import { normalizeUsage, otelUsage, type OtelUsage } from "@parcha/agentrun-import";
 import type { AdapterEvent, Ended, ModelUsage } from "@parcha/agentrun-kernel";
 import { redactSecrets } from "../learn/secrets.js";
@@ -107,9 +108,9 @@ export const contentEvent = (event: TraceEvent): boolean => event.type === "text
 export const WRITTEN_MAX = 64;
 
 /** A name the model wrote, as a span may carry it: through the runner's redactor (every secret it holds cut), then cut at
- *  WRITTEN_MAX. */
-export function written(name: string, redact?: (text: string) => string): string {
-  const cut = redact ? redact(name) : name;
+ *  WRITTEN_MAX. The redactor reads its head alone (headCut), never a whole name of megabytes a run's process posts. */
+export function written(name: string, redact?: Redact): string {
+  const cut = redact ? headCut(redact, name, WRITTEN_MAX) : name;
   return cut.length > WRITTEN_MAX ? cut.slice(0, WRITTEN_MAX) : cut;
 }
 

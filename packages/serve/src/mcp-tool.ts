@@ -10,7 +10,9 @@ export const MAX_TEXT = 64 << 10;
 export type Call = { method: "GET" | "POST" | "PUT"; path: string; query?: Json; body?: Json; headers?: Record<string, string> };
 /** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
 export type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
-export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; origin: string; version: string; requestId: string };
+/** What a tool or an extension's method works with: a route's answer, as the caller; another tool's result, as the
+ *  caller would get it; and the caller's client capabilities (2026-07-28; none for an older client). */
+export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; tool: (name: string, args: Json) => Promise<Json>; client: Json; origin: string; version: string; requestId: string };
 export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json> };
 
 /** An argument the tool cannot take: answered as the routes answer a body they refuse (422, by field). */

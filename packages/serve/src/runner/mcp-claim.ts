@@ -67,7 +67,9 @@ import { EndpointRefused, REFRESH_REQUEST_MS, refreshed, refused, RequestUnsent,
 import { type McpCredentials, type McpPin } from "../mcp-gateway.js";
 import { type PinListing, pinFirst } from "../mcp-pin-first.js";
 import { mcpNameOf } from "../tool-names.js";
-import { runMcp } from "../mcp-workspace.js";
+import { mcpRowWorkspace, runMcp } from "../mcp-workspace.js";
+import type { VaultLease } from "../onepassword/lease.js";
+import { holdsRef, refIn, resolveSlots, type SecretAudit } from "../onepassword/resolve.js";
 import { outsideWorkspace } from "../workspace-scope.js";
 import { composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
 import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery } from "../composio-preset.js";
@@ -90,6 +92,17 @@ const credentialValues = (headers: Record<string, string>): string[] =>
 
 /** Whether two sealed credentials are the same bytes (none equals none). */
 const sameSealed = (a: Uint8Array | null, b: Uint8Array | null): boolean => (a === null || b === null ? a === b : Buffer.from(a).equals(Buffer.from(b)));
+
+/** What resolves a server's referenced headers for a claim (mcpClaim's `vault`). */
+export interface McpVault {
+  lease(): VaultLease;
+  carry(values: readonly string[]): void;
+  audit(lines: readonly SecretAudit[]): void;
+}
+
+/** How long a header whose reference 1Password refused waits before the next call asks again, so a run calling on a
+ *  refused server does not ask 1Password at every call. */
+const VAULT_RETRY_MS = 30_000;
 
 /** A claim the MCP step refused, in the words a person reads: nothing was sent. */
 export class McpClaimRefused extends ClaimRefused {
@@ -136,6 +149,10 @@ export interface McpClaimOptions {
    *  server's handed one at the claim and at each fresh()) is held by them as it is handed over, before any call carries
    *  it. None: the gateway's per-call scrub alone. */
   hold?: (values: string[]) => void;
+  /** The claim's 1Password (onepassword/): a header the owner saved as a reference (`op://…`, `op-env://…`) is resolved
+   *  through `lease`, its value carried (`carry`, the run's redactor, before anything sends it) and each grant or refusal
+   *  written to the run's timeline (`audit`). None: such a header's server is refused unsent, in words. */
+  vault?: McpVault;
   /** For tests: the timer a github_app token's refresh and expiry are armed on. */
   githubTimer?: GithubTimer;
   /** For tests: the timer a wait on another claim's refresh lease, and its next read of the row, are armed on. */
@@ -190,7 +207,10 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   let released = false;
   /** What each pinned server's entry was opened from (its row's url, auth and credential time, and an OAuth token's end
    *  on this claim's clock), which check() compares the row's stamp with. */
-  const stamps = new Map<string, { url: string; auth: string; changedAt: number | null; end?: number; until?: number | null }>();
+  const stamps = new Map<string, { url: string; auth: string; changedAt: number | null; end?: number; until?: number | null; vault?: { retryAt?: number } }>();
+  /** Each referenced header's last outcome, by `<server>\u0000<header>`: an audit line is written when it changes (a first
+   *  grant, a refusal, a grant again), never at every call that reads it again. */
+  const audited = new Map<string, string>();
   /** The servers check() found removed: nothing (a github_app token's refresh among it) puts their entry back. */
   const gone = new Set<string>();
   /** The servers the API-only origin list refused when last opened (offApiOnlyMcpOrigins: per_run, or a sealed credential
@@ -274,10 +294,36 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     return kept;
   };
 
+  /** A shared server's headers with each reference (onepassword/refs.ts) resolved through the claim's lease: the entry's
+   *  headers, or its calls refused unsent naming each header refused and why. A reference resolves only in a credential
+   *  the owner's session saved on a shared server: a workspace's own row (one the API token may seal) never reads the
+   *  operator's 1Password. The server is read again at every call (check: `vault`), so a token removed or revoked, or a
+   *  value past the lease's time, reaches the next call. */
+  const vaultHeaders = async (name: string, row: McpServerRow, headers: Record<string, string>, query: Record<string, string> | undefined): Promise<{ headers?: Record<string, string>; unopened?: string; query?: Record<string, string> }> => {
+    const stamp = stamps.get(name);
+    if (mcpRowWorkspace(row.sealedAs ?? row.name) !== undefined) return { unopened: `${name}: a workspace's server can't read this server's 1Password; save its headers as values` };
+    if (!options.vault) return { unopened: `${name}: its headers name 1Password references, and this runner has no 1Password` };
+    const got = await resolveSlots(headers, { lease: options.vault.lease(), carry: options.vault.carry, to: `mcp:${name}` });
+    const changed = got.audit.filter((line) => {
+      const key = `${name}\u0000${line.name}`;
+      const outcome = line.outcome === "granted" ? "granted" : `refused:${line.reason}`;
+      if (audited.get(key) === outcome) return false;
+      audited.set(key, outcome);
+      return true;
+    });
+    if (changed.length) options.vault.audit(changed);
+    const refused = Object.entries(got.refused);
+    if (stamp) stamp.vault = refused.length ? { retryAt: now() + VAULT_RETRY_MS } : {};
+    if (refused.length) return { unopened: `${name}: ${refused.map(([header, why]) => `its ${header} header from 1Password was refused (${why})`).join("; ")}` };
+    return { headers: got.values, ...(query ? { query } : {}) };
+  };
+
   /** One pinned server's credential, opened, refreshed when due (awaited for an expired token; behind it for one near
    *  its expiry, at the claim and before a call alike). `again`: a row another claim's refresh left,
    *  opened as it is, never refreshed from here once more. */
-  const open = async (name: string, pinnedUrl: string, again?: McpServerRow): Promise<{ awaited: boolean }> => {
+  /** A server's referenced headers, opened and held back to be resolved with the rest of a fresh()'s (`later`). */
+  type Later = { refs: string[]; resolve: () => Promise<void> };
+  const open = async (name: string, pinnedUrl: string, again?: McpServerRow, later?: Later[]): Promise<{ awaited: boolean }> => {
     const row = again ?? (await getMcpServer(store, name));
     // Forgotten since the pin: its entry goes (an earlier open's URL and headers with it), so the gateway finds no URL
     // for it and refuses its calls unsent.
@@ -330,7 +376,16 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     const opened = openMcpRow(sealKey, row);
     if (!("credential" in opened)) return entry(opened.unusable === "none" ? {} : { unopened: UNUSABLE.damaged }), { awaited: false };
     const credential = opened.credential;
-    if (credential.type === "headers") return entry({ headers: { ...credential.headers }, ...(query ? { query } : {}) }), { awaited: false };
+    if (credential.type === "headers") {
+      if (!holdsRef(credential.headers)) return entry({ headers: { ...credential.headers }, ...(query ? { query } : {}) }), { awaited: false };
+      if (later) {
+        // A shared row's references only, as vaultHeaders reads them: a workspace's row is refused before the lease.
+        const refs = mcpRowWorkspace(row.sealedAs ?? row.name) === undefined ? Object.values(credential.headers).flatMap((text) => refIn(text)?.ref ?? []) : [];
+        later.push({ refs, resolve: async () => entry(await vaultHeaders(name, row, credential.headers, query)) });
+        return { awaited: false };
+      }
+      return entry(await vaultHeaders(name, row, credential.headers, query)), { awaited: false };
+    }
     const oauth = credential as OAuthCredential;
     if (oauth.expired) return entry({ unopened: UNUSABLE.signedOut }), { awaited: false };
     const set = oauth.set;
@@ -483,7 +538,14 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     if (!pin || released) return;
     perRunRead = undefined;
     let awaited = false;
-    for (const [name, pinned] of Object.entries(pin)) if ((await open(name, pinned.url)).awaited) awaited = true;
+    // Each server opened as before, its headers' 1Password references held back, then told to the claim's lease all at
+    // once before any is read: an Environment two servers share is read once and keeps each one's variable.
+    const later: Later[] = [];
+    for (const [name, pinned] of Object.entries(pin)) if ((await open(name, pinned.url, undefined, later)).awaited) awaited = true;
+    if (later.length) {
+      options.vault?.lease().expect(later.flatMap((one) => one.refs));
+      for (const one of later) await one.resolve();
+    }
     // A refresh waited on: the claim may have moved on meanwhile; never start (or go on with) a loop it no longer holds.
     if (awaited) await confirm(store, claim);
   };
@@ -521,7 +583,11 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     // the row changed (the owner signed in again or replaced it) or another claim moved its token: never refreshed once
     // more on its own, since a refresh that left may already have spent the refresh token.
     const unopened = credentials[name]?.unopened !== undefined;
-    const due = moved || (!unopened && stamp.auth === "oauth" && left !== null && left <= REFRESH_MARGIN_MS);
+    const due = moved || (!unopened && stamp.auth === "oauth" && left !== null && left <= REFRESH_MARGIN_MS)
+      // A server whose headers came from 1Password: opened again at every call through the lease (which holds the values,
+      // so this reads the token's row and no more), so a disconnect or a revoked token reaches the next call; one refused
+      // asks again only after VAULT_RETRY_MS.
+      || (was?.vault !== undefined && (was.vault.retryAt === undefined || now() >= was.vault.retryAt));
     if (!changed && !due) return;
     let going = reopening.get(name);
     if (!going) {

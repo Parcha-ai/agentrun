@@ -36,6 +36,7 @@ export const ENTRIES = {
   "runner/code-wasm-worker": "serveFile",
   "runner/conformance/child": "serveFile",
   "runner/run-child": "serveFile",
+  "runner/run-cut-worker": "serveFile",
   secrets: "serveFile",
   "store/sqlite/worker": "serveFile",
   "workspace/grep-worker": "serveFile",
@@ -54,6 +55,7 @@ export const ENTRIES = {
   "runner/claim-secrets": "docker/image-custody-check.mjs",
   "runner/meta-tools": "docker/script-jail-check.mjs",
   "runner/script-jail": "docker/script-jail-check.mjs",
+  "runner/subreaper": "docker/exec-window-check.mjs --run",
   templates: "a derived image's templates step (readPackages)",
 };
 

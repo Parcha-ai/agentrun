@@ -15,6 +15,9 @@
 // unopened refusal, the URL check per call, the scrub of each call's credentials held only while that call is out, prices
 // on the run's one ledger and the not-metered booking on the run's root.
 import { type HeldRedact, mustHold } from "./redact.js";
+import { auditWriter } from "../onepassword/audit.js";
+import { leaseFor } from "../onepassword/lease.js";
+import { withSecrets } from "../secrets.js";
 import type { HostTool } from "@parcha/agentrun-kernel";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
@@ -54,7 +57,7 @@ export interface McpForClaimOptions {
   /** The one store: the registry's rows, the run's pin row and its run row (the epoch), the GitHub App's settings, and
    *  where it is (Store.where: the claims waiting on a server's refresh lease meet by it); for a run whose revision has
    *  no pin, its revision and the registry a listing reads (its sign-in state, flush). */
-  readonly store: Pick<Store, "mcp" | "mcpOauth" | "runs" | "settings" | "triggerSettings" | "where" | "agents" | "flush">;
+  readonly store: Pick<Store, "mcp" | "mcpOauth" | "runs" | "settings" | "triggerSettings" | "where" | "agents" | "flush" | "sealedKeys">;
   /** The runner's seal key (the server's): always present (seal-key.ts boots one before any claim), so the claim's sealed
    *  credentials always open; there is no no-seal-key path here (E6). */
   readonly sealKey: Buffer;
@@ -97,6 +100,9 @@ export interface McpForClaimOptions {
   readonly media?: { readonly env: NodeJS.ProcessEnv; readonly web?: WebFake; readonly slots?: SaveSlots };
   /** Each credential value the claim opens, refreshes or mints, for the run's redactors (mcp-claim.ts `hold`). */
   readonly hold?: (values: string[]) => void;
+  /** The runner's environment, where its own OP_SERVICE_ACCOUNT_TOKEN (over the one saved in Settings) and a fake
+   *  1Password (AGENTRUN_1PASSWORD_FAKE) are read: the process's own, its secrets read by name, when not given. */
+  readonly vaultEnv?: NodeJS.ProcessEnv;
   /** The run's redactor, after each call's own scrub on every text its gateway answers or files (mcp-gateway.ts
    *  McpGatewayOptions.redact). Required, and one that holds keys (heldRedactor): a claim's MCP given none throws before
    *  it opens or mints anything, and never answers past the run's redactor. */
@@ -179,6 +185,10 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   // signal aborts.
   const held = new AbortController();
   const githubApp = options.githubAppAccess ? await options.githubAppAccess(options.store, options.sealKey, options.launchInput) : undefined;
+  const writeAudit = auditWriter(options.harness);
+  // The runner's 1Password names (its own token, the fake's fixture): the lease's, and the fallback listing's for a revision
+  // with no pin (vaultEnvOf takes those names alone).
+  const vaultEnv = options.vaultEnv ?? withSecrets(process.env);
   let step: McpClaimStep;
   try {
     step = await mcpClaim({
@@ -188,7 +198,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       sealKey: options.sealKey,
       signal: held.signal,
       // A run whose revision has no pin (one made before the upgrade) pins it here, listing as a save does.
-      pinListing: registryListing(options.store, options.sealKey, { loopback: options.loopback === true, own: options.own ?? [], ...(options.network ? { network: options.network } : {}), ...(githubApp ? { githubApp } : {}), ...(options.githubMcpOrigin ? { appOrigin: options.githubMcpOrigin } : {}), ...(options.composioMcpOrigin ? { composioOrigin: options.composioMcpOrigin } : {}) }),
+      pinListing: registryListing(options.store, options.sealKey, { vault: vaultEnv, loopback: options.loopback === true, own: options.own ?? [], ...(options.network ? { network: options.network } : {}), ...(githubApp ? { githubApp } : {}), ...(options.githubMcpOrigin ? { appOrigin: options.githubMcpOrigin } : {}), ...(options.composioMcpOrigin ? { composioOrigin: options.composioMcpOrigin } : {}) }),
       ...(options.bounds ? { bounds: options.bounds } : {}),
       ...(options.network ? { network: options.network } : {}),
       ...(options.loopback ? { loopback: true } : {}),
@@ -198,6 +208,13 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       ...(options.composioMcpOrigin ? { composioMcpOrigin: options.composioMcpOrigin } : {}),
       ...(options.githubTimer ? { githubTimer: options.githubTimer } : {}),
       ...(options.hold ? { hold: options.hold } : {}),
+      // A header saved as a 1Password reference: resolved through the claim's one lease (shared with its other uses),
+      // carried into the run's redactor before it is sent, and each grant or refusal on the run's timeline.
+      vault: {
+        lease: () => leaseFor(options.claim, { store: options.store, sealKey: options.sealKey, env: vaultEnv }),
+        carry: (values) => redact.carry(options.claim.runId, values),
+        audit: (lines) => void writeAudit(lines),
+      },
     });
   } catch (error) {
     held.abort();
@@ -306,6 +323,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         call: async (args, context) => {
           // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
           const sending = (context as { sending?: () => Promise<string | undefined> }).sending;
+          // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
+          // written now, before the call they are for.
+          await writeAudit([]);
           const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },
@@ -331,7 +351,12 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       await step.fresh();
       return unconnectedNow();
     },
-    settleOpen: () => gateway.settleOpen(),
+    // Before the run's end or park is written (the spec's beforeRelease), the grants not written yet are: a claim opens
+    // its servers before the run's root exists, and a run that makes no MCP call would otherwise drop them.
+    settleOpen: async () => {
+      await gateway.settleOpen();
+      await writeAudit([]);
+    },
     release: () => held.abort(),
   };
 }

@@ -23,9 +23,12 @@
 // The server reads the journal, never anything in its own memory.
 //
 // The journal contract (the runner writes it; the server reads it):
-//   computer.held, `{ state, at, minutes, by?, why? }`: "waiting" (the computer is up, the agent not started), "started"
+//   computer.held, `{ state, at, minutes, by?, why?, kept? }`: "waiting" (the computer is up, the agent not started), "started"
 //     (row `by` started it), "ended" (the agent is done or was stopped; the run keeps the computer), "released" (row `by` released it, or
 //     `why`: "timeout" when no call came for `minutes`, "lost" when the claim that held it was lost and its computer with it).
+//     An entry of the state it already has, with `kept` (how many), starts the count again from its `at`: no call came
+//     for `minutes`, but processes the owner started in the background (process.start) still ran, or (`kept` 0) the
+//     last of them had ended since the last check (runner/held-run.ts).
 //   computer.call (the channel's, computer-channel.ts): each owner call starts the hold's `minutes` again from its `at`.
 // The rows: computer_start `{}`, computer_release `{}`.
 import { CALL_KIND } from "./computer-channel.js";
@@ -114,5 +117,7 @@ export const heldWords = {
   stopped: (minutes: number) => `The agent was stopped. The run keeps its computer until its owner releases it, or ${minutes} minutes pass with no call`,
   released: "The owner released the computer",
   timeout: (minutes: number) => `The computer was let go: no call came from its owner for ${minutes} minutes`,
+  kept: (minutes: number) => `The computer is kept: no call came from its owner for ${minutes} minutes, but a process they started in the background still runs. It is let go once none runs and no call came for ${minutes} minutes`,
+  keptAfterEnd: (minutes: number) => `The computer is kept for ${minutes} more minutes: the processes its owner started in the background have ended, and they have that long to read what they left`,
   lost: "The computer was let go: the runner that held it lost the run",
 };

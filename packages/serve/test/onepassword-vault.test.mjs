@@ -147,3 +147,40 @@ test("a check whose stop was already given asks 1Password nothing and answers at
   assert.deepEqual([stopped.state, stopped.reason], ["not_checked", "the check was stopped before 1Password was asked"]);
   assert.ok(Date.now() - started < 5_000);
 });
+
+test("a failure drops only the client it came from: a late failure on an older client leaves the one made since, so no read signs in again for nothing", async () => {
+  // Each client's resolveAll waits until the test settles it, so the order of failures is the test's.
+  const made = [];
+  const maker = async () => {
+    const pending = [];
+    const client = { name: `client-${made.length + 1}`, pending, secrets: { resolveAll: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) } };
+    made.push(client);
+    return client;
+  };
+  const answer = { individualResponses: { "op://v/i/f": { content: { secret: "a-value-long-enough" } } } };
+  const ref = refs("op://v/i/f");
+  const reader = vaultReader("a-token", maker);
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  // Ops 1 and 2 share client A.
+  const op1 = reader.resolve(ref).catch((error) => error);
+  const op2 = reader.resolve(ref).catch((error) => error);
+  await turn();
+  assert.equal(made.length, 1);
+  assert.equal(made[0].pending.length, 2);
+  // Op 1 fails on A: A is dropped, and op 3 makes client B.
+  made[0].pending[0].reject(new Error("A failed"));
+  assert.ok((await op1) instanceof VaultFailure);
+  const op3 = reader.resolve(ref);
+  await turn();
+  assert.equal(made.length, 2, "B made after A's failure");
+  // Op 2's late failure on A must not drop B.
+  made[0].pending[1].reject(new Error("A failed late"));
+  assert.ok((await op2) instanceof VaultFailure);
+  made[1].pending[0].resolve(answer);
+  assert.equal((await op3).get("op://v/i/f").value, "a-value-long-enough");
+  const op4 = reader.resolve(ref);
+  await turn();
+  assert.equal(made.length, 2, "op 4 reuses B: the maker called twice, not three times");
+  made[1].pending[1].resolve(answer);
+  assert.equal((await op4).get("op://v/i/f").value, "a-value-long-enough");
+});

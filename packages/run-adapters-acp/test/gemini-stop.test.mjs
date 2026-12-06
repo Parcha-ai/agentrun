@@ -2,7 +2,8 @@
 // stop has none, and the model proxy counts what streamed and the thinking budget that never did. What streamed is the
 // parts' content (text, thought summaries, function calls), never Gemini's framing around each piece (its candidate,
 // usage and model fields, many times the text's bytes); the thinking it was not shown is its output bound, which the
-// proxy counts at most at a Gemini model's speed (GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST) for the time it was open.
+// proxy counts at most at a Gemini model's speed (GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST) for the time it was open, and only
+// while none of its content streamed: once some did, the stop counts that content.
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
@@ -39,35 +40,57 @@ test("the Gemini policy reads each event's content (text, thoughts, a function c
   assert.equal(policy.outputTokensPerSecondMost(body()), GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST, "a Gemini model's speed");
 });
 
-test('an agy request stopped part way counts the content it streamed, not the bytes of Gemini\'s frames, and the unshown thinking at most a Gemini model\'s speed for the time it was open', { timeout: 30_000 }, async (t) => {
-  const pieces = Array.from({ length: 40 }, (_, i) => `word${String(i).padStart(2, '0')} `);
-  const stream = frame([{ text: 'Planning the essay.', thought: true }]) + pieces.map((text) => frame([{ text }])).join('');
+/** An agy request streamed up to `stream`, its client gone `atMs` after the request left (the proxy's clock, moved on by
+ *  the test): what the proxy tells the host, and how it ended. */
+async function escAt(t, stream, atMs) {
+  let now = 1_000_000;
   const holding = async (_url, init) => new Response(new ReadableStream({
     start(c) { c.enqueue(new TextEncoder().encode(stream)); init.signal.addEventListener('abort', () => c.error(new Error('aborted')), { once: true }); },
   }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   let report;
   const done = new Promise((resolve) => (report = resolve));
-  const p = await startModelProxy({ policy: geminiPolicy({ model: MODEL, tools: ['echo'] }), model: MODEL, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: () => 0.001, log: () => {}, hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: holding }, KEY);
+  const p = await startModelProxy({ policy: geminiPolicy({ model: MODEL, tools: ['echo'] }), model: MODEL, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: () => 0.001, now: () => now, log: () => {}, hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: holding }, KEY);
   t.after(() => p.close());
   const { hostname, port } = new URL(p.url);
-  const started = Date.now();
   await new Promise((resolve) => {
     const req = request({ host: hostname, port, method: 'POST', path: `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, headers: { 'content-type': 'application/json', 'x-goog-api-key': KEY } }, (res) => {
       let read = 0;
-      res.on('data', (chunk) => { read += chunk.length; if (read >= Buffer.byteLength(stream)) setTimeout(() => { req.destroy(); resolve(); }, 1_000); });
+      res.on('data', (chunk) => { read += chunk.length; if (read >= Buffer.byteLength(stream)) { now += atMs; req.destroy(); resolve(); } });
       res.on('error', resolve);
     });
     req.on('error', resolve);
     req.end(JSON.stringify(body()));
   });
-  const { usage, ended } = await done;
-  const openMs = Date.now() - started;
-  const content = Buffer.byteLength('Planning the essay.') + pieces.reduce((sum, text) => sum + Buffer.byteLength(text), 0);
-  assert.ok(Buffer.byteLength(stream) > content * 10, `setup: the frames are many times their text: ${Buffer.byteLength(stream)} bytes for ${content}`);
+  return done;
+}
+
+// Gemini 4 Neon at $3 a million input tokens and $15 a million output tokens, its 4,000 input tokens, and the stop's
+// 1,024-token allowance, within its 65,535 (the kernel's stoppedPrice, as serve's cap gives it).
+const stoppedUsd = (tokens) => 4_000 * 3 / 1e6 + Math.min(65_535, tokens + 1_024) * 15 / 1e6;
+
+// A dogfood run's figures: agy stopped 6 s and 14 s in, after its thought summary and its text began, booked $0.26 and
+// $0.31 where a whole turn cost $0.008: the time it was open at a Gemini model's speed, booked as the price.
+for (const atMs of [6_000, 14_000]) {
+  test(`an agy request stopped ${atMs / 1000} s in, after its thought summary and text streamed, counts the content it streamed (not Gemini's frames) and nothing of the time it was open: cents`, { timeout: 30_000 }, async (t) => {
+    const pieces = Array.from({ length: 40 }, (_, i) => `word${String(i).padStart(2, '0')} `);
+    const stream = frame([{ text: 'Planning the essay.', thought: true }]) + pieces.map((text) => frame([{ text }])).join('');
+    const { usage, ended } = await escAt(t, stream, atMs);
+    const content = Buffer.byteLength('Planning the essay.') + pieces.reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+    assert.ok(Buffer.byteLength(stream) > content * 10, `setup: the frames are many times their text: ${Buffer.byteLength(stream)} bytes for ${content}`);
+    assert.equal(ended.end, 'stopped', JSON.stringify(ended));
+    assert.equal(usage.stoppedAfterBytes, content, `what streamed is its content: ${JSON.stringify(usage)}`);
+    assert.equal(ended.streamedTokens, content, `its content, and nothing of ${atMs / 1000} s at a Gemini model's speed: ${JSON.stringify(ended)}`);
+    assert.ok(stoppedUsd(ended.streamedTokens) < 0.05, `cents: $${stoppedUsd(ended.streamedTokens)}`);
+  });
+}
+
+test("an agy request stopped 6 s in with none of its content streamed (thinking it never showed) counts the unshown thinking at most a Gemini model's speed for the time it was open, never its 65,535 budget", { timeout: 30_000 }, async (t) => {
+  // Gemini's first frame says its usage and no part yet.
+  const stream = `data: ${JSON.stringify({ usageMetadata: { promptTokenCount: 4_000, totalTokenCount: 4_000 }, modelVersion: MODEL, responseId: 'resp-0123456789abcdef' })}\r\n\r\n`;
+  const { usage, ended } = await escAt(t, stream, 6_000);
   assert.equal(ended.end, 'stopped', JSON.stringify(ended));
-  assert.equal(usage.stoppedAfterBytes, content, `what streamed is its content: ${JSON.stringify(usage)}`);
-  const unshown = ended.streamedTokens - content;
-  assert.ok(unshown >= GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST && unshown <= Math.ceil((GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST * openMs) / 1000), `the unshown thinking, at most a Gemini model's speed for the ${openMs} ms it was open, never its 65,535 budget: ${JSON.stringify(ended)}`);
+  assert.equal(usage.stoppedAfterBytes, 0);
+  assert.equal(ended.streamedTokens, Math.ceil((GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST * 6_001) / 1000), `6 s, and the millisecond the clock rounds off, at 1,000 a second: ${JSON.stringify(ended)}`);
 });
 
 // Both at once, on the proxy agy runs behind (its policy with the replies it keeps, its fetch the keeper's): a stopped
