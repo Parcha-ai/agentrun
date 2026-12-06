@@ -360,6 +360,8 @@ __all__ = [
     "EnrollRemoteConnectorResponse",
     "EnsureWorkspaceDiskResponse",
     "EnsureWorkspaceDiskResponseWorkspaceDisk",
+    "ExecHeldComputerBody",
+    "ExecHeldComputerResponse",
     "ExternalRef",
     "Features",
     "FeaturesAgents",
@@ -3813,6 +3815,7 @@ class _RunSummaryComputerHeldRequired(TypedDict):
 class RunSummaryComputerHeld(_RunSummaryComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class RunSummarySdk(TypedDict):
@@ -4546,6 +4549,21 @@ class CallHeldComputerResponseObject2(TypedDict):
 class CallHeldComputerResponseObject2Error(TypedDict):
     code: str
     message: str
+
+
+class _ExecHeldComputerBodyRequired(TypedDict):
+    argv: list[str]
+
+
+class ExecHeldComputerBody(_ExecHeldComputerBodyRequired, total=False):
+    cwd: str
+    env: dict[str, str]
+
+
+class ExecHeldComputerResponse(TypedDict):
+    id: Id
+    process_id: str
+    pid: int | None
 
 
 GetHeldComputerResponse: TypeAlias = "GetHeldComputerResponseObject1 | GetHeldComputerResponseObject2"
@@ -6796,6 +6814,7 @@ class _RunComputerHeldRequired(TypedDict):
 class RunComputerHeld(_RunComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class _RunLearningRequired(TypedDict):
@@ -13596,6 +13615,7 @@ OPERATIONS: dict[str, Operation] = {
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "callHeldComputer": Operation(method="POST", path="/computers/held/{id}/call", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13969,6 +13989,10 @@ class ComputersResource(Group):
     def call(self, id: str, body: CallHeldComputerBody, *, timeout: float | None = None) -> CallHeldComputerResponse:
         """Send a held computer one protocol call (POST /computers/held/{id}/call)."""
         return self._call("callHeldComputer", (id,), body, None, timeout=timeout)
+
+    def exec(self, id: str, body: ExecHeldComputerBody, *, timeout: float | None = None) -> ExecHeldComputerResponse:
+        """Start a command in the background on a held computer (POST /computers/held/{id}/exec)."""
+        return self._call("execHeldComputer", (id,), body, None, timeout=timeout)
 
     def get(self, id: str, *, timeout: float | None = None) -> GetHeldComputerResponse:
         """A held computer: where its start is, or the computer (GET /computers/held/{id})."""

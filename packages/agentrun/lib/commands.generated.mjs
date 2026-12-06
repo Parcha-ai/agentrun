@@ -1223,6 +1223,37 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "exec"
+    ],
+    "operationId": "execHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/exec",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "cwd",
+        "type": "string",
+        "required": false,
+        "description": "Where it runs, absolute or from the user's home. Absent: the computer's own."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Start a command in the background on a held computer"
+  },
+  {
+    "command": [
+      "computers",
       "get"
     ],
     "operationId": "getHeldComputer",

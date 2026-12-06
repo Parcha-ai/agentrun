@@ -74,6 +74,7 @@
     "listHeldComputers": ["computers", "list"],
     "getHeldComputer": ["computers", "get"],
     "callHeldComputer": ["computers", "call"],
+    "execHeldComputer": ["computers", "exec"],
     "releaseHeldComputer": ["computers", "release"],
     "archiveRun": ["runs", "archive"],
     "unarchiveRun": ["runs", "unarchive"],

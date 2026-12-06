@@ -1122,6 +1122,7 @@ export interface components {
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     learning?: {
@@ -1404,6 +1405,7 @@ export interface components {
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     sdk?: {
@@ -2915,6 +2917,18 @@ export interface operations {
       } | null;
       made: boolean;
       created: string[];
+    };
+  };
+  execHeldComputer: {
+    body: {
+      argv: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+    };
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      pid: number | null;
     };
   };
   finishChatGPTSignIn: {
