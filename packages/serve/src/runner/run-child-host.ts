@@ -1480,8 +1480,25 @@ export interface ChildLoopsOptions {
   readonly tracing?: Promise<GenAiTracing | undefined>;
 }
 
-/** The node and module a run's process starts with. */
-export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
+/** The runner's switch to start each run's process from the self-contained bundle (scripts/bundle-runner.mjs) in place of
+ *  tsc's file per module: `1` on, anything else off. Read from the runner's own environment once, at childLoops. */
+export const RUN_CHILD_BUNDLE_ENV = "AGENTRUN_RUN_CHILD_BUNDLE";
+/** Where the bundle's run-child is, from the package root. */
+export const RUN_CHILD_BUNDLE = "dist/runner-bundle/run-child.js";
+
+/** A runner told to start its runs from the bundle when none is built: refused at its start, in words, never a fallback. */
+export class RunChildBundleMissing extends Error {
+  override name = "RunChildBundleMissing";
+}
+
+/** The node and module a run's process starts with: dist/runner/run-child.js under dist/secrets.js, or with
+ *  AGENTRUN_RUN_CHILD_BUNDLE=1 the bundle's run-child under the same dist/secrets.js (the bundle imports that instance). */
+export const childArgv = (env: NodeJS.ProcessEnv = process.env): string[] => {
+  const bundled = env[RUN_CHILD_BUNDLE_ENV] === "1";
+  const entry = serveFile(bundled ? RUN_CHILD_BUNDLE : "dist/runner/run-child.js").pathname;
+  if (bundled && !existsSync(entry)) throw new RunChildBundleMissing(`${RUN_CHILD_BUNDLE_ENV}=1 names the run bundle, and ${RUN_CHILD_BUNDLE} is not built: run \`node scripts/bundle-runner.mjs\` in the serve package after its build, or unset ${RUN_CHILD_BUNDLE_ENV}`);
+  return [process.execPath, "--import", serveFile("dist/secrets.js").pathname, entry];
+};
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,
@@ -1560,7 +1577,9 @@ const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
  *  the runner (staysInRunner). */
 export function childLoops(options: ChildLoopsOptions): LoopFactory {
-  const given = options.isolation.kind === "uid" || options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
+  // The program each run's process starts with, decided once: a bundle asked for and not built refuses the start here.
+  const program = options.argv ?? childArgv();
+  const given =options.isolation.kind === "uid" || options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
   if (options.isolation.kind !== "uid" && options.subreaper !== false && process.platform === "linux" && given === undefined) {
     options.log(`runner: no ${SUBREAPER_PERL} to make each run's process its tree's subreaper: a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
   }
@@ -1595,7 +1614,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, options.log)("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
-      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login, reaper);
+      const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper);
       return own;
     },
   });

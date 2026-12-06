@@ -26,6 +26,7 @@ export const ENTRIES = {
   manifest: "export ./manifest",
   "template-source": "export ./template-source",
   cli: "launcher/agentrun-serve runs it",
+  "runner/bin": "the runner on its own: `agentrun-serve -- node dist/runner/bin.js --data D`",
   // What the server starts by path (serveFile in src/), each a worker or a process of its own.
   "cut-worker": "serveFile",
   "export-worker": "serveFile",
@@ -84,7 +85,8 @@ export async function stage(root = PACKAGE, out) {
   const dist = join(root, "dist");
   for (const entry of manifest.files) {
     if (!existsSync(join(root, entry))) continue;
-    cpSync(join(root, entry), join(out, entry), { recursive: true, filter: (source) => !(source.startsWith(`${dist}/`) && isScript(source) && statSync(source).isFile() && compiled(root, source)) });
+    // The run bundle (scripts/bundle-runner.mjs) is a local opt-in build, never packed.
+    cpSync(join(root, entry), join(out, entry), { recursive: true, filter: (source) => source !== join(dist, "runner-bundle") && !(source.startsWith(`${dist}/`) && isScript(source) && statSync(source).isFile() && compiled(root, source)) });
   }
   const missing = [...Object.keys(ENTRIES), ...Object.keys(ALONE)].filter((entry) => !existsSync(join(dist, `${entry}.js`)));
   if (missing.length) throw new Error(`pack-stage: the build left no ${missing.map((entry) => `dist/${entry}.js`).join(", ")}: build the package first`);

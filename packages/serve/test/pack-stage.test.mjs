@@ -37,7 +37,8 @@ test("each entry keeps its path under dist/, tsc's other JavaScript is left only
   for (const [entry, why] of Object.entries({ ...ENTRIES, ...ALONE })) assert.ok(written.includes(`dist/${entry}.js`), `dist/${entry}.js stays a file of its own (${why})`);
   const isScript = (file) => /\.m?js$/.test(file);
   const compiled = (file) => [".ts", ".tsx", ".mts", ".js", ".mjs"].some((extension) => existsSync(join(PACKAGE, "src", `${file.slice("dist/".length).replace(/\.m?js$/, "")}${extension}`)));
-  const built = walk(join(PACKAGE, "dist")).map((file) => relative(PACKAGE, file));
+  // The run bundle (scripts/bundle-runner.mjs) is a local opt-in build the stage never packs.
+  const built = walk(join(PACKAGE, "dist")).map((file) => relative(PACKAGE, file)).filter((file) => !file.startsWith("dist/runner-bundle/"));
   const kept = built.filter((file) => !(isScript(file) && compiled(file)));
   assert.ok(kept.some((file) => /^dist\/console\/assets\/index-.+\.js$/.test(file)), "the console's scripts are among the files kept");
   for (const file of kept) assert.ok(readFileSync(join(out, file)).equals(readFileSync(join(PACKAGE, file))), `${file} is in the stage as the build left it`);
