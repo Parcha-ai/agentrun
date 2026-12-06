@@ -32,16 +32,17 @@ export type HeldDecision = { readonly refused: string } | { readonly write: () =
 /** How the hold's wait ended: its state moved on (started, or released by the owner or its lapse), or `cut` settled first. */
 export type HeldWait = "moved" | "cut";
 
-/** Which of the processes `ids` still run on the computer: what keeps a hold past its count. */
-export type RunningProbe = (ids: readonly string[]) => Promise<readonly string[]>;
+/** Which of the processes `ids` still run on the computer: what keeps a hold past its count. `signal` aborts it once the
+ *  hold no longer waits on its answer. */
+export type RunningProbe = (ids: readonly string[], signal: AbortSignal) => Promise<readonly string[]>;
 
 /** How long the hold waits for the computer's process.list when its count runs out. */
 export const PROBE_MS = 15_000;
 
 /** The probe over the computer's client: process.list, every page, the given ids that read running. */
 export function runningOn(client: Pick<ComputerClient, "call">): RunningProbe {
-  return async (ids) => {
-    const listed = await listProcesses(client as ComputerClient, { signal: AbortSignal.timeout(PROBE_MS) });
+  return async (ids, signal) => {
+    const listed = await listProcesses(client as ComputerClient, { signal: AbortSignal.any([signal, AbortSignal.timeout(PROBE_MS)]) });
     if (!listed.ok) throw new Error(listed.error.message);
     return listed.value.filter((one) => one.running && ids.includes(one.id)).map((one) => one.id);
   };
@@ -99,8 +100,18 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
       if (left <= 0) {
         if (owned.size > 0 && running) {
           const asked = [...owned];
+          // The probe races the hold's changes: an owner's row (a start, a release), a call, or the cut moves this wait on
+          // at once, never after a slow process.list. A probe that loses the race is aborted and tells nothing (the owner's
+          // processes stay as they were), and the loop reads the hold again.
+          const stop = new AbortController();
+          const probed = running(asked, stop.signal).then((ids) => ({ ids }), () => ({ ids: undefined }));
+          const first = await Promise.race([probed, changed.then(() => undefined)]);
+          if (first === undefined) {
+            stop.abort();
+            continue;
+          }
           // A probe that fails tells nothing: every one asked is let go of, none kept, none seen to end.
-          const still = await running(asked).catch(() => undefined);
+          const still = first.ids;
           const ended = still ? asked.filter((one) => !still.includes(one)) : [];
           for (const one of still ? ended : asked) owned.delete(one);
           // Meanwhile a row moved the hold, the cut came, or a call started or touched it: the loop reads it again.
