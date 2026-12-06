@@ -679,7 +679,7 @@ test("archilLabels and recordedMount round-trip an agent's workspace with its vi
 	assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", view: true }) }), undefined, "a view goes with an agent's workspace alone");
 
 	const own = `${MOUNT.disk}:/${PANE_MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
-	const viewAt = (source, options = "ro,relatime") => `${source} /run/agentrun-view/disk fuse.archil rw 0 0\n${source} /ws fuse.archil ${options} 0 0`;
+	const viewAt = (source, options = "ro,relatime") => `${source} /mnt/agentrun-view/disk fuse.archil rw 0 0\n${source} /ws fuse.archil ${options} 0 0`;
 	const read = (lines) => archilReadBack({ mounts: `${own}\n${lines}\n`, epoch: 3, served: true, recorded });
 	assert.deepEqual(read(viewAt(`${MOUNT.disk}[${MOUNT.region}]`)), computer.readBackOf(PANE_MOUNT, 3), "the view, as the client shows a whole disk");
 	assert.deepEqual(read(viewAt(`${MOUNT.disk}:/`)), computer.readBackOf(PANE_MOUNT, 3));
@@ -693,7 +693,7 @@ test("archilMount with view: the helper's mount, then the package's view script 
 	const root = paneRoot();
 	assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released([{ id: "old", name: "old" }]), timeoutMs: 1000 }), ok(undefined));
 	assert.deepEqual(verbsOf(root), ["preflight", "mount", "view", "serve"]);
-	assert.deepEqual(root.calls[2].argv, ["sh", "-c", computer.ARCHIL_VIEW, "sh", MOUNT.disk, MOUNT.region, "/ws", "/run/agentrun-view/disk", "/usr/bin/archil"]);
+	assert.deepEqual(root.calls[2].argv, ["sh", "-c", computer.ARCHIL_VIEW, "sh", MOUNT.disk, MOUNT.region, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
 	assert.equal(root.calls[2].stdin, `${TOKEN}\n`);
 	for (const call of root.calls) noToken(call.argv, "an argv");
 	assert.ok(!computer.ARCHIL_VIEW.includes(TOKEN));
@@ -712,6 +712,19 @@ test("archilMount with view: the helper's mount, then the package's view script 
 	assert.match(failed.error.message, /^archil view in the computer failed \(exit 4\): .*read-only at \/ws/);
 	noToken(failed, "the view's failure");
 	assert.deepEqual(verbsOf(refused), ["preflight", "mount", "view"]);
+});
+
+test("the view's own archil client mounts the disk outside every folder computerd walks at its start (isolate.SystemSockets, probe.SocketRoots): a walk of the whole disk there, over the network, held every pane's hello past its timeout once the disk held a big tree", async () => {
+  const root = paneRoot();
+  assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released(), timeoutMs: 1000 }), ok(undefined));
+  const view = root.calls.find(({ argv }) => argv[2] === computer.ARCHIL_VIEW);
+  const at = view.argv[7];
+  const daemon = (path) => readFileSync(new URL(`../daemon/internal/${path}`, import.meta.url), "utf8");
+  const walked = [/const SystemSockets = "([^"]+)"/.exec(daemon("isolate/isolate.go"))[1], ...JSON.parse(`[${/var SocketRoots = \[\]string\{([^}]*)\}/.exec(daemon("probe/sockets.go"))[1]}]`)];
+  assert.ok(walked.includes("/run") && walked.includes("/workspace"), `the daemon's walked roots read: ${walked.join(" ")}`);
+  const under = walked.filter((folder) => at === folder || at.startsWith(`${folder}/`));
+  assert.deepEqual(under, [], `the view client's mountpoint ${at} is under no root computerd walks`);
+  assert.notEqual(at, computer.WORKSPACE_VIEW);
 });
 
 test("archilMount with view, its folder held: the server's takeover runs with boxGone (no other computer of this provider records the folder), then one more mount; a refused takeover, or none, mounts nothing and forces nothing", async () => {
