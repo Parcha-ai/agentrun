@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { assertNoCredential } from "../../../apps/console/credential-gate.mjs";
+import { assertArchiveContent, scanSourceContent } from "../../../scripts/release-content-checks.mjs";
 import { planImport, runImport } from "../dist/import.js";
 import { redactedAnswer, redactedCall } from "../dist/key-refusal.js";
 import { unstorable } from "../dist/learn/check.js";
@@ -152,4 +154,29 @@ from agentrun_connector.session_labels import label
 json.dump([label(title) for title in json.load(sys.stdin)], sys.stdout)
 `, connector], { input: JSON.stringify(["Example session", GHP]), encoding: "utf8" });
   assert.deepEqual(JSON.parse(output), ["Example session", null]);
+});
+
+const gateExample = "const title = 'Example session';";
+const gateToken = samples.get("github-token").text;
+
+test("source export flags a supported token in source text", () => {
+  const file = "packages/example/src/index.js";
+  assert.deepEqual(scanSourceContent(file, gateExample).findings, []);
+  assert.deepEqual(scanSourceContent(file, gateToken).findings.map(({ rule }) => rule), ["github_token"]);
+});
+
+test("archive verification rejects a supported token in packed text", () => {
+  const file = "package/dist/index.js";
+  assert.doesNotThrow(() => assertArchiveContent(gateExample, file));
+  assert.throws(() => assertArchiveContent(gateToken, file), {
+    message: /^GitHub token found in .*; content omitted$/,
+  });
+});
+
+test("the console release gate rejects a supported token in an asset", () => {
+  const asset = "assets/example.js";
+  assert.doesNotThrow(() => assertNoCredential(gateExample, asset));
+  assert.throws(() => assertNoCredential(gateToken, asset), {
+    message: /credential-shaped/,
+  });
 });
