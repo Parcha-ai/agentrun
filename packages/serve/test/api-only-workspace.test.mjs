@@ -210,6 +210,10 @@ const TABLE = {
   // computers are up for, its own alone (computers-running.test.mjs).
   listComputers: { method: "GET", path: "/v2/computers", served: true },
   listRunningComputers: { method: "GET", path: "/v2/computers/running", served: true },
+  // The workspace's own disk: here, in Mode 1, its read answers off to any workspace; one disk per workspace, and its
+  // make and layout, are tested in workspace-disk.test.mjs.
+  getWorkspaceDisk: { method: "GET", path: "/v2/workspace/disk", served: true },
+  ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
   // Composio's catalog, no workspace's row: api-only-composio-listing.test.mjs.
   listComposioToolkits: { catalog: true },
   listComposioTools: { catalog: true },

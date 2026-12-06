@@ -1075,6 +1075,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  question_asked_at?: string;
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1550,6 +1551,7 @@ export type Features = {
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
+    composio_max_tools?: number;
     composio_per_run: boolean;
   };
   tool_permissions?: boolean;
@@ -1860,6 +1862,19 @@ export type DiscoverNativeResponse = {
   }>;
 };
 
+/** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+export type EnsureWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+  } | null;
+  made: boolean;
+  created: Array<string>;
+};
+
 /** Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key}). */
 export type ForgetSignInResponse = {
   key: string;
@@ -1993,6 +2008,17 @@ export type GetSourceSyncResponse = {
       auth: string;
     }>;
   }>;
+};
+
+/** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+export type GetWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+  } | null;
 };
 
 /** List agents (GET /agents). */
@@ -3817,6 +3843,15 @@ export type GetPricesResponse = {
   }>;
 };
 
+/** The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants). */
+export type GetSecretGrantsResponse = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
+};
+
 /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
 export interface GetSuggestionParams {
   name?: string;
@@ -4329,6 +4364,22 @@ export type PutMcpPrivateHostsBody = {
 };
 export type PutMcpPrivateHostsResponse = {
   hosts: Array<string>;
+};
+
+/** Replace the keys granted to agents' panes from 1Password (PUT /settings/secret-grants). */
+export type PutSecretGrantsBody = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
+};
+export type PutSecretGrantsResponse = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
 };
 
 /** Turn Mode 2 on: run folders on Archil disks, one per agent (PUT /workspace/archil). */
@@ -8291,12 +8342,14 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   deleteAgentArchil: {"method":"DELETE","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   disconnectNative: {"method":"POST","path":"/agents/{agent_id}/native/disconnect","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   discoverNative: {"method":"POST","path":"/native/discover","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   forgetSignIn: {"method":"DELETE","path":"/agents/{agent_id}/sign-ins/{key}","pathParams":["agent_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgent: {"method":"GET","path":"/agents/{agent_id}","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":true},
   getAgentArchil: {"method":"GET","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getLearningLoop: {"method":"GET","path":"/agents/{agent_id}/learning/loop","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getNative: {"method":"GET","path":"/agents/{agent_id}/native","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSourceSync: {"method":"GET","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listAgents: {"method":"GET","path":"/agents","pathParams":[],"multiSegment":[],"query":["limit","cursor","archived"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningAudits: {"method":"GET","path":"/agents/{agent_id}/learning/audits","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningPromotions: {"method":"GET","path":"/agents/{agent_id}/learning/promotions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8376,6 +8429,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getLocalModel: {"method":"GET","path":"/settings/local-model","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getSecretGrants: {"method":"GET","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTemplateSample: {"method":"GET","path":"/templates/{template}/samples/{file}","pathParams":["template","file"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8396,6 +8450,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listSuggestions: {"method":"GET","path":"/suggestions","pathParams":[],"multiSegment":[],"query":["repo","status"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pullLocalModel: {"method":"POST","path":"/settings/local-model/pull","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putMcpPrivateHosts: {"method":"PUT","path":"/settings/mcp-servers/oauth/private-hosts","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  putSecretGrants: {"method":"PUT","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putWorkspaceArchil: {"method":"PUT","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   receiveHook_composio: {"method":"POST","path":"/hooks/composio/{hook}","pathParams":["hook"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/restore","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8539,6 +8594,8 @@ export function resources(call: Call) {
       disconnectNative: (agentId: string, options?: RequestOptions): Promise<DisconnectNativeResponse> => call("disconnectNative", [agentId], undefined, undefined, options),
       /** Discover existing native projects on this source machine without running a model (POST /native/discover). */
       discoverNative: (body: DiscoverNativeBody, options?: RequestOptions): Promise<DiscoverNativeResponse> => call("discoverNative", [], body, undefined, options),
+      /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+      ensureWorkspaceDisk: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
       /** Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key}). */
       forgetSignIn: (agentId: string, key: string, options?: RequestOptions): Promise<ForgetSignInResponse> => call("forgetSignIn", [agentId, key], undefined, undefined, options),
       /** One agent (GET /agents/{agent_id}). */
@@ -8551,6 +8608,8 @@ export function resources(call: Call) {
       getNative: (agentId: string, options?: RequestOptions): Promise<GetNativeResponse> => call("getNative", [agentId], undefined, undefined, options),
       /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
       getSourceSync: (agentId: string, options?: RequestOptions): Promise<GetSourceSyncResponse> => call("getSourceSync", [agentId], undefined, undefined, options),
+      /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+      getWorkspaceDisk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** List agents (GET /agents). */
       list: (params?: ListAgentsParams, options?: RequestOptions): Promise<ListAgentsResponse> => call("listAgents", [], undefined, params, options),
       /** The audit ledger of the agent's serving learned workflows (GET /agents/{agent_id}/learning/audits). */
@@ -8719,6 +8778,8 @@ export function resources(call: Call) {
       getModelGateway: (options?: RequestOptions): Promise<GetModelGatewayResponse> => call("getModelGateway", [], undefined, undefined, options),
       /** The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices). */
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
+      /** The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants). */
+      getSecretGrants: (options?: RequestOptions): Promise<GetSecretGrantsResponse> => call("getSecretGrants", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
       /** A file one of a template package's samples names (GET /templates/{template}/samples/{file}). */

@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
@@ -236,6 +236,30 @@ function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept
   return { fetch: fetcher, kept: () => kept, status: () => status };
 }
 
+/** A model's refusal, read from the end of its answer the tap kept (`kept`): the last message_delta, when its stop_reason
+ *  is `refusal` (an Anthropic model's classifier declined the request, which OpenRouter's Messages passes on), with its
+ *  stop_details, their explanation through `redact`. pi-ai reads a refusal as an error in the explanation's words; a
+ *  Messages client reads it as an answer. Undefined for any other end. */
+function refusalOf(kept: string, redact: Redact): { details?: unknown } | undefined {
+  for (const frame of kept.replace(/\r\n|\r/g, "\n").split("\n\n").reverse()) {
+    const data = frame.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice("data:".length).trimStart()).join("\n");
+    let event: { type?: unknown; delta?: { stop_reason?: unknown; stop_details?: unknown } };
+    try {
+      event = JSON.parse(data) as typeof event;
+    } catch {
+      // Not an event (a frame the window cut, a ping's comment): read on.
+      continue;
+    }
+    if (event?.type !== "message_delta") continue;
+    if (event.delta?.stop_reason !== "refusal") return undefined;
+    const details = event.delta.stop_details;
+    if (details === undefined || details === null) return {};
+    const explanation = (details as { explanation?: unknown }).explanation;
+    return { details: typeof explanation === "string" ? { ...(details as object), explanation: redact(explanation) } : details };
+  }
+  return undefined;
+}
+
 /** The provider's own error, read by its fields, from what the tap kept of its last answer: the error event its 200
  *  stream ended in (streamErrorOf), or its refusal by status (a 4xx before any stream: a request it will not take, a rate
  *  limit), whose body is its error object (OpenRouter's `{error: {code, message}}`, Messages' error) or, unread, no words
@@ -427,14 +451,20 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
             } else if (event.type === "text_end") send({ type: "content_block_stop", index: blockOf.get(at ?? -1) });
             else if (event.type === "done" || event.type === "error") {
               const message = (event.type === "done" ? event.message : event.error) ?? {};
-              if (event.type === "error") {
+              // A model's refusal (refusalOf), which pi-ai reads as an error, ends as the answer it is: its stop_reason and
+              // stop_details after the usage of what the model read, as Anthropic sends one. Claude Code shows it and goes
+              // on; read as an error, it asked again and every try was booked at its hold.
+              const refused = event.type === "error" && tap ? refusalOf(tap.kept(), redact) : undefined;
+              if (event.type === "error" && !refused) {
                 sendHeld();
                 sendError(redact(message.errorMessage ?? event.reason ?? "the model's request failed"), message.usage, reportedOf(message.usage));
                 break;
               }
+              if (refused) sendHeld();
               const used: NonNullable<PiMessage["usage"]> = message.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
               const cost = reportedOf(message.usage);
-              send({ type: "message_delta", delta: { stop_reason: stopReasonOf(event.reason ?? message.stopReason), stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }), ...(cost === undefined ? {} : { cost }) } });
+              const stop = refused ? { stop_reason: "refusal", ...(refused.details === undefined ? {} : { stop_details: refused.details }) } : { stop_reason: stopReasonOf(event.reason ?? message.stopReason) };
+              send({ type: "message_delta", delta: { ...stop, stop_sequence: null }, usage:{ input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }), ...(cost === undefined ? {} : { cost }) } });
               send({ type: "message_stop" });
             }
           }
@@ -636,9 +666,15 @@ export function forMessagesClients(route: typeof fetch): typeof fetch {
     const answer = await route(url, asked);
     if (streamed || answer.status !== 200) return answer;
     const sse = await heardText(answer, (init as { heard?: ProviderHeard }).heard);
-    // One that failed after it began, or in words alone, goes as it came: the proxy books it by its stream (what it
-    // reported, else an unknown cost), which an error joined whole would leave at nothing.
-    return joinable(sse) ? wholeOf(sse) : new Response(sse, { status: 200, headers: answer.headers });
+    if (joinable(sse)) return wholeOf(sse);
+    // One that failed after it began, or in words alone (a provider's 5xx, a transport error): the model may have run
+    // and been billed. Its client, which asked for an answer whole, reads a Messages error whole, never a stream, and the
+    // proxy is told the provider answered (ProviderAnsweredError), with the usage and cost the stream reported before its
+    // error (readOf), so it books it at those, else at an unknown cost, never at nothing. Not asked again
+    // (`x-should-retry: false`): the route already asked its provider, and each ask would be held at its cost.
+    (init as { answeredError?: ProviderAnsweredError }).answeredError?.(readOf(sse));
+    const failed = failureOf(sse);
+    return messagesError(failed.words, failed.status, failed.type, { "x-should-retry": "false" });
   }) as typeof fetch;
 }
 
@@ -713,7 +749,64 @@ function wholeOf(sse: string): Response {
 }
 
 /** A Messages error answer: `words` its message, 500 api_error unless said otherwise. */
-const messagesError = (words: string, status = 500, type = "api_error"): Response => Response.json({ type: "error", error: { type, message: words } }, { status });
+const messagesError = (words: string, status = 500, type = "api_error", headers?: Record<string, string>): Response => Response.json({ type: "error", error: { type, message: words } }, { status, ...(headers ? { headers } : {}) });
+
+/** What a stream reported of its cost before it failed (forMessagesClients): its usage, the message_start's with each
+ *  message_delta's over it, when any count is above 0, and the cost it stated in that usage (`cost`, OpenRouter's). */
+function readOf(sse: string): AnsweredErrorRead {
+  let said: Record<string, unknown> = {};
+  for (const frame of sse.replace(/\r\n|\r/g, "\n").split("\n\n")) {
+    const data = frame.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice("data: ".length)).join("\n");
+    let event: { type?: unknown; message?: { usage?: Record<string, unknown> }; usage?: Record<string, unknown> };
+    try {
+      event = JSON.parse(data) as typeof event;
+    } catch {
+      continue;
+    }
+    if (event?.type === "message_start" && event.message?.usage) said = { ...said, ...event.message.usage };
+    else if (event?.type === "message_delta" && event.usage) said = { ...said, ...event.usage };
+  }
+  const count = (value: unknown): number => (typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0);
+  const usage = { input: count(said.input_tokens), output: count(said.output_tokens), cacheRead: count(said.cache_read_input_tokens), cacheWrite: count(said.cache_creation_input_tokens) };
+  const cost = said.cost;
+  return {
+    ...(usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0 ? { usage } : {}),
+    ...(typeof cost === "number" && Number.isFinite(cost) && cost > 0 ? { usd: cost } : {}),
+  };
+}
+
+/** The failure a stream that cannot be joined ended in (forMessagesClients): its error event's words, from its JSON (the
+ *  provider's own) or as they are (a translation's words, which start with the provider's status where it had one:
+ *  "502 {...}"), a server error's status (the words' own 5xx, else 500). A stream with no error event (one that does not
+ *  read) is said as wholeOf says it. */
+function failureOf(sse: string): { words: string; status: number; type: string } {
+  for (const frame of sse.replace(/\r\n|\r/g, "\n").split("\n\n")) {
+    const lines = frame.split("\n");
+    if (lines.find((line) => line.startsWith("event: "))?.slice("event: ".length) !== "error") continue;
+    const data = lines.filter((line) => line.startsWith("data: ")).map((line) => line.slice("data: ".length)).join("\n");
+    let words = data;
+    try {
+      const said = JSON.parse(data) as { error?: { message?: unknown }; message?: unknown };
+      words = String(said.error?.message ?? said.message ?? data);
+    } catch {
+      // Its words alone (sendWords), not JSON.
+    }
+    // A translation's words lead with the provider's status, then its body ("502 {...}", "502: {...}"): the status is
+    // the answer's, and the body's own message the words (a client writes the status beside them).
+    const led = /^(5\d\d)\b:?\s*([\s\S]*)$/.exec(words);
+    if (led) {
+      try {
+        const body = JSON.parse(led[2]!) as { error?: { message?: unknown }; message?: unknown };
+        const inner = body.error?.message ?? body.message;
+        if (typeof inner === "string" && inner) words = inner;
+      } catch {
+        // The words after the status are not JSON: kept whole.
+      }
+    }
+    return { words, status: Number(led?.[1] ?? 500), type: "api_error" };
+  }
+  return { words: "The model's answer could not be read whole: a part of it is not JSON.", status: 500, type: "api_error" };
+}
 
 /** wholeOf's reading, which throws on a part that is not JSON. */
 function wholeRead(sse: string): Response {
@@ -804,7 +897,24 @@ function ollamaAsks(asks: EdgeAsks): OllamaAsks & { temperature?: number; sampli
 /** A part of a pi-ai message, as the context carries it. */
 type Part = { readonly type: string; readonly [key: string]: unknown };
 
-const textOf = (content: string | MessagesBlock[] | undefined): string => (typeof content === "string" ? content : (content ?? []).filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n"));
+/** The line Claude Code opens its system prompt with, as a block of its own: its attribution for Anthropic
+ *  ("x-anthropic-billing-header: cc_version=…; cc_entrypoint=…;"), which the provider reads as a header and drops, block
+ *  and all, never as the prompt. */
+const BILLING_HEADER = "x-anthropic-billing-header:";
+
+/** A Messages request's system prompt as pi-ai's one text: its text blocks joined, less a billing header line at the head
+ *  of any of them (a block that was that line alone goes whole). Joined with the rest, the header made the whole prompt
+ *  one block the provider dropped: Claude Code's own prompt and every word appended to it never reached the model. A
+ *  mention of the header further down a block is the prompt's own and stays. */
+function systemOf(system: string | MessagesBlock[] | undefined): string {
+  const texts = typeof system === "string" ? [system] : (system ?? []).filter((block) => block.type === "text").map((block) => block.text ?? "");
+  const kept = texts.flatMap((text) => {
+    if (!text.startsWith(BILLING_HEADER)) return [text];
+    const end = text.indexOf("\n");
+    return end < 0 ? [] : [text.slice(end + 1)];
+  });
+  return kept.join("\n");
+}
 
 /** A Messages block as pi-ai's part: a text as text, a base64 image as an image; anything else none. */
 const partOf = (block: MessagesBlock): Part[] =>
@@ -812,7 +922,7 @@ const partOf = (block: MessagesBlock): Part[] =>
 
 /** A tool_result's content as pi-ai's toolResult content: its parts in order (partOf), so a screenshot a tool returned
  *  reaches the model, with the texts between two images joined by "\n" into one part, so a result of text alone is the
- *  one text it always was (textOf). A string is one text. Never empty: a result with no text or image part is one empty
+ *  one text it always was (its text blocks joined by "\n"). A string is one text. Never empty: a result with no text or image part is one empty
  *  text. */
 const resultOf = (content: string | MessagesBlock[] | undefined): Part[] => {
   if (typeof content === "string" || content === undefined) return [{ type: "text", text: content ?? "" }];
@@ -855,7 +965,7 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
     }
     if (said.length) messages.push({ role: "user", content: said, timestamp: Date.now() });
   }
-  const system = typeof body.system === "string" ? body.system : textOf(body.system);
+  const system = systemOf(body.system);
   return {
     ...(system ? { systemPrompt: system } : {}),
     messages,

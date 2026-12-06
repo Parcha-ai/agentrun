@@ -729,7 +729,9 @@ test("the reasoning a Responses stream shows, as the policy reads each event: a 
   );
 });
 
-test("a Codex request whose hidden reasoning (a short summary) came before 8,000 bytes of answer text, then stopped, counts all it was sent and the reasoning budget its summary left unseen: the text does not stand in for the reasoning", async () => {
+// A dogfood run's figures: codex stopped 10 s in, its answer streaming, booked $0.117 where a whole turn cost $0.002: its
+// reasoning budget, bounded by 10 s at the proxy's speed for any model, booked as the price.
+test("a Codex request stopped 10 s in, its reasoning summary and 8,000 bytes of answer text streamed, counts all it was sent and nothing of its reasoning budget or of the time it was open", async () => {
   const summary = 'Weighing the layouts and the totals. '.repeat(8);
   const text = 'The ledger balances once the March entries move to April. '.repeat(140).slice(0, 8_000);
   const sse = (type, extra) => `event: ${type}\ndata: ${JSON.stringify({ type, ...extra })}\n\n`;
@@ -738,10 +740,12 @@ test("a Codex request whose hidden reasoning (a short summary) came before 8,000
   const reports = [];
   let reported;
   const done = new Promise((resolve) => (reported = resolve));
-  // The provider holds the stream open after the text, until the proxy aborts it (the client left). A speed no model
-  // reaches: its stop comes at once, and the budget its summary left counts whole.
+  // The provider holds the stream open after the text, until the proxy aborts it (the client left), 10 s after the
+  // request left by the proxy's clock: at the proxy's speed for any model, 30,000 tokens, past medium's 8,192 budget.
+  let now = 1_000_000;
   const p = await startModelProxy({
-    policy: { ...codexPolicy({ model: 'session-model', tools: ['lookup'] }), outputTokensPerSecondMost: () => 1e12 },
+    policy: codexPolicy({ model: 'session-model', tools: ['lookup'] }),
+    now: () => now,
     hooks: { beforeRequest: async () => {}, afterRequest: async (u) => { reports.push(u); reported(); } },
     model: 'session-model',
     origin: 'https://provider.invalid',
@@ -756,8 +760,8 @@ test("a Codex request whose hidden reasoning (a short summary) came before 8,000
     const { hostname, port } = new URL(p.url);
     const req = request({ host: hostname, port, method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, accept: 'text/event-stream' } }, (res) => {
       let read = 0;
-      // The person stops once the text has reached the harness.
-      res.on('data', (chunk) => { read += chunk.length; if (read >= Buffer.byteLength(stream)) { req.destroy(); resolve(); } });
+      // The person stops once the text has reached the harness, 10 s after the request left.
+      res.on('data', (chunk) => { read += chunk.length; if (read >= Buffer.byteLength(stream)) { now += 10_000; req.destroy(); resolve(); } });
       res.on('error', resolve);
       res.on('close', resolve);
     });
@@ -774,11 +778,11 @@ test("a Codex request whose hidden reasoning (a short summary) came before 8,000
   await booking.models.beforeRequest({ model: 'session-model' });
   await booking.models.afterRequest(booked);
   const nano = (usd) => Math.round(usd * 1e9) / 1e9;
-  // All it was sent, and medium's 8,192-token budget less the summary's bytes.
+  // All it was sent, and nothing of medium's 8,192-token budget: the reasoning told is what streamed of it (its summary).
   assert.deepEqual(
     { streamed: booked.stoppedAfterBytes, hidden: booked.stoppedHiddenTokens, reasoning: booked.stoppedReasoningBytes, counted: nano(booking.spentUsd()) },
-    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: 8_192, reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text) + 8_192 - Buffer.byteLength(summary))) },
-    'the summary and the text it sent, and the unseen reasoning, count',
+    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: Buffer.byteLength(summary), reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text))) },
+    'the summary and the text it sent count, and nothing of the budget or the time',
   );
 });
 
