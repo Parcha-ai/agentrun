@@ -3403,6 +3403,29 @@ curl -X PUT "$BASE/v2/settings/mcp-servers/linear" -H 'content-type: application
   rate limit refuses what the claim does not hold yet and keeps what it does. A value shorter than 8 characters is
   refused: it could not be cut from what the run writes.
 
+#### Keys for a pane's commands
+
+The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/secret-grants` with
+`{"grants": [{"agent": "<agent id, or *>", "name": "GH_TOKEN", "reference": "op://Agents/GitHub/token"}]}`, or the
+**Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
+changes the list. An agent's own grant of a name wins over one to every agent.
+
+In a pane (pi, Claude Code, agy), a command asks for granted names:
+
+```sh
+agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
+agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- ./sync.sh | tee out.txt
+agentrun-secret ls        # the names granted to this agent
+```
+
+The pane's tool bridge finds `agentrun-secret exec --keys … --` in the command it is sent, reads the values through the
+run's claim, and runs the command in the sandbox with them in that process's environment alone: never in the CLI's
+environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
+run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
+(`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
+`agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
+and are not covered yet.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of
@@ -5463,6 +5486,8 @@ page's session cookie is never taken there), refuses a browser `Origin` other th
 refuses a `Host` that is not a loopback name, as every route does.
 
 **Computer tools: `AGENTRUN_MCP_COMPUTERS=1`.** Off by default. On, the endpoint adds five tools that get a client a held computer from the best provider here and let it go: `computers_providers` (Settings → Computers' ready providers, ranked by measured boot time, round trip and price), `computers_start` (an inline run with `hold: true`, falling back to the next pick when one is at capacity), `computers_call` (`POST /runs/{id}/computer/call`), `computers_list` and `computers_release`. Every token gets a computer on this server's provider accounts, so turn it on only where every token holder may spend them. Off, `tools/list` names none of them and a call of one is answered as an unknown tool.
+
+A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`process.start` through `POST /runs/{id}/computer/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A `process.list` that fails counts as none running. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
 
 ```sh
 claude mcp add --transport http agentrun "$AGENTRUN_BASE_URL/mcp" --header "Authorization: Bearer $AGENTRUN_API_KEY"

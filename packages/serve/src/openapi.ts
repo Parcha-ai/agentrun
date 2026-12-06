@@ -57,6 +57,7 @@ import { MAX_KEY as MAX_RUN_KEY } from "./run-keys.js";
 import { MCP_AUTH_TYPES, MCP_MAX_SNAPSHOT_BYTES, MCP_MAX_TOOLS } from "./mcp-probe.js";
 import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME, MONID_WEB } from "./tool-names.js";
 import { MAX_PRIVATE_HOSTS } from "./mcp-private-hosts.js";
+import { MAX_GRANTS } from "./onepassword/grants.js";
 import { COMPOSIO_KEY_ENVS, COMPOSIO_ORIGIN } from "./composio-made.js";
 import { COMPOSIO_AUTH_CONFIG_ID, COMPOSIO_MAX_TOOLS, COMPOSIO_USER_ID } from "./composio-preset.js";
 // The predicate of MCP's fields this document marks x-agentrun-secret, registered with the one gate as it loads.
@@ -823,6 +824,12 @@ const MCP_SIGN_IN_CLIENT = closed({
   registration: { type: "boolean", description: "Whether its sign-in can start with no Client ID entered: its authorization server's metadata names a registration endpoint (or takes a client metadata document this server publishes). False when it publishes no metadata or offers neither: a sign-in then needs a Client ID and Secret, and POST .../oauth/start without `client_id` is 422 on `client_id`, reason `registration_unavailable`." },
   callback: { type: "string", format: "uri", description: "Where this server's sign-in sends the browser back (AGENTRUN_PUBLIC_URL's address when set, never the address a request came to): the callback URL an OAuth app made by hand must name." },
 });
+/** secretgrants/1: the owner's grants of 1Password values to agents' panes (onepassword/grants.ts). */
+const SECRET_GRANTS = closed({ grants: { type: "array", maxItems: MAX_GRANTS, items: closed({
+  agent: { type: "string", minLength: 1, maxLength: 128, description: "An agent's id, or `*` for every agent: an agent's own grant of a name wins over one to every agent." },
+  name: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", description: "The environment variable a pane's command gets the value in." },
+  reference: { type: "string", minLength: 1, maxLength: 512, description: "Where the value is read: a 1Password reference, `op://vault/item[/section]/field` or `op-env://<environment-id>/<VARIABLE>`. Never a value." },
+}), description: "Each grant; none by default, so a pane gets no key until its owner grants one." } });
 /** The private-network hosts an MCP server's authorization server may be on (mcp-private-hosts.ts). */
 const PRIVATE_HOSTS = closed({ hosts: { type: "array", maxItems: MAX_PRIVATE_HOSTS, items: { type: "string", minLength: 1, maxLength: 253 }, description: "Host names or IP addresses, as kept: lowercase, every final dot dropped, an IPv6 address in brackets." } });
 const PRIVATE_HOSTS_RULE = "A listed host may resolve to private-network addresses (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7), and still only over https; every address it resolves to is checked, and the request goes to an address checked. Loopback, link-local (cloud metadata among them), unspecified, multicast and broadcast addresses, this machine's and this server's own are refused whatever the list says. The server's sign-in and a runner's token refresh read the list at each use.";
@@ -1557,6 +1564,18 @@ const AGENT_ARCHIL_VIEW = closed({
 const COMPUTER_MARK = { "x-agentrun-serve": "computer/1" };
 /** attach/1: a person's own computer paired with this server (computer-attach.ts). */
 const ATTACH_MARK = { "x-agentrun-serve": "attach/1" };
+const WORKSPACE_DISK_VIEW = closed({
+  on: { type: "boolean", description: "Whether this server is in Archil mode (Mode 2). Off, no workspace has a disk here." },
+  workspace_disk: {
+    oneOf: [closed({
+      disk_id: { type: "string", pattern: "^dsk-[0-9a-f]{16}$" },
+      pending: { type: "boolean", description: "Made, and not yet read available at Archil: POST again to wait for it." },
+      folders: { type: "array", items: { type: "string" }, description: "The folders at the disk's root: `wt/` (a folder per pane, each written by its own pane alone), `repos/` (the server's bare mirrors), `desk/` (what every agent of the workspace reads) and `agents/` (a folder per agent, with its AGENTS.md)." },
+      desk: { type: "string", description: "The workspace's instructions file, from the disk's root: `desk/AGENTS.md`." },
+    }), { type: "null" }],
+    description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
+  },
+});
 const ARCHIL_MARK = { "x-agentrun-serve": "archil/1" };
 const PROVIDER_PARAM = { name: "provider", in: "path", required: true, description: "The provider's id (GET /computers lists them).", schema: { type: "string", minLength: 1 } };
 /** computer/1: a run's live computer kind, one live view family for every kind (GET /runs/{run_id}/computer). */
@@ -3195,6 +3214,24 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ...ARCHIL_MARK,
     },
   },
+  "/workspace/disk": {
+    get: {
+      operationId: "getWorkspaceDisk", tags: ["agents"], summary: "EXPERIMENTAL: the workspace's own Archil disk, once it is made",
+      description: "In Archil mode a workspace may have one disk of its own, which every pane of the workspace mounts whole (each pane writes its own `wt/<pane>` folder alone). The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
+      responses: { "200": json(WORKSPACE_DISK_VIEW, "The workspace's disk, or none yet."), ...errors(401, 429, 500) },
+      ...ARCHIL_MARK,
+    },
+    post: {
+      operationId: "ensureWorkspaceDisk", tags: ["agents"], summary: "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again",
+      description: "Makes the request's workspace's disk when it has none (named `agentrun-<server id>-w-<workspace>`, idempotent by that name, in the account key's region), waits until Archil reads it available, and lays it out: `wt/`, `repos/`, `desk/` with `desk/AGENTS.md`, and `agents/<agent>/AGENTS.md` for each of the workspace's unarchived agents. Asked again, it makes nothing that is there: a folder is kept, and an instruction file people edited is never replaced, so it also lays out the folders of agents made since. `made`: this call made the disk. `created`: the instruction files this call wrote. 412 precondition_failed in Mode 1 or at the Archil plan's disk limit; 424 upstream_failed when Archil refuses or is not reached (ask again: what is there is kept).",
+      responses: {
+        "200": json({ ...WORKSPACE_DISK_VIEW, required: [...WORKSPACE_DISK_VIEW.required, "made", "created"], properties: { ...WORKSPACE_DISK_VIEW.properties, made: { type: "boolean" }, created: { type: "array", items: { type: "string" } } } }, "The workspace's disk, laid out."),
+        ...errors(401, 412, 429, 500, 503),
+        "424": { description: "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
+      ...ARCHIL_MARK,
+    },
+  },
   "/agents/{agent_id}/archil": {
     get: {
       operationId: "getAgentArchil", tags: ["agents"], summary: "The agent's own Archil disk, once its first run made it",
@@ -3846,6 +3883,22 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       requestBody: { required: true, content: { "application/json": { schema: PRIVATE_HOSTS } } },
       responses: { "200": json(PRIVATE_HOSTS, "The list, as kept."), ...errors(400, 401, 403, 415, 422, 429, 500, 503) },
       "x-agentrun-serve": "mcpservers/1",
+    },
+  },
+  "/settings/secret-grants": {
+    get: {
+      operationId: "getSecretGrants", tags: ["local"], summary: "The keys granted to agents' panes from 1Password: names and references, never a value",
+      description: "A pane's command asks for a granted name with `agentrun-secret exec --keys NAME -- cmd`: the server reads its value with the connected 1Password service account (Settings → API Keys → 1Password) and hands it to that command's process in the sandbox alone, never to the CLI's environment. Each grant or refusal shows on the run's timeline by name.",
+      responses: { "200": json(SECRET_GRANTS, "The grants."), ...errors(401, 429, 500) },
+      "x-agentrun-serve": "secretgrants/1",
+    },
+    put: {
+      operationId: "putSecretGrants", tags: ["local"], summary: "Replace the keys granted to agents' panes from 1Password",
+      description: `Replaces the list whole; an empty list grants nothing. Each grant is {agent, name, reference}: at most ${MAX_GRANTS}, each name once per agent. 422 names every grant that is not one; a reference is checked for its form here and read only when a pane asks for it. A grant reads the operator's vault, so only the owner, signed in with their password, changes it: the route takes the console's password session alone and answers 403 \`forbidden\` to every token.`,
+      security: [{ ownerSession: [] }],
+      requestBody: { required: true, content: { "application/json": { schema: SECRET_GRANTS } } },
+      responses: { "200": json(SECRET_GRANTS, "The grants, as kept."), ...errors(400, 401, 403, 415, 422, 429, 500, 503) },
+      "x-agentrun-serve": "secretgrants/1",
     },
   },
   "/settings/tools": {
@@ -4630,8 +4683,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim.",
       "x-agentrun-serve": "archil/1",
     },
-    hold: { type: "boolean", description: `true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after \`hold_minutes\` with no call from the owner: before the start, the run then ends cancelled. The run read's \`computer.held\` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 \`hold\` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and \`computer.held.why\` is \`lost\`.`, "x-agentrun-serve": "held/1" },
-    hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `With \`hold: true\`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: ${HOLD_MINUTES}. Above ${HOLD_MAX_MINUTES}, or without hold, is 422.`, "x-agentrun-serve": "held/1" },
+    hold: { type: "boolean", description: `true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after \`hold_minutes\` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's \`computer.held\` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 \`hold\` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and \`computer.held.why\` is \`lost\`.`, "x-agentrun-serve": "held/1" },
+    hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `With \`hold: true\`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: ${HOLD_MINUTES}. Above ${HOLD_MAX_MINUTES}, or without hold, is 422.`, "x-agentrun-serve": "held/1" },
     run_id: {
       type: "string", pattern: UUIDV7.source,
       description: `The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most ${RUN_ID_AHEAD_MS / 60_000} minutes after this server's clock; anything else is 422 \`input_invalid\` at \`run_id\`, nothing made. An id a run already has is 409 \`run_exists\`, nothing made, unless the same \`Idempotency-Key\` and body ask again, which replays the first create; the same key with another \`run_id\` is 409 \`idempotency_mismatch\`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 \`idempotency_in_progress\` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: \`run_exists\` tells a tenant that some workspace has the id. Never on a run for a trigger firing (\`trigger_firing\`). Absent: the server mints one. \`capabilities.features.caller_run_id\` says a server takes it.`,

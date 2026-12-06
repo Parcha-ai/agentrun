@@ -86,6 +86,7 @@ async function scratch(t) {
   await mkdir(join(dir, "docker"));
   await mkdir(join(dir, "dist"));
   await writeFile(join(dir, "docker", "start.sh"), await readFile(START));
+  await writeFile(join(dir, "docker", "secrets-hand.mjs"), await readFile(new URL("../docker/secrets-hand.mjs", import.meta.url)));
   await writeFile(join(dir, "dist", "cli.js"), STUB);
   await writeFile(join(dir, "package.json"), '{ "type": "module" }\n');
   return { script: join(dir, "docker", "start.sh"), log: join(dir, "stub.log"), scripts };
@@ -94,7 +95,7 @@ async function scratch(t) {
 /** Starts the script with `args`, `secrets` on fd 3 as the launcher hands them, and `env`. */
 function start({ script, log, scripts }, args, { secrets, env = {} } = {}) {
   const childEnv = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: tmpdir(), STUB_LOG: log, ...env };
-  if (secrets !== undefined) Object.assign(childEnv, { AGENTRUN_SECRETS_FD: "3", AGENTRUN_SECRETS_LEN: String(secrets.length) });
+  if (secrets !== undefined) Object.assign(childEnv, { AGENTRUN_SECRETS_FD: "3", AGENTRUN_SECRETS_LEN: env.AGENTRUN_SECRETS_LEN ?? String(secrets.length) });
   const child = spawn("sh", [script, ...args], { env: childEnv, stdio: ["ignore", "pipe", "pipe", "pipe"] });
   if (secrets !== undefined) child.stdio[3].end(secrets);
   const seen = { out: "", err: "" };
@@ -233,6 +234,16 @@ test("any other command is that one process, run as given, the launcher's pipe h
     assert.deepEqual(ups[0].detail.args, args[0] === "server-and-runner" ? args.slice(1) : args);
     assert.equal(ups[0].detail.secrets, secrets.toString("hex"));
   }
+});
+
+test("a launcher's pipe that ends short stops server-and-runner before anything starts, saying how many bytes came", async (t) => {
+  const at = await scratch(t);
+  const secrets = Buffer.from("AGENTRUN_SEAL_KEY=k\0", "utf8");
+  const run = start(at, ["server-and-runner", "--data", "/data", "--port", "7340"], { secrets, env: { AGENTRUN_SECRETS_LEN: String(secrets.length + 5) } });
+  const { code } = await run.exited;
+  assert.equal(code, 1);
+  assert.equal((await run.written).err, `agentrun-serve: the launcher's pipe ended after ${secrets.length} of ${secrets.length + 5} bytes\n`);
+  assert.equal(lines(at.log).length, 0, "nothing started");
 });
 
 test("server-and-runner refuses options with no --data or no --port, exit 2, starting nothing", async (t) => {
