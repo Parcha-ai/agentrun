@@ -79,7 +79,7 @@ function cliOf(env, seen) {
 test("API commands identify the CLI and preserve an explicit User-Agent", async (t) => {
   const { env } = scratch(t);
   const { base, requests } = await listener(t);
-  const target = { ...env, AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: "fixture-token" };
+  const target = { ...env, AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") };
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
   assert.equal((await run(target, ["agents", "list"])).code, 0);
