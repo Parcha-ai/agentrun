@@ -3822,7 +3822,7 @@ export type GetSecretGrantsResponse = {
   grants: Array<{
     agent: string;
     name: string;
-    ref: string;
+    reference: string;
   }>;
 };
 
@@ -4345,14 +4345,14 @@ export type PutSecretGrantsBody = {
   grants: Array<{
     agent: string;
     name: string;
-    ref: string;
+    reference: string;
   }>;
 };
 export type PutSecretGrantsResponse = {
   grants: Array<{
     agent: string;
     name: string;
-    ref: string;
+    reference: string;
   }>;
 };
 

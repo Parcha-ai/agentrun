@@ -824,13 +824,13 @@ const MCP_SIGN_IN_CLIENT = closed({
   registration: { type: "boolean", description: "Whether its sign-in can start with no Client ID entered: its authorization server's metadata names a registration endpoint (or takes a client metadata document this server publishes). False when it publishes no metadata or offers neither: a sign-in then needs a Client ID and Secret, and POST .../oauth/start without `client_id` is 422 on `client_id`, reason `registration_unavailable`." },
   callback: { type: "string", format: "uri", description: "Where this server's sign-in sends the browser back (AGENTRUN_PUBLIC_URL's address when set, never the address a request came to): the callback URL an OAuth app made by hand must name." },
 });
-/** The private-network hosts an MCP server's authorization server may be on (mcp-private-hosts.ts). */
 /** secretgrants/1: the owner's grants of 1Password values to agents' panes (onepassword/grants.ts). */
 const SECRET_GRANTS = closed({ grants: { type: "array", maxItems: MAX_GRANTS, items: closed({
   agent: { type: "string", minLength: 1, maxLength: 128, description: "An agent's id, or `*` for every agent: an agent's own grant of a name wins over one to every agent." },
   name: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", description: "The environment variable a pane's command gets the value in." },
-  ref: { type: "string", minLength: 1, maxLength: 512, description: "Where the value is read: a 1Password reference, `op://vault/item[/section]/field` or `op-env://<environment-id>/<VARIABLE>`. Never a value." },
+  reference: { type: "string", minLength: 1, maxLength: 512, description: "Where the value is read: a 1Password reference, `op://vault/item[/section]/field` or `op-env://<environment-id>/<VARIABLE>`. Never a value." },
 }), description: "Each grant; none by default, so a pane gets no key until its owner grants one." } });
+/** The private-network hosts an MCP server's authorization server may be on (mcp-private-hosts.ts). */
 const PRIVATE_HOSTS = closed({ hosts: { type: "array", maxItems: MAX_PRIVATE_HOSTS, items: { type: "string", minLength: 1, maxLength: 253 }, description: "Host names or IP addresses, as kept: lowercase, every final dot dropped, an IPv6 address in brackets." } });
 const PRIVATE_HOSTS_RULE = "A listed host may resolve to private-network addresses (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7), and still only over https; every address it resolves to is checked, and the request goes to an address checked. Loopback, link-local (cloud metadata among them), unspecified, multicast and broadcast addresses, this machine's and this server's own are refused whatever the list says. The server's sign-in and a runner's token refresh read the list at each use.";
 /** How a tool's annotations sort it (tool-gate.ts toolEffect). */
@@ -3863,7 +3863,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     put: {
       operationId: "putSecretGrants", tags: ["local"], summary: "Replace the keys granted to agents' panes from 1Password",
-      description: `Replaces the list whole; an empty list grants nothing. Each grant is {agent, name, ref}: at most ${MAX_GRANTS}, each name once per agent. 422 names every grant that is not one; a reference is checked for its form here and read only when a pane asks for it. A grant reads the operator's vault, so only the owner, signed in with their password, changes it: the route takes the console's password session alone and answers 403 \`forbidden\` to every token.`,
+      description: `Replaces the list whole; an empty list grants nothing. Each grant is {agent, name, reference}: at most ${MAX_GRANTS}, each name once per agent. 422 names every grant that is not one; a reference is checked for its form here and read only when a pane asks for it. A grant reads the operator's vault, so only the owner, signed in with their password, changes it: the route takes the console's password session alone and answers 403 \`forbidden\` to every token.`,
       security: [{ ownerSession: [] }],
       requestBody: { required: true, content: { "application/json": { schema: SECRET_GRANTS } } },
       responses: { "200": json(SECRET_GRANTS, "The grants, as kept."), ...errors(400, 401, 403, 415, 422, 429, 500, 503) },

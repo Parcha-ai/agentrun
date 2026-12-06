@@ -24,7 +24,7 @@ export function SecretGrants({ v2, writable }: { v2: Client; writable: boolean }
   const [loadError, setLoadError] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [draft, setDraft] = useState({ agent: EVERY_AGENT, name: "", ref: "" });
+  const [draft, setDraft] = useState({ agent: EVERY_AGENT, name: "", reference: "" });
   const load = () => void v2.secretGrants().then((r) => { setGrants(r.grants); setLoadError(null); }, (e) => setLoadError(words(e)));
   useEffect(load, [v2]); // eslint-disable-line react-hooks/exhaustive-deps
   const save = async (next: SecretGrant[]): Promise<boolean> => {
@@ -33,8 +33,8 @@ export function SecretGrants({ v2, writable }: { v2: Client; writable: boolean }
   };
   const grant = async (e: FormEvent) => {
     e.preventDefault();
-    const next = { agent: draft.agent.trim() || EVERY_AGENT, name: draft.name.trim(), ref: draft.ref.trim() };
-    if (grants && next.name && next.ref && (await save([...grants, next]))) setDraft({ agent: EVERY_AGENT, name: "", ref: "" });
+    const next = { agent: draft.agent.trim() || EVERY_AGENT, name: draft.name.trim(), reference: draft.reference.trim() };
+    if (grants && next.name && next.reference && (await save([...grants, next]))) setDraft({ agent: EVERY_AGENT, name: "", reference: "" });
   };
   const same = (a: SecretGrant, b: SecretGrant) => a.agent === b.agent && a.name === b.name;
   return (
@@ -51,7 +51,7 @@ export function SecretGrants({ v2, writable }: { v2: Client; writable: boolean }
               <span className="min-w-0 font-mono text-body">
                 <span className="font-semibold">{g.name}</span>
                 <span className="text-muted-foreground"> · {g.agent === EVERY_AGENT ? "every agent" : g.agent} · </span>
-                <span className="break-all">{g.ref}</span>
+                <span className="break-all">{g.reference}</span>
               </span>
               {writable && <Button size="sm" disabled={busy} onClick={() => void save(grants.filter((other) => !same(other, g)))}>Remove</Button>}
             </li>
@@ -61,8 +61,8 @@ export function SecretGrants({ v2, writable }: { v2: Client; writable: boolean }
         <form onSubmit={(e) => void grant(e)} aria-label="Grant a key to panes" className="flex flex-wrap gap-2">
           <Input name="grant-agent" aria-label="Agent (an id, or * for every agent)" value={draft.agent} onChange={(e) => setDraft({ ...draft, agent: e.target.value })} placeholder="*" spellCheck={false} autoCapitalize="off" autoCorrect="off" className="w-32" />
           <Input name="grant-name" aria-label="Name (the environment variable)" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="GH_TOKEN" spellCheck={false} autoCapitalize="off" autoCorrect="off" className="w-44" />
-          <Input name="grant-ref" aria-label="1Password reference" value={draft.ref} onChange={(e) => setDraft({ ...draft, ref: e.target.value })} placeholder="op://Agents/GitHub/token" spellCheck={false} autoCapitalize="off" autoCorrect="off" className="min-w-64 flex-1" />
-          <Button type="submit" size="sm" variant="primary" disabled={busy || !draft.name.trim() || !draft.ref.trim()}>Grant</Button>
+          <Input name="grant-reference" aria-label="1Password reference" value={draft.reference} onChange={(e) => setDraft({ ...draft, reference: e.target.value })} placeholder="op://Agents/GitHub/token" spellCheck={false} autoCapitalize="off" autoCorrect="off" className="min-w-64 flex-1" />
+          <Button type="submit" size="sm" variant="primary" disabled={busy || !draft.name.trim() || !draft.reference.trim()}>Grant</Button>
         </form>
       )}
       {problem && <p role="alert" className="font-mono text-body text-destructive-text">{problem}</p>}

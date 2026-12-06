@@ -5715,7 +5715,7 @@ class GetSecretGrantsResponse(TypedDict):
 class GetSecretGrantsResponseGrantsItem(TypedDict):
     agent: str
     name: str
-    ref: str
+    reference: str
 
 
 class GetSuggestionResponse(TypedDict):
@@ -6782,7 +6782,7 @@ class PutSecretGrantsBody(TypedDict):
 class PutSecretGrantsBodyGrantsItem(TypedDict):
     agent: str
     name: str
-    ref: str
+    reference: str
 
 
 class PutSecretGrantsResponse(TypedDict):
@@ -6792,7 +6792,7 @@ class PutSecretGrantsResponse(TypedDict):
 class PutSecretGrantsResponseGrantsItem(TypedDict):
     agent: str
     name: str
-    ref: str
+    reference: str
 
 
 class _PutWorkspaceArchilBodyRequired(TypedDict):

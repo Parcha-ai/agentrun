@@ -25,21 +25,21 @@ export const EVERY_AGENT = "*";
 /** An environment variable's name, as a pane's command is given it. */
 export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
-/** One grant: `name`'s value, read from `ref`, for `agent`'s panes (an id, or EVERY_AGENT). */
-export type SecretGrant = { readonly agent: string; readonly name: string; readonly ref: string };
+/** One grant: `name`'s value, read from `reference`, for `agent`'s panes (an id, or EVERY_AGENT). */
+export type SecretGrant = { readonly agent: string; readonly name: string; readonly reference: string };
 
 /** The grants as saved: none when nothing is. A row that does not read as a list is none (fail closed). */
 export async function readGrants(settings: Pick<Settings, "get">): Promise<SecretGrant[]> {
   const saved = await settings.get(SECRET_GRANTS_KEY);
   const grants = isObject(saved) && Array.isArray(saved.grants) ? saved.grants : [];
-  return grants.filter((grant): grant is SecretGrant => isObject(grant) && typeof grant.agent === "string" && typeof grant.name === "string" && typeof grant.ref === "string");
+  return grants.filter((grant): grant is SecretGrant => isObject(grant) && typeof grant.agent === "string" && typeof grant.name === "string" && typeof grant.reference === "string");
 }
 
 /** The names granted to `agentId`, each with its reference: an agent's own grant of a name over one to every agent. */
 export function grantedTo(grants: readonly SecretGrant[], agentId: string): Map<string, string> {
   const out = new Map<string, string>();
-  for (const grant of grants) if (grant.agent === EVERY_AGENT && !out.has(grant.name)) out.set(grant.name, grant.ref);
-  for (const grant of grants) if (grant.agent === agentId) out.set(grant.name, grant.ref);
+  for (const grant of grants) if (grant.agent === EVERY_AGENT && !out.has(grant.name)) out.set(grant.name, grant.reference);
+  for (const grant of grants) if (grant.agent === agentId) out.set(grant.name, grant.reference);
   return out;
 }
 
@@ -47,24 +47,24 @@ export function grantedTo(grants: readonly SecretGrant[], agentId: string): Map<
 export function checkGrants(body: Record<string, unknown>): SecretGrant[] {
   const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.putSecretGrants);
   const { grants } = body;
-  if (!Array.isArray(grants)) throw invalid([...issues, { field: "grants", reason: grants === undefined ? "missing" : "wrong_type", message: "grants is a list of {agent, name, ref} (an empty list grants nothing)." }]);
+  if (!Array.isArray(grants)) throw invalid([...issues, { field: "grants", reason: grants === undefined ? "missing" : "wrong_type", message: "grants is a list of {agent, name, reference} (an empty list grants nothing)." }]);
   if (grants.length > MAX_GRANTS) issues.push({ field: "grants", reason: "too_long", message: `grants holds at most ${MAX_GRANTS}; it holds ${grants.length}.` });
   const kept: SecretGrant[] = [];
   const seen = new Set<string>();
   grants.forEach((grant, i) => {
     const at = `grants[${i}]`;
-    if (!isObject(grant)) return void issues.push({ field: at, reason: "wrong_type", message: `${at} is {agent, name, ref}.` });
-    issues.push(...unknownFields(grant, ["agent", "name", "ref"]).map((issue) => ({ ...issue, field: `${at}.${issue.field}` })));
-    const { agent, name, ref } = grant;
+    if (!isObject(grant)) return void issues.push({ field: at, reason: "wrong_type", message: `${at} is {agent, name, reference}.` });
+    issues.push(...unknownFields(grant, ["agent", "name", "reference"]).map((issue) => ({ ...issue, field: `${at}.${issue.field}` })));
+    const { agent, name, reference } = grant;
     if (typeof agent !== "string" || (agent !== EVERY_AGENT && !ID.test(agent))) issues.push({ field: `${at}.agent`, reason: "invalid", message: `${at}.agent is an agent's id, or * for every agent.` });
     if (typeof name !== "string" || !SECRET_NAME.test(name)) issues.push({ field: `${at}.name`, reason: "invalid", message: `${at}.name is an environment variable's name: a letter or _, then letters, digits or _ (64 at most).` });
-    const parsed = typeof ref === "string" ? parseRef(ref) : { error: "it is text" };
-    if ("error" in parsed) issues.push({ field: `${at}.ref`, reason: "invalid", message: `${at}.ref is not a 1Password reference: ${parsed.error}.` });
-    if (typeof agent !== "string" || typeof name !== "string" || typeof ref !== "string" || "error" in parsed) return;
+    const parsed = typeof reference === "string" ? parseRef(reference) : { error: "it is text" };
+    if ("error" in parsed) issues.push({ field: `${at}.reference`, reason: "invalid", message: `${at}.reference is not a 1Password reference: ${parsed.error}.` });
+    if (typeof agent !== "string" || typeof name !== "string" || typeof reference !== "string" || "error" in parsed) return;
     const key = `${agent}\u0000${name}`;
     if (seen.has(key)) return void issues.push({ field: `${at}.name`, reason: "duplicate", message: `${name} is granted to ${agent === EVERY_AGENT ? "every agent" : agent} twice.` });
     seen.add(key);
-    kept.push({ agent, name, ref });
+    kept.push({ agent, name, reference });
   });
   if (issues.length) throw invalid(issues);
   return kept;

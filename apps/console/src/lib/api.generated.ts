@@ -4046,7 +4046,7 @@ export interface operations {
       grants: {
         agent: string;
         name: string;
-        ref: string;
+        reference: string;
       }[];
     };
   };
@@ -6583,14 +6583,14 @@ export interface operations {
       grants: {
         agent: string;
         name: string;
-        ref: string;
+        reference: string;
       }[];
     };
     answer: {
       grants: {
         agent: string;
         name: string;
-        ref: string;
+        reference: string;
       }[];
     };
   };
