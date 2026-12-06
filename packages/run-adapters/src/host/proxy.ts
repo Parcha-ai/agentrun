@@ -194,8 +194,9 @@ export interface ProviderPolicy {
   /** The most output tokens a second, reasoning included, the body's model can stream (read from each request's own
    *  model: a session's small model may be another's): a stopped request, or an answer that ended with no usage, counts
    *  of its reasoning budget that never streamed at most this many for each second it was open (sent to the provider until
-   *  its client left, or its answer ended), never past the budget. Absent, or undefined for a body: the proxy's own figure
-   *  for any model (OUTPUT_TOKENS_PER_SECOND_MOST). */
+   *  its client left, or its answer ended), never past the budget. Only while none of its content streamed: once some did
+   *  (`contentBytesOf`), it counts that content and none of the budget. Absent, or undefined for a body: the proxy's own
+   *  figure for any model (OUTPUT_TOKENS_PER_SECOND_MOST). */
   outputTokensPerSecondMost?(body: Record<string, unknown>): number | undefined;
   /** The bytes of reasoning one whole server-sent event of the response carries (a reasoning summary's or a thinking
    *  delta's text, UTF-8), 0 for any other event. A stopped request subtracts what reached its client from the budget
@@ -993,6 +994,21 @@ const eventClose = (sentEnd: string): string =>
  *  it reads whole): the proxy's stall bound counts the provider's silence, not the route's. A network fetch never calls
  *  it. */
 export type ProviderHeard = () => void;
+
+/** What a host's route read of an answer that ended in an error (ProviderAnsweredError): the usage its provider reported
+ *  before the error, and the cost it stated. */
+export interface AnsweredErrorRead {
+  usage?: { input: number; output: number; cacheRead: number; cacheWrite?: number };
+  usd?: number;
+}
+
+/** Called by a host's route (ModelProxyOptions.fetch), given it on the request's init as `answeredError`, when the error
+ *  answer it returns (a status that is not ok) stands for a request its provider answered and may have billed: a model
+ *  that ran, then failed in a way the route answers its client as an error whole (a request not streamed). With what the
+ *  route read of that answer (`read`). The proxy books the error answer as one that ended in its error, in its words: at
+ *  the cost stated, else the usage reported at the table's price, else at an unknown cost. Never a provider's error status
+ *  at nothing, nor a gateway's timeout. A network fetch never calls it. */
+export type ProviderAnsweredError = (read?: AnsweredErrorRead) => void;
 
 /** A header a host may not set on forwarded requests: the credential's, the transport's, and the provider's protocol. */
 const RESERVED_HEADER = /^(?:authorization|proxy-authorization|x-api-key|host|content-length|content-type|transfer-encoding|connection|cookie|anthropic-.*)$/i;
@@ -2097,6 +2113,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const heard: ProviderHeard = () => {
       if (stallRuns && !stalled) waitProvider();
     };
+    /** What the host's route said of its error answer (ProviderAnsweredError), once it said it. */
+    let answeredErrorRead: AnsweredErrorRead | undefined;
+    const answeredError: ProviderAnsweredError = (read) => {
+      answeredErrorRead = read ?? {};
+    };
     /** The last characters the client was written: whether it stands between two events, for the stall's own event. */
     let sentEnd = "";
     /** Set once the provider's content-filter stop was told: the answer is read on to its end for its usage, though the
@@ -2245,7 +2266,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       waitProvider();
       sentAt = clock();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard } as RequestInit);
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, answeredError } as RequestInit);
       waitProvider();
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
@@ -2522,7 +2543,30 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A provider's error answer was not a paid response: it costs nothing. But a gateway's 504 or 524 says only that
       // the gateway gave up: the provider was still at work, and bills it.
       usage = { input: 0, output: 0, cacheRead: 0 };
-      if (!isGatewayTimeout(began?.status ?? 0)) {
+      // An error answer the host's route said its provider answered (ProviderAnsweredError): an answer that ended in its
+      // error, in its words, at the cost the route read (stated, else its usage at the table's price), else unknown.
+      if (answeredErrorRead !== undefined) {
+        erredIn = wordsOf(providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`).words ?? "");
+        const read = answeredErrorRead.usage;
+        const counts = read ? [read.input, read.output, read.cacheRead, read.cacheWrite ?? 0] : [];
+        if (read && counts.every((count) => Number.isSafeInteger(count) && count >= 0) && counts.some((count) => count > 0)) {
+          usage = { input: read.input, output: read.output, cacheRead: read.cacheRead, ...(read.cacheWrite === undefined ? {} : { cacheWrite: read.cacheWrite }) };
+          try {
+            const priced = options.price?.(asked, usage);
+            usd = typeof priced === "number" && Number.isFinite(priced) ? priced : null;
+          } catch (error) {
+            say(`model proxy (${policy.id}): the price could not be computed; the request is booked at an unknown cost`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+            usd = null;
+          }
+        }
+        const stated = answeredErrorRead.usd;
+        if (typeof stated === "number" && Number.isFinite(stated) && stated > 0) {
+          tableUsd = usd;
+          usd = stated;
+          own = true;
+        }
+      }
+      if (!isGatewayTimeout(began?.status ?? 0) && answeredErrorRead === undefined) {
         usd = 0;
         own = true;
         // What the provider said, told to the host (providerError): from the body as it was read, whole or its ends.
@@ -2630,7 +2674,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const bounded = openMs !== undefined && wholeBody !== true;
       // A millisecond more than the clock read: it counts whole milliseconds, so a stop that reads 0 ms open was open up
       // to one, and the bound stays the most it can have streamed.
-      const unseenCounted = bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
+      // Once the model's content streamed (where the policy reads it), the stop counts that content and nothing of the
+      // budget: the model was writing, and the time it was open is no price for what it wrote (a long answer stopped 12 s
+      // in is its text, never 12 s at the fastest speed). The time bound counts only for a stop with no content seen (an
+      // Esc during thinking that never streams), and there it is the most it counts, never more than the budget.
+      const contentSeen = policy.contentBytesOf !== undefined && wholeBody !== true && streamed > 0;
+      const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
       // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
       // part, bounded as above.
       const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}) } : {};
@@ -2640,7 +2689,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
         : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted }
         : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
-        : !seen.ok ? (isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
+        : !seen.ok ? (answeredErrorRead !== undefined ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
         : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
         : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filteredTold ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }), ...(usd === null && noUsage && bounded ? { streamedTokens: streamed + unseenCounted } : {}) };
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
