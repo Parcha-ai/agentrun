@@ -59,6 +59,7 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import type { LoopFactory } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
+import { paneSectionSources } from "./pane-instructions.js";
 import { keyRefusalsWriter } from "../key-refusals.js";
 import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
@@ -240,6 +241,9 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // Whom its server serves (runnerFacts), for the harnesses its claims take and claude-agent's skills: told nothing of
     // whom its server serves, it counts as serving others whatever its environment says.
     serverFacts: () => runnerFacts(env),
+    // The sections the server generates into every pane's instructions (pane-instructions.ts): two sources declaring one
+    // section refuse the runner's start here.
+    instructionSections: paneSectionSources(),
   };
   // A list of the harnesses it offers that names none refuses the runner's start, as it refuses its server's.
   listedHarnesses(env);

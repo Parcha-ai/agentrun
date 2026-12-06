@@ -352,6 +352,8 @@ __all__ = [
     "EnrollRemoteConnectorBody",
     "EnrollRemoteConnectorBodyCapabilities",
     "EnrollRemoteConnectorResponse",
+    "EnsureWorkspaceDiskResponse",
+    "EnsureWorkspaceDiskResponseWorkspaceDisk",
     "ExternalRef",
     "Features",
     "FeaturesAgents",
@@ -680,6 +682,8 @@ __all__ = [
     "GetWebhookResponseObject2Disabled",
     "GetWorkspaceArchilResponse",
     "GetWorkspaceArchilResponseSecret",
+    "GetWorkspaceDiskResponse",
+    "GetWorkspaceDiskResponseWorkspaceDisk",
     "GetWrappedResponse",
     "GetWrappedResponseCache",
     "GetWrappedResponseCacheBreaks",
@@ -2550,6 +2554,20 @@ class DiscoverNativeResponseTargetsItemCapabilities(TypedDict):
     usage: bool
 
 
+class EnsureWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: EnsureWorkspaceDiskResponseWorkspaceDisk | None
+    made: bool
+    created: list[str]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+
+
 class ForgetSignInResponse(TypedDict):
     key: str
     removed: list[ForgetSignInResponseRemovedItem]
@@ -2882,6 +2900,18 @@ class GetSourceSyncResponseToolConnectionsItem(_GetSourceSyncResponseToolConnect
 class GetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
     name: str
     auth: str
+
+
+class GetWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
+
+
+class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
 
 
 ListAgentsResponse: TypeAlias = "AgentList"
@@ -13205,12 +13235,14 @@ OPERATIONS: dict[str, Operation] = {
     "deleteAgentArchil": Operation(method="DELETE", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "disconnectNative": Operation(method="POST", path="/agents/{agent_id}/native/disconnect", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "discoverNative": Operation(method="POST", path="/native/discover", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "forgetSignIn": Operation(method="DELETE", path="/agents/{agent_id}/sign-ins/{key}", path_params=("agent_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getAgent": Operation(method="GET", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=True),
     "getAgentArchil": Operation(method="GET", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLearningLoop": Operation(method="GET", path="/agents/{agent_id}/learning/loop", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getNative": Operation(method="GET", path="/agents/{agent_id}/native", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSourceSync": Operation(method="GET", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listAgents": Operation(method="GET", path="/agents", path_params=(), multi_segment=(), query=("limit", "cursor", "archived"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningAudits": Operation(method="GET", path="/agents/{agent_id}/learning/audits", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningPromotions": Operation(method="GET", path="/agents/{agent_id}/learning/promotions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13464,6 +13496,10 @@ class AgentsResource(Group):
         """Discover existing native projects on this source machine without running a model (POST /native/discover)."""
         return self._call("discoverNative", (), body, None, timeout=timeout)
 
+    def ensure_workspace_disk(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
+        """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""
+        return self._call("ensureWorkspaceDisk", (), None, None, timeout=timeout)
+
     def forget_sign_in(self, agent_id: str, key: str, *, timeout: float | None = None) -> ForgetSignInResponse:
         """Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key})."""
         return self._call("forgetSignIn", (agent_id, key), None, None, timeout=timeout)
@@ -13487,6 +13523,10 @@ class AgentsResource(Group):
     def get_source_sync(self, agent_id: str, *, timeout: float | None = None) -> GetSourceSyncResponse:
         """Read source sync and managed Move readiness (GET /agents/{agent_id}/source)."""
         return self._call("getSourceSync", (agent_id,), None, None, timeout=timeout)
+
+    def get_workspace_disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
+        """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
+        return self._call("getWorkspaceDisk", (), None, None, timeout=timeout)
 
     def list(self, *, limit: int | None = None, cursor: str | None = None, archived: bool | None = None, timeout: float | None = None) -> ListAgentsResponse:
         """List agents (GET /agents)."""
