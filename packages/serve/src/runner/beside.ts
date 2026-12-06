@@ -171,10 +171,11 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { removingWorkflowTemp } = await import("./workflow-temp.js");
   const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key })));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
-  // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's.
-  const { containerMemory, memoryGate, startMemoryEnder } = await import("./memory-pressure.js");
+  // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's. Its claims hold
+  // back the weight of each run still starting against what the container holds (claimReserve), as the runner's do.
+  const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: { ...runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), ...claimReserve({ read: memoryOf }) }, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -187,8 +188,16 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // The janitor's sweep is cut and waited for on a bound of its own, beside the runner's close, never before it.
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
-  // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder).
-  const ender = startMemoryEnder({ read: memoryOf, runs: () => runner.endable(), write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), runner: name });
+  // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder):
+  // read every 5 s, every 250 ms from 75%, and at once on the kernel's memory.events; each OOM kill said (runner_oom_kill).
+  const ender = startMemoryEnder({
+    read: memoryOf,
+    runs: () => runner.endable(),
+    write: (line) => (onLine ? onLine(line, null) : outLine(line, null)),
+    runner: name,
+    ...(readMemory ? {} : { events: memoryEventFiles() }),
+    onRead: oomKillTeller({ runner: name, read: memoryOf, write: (line) => (onLine ? onLine(line, "warn") : outLine(line, "warn")) }),
+  });
   const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf, memoryEnds: ender.ends });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains

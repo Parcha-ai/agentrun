@@ -27,6 +27,16 @@ const scoreOf = (pid) => {
   }
 };
 
+/** A test's cleanups, undone last first at its end: its processes stopped and waited for before the folder they write
+ *  in is removed. */
+function undoing(t) {
+  const steps = [];
+  t.after(async () => {
+    for (const step of steps.reverse()) await step();
+  });
+  return steps;
+}
+
 /** Polls `get` every 50 ms, up to 10 s, until it gives a truthy value. */
 const until = async (get) => {
   for (let i = 0; i < 200; i++) {
@@ -64,10 +74,11 @@ test("a run's process and every process it starts score above the runner for the
   if (runner === 1000) return t.skip("this process already scores the most there is: no run can score above it");
   // The run's process starts a tool (a process of its own), which says the score it started with, tries to take its
   // score one under the runner's and says how that went, then holds.
+  const undo = undoing(t);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-score-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  undo.push(() => rmSync(dir, { recursive: true, force: true }));
   const said = join(dir, "tool.json");
-  const tool = `const fs = require("node:fs"); const inherited = Number(fs.readFileSync("/proc/self/oom_score_adj", "utf8")); let lowered; try { fs.writeFileSync("/proc/self/oom_score_adj", "${runner - 1}"); lowered = "lowered"; } catch (error) { lowered = error.code; } fs.writeFileSync(${JSON.stringify(said)}, JSON.stringify({ inherited, lowered })); setInterval(() => {}, 60000);`;
+  const tool = `const fs = require("node:fs"); const inherited = Number(fs.readFileSync("/proc/self/oom_score_adj", "utf8")); let lowered; try { fs.writeFileSync("/proc/self/oom_score_adj", "${runner - 1}"); lowered = "lowered"; } catch (error) { lowered = error.code; } fs.writeFileSync(${JSON.stringify(said)}, JSON.stringify({ inherited, lowered, pid: process.pid })); setInterval(() => {}, 60000);`;
   const run = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(tool)}], { stdio: "ignore", detached: true }); setInterval(() => {}, 60000);`;
   const { loop } = await childLoopOn(t, [process.execPath, "-e", run]);
   const root = (await until(() => loop.processes()))?.root;
@@ -80,6 +91,14 @@ test("a run's process and every process it starts score above the runner for the
     }
   });
   assert.ok(told, "the tool it started said its score");
+  // In a session of its own, so the run's end may not reach it: stopped here.
+  undo.push(() => {
+    try {
+      process.kill(told.pid, "SIGKILL");
+    } catch {
+      // Gone already.
+    }
+  });
   const scores = { runner, run: scoreOf(root), tool: told.inherited };
   assert.ok(scores.run > runner, `the run's process scores above the runner: ${JSON.stringify(scores)}`);
   assert.equal(scores.tool, scores.run, `a process the run starts inherits its score: ${JSON.stringify(scores)}`);
@@ -95,8 +114,9 @@ const scopes = LINUX && spawnSync("systemd-run", ["--user", "--scope", "-q", "-p
 
 test("in a container out of memory, the kernel's OOM kill takes a run's process, never the runner's: the run ends in the machine's words, the runner and the other runs go on", { skip: !scopes && "needs systemd-run --user scopes with a memory limit", timeout: 90_000 }, async (t) => {
   if (scoreOf("self") === 1000) return t.skip("this process already scores the most there is");
+  const undo = undoing(t);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-runner-"));
-  t.after(() => rmSync(data, { recursive: true, force: true }));
+  undo.push(() => rmSync(data, { recursive: true, force: true }));
   // A runner of 220 MiB and four runs' processes that grow to 160 MiB each, in 640 MiB: the four don't fit, three do
   // with room to spare. Each run's process alone is smaller than the runner, so on scores alone the runner is the one taken.
   // The scope stays up through an OOM kill (OOMPolicy=continue: a pod has no systemd to stop it), and is stopped at the
@@ -104,7 +124,7 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   const unit = `agentrun-oom-victim-${process.pid}-${Date.now()}`;
   const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=640M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "160", "220", "3000"], { stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve({ code, signal })));
-  t.after(async () => {
+  undo.push(async () => {
     if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");
     await exited;
     spawnSync("systemctl", ["--user", "stop", `${unit}.scope`], { stdio: "ignore", timeout: 20_000 });
@@ -158,14 +178,15 @@ const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
 const HOG = new URL("./fixtures/faux-hog.mjs", import.meta.url).pathname;
 
 test("with the container's OOM kill a group kill, a run growing 50 MiB a second is ended by its runner at 92%, before the kernel kills anything: the runner and its other runs go on", { skip: !scopes && "needs systemd-run --user scopes with a memory limit", timeout: 180_000 }, async (t) => {
+  const undo = undoing(t);
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-group-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  undo.push(() => rmSync(root, { recursive: true, force: true }));
   const data = join(root, "data");
   const token = `ar_test_${"o".repeat(40)}`;
   const env = { PATH: `${join(process.execPath, "..")}:/usr/bin:/bin`, HOME: root, XDG_CONFIG_HOME: join(root, "config"), TMPDIR: process.env.TMPDIR ?? root, AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: token, AGENTRUN_SEAL_KEY: Buffer.alloc(32, 5).toString("base64"), AGENTRUN_RUN_USER: "same", AGENTRUN_TELEMETRY: "0" };
   const server = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", HOG, "--no-runner"], { env, stdio: ["ignore", "pipe", "pipe"] });
   const serverExited = new Promise((resolve) => server.once("exit", resolve));
-  t.after(async () => {
+  undo.push(async () => {
     if (server.exitCode === null && server.signalCode === null) server.kill("SIGTERM");
     await serverExited;
   });
@@ -178,7 +199,7 @@ test("with the container's OOM kill a group kill, a run growing 50 MiB a second 
   const bus = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid()}`, ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}) };
   const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=1200M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "--", process.execPath, CLI, "runner", "--data", data, "--faux", HOG, "--loops", "3", "--name", "runner-group"], { env: { ...env, ...bus }, stdio: ["ignore", "pipe", "pipe"] });
   const runnerExited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve({ code, signal })));
-  t.after(async () => {
+  undo.push(async () => {
     if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGTERM");
     await runnerExited;
     spawnSync("systemctl", ["--user", "stop", `${unit}.scope`], { stdio: "ignore", timeout: 20_000 });

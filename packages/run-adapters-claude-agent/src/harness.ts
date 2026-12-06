@@ -42,6 +42,7 @@ import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, type BarrierTimers } from './store.js';
 import { MCP_SERVER, TranscriptBuilder, type TurnEnd } from './transcript.js';
+import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
 
@@ -320,6 +321,9 @@ export interface ClaudeCodeHarnessOptions {
   now?: () => Date;
   /** The IANA zone the day is read in (dateLine). Default UTC. */
   zone?: string;
+  /** The OOM kills counted for the CLI's cgroup (oom.ts cgroupOomKills, the default): a CLI that died of SIGKILL while
+   *  they rose is not restarted. */
+  oomKills?: () => number | undefined;
 }
 
 /**
@@ -448,6 +452,8 @@ const ASSUMED_INVOCATION_MS = 300_000;
 const CLI_RESTARTS = 3;
 /** What a rebuilt drive needs of the invocation to be worth starting: else the delivery fails, and the queue redelivers. */
 const RESTART_MIN_LEFT_MS = 60_000;
+/** How long an exited CLI's exit is waited for, once its output ended, to read what ended it. */
+const CLI_EXIT_WAIT_MS = 2_000;
 /** Where the built-in file tools may not write (they run in the CLI, outside Claude's sandbox): the repo's and Claude's config on the Drive. */
 const PROTECTED_DIRS = ['.git', '.claude'];
 /** The file tools' path inputs. */
@@ -524,6 +530,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
   const smallModel = options.smallModel ? nativeModelId(options.smallModel) : undefined;
   const barrierMs = options.barrierMs ?? 10_000;
   const executable = options.executable ?? CLAUDE_VM_EXECUTABLE;
+  const oomKills = options.oomKills ?? (() => cgroupOomKills());
   const replay = typeof options.builtinReplay === 'function' ? options.builtinReplay : options.builtinReplay ? (name: string) => (options.builtinReplay as Record<string, ReplayPolicy>)[name] ?? claudeBuiltinReplay(name) : claudeBuiltinReplay;
   const providerTools = options.providerTools ?? [];
   const webSearch = providerTools.includes('web_search');
@@ -601,6 +608,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // and the mirror's paths are mapped to it.
         configDir = await mkdtemp(join(tmpdir(), 'dh-claude-'));
         let proc: SessionProcess | undefined;
+        // The cgroup's OOM kills as the CLI started (oom.ts): a rise by its exit, with its SIGKILL, is the kernel's.
+        let oomKillsAtSpawn: number | undefined;
         // What the model must hear once (a lost Drive), in the drive's first message, and what it described (to acknowledge exactly that).
         let notes = machine.notes.length ? machine.notes.join('\n\n') : undefined;
         let noteSent = false;
@@ -928,7 +937,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             env: sdkEnv,
             signal: ctx.signal,
             onError: (err) => ctx.halt?.(err),
-            onSpawn: (p) => (proc = p),
+            onSpawn: (p) => ((proc = p), (oomKillsAtSpawn = oomKills())),
             onUnmapped: (why) => ctx.halt?.(mirrorUnmapped(why)),
             // Its commands in their own pid namespace (its sandbox), or none at all: the model port then admits the CLI. Without its
             // sandbox (`unsandboxedCommands`) it doesn't, on a real VM: a command could read the key from its environ.
@@ -987,10 +996,28 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
          * the VM dropped (the relay killed it), or the VM killed it. Rebuild
          * the drive from the log in this delivery (`Restart`: it re-attaches,
          * and the turn resumes with the recovery note) while time is left;
-         * past that, the delivery fails and the queue redelivers.
+         * past that, the delivery fails and the queue redelivers. One the
+         * kernel's OOM kill ended is not rebuilt (oom.ts): its turn fails in
+         * those words, so its memory doesn't come back while the machine is
+         * still short. Its exit is waited for (at most CLI_EXIT_WAIT_MS): its
+         * output can end before its exit is read.
          */
-        const cliExited = (why: string): Error => {
+        const cliExited = async (why: string): Promise<Error> => {
           const tail = proc ? proc.stderrTail().slice(-500) : '';
+          const exited = proc?.exited.catch(() => undefined);
+          const exit = exited
+            ? await Promise.race([
+                exited,
+                new Promise<undefined>((resolve) => {
+                  const timer = setTimeout(resolve, CLI_EXIT_WAIT_MS);
+                  void exited.then(() => clearTimeout(timer));
+                }),
+              ])
+            : undefined;
+          if (oomKilledCli({ signal: exit?.signal, stopped: ctx.signal.aborted || machine.signal.aborted, before: oomKillsAtSpawn, after: oomKills() })) {
+            log('claude-agent: the kernel\'s OOM kill ended the CLI mid-turn; not rebuilt', { attempt: ctx.attempt });
+            return new Error(`${CLI_OOM_KILLED}${tail ? ` (${tail})` : ''}`);
+          }
           const message = `claude exited mid-turn: ${why}${machine.signal.aborted ? ' (the link to the VM was lost)' : ''}${tail ? ` (${tail})` : ''}`;
           if (ctx.attempt < CLI_RESTARTS && deadline - Date.now() > RESTART_MIN_LEFT_MS) {
             log('claude-agent: the CLI exited mid-turn; the drive is rebuilt from the log', { why: why.slice(0, 200), linkLost: machine.signal.aborted, attempt: ctx.attempt });
@@ -1007,10 +1034,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               r = await messages.next();
             } catch (err) {
               if (ctx.signal.aborted) throw ctx.signal.reason;
-              throw cliExited(String((err as Error)?.message ?? err));
+              throw await cliExited(String((err as Error)?.message ?? err));
             }
             if (ctx.signal.aborted) throw ctx.signal.reason;
-            if (r.done) throw cliExited('its output ended');
+            if (r.done) throw await cliExited('its output ended');
             const m = r.value as { type: string; subtype?: string; error?: unknown };
             // The SDK dropped a mirror batch (the session store refused it three times): as an unmapped frame, the turn ends and the session is kept.
             if (m.type === 'system' && m.subtype === 'mirror_error') {

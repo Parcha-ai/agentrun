@@ -662,11 +662,28 @@ const watchFiles: WatchFiles = (files, changed) => {
   return { close: () => watchers.forEach((watcher) => watcher.close()) };
 };
 
+/** A hook for startMemoryEnder's onRead: says each OOM kill the kernel made in the runner's cgroup since the last read
+ *  (oomKills: memory.events oom_kill under cgroup v2, memory.oom_control under v1), as a runner_oom_kill line (warn) with
+ *  what the container held, so a run that died of it is seen on the runner's log. Silent where the count can't be read. */
+export function oomKillTeller({ runner, write, read = containerMemory, count = () => oomKills() }: { runner: string; write: (line: string) => void; read?: () => ContainerMemory | undefined; count?: () => number | undefined }): () => void {
+  let kills = count();
+  return () => {
+    const now = count();
+    if (now === undefined) return;
+    if (kills !== undefined && now > kills) {
+      const memory = read();
+      write(logLine("runner_oom_kill", { runner, oom_kills: now, killed: now - kills, ...(memory ? { mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: Math.round(memoryPct(memory)) } : {}) }));
+    }
+    kills = now;
+  };
+}
+
 /** memoryEnder, checked every `everyMs` while the container holds less than MEMORY_WATCH_PCT of its limit (or its memory
  *  can't be read) and every `watchMs` from it; and at once (at most once each MEMORY_EVENT_GAP_MS) when the kernel changes
  *  one of `events` (memoryEventFiles: a charge that reached a limit, an OOM kill), until stopped. One check at a time:
- *  the next is timed from the last one's close. */
-export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { everyMs?: number; watchMs?: number; events?: readonly string[]; watcher?: WatchFiles; onEvent?: () => void }): { stop(): void; ends(): number } {
+ *  the next is timed from the last one's close. `onRead`: called at each check and each change told, before the check
+ *  (oomKillTeller's), so what it reads is read on every poll even where no file is watched (cgroup v1, no inotify). */
+export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { everyMs?: number; watchMs?: number; events?: readonly string[]; watcher?: WatchFiles; onRead?: () => void }): { stop(): void; ends(): number } {
   const ender = memoryEnder(options);
   const everyMs = options.everyMs ?? MEMORY_END_EVERY_MS;
   const watchMs = options.watchMs ?? MEMORY_WATCH_EVERY_MS;
@@ -682,8 +699,16 @@ export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { 
     timer = setTimeout(run, fast ? watchMs : everyMs);
     timer.unref?.();
   };
+  const told = () => {
+    try {
+      options.onRead?.();
+    } catch {
+      // A caller's hook never holds the check back.
+    }
+  };
   function run(): void {
     if (stopped || running) return;
+    told();
     running = ender
       .check()
       .catch(() => undefined)
@@ -693,11 +718,7 @@ export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { 
       });
   }
   const watched = (options.watcher ?? watchFiles)(options.events ?? [], () => {
-    try {
-      options.onEvent?.();
-    } catch {
-      // A caller's hook never holds the check back.
-    }
+    told();
     const at = Date.now();
     if (at - lastEventAt < MEMORY_EVENT_GAP_MS) return;
     lastEventAt = at;

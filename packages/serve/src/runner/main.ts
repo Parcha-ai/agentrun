@@ -74,7 +74,7 @@ import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
-import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, memoryGate, memoryPct, oomGroup, oomKills, startMemoryEnder } from "./memory-pressure.js";
+import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, memoryGate, oomGroup, oomKills, oomKillTeller, startMemoryEnder } from "./memory-pressure.js";
 import { oomScoreOf, runOomScore } from "./oom-score.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
@@ -847,7 +847,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   const events = memoryEventFiles();
   const runnerScore = oomScoreOf();
   const group = oomGroup();
-  let kills = oomKills();
+  const kills = oomKills();
   console.log(logLine("runner_oom", { runner: started.runner.name, oom_score_adj: runnerScore ?? "unknown", run_oom_score_adj: runnerScore === undefined ? "unknown" : runOomScore(runnerScore), oom_group: group === undefined ? "unknown" : group ? 1 : 0, oom_kills: kills ?? "unknown", watched: events.length }));
   const ender = startMemoryEnder({
     read: () => containerMemory(),
@@ -855,13 +855,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     write: (line) => outLine(line, null),
     runner: started.runner.name,
     events,
-    onEvent: () => {
-      const now = oomKills();
-      if (now === undefined || kills === undefined || now <= kills) return void (kills = now ?? kills);
-      const memory = containerMemory();
-      outLine(logLine("runner_oom_kill", { runner: started.runner.name, oom_kills: now, killed: now - kills, ...(memory ? { mem_mib: Math.round(memory.usedBytes / 1048576), mem_limit_mib: Math.round(memory.limitBytes / 1048576), mem_pct: Math.round(memoryPct(memory)) } : {}) }), "warn");
-      kills = now;
-    },
+    onRead: oomKillTeller({ runner: started.runner.name, write: (line) => outLine(line, "warn") }),
   });
   const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the

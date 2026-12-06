@@ -1258,3 +1258,36 @@ test("the OOM kills of the runner's cgroup (memory.events oom_kill, else cgroup 
   assert.equal(oomKills("/cg", v1, () => "5:memory:/kube\n"), 5);
   assert.equal(oomKills("/cg", reader({}), () => "0::/\n"), undefined);
 });
+
+test("each OOM kill counted since the last read is said once as runner_oom_kill, at each read of the ender's, polled with no file watched", async () => {
+  const { oomKillTeller, startMemoryEnder } = await import("../dist/runner/memory-pressure.js");
+  let count = 3;
+  const lines = [];
+  const tell = oomKillTeller({ runner: "runner-1", write: (line) => lines.push(line), read: () => at(95), count: () => count });
+  tell();
+  assert.deepEqual(lines, [], "the kills before it started are not said");
+  count = 5;
+  tell();
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /runner_oom_kill/);
+  assert.match(lines[0], /oom_kills=5/);
+  assert.match(lines[0], /killed=2/);
+  assert.match(lines[0], /mem_pct=95/);
+  tell();
+  assert.equal(lines.length, 1, "a kill is said once");
+  count = undefined;
+  tell();
+  count = 6;
+  tell();
+  assert.equal(lines.length, 2, "a count that could not be read once loses no kill after it");
+  assert.match(lines[1], /killed=1/);
+  // Through the ender with no file watched (cgroup v1, no inotify): each poll reads it.
+  let reads = 0;
+  const running = startMemoryEnder({ read: () => at(50), runs: () => [], write: () => {}, runner: "runner-1", everyMs: 20, onRead: () => reads++ });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  } finally {
+    running.stop();
+  }
+  assert.ok(reads >= 4, `each poll calls onRead: ${reads} in 200 ms`);
+});
