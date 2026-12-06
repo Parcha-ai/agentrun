@@ -41,9 +41,9 @@ async function firstRequestOf(env: NodeJS.ProcessEnv, harness: string, revision:
 }
 
 /** The body a CLI harness's first request names its effort in, on `wire`, as its policy reads it: Responses'
- *  `reasoning.effort`, Messages' `output_config.effort`. */
+ *  `reasoning.effort`, Gemini's `generationConfig.thinkingConfig.thinkingLevel`, Messages' `output_config.effort`. */
 const effortBody = (wire: string, effort: string | undefined): Record<string, unknown> =>
-  effort === undefined ? {} : wire === "openai-responses" ? { reasoning: { effort } } : { output_config: { effort } };
+  effort === undefined ? {} : wire === "openai-responses" ? { reasoning: { effort } } : wire === "gemini-generate" ? { generationConfig: { thinkingConfig: { thinkingLevel: effort.toUpperCase() } } } : { output_config: { effort } };
 
 /**
  * The warning an agent saved with a cap of `capUsd` on `harness` reads when that cap is below what its model needs for one
@@ -93,9 +93,13 @@ export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revi
     const prompt = (o200kModel(capModel.id) ? await o200kTokens(text) : Buffer.byteLength(text, "utf8")) + providerInputOverhead(capModel.api, { tools: true, images: [], model: capModel.id });
     // Its model at the share's own ceiling (kernel/cap port.ts sharedOutput), so the least is never clamped below it.
     const model = capModel.outputCeiling !== null && capModel.outputCeiling < share.most ? { ...capModel, outputCeiling: share.most } : capModel;
-    const needUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: share.least, outputTokensLeast: share.least, ...(rateOf ? { rate: rateOf(capModel.chargedBy) } : {}) })?.leastUsd;
+    // Its least output: the share's, or its policy's for that first request where that is more (agy's answer and its
+    // thinking level's allowance, none of its thinking seen yet), as the cap sizes it (kernel/cap port.ts sharedOutput).
+    const policyLeast = first.policy.outputLeast?.({ model: capModel.id, ...first.reasoning });
+    const least = Math.min(Math.max(share.least, typeof policyLeast === "number" && Number.isSafeInteger(policyLeast) ? policyLeast : 0), share.most);
+    const needUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: least, outputTokensLeast: least, ...(rateOf ? { rate: rateOf(capModel.chargedBy) } : {}) })?.leastUsd;
     if (needUsd === undefined || modelUsd >= needUsd) return undefined;
-    const tokens = share.least.toLocaleString("en-US");
+    const tokens = least.toLocaleString("en-US");
     const leastUsd = Math.ceil(needUsd * 100) / 100;
     const need = centsMoney(leastUsd);
     const message = `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for one request on ${capModel.id}: each of ${harness}'s requests is sent with room for at least ${tokens} output tokens, which costs up to ${need} there. Give the run at least ${need} for model requests.`;

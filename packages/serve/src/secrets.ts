@@ -18,7 +18,7 @@ import { serveFile } from "./serve-file.js";
 export const SECRETS_FD_ENV = "AGENTRUN_SECRETS_FD";
 export const SECRETS_LEN_ENV = "AGENTRUN_SECRETS_LEN";
 
-/** The names of the secrets: the launcher's one list, which its `env -u`, serve's handover and the tests all read. Every
+/** The names of the secrets: the launcher's one list, which its unset, serve's handover and the tests all read. Every
  *  key pi-ai's providers read is on it (model.ts' PROVIDER_KEYS, which the custody test checks against pi-ai's own
  *  table), so a key set for any provider's model is held here, never left in an environment. */
 export const SECRET_NAMES: readonly string[] = (() => {

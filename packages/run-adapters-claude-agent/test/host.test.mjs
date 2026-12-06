@@ -739,8 +739,8 @@ test("the reasoning a Messages stream shows, as the policy reads each event: a t
   );
 });
 
-test("a Messages request thinking at budget_tokens 8,192 whose short thinking summary came before 8,000 bytes of answer text, then stopped, counts all it was sent and the budget its thinking left unseen", async () => {
-  // A speed no model reaches: the budget its thinking left unseen counts whole, however soon the stop came.
+test("a Messages request thinking at budget_tokens 8,192 whose short thinking summary came before 8,000 bytes of answer text, then stopped, counts all it was sent and nothing of the budget: its content streamed", async () => {
+  // A speed no model reaches: the time it was open bounds nothing, and still none of the budget counts once content streamed.
   const thinker = anthropicPolicy({ model: 'claude-main', tools: [], maxOutputTokens: 32_000, outputTokensPerSecondMost: 1e12 });
   const summary = 'Weighing the layouts and the totals. '.repeat(8);
   const text = 'The ledger balances once the March entries move to April. '.repeat(140).slice(0, 8_000);
@@ -785,8 +785,8 @@ test("a Messages request thinking at budget_tokens 8,192 whose short thinking su
   const nano = (usd) => Math.round(usd * 1e9) / 1e9;
   assert.deepEqual(
     { streamed: booked.stoppedAfterBytes, hidden: booked.stoppedHiddenTokens, reasoning: booked.stoppedReasoningBytes, counted: nano(booking.spentUsd()) },
-    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: 8_192, reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text) + 8_192 - Buffer.byteLength(summary))) },
-    'the summary and the text it sent, and the unseen thinking, count',
+    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: Buffer.byteLength(summary), reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text))) },
+    'the summary and the text it sent count, and nothing of the budget',
   );
 });
 
