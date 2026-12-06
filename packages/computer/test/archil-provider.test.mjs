@@ -673,7 +673,7 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	const view = vendor.fake.rootRuns.find(({ verb }) => verb === "view");
 	assert.equal(view.stdin.trim(), TOKEN, "the token on the view's stdin");
 	noToken(view.argv, "the view's argv");
-	assert.deepEqual(view.argv.slice(3), ["sh", DISK, REGION, "/ws", "/run/agentrun-view/disk", "/usr/bin/archil"]);
+	assert.deepEqual(view.argv.slice(3), ["sh", DISK, REGION, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
 	const attached = made(await provider.attach({ id: computer.id }));
 	assert.deepEqual({ ...attached.spec.mount, epoch: undefined, exclusive: undefined }, { kind: "archil", disk: DISK, region: REGION, folder: "agents/a1/workspace", view: true, epoch: undefined, exclusive: undefined });
 	noToken(attached.spec, "the attached spec");

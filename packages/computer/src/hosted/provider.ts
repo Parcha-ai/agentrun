@@ -2117,6 +2117,7 @@ export class HostedProvider implements ComputerProvider {
 		const until = Date.now() + this.#timeouts.helloMs;
 		let carried = ready;
 		let said: string[] = [];
+		let tries = 0;
 		for (;;) {
 			let words = "";
 			let passed = () => {};
@@ -2125,6 +2126,7 @@ export class HostedProvider implements ComputerProvider {
 				words += text;
 				if (words.split("\n").includes(READY_DONE)) passed();
 			};
+			tries += 1;
 			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard);
 			if (carried !== undefined) {
 				if (opened.ok) {
@@ -2140,7 +2142,12 @@ export class HostedProvider implements ComputerProvider {
 				said = this.#readyNotes(words);
 				carried = undefined;
 			}
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return { ...opened, said };
+			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
+				// A bridge tried after others is given what is left of helloMs: its timeout is said in the whole wait's
+				// words, never in the last try's remainder ("within 0.365 s" after 30 s).
+				if (!opened.ok && opened.error.code === "timeout" && tries > 1) return { ...this.#fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(this.#timeouts.helloMs)} (${tries} bridges tried)`), said };
+				return { ...opened, said };
+			}
 			await pause(LISTEN_RETRY_MS, signal);
 		}
 	}

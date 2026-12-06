@@ -194,8 +194,11 @@ function preflightDrift(output: string, expectedSha: string): string[] {
 /** The archil client the image installs (box/install.sh), the one the helper runs. */
 const ARCHIL_CLIENT = "/usr/bin/archil";
 /** Where the view's own archil client mounts the disk: in a folder only root enters, since a --read-only client is a
- *  shared one and may write a path no client holds. The tools reach the disk through the read-only bind at /ws alone. */
-const VIEW_AT = "/run/agentrun-view/disk";
+ *  shared one and may write a path no client holds. The tools reach the disk through the read-only bind at /ws alone.
+ *  Outside every folder computerd walks at its start (isolate.SystemSockets, /run, walked whole before it listens; and
+ *  probe.SocketRoots): a walk there is a walk of the whole disk over the network, which held every pane's hello past
+ *  its timeout once the disk held a big tree (mount-archil.test.mjs reads both lists from the daemon's source). */
+const VIEW_AT = "/mnt/agentrun-view/disk";
 
 /**
  * EXPERIMENTAL. The whole workspace disk read-only at /ws, beside the agent's workspace the helper mounted at /workspace:
