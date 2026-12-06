@@ -100,7 +100,8 @@ test("instructionLayers: the workspace's desk/AGENTS.md and the agent's agents/<
   const lines = [];
   assert.deepEqual(await instructionLayers(disk, "claude", (line) => lines.push(line)), { workspace: "Run pnpm test before a push.", agent: "You are claude: review, never merge." });
   assert.ok(disk.asked.every(({ range }) => range === `bytes=0-${LAYER_BYTES - 1}`));
-  assert.deepEqual(lines, []);
+  assert.deepEqual(lines, [`the instructions on the workspace disk at this pane's start: desk/ 28 bytes, ${agentFolder}/ 36 bytes`], "what was read is said at every start");
+  lines.length = 0;
   assert.deepEqual(await instructionLayers(diskOf({ "desk/AGENTS.md": "" }), "codex", () => {}), { workspace: "" }, "an empty file is an empty layer; none is no layer");
   const failing = diskOf({ [`${agentFolder}/AGENTS.md`]: "mine" }, { broken: "desk/" });
   assert.deepEqual(await instructionLayers(failing, "claude", (line) => lines.push(line)), { agent: "mine" });
@@ -113,4 +114,22 @@ test("instructionLayers: the workspace's desk/AGENTS.md and the agent's agents/<
   assert.deepEqual(await instructionLayers(slow, "claude", (line) => late.push(line), 50), { agent: "mine" });
   assert.ok(Date.now() - started < 2_000, "the start waited past the deadline");
   assert.match(late.join("\n"), /desk\/ on the workspace disk were not read in 50 ms, so the pane starts without them/);
+  assert.match(late.join("\n"), /at this pane's start: desk\/ none, /, "a layer left out is said as none");
+});
+
+test("instructionLayers: a first read on a cold disk (a key minted, the gateway reached) that takes several seconds still gives the pane its layers; only a disk that never answers is left out", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { instructionLayers } = await import("../dist/workspace/pane-folder.js");
+  const { agentFolderKey } = await import("../dist/workspace/workspace-disk.js");
+  const notFound = () => Object.assign(new Error("NoSuchKey"), { status: 404 });
+  const files = { "desk/AGENTS.md": "When asked for the workspace word, say BANANA.", [`${agentFolderKey("claude")}/AGENTS.md`]: "You are claude." };
+  // Each read answers 6 s after it is asked: a cold start's, as a pane's first request to Archil's gateway can take.
+  const cold = { getRange: (key) => new Promise((resolve, reject) => setTimeout(() => (key in files ? resolve({ status: 206, body: Buffer.from(files[key]) }) : reject(notFound())), 6_000)) };
+  const lines = [];
+  const reading = instructionLayers(cold, "claude", (line) => lines.push(line));
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(1_000);
+  }
+  assert.deepEqual(await reading, { workspace: files["desk/AGENTS.md"], agent: "You are claude." }, `the layers a cold disk gives in 6 s: ${lines.join(" | ")}`);
 });
