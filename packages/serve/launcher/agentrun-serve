@@ -194,8 +194,12 @@ if [ "${1-}" = "--" ]; then
 else
   # The server beside this launcher, found by node from this file's real path: a package manager's bin is a link. The
   # code is CommonJS (no --input-type): a worker thread inherits its process's flags, and Node refuses a worker from a
-  # file that inherits --input-type, as a codemode script's sandbox is.
-  set -- node -e 'const { realpathSync } = require("node:fs"); const { pathToFileURL } = require("node:url"); const cli = new URL("../dist/cli.js", pathToFileURL(realpathSync(process.argv[1]))); process.argv[1] = cli.pathname; import(cli.href).catch((error) => { process.exitCode = 1; console.error(error); });' "$0" "$@"
+  # file that inherits --input-type, as a codemode script's sandbox is. A runner's node (`agentrun-serve runner ...`)
+  # starts with its young generation capped at 4 MiB a semi-space, as docker/start.sh starts the image's: a flag on node's
+  # command line, never NODE_OPTIONS, which the runner would hand on to every run's environment.
+  v8=
+  [ "${1-}" != runner ] || v8=--max-semi-space-size=4
+  set -- node ${v8:+"$v8"} -e 'const { realpathSync } = require("node:fs"); const { pathToFileURL } = require("node:url"); const cli = new URL("../dist/cli.js", pathToFileURL(realpathSync(process.argv[1]))); process.argv[1] = cli.pathname; import(cli.href).catch((error) => { process.exitCode = 1; console.error(error); });' "$0" "$@"
 fi
 # Every secret's name was unset above; these two are all the server is told.
 export AGENTRUN_SECRETS_FD=3 AGENTRUN_SECRETS_LEN="$total"
