@@ -1790,10 +1790,18 @@ export const COMMANDS = [
     ],
     "query": [],
     "headers": [],
-    "bodyFlags": [],
+    "bodyFlags": [
+      {
+        "name": "content",
+        "type": "string",
+        "required": true,
+        "description": "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON."
+      }
+    ],
     "hasBody": true,
     "bodyRequired": true,
     "bodyTypes": [
+      "application/json",
       "application/octet-stream",
       "*/*"
     ],

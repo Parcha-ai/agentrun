@@ -3253,9 +3253,9 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     put: {
       operationId: "writeWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: write one file under desk/ or an agent's folder",
-      description: `The raw body becomes the file, whole; of two writes at once the last wins. Only under \`desk/\` (such as \`desk/AGENTS.md\`) and an agent's folder \`agents/<agent>/\` (such as its \`AGENTS.md\`): \`wt/\` (each pane writes its own folder alone), \`repos/\` (the server's mirrors) and the disk's root are \`403 system_file_forbidden\` with \`details.reason\` \`not_written_here\`. ${HOME_PATHS} A path more than 16 directories deep is \`400 invalid_file_path\`. 404 when the workspace has no disk yet; 424 when the disk does not take the write.`,
+      description: `The raw body becomes the file, whole (or, as \`application/json\`, \`{content}\`, its text as UTF-8); of two writes at once the last wins. Only under \`desk/\` (such as \`desk/AGENTS.md\`) and an agent's folder \`agents/<agent>/\` (such as its \`AGENTS.md\`): \`wt/\` (each pane writes its own folder alone), \`repos/\` (the server's mirrors) and the disk's root are \`403 system_file_forbidden\` with \`details.reason\` \`not_written_here\`. ${HOME_PATHS} A path more than 16 directories deep is \`400 invalid_file_path\`. 404 when the workspace has no disk yet; 424 when the disk does not take the write.`,
       parameters: [WORKSPACE_DISK_PATH],
-      requestBody: { required: true, content: RAW },
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["content"], properties: { content: { type: "string", description: "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON." } } } }, ...RAW } },
       responses: { "200": json(HOME_FILE, "The file, as the list shows it."), ...errors(400, 401, 403, 404, 413, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not take the write.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
     },

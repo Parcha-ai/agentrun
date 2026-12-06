@@ -8627,7 +8627,9 @@ export interface operations {
     };
   };
   writeWorkspaceDiskFile: {
-    body: never;
+    body: {
+      content: string;
+    };
     answer: {
       path: string;
       size_bytes: number;

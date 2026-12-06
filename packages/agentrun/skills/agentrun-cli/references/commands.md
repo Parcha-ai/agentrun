@@ -621,8 +621,9 @@ EXPERIMENTAL: write one file under desk/ or an agent's folder.
 
 Route: `PUT /workspace/disk/files/{path}`. PATH keeps its slashes.
 
-- `--body JSON|@FILE|-` (application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
-- `--body-type TYPE` (string): The body's type, one of application/octet-stream, `*/*`; any other than JSON is sent as given.
+- `--content STRING` (string, required): The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON.
+- `--body JSON|@FILE|-` (application/json, application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any other than JSON is sent as given.
 
 ## harness
 

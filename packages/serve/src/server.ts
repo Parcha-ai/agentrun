@@ -7192,7 +7192,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const rel = diskFilePath(first!, true);
         const cut = rel.indexOf("/");
         const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
-        const bytes = await bytesOf(req);
+        // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
+        let bytes: Buffer;
+        if (String(req.headers["content-type"] ?? "").startsWith("application/json")) {
+          const body = await bodyOf(req);
+          const issues = unknownFields(body, BODY_FIELDS.writeWorkspaceDiskFile);
+          if (typeof (body as { content?: unknown } | null)?.content !== "string") issues.push({ field: "content", reason: "missing", message: "a JSON body is { content }: the file's text" });
+          if (issues.length) throw invalid(issues);
+          bytes = Buffer.from((body as { content: string }).content, "utf8");
+        } else bytes = await bytesOf(req);
         await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
           throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
         });
