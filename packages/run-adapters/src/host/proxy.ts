@@ -21,6 +21,7 @@ import { CONTENT_FILTERED, type CapCut, type NoteRequest, type OutputShare } fro
 import { type Ended, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
+import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
 import { providerRefusalOf } from "./responses-end.js";
 import { peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
@@ -101,6 +102,10 @@ export interface ProviderPolicy {
    *  the session's. A policy that reads something of the host's first (a tool's permission now) answers with a promise,
    *  which may reject the same way. */
   apply(body: unknown, route: ProxyRoute, context?: ProxyRequestContext): Record<string, unknown> | Promise<Record<string, unknown>>;
+  /** The body `apply` returned, made to fit within `max` bytes when it is larger (fit.ts fitResponsesBody): what of it was
+   *  left out, said in the proxy's log, or undefined when it can't be made to fit, which refuses it 413. Absent: a body
+   *  over the bound is refused 413 as it is. A policy with one reads a body up to MAX_READ_FITTED bytes. */
+  fit?(body: Record<string, unknown>, max: number): { body: Record<string, unknown>; report?: FitReport } | undefined;
   /** The usage a completed response reports, if it reports one: from its whole text, or, for a long one, its first and
    *  last 64 KiB (a provider may report input tokens as a stream starts and output tokens as it ends). `body`: the body
    *  its request was sent with (`apply`'s), so what the request offered (a hosted tool it did not offer never ran) is
@@ -1031,7 +1036,10 @@ export interface ProxyRequestContext {
 // A colon is path text (Gemini's `/v1beta/models/<model>:generateContent`); a path still starts with one `/`, so a
 // scheme (`http:`) never matches.
 const UNSAFE_PATH = /[^A-Za-z0-9/_.\-?=&:]|\.\.|\/\/|^[^/]|\?.*\?/;
+/** The most a request's body may be, as it is sent. */
 const MAX_BODY = 32 * 1024 * 1024;
+/** The most a request's body may be, as it is read, for a policy that fits a larger one (ProviderPolicy.fit). */
+const MAX_READ_FITTED = 96 * 1024 * 1024;
 /** How much of a response's start and end the proxy keeps to read its usage from. */
 const USAGE_WINDOW = 64 * 1024;
 
@@ -1683,7 +1691,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > MAX_BODY) return refuseChecked(413, "the body is too large");
+      if (size > (policy.fit ? MAX_READ_FITTED : MAX_BODY)) return refuseChecked(413, "the body is too large");
       chunks.push(chunk as Buffer);
     }
     let body: Record<string, unknown>;
@@ -1743,6 +1751,20 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The body as its client sent it, and the most input tokens it can be billed for, measured before the runner is asked:
     // its bytes here, then the provider's count or the policy's local count below, and only then a note (the wrap-up's),
     // which is decided on that same figure.
+    // A body over the bound, fitted by the policy (fit.ts): what it left out is said, never what it was. One it can't fit,
+    // or a policy with no fit, is refused as before.
+    if (policy.fit && size > MAX_BODY) {
+      let fitted: ReturnType<NonNullable<ProviderPolicy["fit"]>>;
+      try {
+        fitted = policy.fit(body, MAX_BODY);
+      } catch (error) {
+        say(`model proxy (${policy.id}): the policy could not fit the body`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        fitted = undefined;
+      }
+      if (fitted === undefined) return refuseChecked(413, `the body is too large: over ${MAX_BODY} bytes even with its older reasoning, images and files left out`);
+      body = fitted.body;
+      if (fitted.report) say(`model proxy (${policy.id}): the body was over ${MAX_BODY} bytes, so its oldest part was fitted`, { ...fitted.report });
+    }
     let sent: string;
     try {
       sent = JSON.stringify(body);
