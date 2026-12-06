@@ -3735,12 +3735,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return Buffer.concat(chunks);
   }
 
+  /** Whether `req`'s body is JSON by its Content-Type: a media type's case is no part of it (RFC 9110 8.3.1). */
+  const jsonBody = (req: IncomingMessage): boolean => String(req.headers["content-type"] ?? "").trim().toLowerCase().startsWith("application/json");
+
   async function bodyOf(req: IncomingMessage, max = MAX_BODY): Promise<Json> {
     // Read once: the secret-write check reads a registered operation's body before its route does (secret-writes.ts).
     const read = bodies.get(req);
     if (read !== undefined) return read;
-    const type = String(req.headers["content-type"] ?? "");
-    if (!type.startsWith("application/json")) throw new ApiError("unsupported_media_type", "the body must be application/json");
+    if (!jsonBody(req)) throw new ApiError("unsupported_media_type", "the body must be application/json");
     const bytes = await bytesOf(req, max);
     let value: unknown;
     try {
@@ -7194,7 +7196,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
         // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
         let bytes: Buffer;
-        if (String(req.headers["content-type"] ?? "").startsWith("application/json")) {
+        if (jsonBody(req)) {
           const body = await bodyOf(req);
           const issues = unknownFields(body, BODY_FIELDS.writeWorkspaceDiskFile);
           if (typeof (body as { content?: unknown } | null)?.content !== "string") issues.push({ field: "content", reason: "missing", message: "a JSON body is { content }: the file's text" });
