@@ -19,6 +19,7 @@ import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import type { SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { scratchFolder } from "../workspace/paths.js";
+import type { SectionSource } from "./pane-instructions.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 
@@ -52,6 +53,9 @@ export type PaneHost = AdapterSpecDeps & {
    *  directories are made in (else the data's pane-agy/). */
   readonly paneAgy?: { readonly binary?: string; readonly cwds?: string; readonly spawn?: unknown };
   readonly paneWeb?: (env: NodeJS.ProcessEnv) => NonNullable<PaneMcpOptions["web"]>;
+  /** The sources of the sections the server generates into every pane's instructions (pane-instructions.ts), checked
+   *  where the runner is composed (paneSectionSources). None: no generated section. */
+  readonly instructionSections?: readonly SectionSource[];
 };
 
 /** A started session: its stop (what its attached clients are told: codex-front.ts SessionEnd), and its end of its own,
