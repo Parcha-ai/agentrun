@@ -1,0 +1,184 @@
+// The MCP Tasks extension (io.modelcontextprotocol/tasks, its 2026-07-28 revision) on the MCP endpoint (mcp.ts). A task
+// is a view of work the store already keeps, never a record of its own: its id is the work's kind and the work's own id
+// (`run:<run id>`), and every read, answer and cancel goes through that work's /v2 routes in process, with the caller's
+// token, so the routes' access checks are the task's and the store stays the truth. A run is the one kind so far: a
+// client that declares the extension gets a task from runs_start in place of the queued run. Another kind of long work
+// (a held computer's start, a long exec on it) is another entry in KINDS, with its own prefix.
+import type { Context, Extension, Failure } from "./mcp.js";
+import { isObject, type Json } from "./validate.js";
+
+export const TASKS = "io.modelcontextprotocol/tasks";
+
+/** A tasks/* request refused: its JSON-RPC error. */
+class TaskError extends Error {
+  constructor(readonly code: number, message: string, readonly data?: unknown) {
+    super(message);
+  }
+}
+const INVALID_PARAMS = -32602;
+const INTERNAL = -32603;
+const MISSING_CAPABILITY = -32021;
+const notFound = (taskId: string) => new TaskError(INVALID_PARAMS, `Failed to retrieve task: no task ${taskId} here`);
+
+/** Whether a request's client capabilities declare the extension: only then is a task returned or served. */
+export const declaresTasks = (client: Json): boolean => isObject(client.extensions) && isObject(client.extensions[TASKS]);
+
+/** One kind of work as a task, by the work's own id: its state now (a DetailedTask), an answer to the input it asked
+ *  for, and a cancel. `client` is the caller's capabilities: the input requests it can show depend on them. */
+type TaskKind = {
+  get(id: string, context: Context, client: Json): Promise<Json>;
+  update(id: string, responses: Json, context: Context): Promise<void>;
+  cancel(id: string, context: Context): Promise<void>;
+};
+
+// A run as a task. Its state is the run's (GET /runs/{id}, as runs_get answers it); its ttl is null, as a run is kept
+// until it is deleted; it says when to poll again as the run does (poll_after_ms). A completed run's result is
+// runs_get's answer; a failed one is a completed task too, its result runs_get's answer marked isError, since a run's
+// failure is the work's, not a JSON-RPC error (the extension keeps `failed` for those). A run that waits on a question
+// is input_required with a form for the answer when the client can show one; one that waits on a person in the console
+// (an approval, its spend cap) asks the client to open the run's page when it can show a URL. A wait the client can
+// show neither way stays working, its statusMessage saying what it waits on and where.
+
+const runPath = (id: string) => `/runs/${encodeURIComponent(id)}`;
+const routeError = (bytes: Buffer): string => {
+  try {
+    const body = JSON.parse(bytes.toString("utf8")) as { error?: { message?: string } };
+    return body.error?.message ?? "no message";
+  } catch {
+    return "no message";
+  }
+};
+
+/** The run as runs_get answers it: its tool result, and the run in it. Not found is the task's error. */
+async function readRun(id: string, context: Context): Promise<{ result: Json; run: Json }> {
+  const result = await context.tool("runs_get", { run_id: id });
+  const run = isObject(result.structuredContent) ? result.structuredContent : {};
+  if (result.isError) {
+    const error = isObject(run.error) ? run.error : {};
+    if (error.code === "not_found") throw notFound(`run:${id}`);
+    throw new TaskError(INTERNAL, `the run could not be read: ${String(error.message ?? "no message")}`);
+  }
+  return { result, run };
+}
+
+/** A run's task fields, in a given status. */
+const runTask = (run: Json, status: string): Json => ({
+  taskId: `run:${String(run.run_id)}`, status, createdAt: run.created_at, lastUpdatedAt: run.updated_at, ttlMs: null,
+  ...(Number.isInteger(run.poll_after_ms) ? { pollIntervalMs: run.poll_after_ms } : {}),
+});
+
+/** What the client's elicitation capability shows: a form (an empty `elicitation` is a form), a URL. */
+function shows(client: Json): { form: boolean; url: boolean } {
+  const elicitation = isObject(client.elicitation) ? client.elicitation : undefined;
+  if (!elicitation) return { form: false, url: false };
+  return { form: Object.keys(elicitation).length === 0 || isObject(elicitation.form), url: isObject(elicitation.url) };
+}
+
+/** The key of a waiting run's question, unique over the run's life: when it was asked. */
+const questionKey = (pending: Json): string => `question:${String(pending.asked_at)}`;
+
+/** What a waiting run waits on: the input requests the client can show (by a key unique over the run's life), and in
+ *  words, for statusMessage. */
+function waitOf(run: Json, client: Json): { requests: Json; said: string } {
+  const pending = isObject(run.pending) ? run.pending : undefined;
+  const page = String(run.console_url ?? "");
+  const can = shows(client);
+  if (pending?.kind === "question") {
+    const requests = can.form
+      ? { [questionKey(pending)]: { method: "elicitation/create", params: { mode: "form", message: String(pending.question), requestedSchema: { type: "object", properties: { answer: { type: "string", title: "Answer" } }, required: ["answer"] } } } }
+      : {};
+    return { requests, said: `The run asks: ${String(pending.question)} Answer it with tasks/update (or runs_respond), or a person answers it on its page: ${page}` };
+  }
+  if (pending?.kind === "approval") {
+    const message = `The run asks to call ${String(pending.tool)}: a person allows or denies it on its page.`;
+    return { requests: can.url ? { [`approval:${String(pending.id)}`]: { method: "elicitation/create", params: { mode: "url", message, url: page } } } : {}, said: `${message} ${page}` };
+  }
+  if (pending?.kind === "budget") {
+    const message = `The run is paused at its spend cap of $${String(pending.cap_usd)}: a person raises it on its page.`;
+    return { requests: can.url ? { [`budget:${String(pending.at)}`]: { method: "elicitation/create", params: { mode: "url", message, url: page } } } : {}, said: `${message} ${page}` };
+  }
+  return { requests: {}, said: `The run's turn was stopped: it goes on with a message (runs_respond), or cancel it. ${page}` };
+}
+
+const RUNS: TaskKind = {
+  async get(id, context, client) {
+    const { result, run } = await readRun(id, context);
+    switch (run.status) {
+      case "completed":
+        return { ...runTask(run, "completed"), result };
+      case "failed": {
+        const error = isObject(run.error) ? run.error : {};
+        return { ...runTask(run, "completed"), statusMessage: `The run failed: ${String(error.message ?? "no message")}`, result: { ...result, isError: true } };
+      }
+      case "cancelled":
+        return { ...runTask(run, "cancelled"), statusMessage: "The run was cancelled." };
+      case "input_required": {
+        const { requests, said } = waitOf(run, client);
+        return Object.keys(requests).length ? { ...runTask(run, "input_required"), statusMessage: said, inputRequests: requests } : { ...runTask(run, "working"), statusMessage: said };
+      }
+      default:
+        return runTask(run, "working");
+    }
+  },
+  // Only the outstanding question's key is taken, accepted with an answer: it is sent as the run's message. Any other
+  // key (an approval's or a spend cap's, which a person settles on the run's page; one answered or never asked) is
+  // ignored, and so is a declined or cancelled form, which leaves the question waiting.
+  async update(id, responses, context) {
+    const { run } = await readRun(id, context);
+    const pending = isObject(run.pending) ? run.pending : undefined;
+    if (pending?.kind !== "question") return;
+    const key = questionKey(pending);
+    const response = responses[key];
+    if (!isObject(response) || response.action !== "accept") return;
+    const answer = isObject(response.content) ? response.content.answer : undefined;
+    if (typeof answer !== "string" || !answer) throw new TaskError(INVALID_PARAMS, `inputResponses["${key}"] accepts with content.answer, a non-empty string`);
+    const sent = await context.call({ method: "POST", path: `${runPath(id)}/messages`, body: { content: answer } });
+    if (sent.status === 404) throw notFound(`run:${id}`);
+    // Refused for a run no longer waiting on it (answered meanwhile): the key is not outstanding, so it is ignored.
+    if (sent.status >= 500) throw new TaskError(INTERNAL, `the answer could not be sent: ${routeError(sent.bytes)}`);
+  },
+  // The run's cancel route; a run that already ended is acknowledged as it is (the extension's cancel is cooperative).
+  async cancel(id, context) {
+    const sent = await context.call({ method: "POST", path: `${runPath(id)}/cancel` });
+    if (sent.status === 404) throw notFound(`run:${id}`);
+    if (sent.status >= 500) throw new TaskError(INTERNAL, `the run could not be cancelled: ${routeError(sent.bytes)}`);
+  },
+};
+
+/** Each kind of task, by the prefix of its ids. */
+const KINDS: ReadonlyMap<string, TaskKind> = new Map([["run", RUNS]]);
+
+/** A task id's kind and the work's own id; an id of no kind here is not found. */
+function taskOf(taskId: unknown): [TaskKind, string] {
+  if (typeof taskId !== "string" || !taskId) throw new TaskError(INVALID_PARAMS, "params.taskId is a non-empty string");
+  const at = taskId.indexOf(":");
+  const kind = at > 0 ? KINDS.get(taskId.slice(0, at)) : undefined;
+  if (!kind || at === taskId.length - 1) throw notFound(taskId);
+  return [kind, taskId.slice(at + 1)];
+}
+
+/** The CreateTaskResult runs_start answers a client that declares the extension: the run it just started, queued in the
+ *  store (so tasks/get finds it at once). */
+export const createdRunTask = (run: Json): Json => ({ resultType: "task", ...runTask(run, "working") });
+
+export const TASKS_EXTENSION: Extension = {
+  id: TASKS,
+  settings: {},
+  // Each method's Mcp-Name header carries its task id (the extension's routing header).
+  methods: { "tasks/get": { named: "taskId" }, "tasks/update": { named: "taskId" }, "tasks/cancel": { named: "taskId" } },
+  async answer(method, params, context, client): Promise<{ result: Json } | Failure> {
+    try {
+      if (!declaresTasks(client)) throw new TaskError(MISSING_CAPABILITY, `${method} needs the ${TASKS} extension in the request's clientCapabilities`, { requiredCapabilities: { extensions: { [TASKS]: {} } } });
+      const [kind, id] = taskOf(params.taskId);
+      if (method === "tasks/get") return { result: await kind.get(id, context, client) };
+      if (method === "tasks/update") {
+        if (!isObject(params.inputResponses)) throw new TaskError(INVALID_PARAMS, "params.inputResponses is an object of responses by key");
+        await kind.update(id, params.inputResponses, context);
+      } else await kind.cancel(id, context);
+      return { result: {} };
+    } catch (error) {
+      if (!(error instanceof TaskError)) throw error;
+      return { error: { code: error.code, message: error.message, ...(error.data === undefined ? {} : { data: error.data }) } };
+    }
+  },
+};
