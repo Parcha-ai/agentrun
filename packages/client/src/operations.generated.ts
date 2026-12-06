@@ -1860,6 +1860,19 @@ export type DiscoverNativeResponse = {
   }>;
 };
 
+/** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+export type EnsureWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+  } | null;
+  made: boolean;
+  created: Array<string>;
+};
+
 /** Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key}). */
 export type ForgetSignInResponse = {
   key: string;
@@ -1993,6 +2006,17 @@ export type GetSourceSyncResponse = {
       auth: string;
     }>;
   }>;
+};
+
+/** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+export type GetWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+  } | null;
 };
 
 /** List agents (GET /agents). */
@@ -8291,12 +8315,14 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   deleteAgentArchil: {"method":"DELETE","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   disconnectNative: {"method":"POST","path":"/agents/{agent_id}/native/disconnect","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   discoverNative: {"method":"POST","path":"/native/discover","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   forgetSignIn: {"method":"DELETE","path":"/agents/{agent_id}/sign-ins/{key}","pathParams":["agent_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgent: {"method":"GET","path":"/agents/{agent_id}","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":true},
   getAgentArchil: {"method":"GET","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getLearningLoop: {"method":"GET","path":"/agents/{agent_id}/learning/loop","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getNative: {"method":"GET","path":"/agents/{agent_id}/native","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSourceSync: {"method":"GET","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listAgents: {"method":"GET","path":"/agents","pathParams":[],"multiSegment":[],"query":["limit","cursor","archived"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningAudits: {"method":"GET","path":"/agents/{agent_id}/learning/audits","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningPromotions: {"method":"GET","path":"/agents/{agent_id}/learning/promotions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8539,6 +8565,8 @@ export function resources(call: Call) {
       disconnectNative: (agentId: string, options?: RequestOptions): Promise<DisconnectNativeResponse> => call("disconnectNative", [agentId], undefined, undefined, options),
       /** Discover existing native projects on this source machine without running a model (POST /native/discover). */
       discoverNative: (body: DiscoverNativeBody, options?: RequestOptions): Promise<DiscoverNativeResponse> => call("discoverNative", [], body, undefined, options),
+      /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+      ensureWorkspaceDisk: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
       /** Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key}). */
       forgetSignIn: (agentId: string, key: string, options?: RequestOptions): Promise<ForgetSignInResponse> => call("forgetSignIn", [agentId, key], undefined, undefined, options),
       /** One agent (GET /agents/{agent_id}). */
@@ -8551,6 +8579,8 @@ export function resources(call: Call) {
       getNative: (agentId: string, options?: RequestOptions): Promise<GetNativeResponse> => call("getNative", [agentId], undefined, undefined, options),
       /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
       getSourceSync: (agentId: string, options?: RequestOptions): Promise<GetSourceSyncResponse> => call("getSourceSync", [agentId], undefined, undefined, options),
+      /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+      getWorkspaceDisk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** List agents (GET /agents). */
       list: (params?: ListAgentsParams, options?: RequestOptions): Promise<ListAgentsResponse> => call("listAgents", [], undefined, params, options),
       /** The audit ledger of the agent's serving learned workflows (GET /agents/{agent_id}/learning/audits). */
