@@ -13,6 +13,11 @@
 //    same after the store was read, so no WAL restart fell between the reads. A checkpoint in between writes the store
 //    only with pages the WAL read holds, so replaying it on open gives the store as of that WAL. A pair still moving
 //    after SQLITE_PAIR_TRIES reads is left as last recorded, said in the log, and taken again next time.
+//  - The pair is then folded into one store (foldSqlite: SQLite replays the WAL into a private copy) and the store alone
+//    is recorded, as if its WAL were gone. A WAL holds every version of each page written since its last checkpoint: an
+//    agent that writes the same rows again at each step (agy, its conversation while a reply streams) grows it by
+//    megabytes a turn while the store barely changes, and recorded as it is, one turn passed the budget. Folded, a take
+//    costs the store's changed pieces. A pair SQLite cannot fold is recorded as it was read.
 //  - A file whose name says it holds a credential (a token, a key, an auth or credentials file) is never mirrored, and the
 //    recipe's own files (written fresh at every start) and the credentials it names (whatever their names) are not either.
 //  - A session's mirror holds at most STATE_BUDGET bytes of records. A take that would pass it writes one record saying
@@ -20,7 +25,9 @@
 //    so far (the adapter's path for an agent that cannot load its session). The journal stays bounded whatever the turns.
 //  - The next process's HOME gets the newest record of each path back, before the agent starts.
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import type { NativeJournal } from "@parcha/agentrun-kernel/process";
 
@@ -44,6 +51,10 @@ export const MAX_STATE_FILE = 16 * 1024 * 1024;
 /** The bytes of one piece of a mirrored file. Small enough that a take of a store that grows by appending costs little
  *  past what it wrote (its last piece again), large enough that a file's record stays short. */
 export const STATE_PIECE = 64 * 1024;
+/** The bytes of one piece of a SQLite store folded with its WAL (foldSqlite): four of its pages, at SQLite's default
+ *  page size. Its pages change in place, its first at every commit, so a smaller piece costs a take the pages it
+ *  changed rather than a STATE_PIECE around each. */
+export const SQLITE_PIECE = 16 * 1024;
 /** The most bytes a session's mirror records hold: a quarter of the run channel's frame (32 MiB), so a resume that reads
  *  them back always fits. */
 export const STATE_BUDGET = 8 * 1024 * 1024;
@@ -79,6 +90,33 @@ export function readSqlitePair(db: string, wal: string, tries = SQLITE_PAIR_TRIE
   return undefined;
 }
 
+/** A store and its WAL as read together (readSqlitePair) made one store: both written to a private folder of this
+ *  process's temporary directory, opened there with SQLite, which replays the WAL, and checkpointed into the store.
+ *  Undefined when SQLite cannot (no node:sqlite, a store it cannot open); the caller then keeps the pair. */
+export function foldSqlite(db: Buffer, wal: Buffer, log: (message: string, fields?: Record<string, unknown>) => void = () => {}): Buffer | undefined {
+  let dir: string | undefined;
+  try {
+    // Loaded here, never at the module's load: a build without node:sqlite still mirrors, keeping each pair.
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    dir = mkdtempSync(join(tmpdir(), "acp-state-"));
+    const file = join(dir, "store.db");
+    writeFileSync(file, db, { mode: 0o600 });
+    writeFileSync(`${file}-wal`, wal, { mode: 0o600 });
+    const store = new DatabaseSync(file);
+    try {
+      store.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally {
+      store.close();
+    }
+    return readFileSync(file);
+  } catch (error) {
+    log("acp: a SQLite store and its WAL could not be folded into one; the pair is mirrored as read", { error: String((error as Error)?.message ?? error) });
+    return undefined;
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** A file or directory the agent removed (or replaced with a file) while the walk read it: gone, never an error. */
 const gone = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException)?.code ?? "");
 
@@ -110,7 +148,8 @@ function filesUnder(home: string, paths: readonly string[], skip: ReadonlySet<st
     }
     const name = path.split("/").at(-1) ?? "";
     if (!stat.isFile() || skipped(path, skip) || CREDENTIAL_FILE.test(name) || SHARED_MEMORY.test(name)) return;
-    if (stat.size > MAX_STATE_FILE) {
+    // A WAL is measured once folded into its store (StateMirror.take): what is recorded is the store.
+    if (stat.size > MAX_STATE_FILE && !WAL.test(name)) {
       log("acp: a state file too large to mirror was skipped", { path, bytes: stat.size });
       return;
     }
@@ -197,6 +236,9 @@ export class StateMirror {
   private spent = 0;
   /** The mirror passed its budget: it takes nothing more. */
   private dropped: boolean;
+  /** Each store's last fold (foldSqlite), by the sha256 of the pair it was made from: a pair unchanged since is not
+   *  folded again. */
+  private readonly folds = new Map<string, { from: string; store: Buffer }>();
 
   constructor(
     private readonly home: string,
@@ -218,6 +260,17 @@ export class StateMirror {
     for (const [path, record] of foldFiles(records)) this.known.set(path, record.sha256);
   }
 
+  /** The store `path` and its WAL as one store (foldSqlite), or undefined when SQLite cannot fold them. */
+  private fold(path: string, pair: { db: Buffer; wal: Buffer }): Buffer | undefined {
+    const from = createHash("sha256").update(pair.db).update(pair.wal).digest("hex");
+    const last = this.folds.get(path);
+    if (last?.from === from) return last.store;
+    const store = foldSqlite(pair.db, pair.wal, this.log);
+    if (store) this.folds.set(path, { from, store });
+    else this.folds.delete(path);
+    return store;
+  }
+
   /** Append what changed to `journal` (the caller flushes): a run's NativeJournal, or anything that takes records in
    *  order (a pane's loop, which appends them to its run's journal itself). Returns how many records it appended. */
   take(journal: Pick<NativeJournal, "append">, stream = STATE_STREAM): number {
@@ -225,13 +278,30 @@ export class StateMirror {
     const now = filesUnder(this.home, this.paths, this.skip, this.log);
     // Each store with its WAL, read again as one pair; one that kept moving is left as last recorded (`held`).
     const held = new Set<string>();
+    const folded = new Set<string>();
     for (const walPath of [...now.keys()].filter((path) => WAL.test(path))) {
       const dbPath = walPath.replace(WAL, "");
-      if (!now.has(dbPath)) continue;
+      if (!now.has(dbPath)) {
+        // A WAL without its store is a file like any other, under the same bound.
+        if ((now.get(walPath)?.length ?? 0) > MAX_STATE_FILE) {
+          this.log("acp: a state file too large to mirror was skipped", { path: walPath, bytes: now.get(walPath)?.length });
+          now.delete(walPath);
+        }
+        continue;
+      }
       const pair = readSqlitePair(join(this.home, ...dbPath.split("/")), join(this.home, ...walPath.split("/")));
-      if (pair) {
+      const store = pair && this.fold(dbPath, pair);
+      if (pair && store && store.length <= MAX_STATE_FILE) {
+        now.set(dbPath, store);
+        now.delete(walPath);
+        folded.add(dbPath);
+      } else if (pair && !store && pair.wal.length <= MAX_STATE_FILE) {
         now.set(dbPath, pair.db);
         now.set(walPath, pair.wal);
+      } else if (pair) {
+        // Too large to mirror, folded or not: left as last recorded, never a store without the WAL it needs.
+        held.add(dbPath).add(walPath);
+        this.log("acp: a SQLite store too large to mirror is left as last recorded", { path: dbPath, bytes: (store ?? pair.wal).length });
       } else {
         held.add(dbPath).add(walPath);
         this.log("acp: a SQLite store kept changing while it was read; it is taken again next time", { path: dbPath });
@@ -246,8 +316,9 @@ export class StateMirror {
       const digest = sha(bytes);
       if (known.get(path) === digest) continue;
       const list: string[] = [];
-      for (let at = 0; at < bytes.length; at += STATE_PIECE) {
-        const part = bytes.subarray(at, at + STATE_PIECE);
+      const size = folded.has(path) ? SQLITE_PIECE : STATE_PIECE;
+      for (let at = 0; at < bytes.length; at += size) {
+        const part = bytes.subarray(at, at + size);
         const piece = sha(part);
         list.push(piece);
         if (this.pieces.has(piece) || pieces.has(piece)) continue;

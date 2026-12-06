@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
-import { readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BUDGET, stateBudgetPassed, stateFiles, restoreState } from '../dist/state.js';
+import { MAX_STATE_FILE, readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BUDGET, stateBudgetPassed, stateFiles, restoreState } from '../dist/state.js';
 import { fakeEvents, fakeRecipe, openSession, resolvedRecords, scratch, sessionBytes, streamRecords, transcript } from './helpers.mjs';
 
 /** The bytes records hold in the journal, as their JSON. */
@@ -192,6 +192,44 @@ test("a SQLite store in WAL mode comes back usable after SQLite rewrote its WAL 
   mirror.take(j);
   db.close();
   assert.deepEqual({ ...restored(j.records) }, { n: 36, last: 36 }, 'after a truncating checkpoint too');
+});
+
+test("a SQLite store that rewrites the same rows at each step (agy's conversation while a reply streams) costs the journal the store's changed pieces, never its WAL's page versions: a long run stays inside the budget and comes back whole", (t) => {
+  const home = join(scratch(), 'home');
+  const dir = join(home, '.agent');
+  mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(join(dir, 'store.db'));
+  t.after(() => db.close());
+  // The live store's shape: a WAL that no checkpoint trims while the agent holds it open, each streamed step one
+  // transaction that writes the reply so far again.
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE steps (turn INTEGER PRIMARY KEY, body BLOB)');
+  const put = db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?)');
+  const j = journal();
+  const said = [];
+  const mirror = new StateMirror(home, ['.agent'], new Set(), [], () => {}, (words) => said.push(words));
+  let reply;
+  for (let turn = 1; turn <= 12; turn++) {
+    // One turn between two takes: 300 steps, its reply growing to 24 KiB.
+    for (let step = 1; step <= 300; step++) put.run(turn, (reply = randomBytes(step * 80)));
+    mirror.take(j);
+  }
+  const wal = fs.statSync(join(dir, 'store.db-wal')).size;
+  assert.ok(wal > MAX_STATE_FILE, `the agent's WAL alone (${wal} bytes) is past the budget, and past the most one file may be`);
+  assert.deepEqual(said, [], 'the run is never told its state passed the budget');
+  assert.equal(j.records.some((r) => r.dropped), false, 'never dropped');
+  assert.ok(bytesOf(j.records) < STATE_BUDGET / 4, `the records hold ${bytesOf(j.records)} bytes for twelve turns`);
+  assert.ok(![...stateFiles(j.records).keys()].some((path) => path.endsWith('-wal')), 'the store alone: its WAL folded in');
+  const next = join(scratch(), 'home');
+  restoreState(next, j.records);
+  const again = new DatabaseSync(join(next, '.agent', 'store.db'));
+  try {
+    assert.equal(again.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.equal(again.prepare('SELECT count(*) AS n FROM steps').get().n, 12, 'every turn');
+    assert.ok(Buffer.from(again.prepare('SELECT body FROM steps WHERE turn = 12').get().body).equals(reply), 'the last step of the last turn');
+    again.prepare('INSERT INTO steps VALUES (13, x\'00\')').run();
+  } finally {
+    again.close();
+  }
 });
 
 test('a mirror that would pass its budget writes one record saying so, says it to the run once, and takes nothing more; its records restore nothing', () => {
