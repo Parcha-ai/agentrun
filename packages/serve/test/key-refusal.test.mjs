@@ -515,22 +515,19 @@ for (const [what, filler] of PROSE_APOSTROPHES) {
   });
 }
 
-// Not covered: the same literals where the stop falls inside the head's literal ('see <head>', cut at its space), or
-// where the run too long to read starts inside it ('aaa...<head>'). The pass after the pieces reads them joined by a
-// line break, and an apostrophe's string ends at a line break: past the stop, the literal's rest opens a string the
-// operator after it stands in; and the run's tail, read without its opening quote, opens one at the head's closing
-// quote. Either way no join reads the literals as one. Main's pass reads them so too and shows the rest of each shown
-// row below. Pinned as found, [kr-9, kr-10] shown or not, so a change either way fails here.
+// The same literals where the stop falls inside the head's literal ('see <head>', cut at its space), or where the run
+// too long to read starts inside it ('aaa...<head>'), are withheld too. The pass after the pieces keeps its boundaries
+// from ending a quoted literal, so either path still reads the literals as one. [kr-9, kr-10] shown or not.
 const JOINED_PAST_THE_PASS = [
-  [true, false],
-  [true, false],
-  [false, true],
-  [false, true],
-  [false, true],
-  [false, true],
+  [false, false],
+  [false, false],
+  [false, false],
+  [false, false],
+  [false, false],
+  [false, false],
 ];
 
-test("the joined literals above, the stop inside the head's literal or the run starting inside it: shown as pinned", () => {
+test("the joined literals above, the stop inside the head's literal or the run starting inside it: withheld", () => {
   let body = "";
   while (body.length < 8192 - 100) body += "word ";
   const value = [`${PY_HEAD}${PY_REST}`];
