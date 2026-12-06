@@ -95,6 +95,8 @@ export function readSqlitePair(db: string, wal: string, tries = SQLITE_PAIR_TRIE
 
 /** A WAL's magic number (SQLite's WAL format): its low bit says its checksums read big-endian words. */
 const WAL_MAGIC = 0x377f0682;
+/** The first bytes of every SQLite store (SQLite's file format). */
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "latin1");
 /** The bytes of a WAL frame's header, before its page. */
 const WAL_FRAME_HEADER = 24;
 
@@ -113,12 +115,16 @@ function walChecksum(bytes: Buffer, bigEndian: boolean, s0: number, s1: number):
  *  WAL's frames up to its last valid commit written over the store's, the store cut or grown to the size that commit
  *  gives (SQLite's WAL format). A frame counts only while its salts are the header's and its checksum follows the
  *  frame before it, so a torn or stale tail is left out, as SQLite leaves it out. The store as it was when the WAL holds
- *  no commit (or no valid header); undefined when the two do not make a store (a page size the store does not have) or
+ *  no commit (or no valid header); undefined when the store is not SQLite's (nor empty beside a WAL), or the two do not
+ *  make a store (a page size the store does not have) or
  *  it would be past MAX_STATE_FILE, and the caller then keeps the pair. Nothing is opened or written: no SQLite runs on the agent's files. */
 export function foldSqlite(db: Buffer, wal: Buffer): Buffer | undefined {
-  if (wal.length < WAL_HEADER) return db;
-  const magic = wal.readUInt32BE(0);
-  if ((magic & ~1) >>> 0 !== WAL_MAGIC) return db;
+  // Only a SQLite store folds: `X` and `X-wal` of any other format are files like any other, both kept.
+  if (db.length > 0 && !db.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) return undefined;
+  const magic = wal.length >= WAL_HEADER ? wal.readUInt32BE(0) : 0;
+  const isWal = (magic & ~1) >>> 0 === WAL_MAGIC;
+  // A store with no WAL SQLite would read is the store; with no store either, nothing says they are SQLite's.
+  if (!isWal) return db.length > 0 || wal.length === 0 ? db : undefined;
   const bigEndian = (magic & 1) === 1;
   const pageSize = wal.readUInt32BE(8);
   if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) return undefined;

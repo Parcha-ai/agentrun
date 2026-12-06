@@ -288,6 +288,10 @@ test("a store folded with its WAL is the store SQLite's own reader sees: every c
   assert.equal(seen(foldSqlite(store, stale)), seen(store, stale), 'a frame of an older WAL after the last');
   assert.equal(foldSqlite(store, Buffer.alloc(0)), store, 'no WAL: the store');
   assert.equal(foldSqlite(store, Buffer.alloc(64, 1)), store, 'a WAL with no valid header: the store');
+  // Files of another format named as a store and its WAL are no SQLite pair: both are kept as they are.
+  assert.equal(foldSqlite(Buffer.from('a log of my own\n'), Buffer.from('its next lines\n')), undefined, 'not a SQLite store');
+  assert.equal(foldSqlite(Buffer.alloc(0), Buffer.from('its next lines\n')), undefined, 'an empty file beside a file that is no WAL');
+  assert.ok(foldSqlite(Buffer.alloc(0), wal).length > 0, 'an empty store beside its WAL folds');
   // A commit that says the store is past the most one file may be (its checksums made to follow): no store is made.
   assert.equal(wal.readUInt32BE(0), 0x377f0682, "this machine's SQLite writes little-endian checksums");
   const huge = Buffer.from(wal.subarray(0, 32 + frame));
@@ -299,6 +303,19 @@ test("a store folded with its WAL is the store SQLite's own reader sees: every c
   huge.writeUInt32BE(s0, 32 + 16);
   huge.writeUInt32BE(s1, 32 + 20);
   assert.equal(foldSqlite(store, huge), undefined, 'a store too large to make');
+});
+
+test("files of another format named as a store and its WAL (X and X-wal) are each mirrored as they are, never folded away", () => {
+  const home = join(scratch(), 'home');
+  const dir = join(home, '.agent');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'notes'), 'a log of my own\n');
+  writeFileSync(join(dir, 'notes-wal'), 'its next lines\n');
+  const j = journal();
+  new StateMirror(home, ['.agent'], new Set(), []).take(j);
+  const files = stateFiles(j.records);
+  assert.deepEqual([...files.keys()].sort(), ['.agent/notes', '.agent/notes-wal']);
+  assert.equal(files.get('.agent/notes-wal').toString(), 'its next lines\n');
 });
 
 test('a mirror that would pass its budget writes one record saying so, says it to the run once, and takes nothing more; its records restore nothing', () => {
