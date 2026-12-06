@@ -25,7 +25,7 @@ const { sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 
 /** Claude Code's whole invocation around the model's command, as its shell prefix is handed it. */
-const claudeWrapped = (command) => `source /home/someone/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && { shopt -u extglob; } >/dev/null 2>&1 || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null && pwd -P >| /tmp/claude-cwd`;
+const claudeWrapped = (command) => `source ~/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && { shopt -u extglob; } >/dev/null 2>&1 || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null && pwd -P >| /tmp/claude-cwd`;
 
 test("agentrun-secret is found in a command's text as pi sends it and inside Claude Code's wrapped invocation; any other use is refused with the usage", () => {
   assert.equal(secretAsk("gh api user"), undefined);
