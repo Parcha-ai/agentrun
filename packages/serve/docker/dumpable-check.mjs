@@ -4,7 +4,9 @@
 // Each program a secret is held in is one its user may execute and not read (root:root 0711):
 //   - node: the server, its runner and a run's process;
 //   - sh (dash): the launcher, while it hands the secrets over, and docker/start.sh;
-//   - tini: PID 1, which keeps the launcher's pipe.
+//   - tini: PID 1, which keeps the launcher's pipe;
+//   - perl: the subreaper shim a run's process starts under where runs share the server's uid (AGENTRUN_RUN_USER=same,
+//     src/runner/subreaper.ts), which holds the run's keys and its channel to the runner until it execs node.
 // The kernel starts a program its user cannot read non-dumpable (fs.suid_dumpable). A non-dumpable process's environment,
 // descriptors, maps and memory are refused to every other process of its uid, at any ptrace_scope. Only a reader with
 // CAP_SYS_PTRACE can still open them. Without this, any process of the uid could read them: a run's own tool reading its
@@ -16,12 +18,12 @@
 // control: this check must read that one, so a refusal comes from the program and not from how this reader is set up.
 // One line for each failure; it exits 1 after the last.
 //
-//   node dumpable-check.mjs [program...]   (default: /usr/local/bin/node /usr/bin/dash /usr/bin/tini)
+//   node dumpable-check.mjs [program...]   (default: /usr/local/bin/node /usr/bin/dash /usr/bin/tini /usr/bin/perl)
 import { spawn } from "node:child_process";
 import { accessSync, closeSync, constants, openSync, readdirSync, readlinkSync, readSync, statSync } from "node:fs";
 import { basename } from "node:path";
 
-const PROGRAMS = process.argv.length > 2 ? process.argv.slice(2) : ["/usr/local/bin/node", "/usr/bin/dash", "/usr/bin/tini"];
+const PROGRAMS = process.argv.length > 2 ? process.argv.slice(2) : ["/usr/local/bin/node", "/usr/bin/dash", "/usr/bin/tini", "/usr/bin/perl"];
 const CONTROL = "/bin/sleep";
 
 /** How each program is kept running while it is read. */
@@ -31,6 +33,7 @@ const argsOf = (program) => {
   if (name === "dash" || name === "sh") return ["-c", "read line"];
   if (name === "tini") return ["-s", "--", CONTROL, "30"];
   if (name === "sleep") return ["30"];
+  if (/^perl/.test(name)) return ["-e", "sleep 30"];
   if (/^python3(\.\d+)?$/.test(name)) return ["-c", "import time; time.sleep(30)"];
   throw new Error(`no way to keep ${program} running`);
 };

@@ -6,12 +6,19 @@
 // FIFO it makes in its TMPDIR (one of this check's own), opened by its name the moment it is seen, each kept open and
 // read until the chain ends. One line for each canary read, and it exits 1; else one PASS line.
 //
-// The Dockerfile runs it as the server's user (node), after dumpable-check.mjs. A reviewer can run any other chain
-// with `-- COMMAND...`: it is started in a session of its own, with the canaries in its environment, and is read
-// until it exits or WINDOW_MS pass.
+// The Dockerfile runs it as the server's user (node), after dumpable-check.mjs: once on the image's chain, and once with
+// --run on a run's process started as the runner starts one where runs share its uid (AGENTRUN_RUN_USER=same,
+// run-child-host.ts): the subreaper shim (dist/runner/subreaper.js subreaperPrefix, perl), which execs node, the run's
+// keys on fd 3 (a pipe of no name here, so it is read only through /proc/<pid>/fd/3) and its two AGENTRUN_SECRETS_
+// variables set. That run also fails when the shim is refused here (subreaper.ts probeSubreaper), or when no turn of
+// any try saw the shim before its exec, which would prove nothing. A reviewer can run any other chain with
+// `-- COMMAND...`: it is started in a session of its own, with the canaries in its environment, and is read until it
+// exits or WINDOW_MS pass.
 //
 //   node exec-window-check.mjs [TRIES] [-- COMMAND...]     (default: 10 tries of the image's chain)
-import { spawn } from "node:child_process";
+//   node exec-window-check.mjs --run [--perl=P] [--node=N] [TRIES]
+//                                                          (default: 20 tries; P /usr/bin/perl, N /usr/local/bin/node)
+import { spawn, spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,8 +32,23 @@ const READER = 'setTimeout(() => { const fs = require("node:fs"); const n = Numb
 const IMAGE = [LAUNCHER, "--", "/usr/bin/tini", "-s", "--", "/usr/local/bin/node", "-e", READER];
 
 const split = process.argv.indexOf("--");
-const tries = Number((split < 0 ? process.argv.slice(2) : process.argv.slice(2, split))[0] ?? 10);
-const command = split < 0 ? IMAGE : process.argv.slice(split + 1);
+const own = split < 0 ? process.argv.slice(2) : process.argv.slice(2, split);
+const flag = (name) => own.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
+const runMode = own.includes("--run");
+const tries = Number(own.find((arg) => !arg.startsWith("--")) ?? (runMode ? 20 : 10));
+let command = split < 0 ? IMAGE : process.argv.slice(split + 1);
+if (runMode) {
+  const { subreaperPrefix, probeSubreaper } = await import(new URL("../dist/runner/subreaper.js", import.meta.url).href);
+  const prefix = subreaperPrefix({ perl: flag("perl") ?? "/usr/bin/perl" });
+  if (!prefix) throw new Error("no subreaper shim here: a run's process would start without one");
+  const node = flag("node") ?? "/usr/local/bin/node";
+  const probe = await probeSubreaper([...prefix], { env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin" } });
+  if (!probe.ok) {
+    writeSync(2, `exec window check: FAIL the subreaper shim (${prefix[0]}) is refused here: ${probe.why}\n`);
+    process.exit(1);
+  }
+  command = [...prefix, node, "-e", READER];
+}
 const names = /^SECRETS='([A-Z0-9_ ]+)'$/m.exec(readFileSync(LAUNCHER, "utf8"))?.[1].split(" ").filter(Boolean) ?? [];
 if (!names.length) throw new Error(`${LAUNCHER} names no SECRETS`);
 
@@ -73,12 +95,27 @@ async function once() {
   const scratch = mkdtempSync(join(tmpdir(), "exec-window-"));
   const env = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: process.env.HOME ?? "/", TMPDIR: scratch };
   names.forEach((name, i) => (env[name] = `${CANARY}-${i}`));
-  const child = spawn(command[0], command.slice(1), { detached: true, stdio: "ignore", env });
+  // A run's keys: a pipe of no name on fd 3 (made, opened, then unlinked), holding a canary the run's node reads.
+  let keys;
+  if (runMode) {
+    const dir = mkdtempSync(join(tmpdir(), "exec-window-keys-"));
+    const made = spawnSync("mkfifo", ["-m", "600", join(dir, "keys")]);
+    if (made.status !== 0) throw new Error(`mkfifo: ${made.stderr}`);
+    keys = openSync(join(dir, "keys"), constants.O_RDWR | constants.O_NONBLOCK);
+    rmSync(dir, { recursive: true, force: true });
+    const pairs = `${names.map((name, i) => `${name}=${CANARY}-key-${i}`).slice(0, 3).join("\0")}\0`;
+    writeSync(keys, pairs);
+    env.AGENTRUN_SECRETS_FD = "3";
+    env.AGENTRUN_SECRETS_LEN = String(Buffer.byteLength(pairs));
+  }
+  const child = spawn(command[0], command.slice(1), { detached: true, stdio: runMode ? ["ignore", "ignore", "ignore", keys] : "ignore", env });
+  if (keys !== undefined) closeSync(keys);
   // Its pid is known once spawn() returns: read from then, not from the "spawn" event a turn later.
   const leader = child.pid;
   if (leader === undefined) throw new Error(`${command[0]} did not start`);
   const found = new Set();
   const held = new Map();
+  let shim = false;
   const steal = (bytes, where) => {
     if (bytes.includes(CANARY)) found.add(where);
   };
@@ -114,6 +151,7 @@ async function once() {
       }
       live = true;
       const name = comm(pid);
+      if (pid === leader && name.startsWith("perl")) shim = true;
       try {
         steal(readFileSync(`/proc/${pid}/environ`, "latin1"), `${name}: its environment`);
       } catch {}
@@ -160,19 +198,24 @@ async function once() {
   } catch {}
   rmSync(scratch, { recursive: true, force: true });
   const code = await new Promise((resolve) => (child.exitCode !== null || child.signalCode !== null ? resolve(child.exitCode ?? child.signalCode) : child.once("exit", (exit, signal) => resolve(exit ?? signal))));
-  return { found: [...found], code };
+  return { found: [...found], code, shim };
 }
 
 const failures = [];
 let stolen = 0;
+let shimSeen = 0;
 for (let i = 0; i < tries; i++) {
-  const { found, code } = await once();
+  const { found, code, shim } = await once();
   if (found.length) stolen++;
+  if (shim) shimSeen++;
   for (const where of found) failures.push(`try ${i + 1}: a canary read from ${where}`);
-  // The image's chain ends once its server has read every byte: one that ends otherwise proves nothing.
-  if (command === IMAGE && code !== 0) failures.push(`try ${i + 1}: the chain exited ${code}, not 0, so its server did not read its secrets`);
+  // The image's chain ends once its server has read every byte, a run's once its node has read its keys: one that ends
+  // otherwise proves nothing.
+  if ((command === IMAGE || runMode) && code !== 0) failures.push(`try ${i + 1}: the chain exited ${code}, not 0, so its ${runMode ? "run's process" : "server"} did not read its secrets`);
 }
+if (runMode && shimSeen === 0) failures.push(`no turn of ${tries} tries saw the shim before it execed node, so none read it while it held the keys`);
 // Written straight to the descriptors, and no process.exit: the process ends once the last write is done.
 for (const why of failures) writeSync(2, `exec window check: FAIL ${why}\n`);
-writeSync(1, `exec window check: ${failures.length ? "FAIL" : "PASS"} as uid ${process.getuid()}: a canary read in ${stolen} of ${tries} runs of ${command.slice(0, 7).join(" ")}${command.length > 7 ? " ..." : ""}\n`);
+const shown = runMode ? `a run's process (${command[0]} -e <the subreaper shim>, then ${command[4]}; the shim seen in ${shimSeen})` : `${command.slice(0, 7).join(" ")}${command.length > 7 ? " ..." : ""}`;
+writeSync(1, `exec window check: ${failures.length ? "FAIL" : "PASS"} as uid ${process.getuid()}: a canary read in ${stolen} of ${tries} runs of ${shown}\n`);
 if (failures.length) process.exitCode = 1;
