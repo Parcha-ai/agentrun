@@ -74,6 +74,12 @@ Route: `POST /native/discover`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+### `agentrun agents ensure-workspace-disk`
+
+EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again.
+
+Route: `POST /workspace/disk`.
+
 ### `agentrun agents forget-sign-in AGENT_ID KEY`
 
 Forget one of the agent's saved sign-ins.
@@ -109,6 +115,12 @@ Route: `GET /agents/{agent_id}/native`.
 Read source sync and managed Move readiness.
 
 Route: `GET /agents/{agent_id}/source`.
+
+### `agentrun agents get-workspace-disk`
+
+EXPERIMENTAL: the workspace's own Archil disk, once it is made.
+
+Route: `GET /workspace/disk`.
 
 ### `agentrun agents list`
 

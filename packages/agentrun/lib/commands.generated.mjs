@@ -253,6 +253,26 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "ensure-workspace-disk"
+    ],
+    "operationId": "ensureWorkspaceDisk",
+    "method": "POST",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again"
+  },
+  {
+    "command": [
+      "agents",
       "forget-sign-in"
     ],
     "operationId": "forgetSignIn",
@@ -382,6 +402,26 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Read source sync and managed Move readiness"
+  },
+  {
+    "command": [
+      "agents",
+      "get-workspace-disk"
+    ],
+    "operationId": "getWorkspaceDisk",
+    "method": "GET",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made"
   },
   {
     "command": [

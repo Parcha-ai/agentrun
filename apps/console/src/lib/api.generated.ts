@@ -2875,6 +2875,20 @@ export interface operations {
       workspace_id: "local";
     };
   };
+  ensureWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: {
+        disk_id: string;
+        pending: boolean;
+        folders: string[];
+        desk: string;
+      } | null;
+      made: boolean;
+      created: string[];
+    };
+  };
   finishChatGPTSignIn: {
     body: {
       redirect_url: string;
@@ -4738,6 +4752,18 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  getWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: {
+        disk_id: string;
+        pending: boolean;
+        folders: string[];
+        desk: string;
+      } | null;
     };
   };
   getWrapped: {
