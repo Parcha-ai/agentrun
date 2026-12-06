@@ -8,7 +8,7 @@
 // within maxAgeDays is dropped. A provider with no row is offered last, unmeasured: the table says nothing of it, fast
 // or slow, passing or not. Rows measured from the caller's region rank before the others, since a round trip measured
 // from elsewhere is not the caller's. Pure: no I/O, no clock (now comes in), no environment.
-import { configurationOf, imagesOf, type ProviderEntry, servingRefusals } from "./kinds.js";
+import { configurationOf, imageChoicesOf, type ProviderEntry, selectingImage, servingRefusals } from "./kinds.js";
 import { checkGpu, type GpuSpec, type Isolation } from "./provider.js";
 import type { ComputerSettingKind } from "./setting-kinds.js";
 
@@ -23,8 +23,8 @@ export const ISOLATION_RANK: Readonly<Record<Isolation, number>> = { host: 0, co
 export const ISOLATION_NEEDS = ["container", "gvisor", "microvm", "vm", "machine"] as const satisfies readonly Isolation[];
 
 /**
- * What a run asks of its computer. image: one the provider offers for the kind by name (kinds.ts imagesOf, as an agent's
- * setting names it); absent, the kind's default. isolation: the least it may have (ISOLATION_RANK). region: where the
+ * What a run asks of its computer. image: one the provider offers for the kind by name (kinds.ts imageChoicesOf, as an
+ * agent's setting names it: the operator's image here, namedImage, among them); absent, the kind's default. isolation: the least it may have (ISOLATION_RANK). region: where the
  * caller is, by the names the table's measuredFrom uses.
  */
 export interface RouteRequest {
@@ -103,8 +103,9 @@ export function routeComputer(request: RouteRequest, candidates: RouteCandidates
 /**
  * Why Settings would not offer `entry` for `request`: it serves no such kind, offers no such image, gives no such GPUs,
  * isolates less than asked, or keeps no computer. Each is the configuration's the request's image selects, as the
- * claim reads it (configurationOf): the kind's default where it names none. A caller that names its provider asks this
- * alone, the provider's readiness being the run's to refuse.
+ * claim reads it (configurationOf, by selectingImage): the kind's default where it names none, or names the operator's
+ * image here (`entry` as a server has it: namedImage). A caller that names its provider asks this alone, the
+ * provider's readiness being the run's to refuse.
  */
 export function offerRefusal(request: Omit<RouteRequest, "prefer" | "region">, entry: ProviderEntry): string | undefined {
 	const { kind } = request;
@@ -116,9 +117,9 @@ export function offerRefusal(request: Omit<RouteRequest, "prefer" | "region">, e
 		const nearest = entry.capabilities.map((one) => servingRefusals(one, kind)).sort((a, b) => a.length - b.length)[0] ?? [];
 		return `${entry.label}: ${nearest.join("; ")}`;
 	}
-	const configuration = configurationOf(serving, request.image, entry.defaultImage?.[kind]);
+	const configuration = configurationOf(serving, selectingImage(entry, request.image), entry.defaultImage?.[kind]);
 	if (configuration === undefined) {
-		const images = imagesOf(serving, entry.defaultImage?.[kind]);
+		const images = imageChoicesOf(entry, serving, kind);
 		return `${entry.label} has no ${kind} image ${JSON.stringify(request.image)}: ${images.length === 0 ? `it offers none to choose` : `its ${kind} images are ${images.join(", ")}`}`;
 	}
 	if (request.gpu !== undefined) {

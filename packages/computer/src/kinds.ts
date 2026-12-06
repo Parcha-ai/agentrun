@@ -86,9 +86,20 @@ export function configurationOf<Configuration extends Pick<KindCapabilities, "im
 /**
  * A provider as Settings shows it: its descriptor's data (descriptor.ts documents each field), with `mounts` derived
  * (derivedMounts: sync added where a configuration takes it; [] cannot mount the run's folder), and `kinds`, the setting
- * kinds its capabilities serve (serves), never written by hand.
+ * kinds its capabilities serve (serves), never written by hand. `namedImage`: the image the operator names here by the
+ * descriptor's imageEnv (E2B's AGENTRUN_E2B_TEMPLATE, Daytona's AGENTRUN_DAYTONA_SNAPSHOT), which every computer of the
+ * provider starts from; only a server's view of the entry has it (serve's registryHere), never a descriptor.
  */
-export type ProviderEntry = Omit<ProviderDescriptor, "load"> & { readonly kinds: readonly ComputerSettingKind[] };
+export type ProviderEntry = Omit<ProviderDescriptor, "load"> & { readonly kinds: readonly ComputerSettingKind[]; readonly namedImage?: string };
+
+/** The image a setting's configuration is selected by on `entry` (configurationOf): none where the setting names the
+ *  image the operator names here (namedImage), so it selects as one that names none; else the setting's. */
+export const selectingImage = (entry: Pick<ProviderEntry, "namedImage">, image: string | undefined): string | undefined => (image !== undefined && image === entry.namedImage ? undefined : image);
+
+/** The images a setting of `kind` may name on `entry` (`serving`: its configurations that serve the kind): the operator's
+ *  here first (namedImage), then the configurations' (imagesOf). */
+export const imageChoicesOf = (entry: Pick<ProviderEntry, "namedImage" | "defaultImage">, serving: readonly Pick<KindCapabilities, "image">[], kind: ComputerSettingKind): string[] =>
+	[...new Set([...(entry.namedImage === undefined ? [] : [entry.namedImage]), ...imagesOf(serving, entry.defaultImage?.[kind])])];
 
 /** A descriptor as Settings shows it: its data, and the setting kinds its capabilities serve, derived by serves(). */
 export function entryOf(descriptor: ProviderDescriptor): ProviderEntry {

@@ -11,7 +11,13 @@
 //
 // computers_start's idempotency_key makes a retry answer the computer the first call got: each provider it tries is a
 // create under the key and the try's number (key:1, key:2, ...), so a retry reads the runs the first call made, in the
-// order it made them (POST /runs with AgentRun-Replay-Only), and never makes another.
+// order it made them (POST /runs with AgentRun-Replay-Only), and never makes another. Those keys are in a space of their
+// own (KEY_SPACE), which no client's Idempotency-Key can name, and a run found under one is answered only when it is a
+// computer this tool holds (heldStart): any other is refused, never released or cancelled.
+//
+// Providers are as this server has them (the deps' providers: serve's registryHere, the view a run's start reads), so
+// an image the operator names here (E2B's AGENTRUN_E2B_TEMPLATE, Daytona's AGENTRUN_DAYTONA_SNAPSHOT) is one a client
+// may ask for, as an agent's setting may name it.
 //
 // Off unless the operator turns them on (AGENTRUN_MCP_COMPUTERS=1, env-switch.ts MCP_COMPUTERS_ENV). Until each account
 // has an egress tier of its own, these tools are a free-compute surface: any holder of a token gets a computer, open to
@@ -19,16 +25,17 @@
 // names none, and a call of one is answered as a tool it does not have.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type ComputerSettingKind, configurationOf, type GpuSpec, imagesOf, ISOLATION_NEEDS, offerRefusal, type ProviderEntry, type RoutePick, type RouteRequest, type RouteRow, routeComputer, servingRefusals } from "@parcha/agentrun-computer";
+import { type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerRefusal, type ProviderEntry, type RoutePick, type RouteRequest, type RouteRow, routeComputer, selectingImage, servingRefusals } from "@parcha/agentrun-computer";
 import { CALL_GRACE_MS, CALL_MAX_MS } from "./computer-channel.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { ArgumentError, type Context, id, json, MAX_TEXT, optionalText, ownResult, READ, resultOf, RUN_ID, text, type Tool } from "./mcp-tool.js";
 import { isObject, type Json } from "./validate.js";
 
 /** What the computer tools read beyond the routes: the server's providers (its kind registry's, --faux's under --faux),
- *  the measured table they are ranked by, and the clock a conformance pass's age is read on. */
+ *  each as this server has it now (registryHere: the image its operator names here, namedImage, as a run's start reads
+ *  it), the measured table they are ranked by, and the clock a conformance pass's age is read on. */
 export interface ComputerToolsDeps {
-  readonly providers: () => readonly ProviderEntry[];
+  readonly providers: () => Promise<readonly ProviderEntry[]>;
   readonly table: readonly RouteRow[];
   readonly now: () => Date;
   /** How often computers_start and computers_release read the run while they wait, how long the start waits for one
@@ -102,15 +109,16 @@ type RunRead = { run_id: string; status: string; error?: { code?: string; messag
 
 /** What a provider offers a computer of `kind` with `needs`, as its configuration the needs' image selects declares it:
  *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has; null
- *  for none) and the images `image` may name (none: the kind's default alone). */
+ *  for none) and the images `image` may name (imageChoicesOf: the operator's here first; none, the kind's default alone).
+ *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
-  const configuration = configurationOf(serving, needs.image, entry?.defaultImage?.[kind]);
+  const configuration = configurationOf(serving, entry ? selectingImage(entry, needs.image) : needs.image, entry?.defaultImage?.[kind]);
   const gpu = configuration?.gpu;
   return {
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
     gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }) },
-    images: imagesOf(serving, entry?.defaultImage?.[kind]),
+    images: entry ? imageChoicesOf(entry, serving, kind) : [],
   };
 }
 
@@ -132,6 +140,7 @@ async function routeOf(context: Context, deps: ComputerToolsDeps, kinds: readonl
   const answer = await context.call({ method: "GET", path: "/computers" });
   if (answer.status >= 400) return resultOf(answer);
   const view = json(answer) as { kinds?: { kind: string; providers?: { id: string; ready?: boolean; why?: string; runs_refused?: string | null }[] }[] };
+  const here = await deps.providers();
   return kinds.map((kind) => {
     const listed = new Map((view.kinds?.find((one) => one.kind === kind)?.providers ?? []).map((one) => [one.id, one]));
     const ready = (provider: string): string | undefined => {
@@ -140,7 +149,7 @@ async function routeOf(context: Context, deps: ComputerToolsDeps, kinds: readonl
       if (one.runs_refused) return one.runs_refused;
       return one.ready === true ? undefined : (one.why ?? "it is not ready on this server");
     };
-    const providers = deps.providers().filter((one) => one.kinds.includes(kind as ComputerSettingKind));
+    const providers = here.filter((one) => one.kinds.includes(kind as ComputerSettingKind));
     const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { now: deps.now(), maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick) => offersOf(providers.find((one) => one.id === pick.provider), kind as ComputerSettingKind, needs);
     return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick))), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
@@ -172,13 +181,26 @@ function heldRunBody(kind: string, provider: string, needs: Needs, minutes: numb
   };
 }
 
-/** The most characters of an idempotency_key: the key a try is made under adds its number to it, within the routes' 255. */
+/** The most characters of an idempotency_key: the key a try is made under adds KEY_SPACE and its number to it, within the
+ *  routes' 255. */
 export const MAX_KEY = 200;
+
+/** The space computers_start's keys are in on POST /runs, before the caller's key: a name between line feeds, which no
+ *  HTTP header can carry (RFC 9110 field values; RFC 9113 refuses one too), so no client's Idempotency-Key is ever one
+ *  of these, and only this tool's in-process call (mcp.ts) makes one. A plain POST /runs under "job:1" and a start under
+ *  idempotency_key "job" are two keys. */
+export const KEY_SPACE = "\nmcp.computers_start\n";
+/** The Idempotency-Key try `n` of a start under the caller's `key` is made under. */
+const keyOf = (key: string, n: number): string => `${KEY_SPACE}${key}:${n}`;
+
+/** Whether `run` is a computer computers_start holds: it carries COMPUTER_LABEL and was started with hold: true (its
+ *  computer reads `held`, from "starting" on). A replay answers no other run, nor lets one go. */
+const heldStart = (run: RunRead): boolean => run.labels?.[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && run.computer?.held !== undefined;
 
 /** The run a try `n` made under `key` (POST /runs with AgentRun-Replay-Only): its id, none when no run was made under it,
  *  or the route's refusal (a create still at work under it, 409 idempotency_in_progress) as the tool's result. */
 async function madeUnder(context: Context, key: string, n: number): Promise<{ runId: string } | { none: true } | { refused: Json }> {
-  const answer = await context.call({ method: "POST", path: "/runs", body: {}, headers: { "idempotency-key": `${key}:${n}`, "agentrun-replay-only": "true" } });
+  const answer = await context.call({ method: "POST", path: "/runs", body: {}, headers: { "idempotency-key": keyOf(key, n), "agentrun-replay-only": "true" } });
   if (answer.status === 404) return { none: true };
   if (answer.status >= 400) return { refused: resultOf(answer) };
   return { runId: String(json(answer).run_id) };
@@ -341,7 +363,7 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
           region: REGION,
           minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `Optional: how long the computer waits with no call before it is let go (default ${HOLD_MINUTES}).` },
           max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Optional: the most its run may spend, in dollars." },
-          idempotency_key: { type: "string", minLength: 1, maxLength: MAX_KEY, description: "Optional: a key of yours for this start, kept a day. A retry with the same key answers the same computer instead of starting another." },
+          idempotency_key: { type: "string", minLength: 1, maxLength: MAX_KEY, description: "Optional: a key of yours for this start, kept a day. A retry with the same key answers the same computer instead of starting another. These keys are this tool's own: an Idempotency-Key sent to POST /v2/runs never names one." },
         },
       },
       run: async (args, context) => {
@@ -380,7 +402,9 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
             if ("none" in made) break;
             const run = await readRun(context, made.runId);
             if ("refused" in run) return refusal(context, "not_found", run.refused);
-            const other = differs(run, kind, named, needs, deps.providers().find((one) => one.id === run.computer?.provider));
+            // A run no start of this tool made is never taken for one: answered, it would be let go once it did not read held.
+            if (!heldStart(run)) return refusal(context, "idempotency_mismatch", `the run under this idempotency_key, ${made.runId}, is no computer computers_start holds, so it was left as it is: send a new key for a computer`, { id: made.runId });
+            const other = differs(run, kind, named, needs, (await deps.providers()).find((one) => one.id === run.computer?.provider));
             if (other !== undefined) return refusal(context, "idempotency_mismatch", `this idempotency_key started ${other}, not ${named === "auto" ? `a ${kind} computer${needsWords(needs)}` : computerWords(kind, named, needs)}: send a new key for another computer`, { id: made.runId });
             const answered = await attempt(made.runId, String(run.computer?.provider), "replayed");
             if (answered !== undefined) return answered;
@@ -397,13 +421,13 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
           candidates = picks.slice(0, MAX_TRIES).map((one) => ({ provider: String(one.provider), why: one }));
         } else {
           // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words.
-          const entry = deps.providers().find((one) => one.id === named);
+          const entry = (await deps.providers()).find((one) => one.id === named);
           const why = entry && offerRefusal({ kind, ...needs }, entry);
           if (why !== undefined) return refusal(context, "computer_unavailable", `${named} can't give a ${kind} computer${needsWords(needs)}: ${why}`, { provider: named, reason: why });
           candidates = [{ provider: named, why: "named" }];
         }
         for (const [index, { provider, why }] of candidates.entries()) {
-          const created = await context.call({ method: "POST", path: "/runs", body: heldRunBody(kind, provider, needs, minutes, args.max_cost_usd), ...(key === undefined ? {} : { headers: { "idempotency-key": `${key}:${index + 1}` } }) });
+          const created = await context.call({ method: "POST", path: "/runs", body: heldRunBody(kind, provider, needs, minutes, args.max_cost_usd), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key, index + 1) } }) });
           if (created.status >= 400) {
             const refused = resultOf(created);
             return tried.length && isObject(refused.structuredContent) ? ownResult({ ...refused.structuredContent, tried }, true) : refused;
