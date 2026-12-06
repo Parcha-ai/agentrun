@@ -99,6 +99,9 @@ const helpOf = (entry, flags) => {
   return [`Usage: ${usageOf(entry)}${flags.length ? " [flags]" : ""}`, "", `${entry.summary}${entry.method ? ` (${entry.method} ${entry.path})` : ""}`, ...(flags.length ? ["", ...flags.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`.trimEnd())] : [])].join("\n");
 };
 const defaultType = (types) => (types.includes("application/json") ? "application/json" : types.includes("*/*") ? "application/octet-stream" : types[0]);
+/** The body's type when --body-type is not given. A rawBody operation (a file's write, which also takes JSON for a
+ *  browser) sends --body as its bytes, and JSON only when a field flag builds the body; any other, defaultType. */
+const defaultTypeOf = (entry, fieldsGiven) => (entry.rawBody && !fieldsGiven ? "application/octet-stream" : defaultType(entry.bodyTypes));
 
 /** What a body made of flags alone carries besides them, as help says it. */
 const fillLine = (fill) => `Built from flags alone, the body also has: ${Object.entries(fill).map(([name, value]) => `${name} ${JSON.stringify(value)}`).join(", ")}.`;
@@ -111,7 +114,7 @@ function commandHelp(entry) {
   if (ALL.listing(entry)) flags.push(ALL.help);
   if (entry.hasBody) {
     flags.push([BODY, entry.secretBody ? "the body, from stdin or a file only: it holds a secret" : "the body, inline, from a file or from stdin; flags win over a JSON body's fields"]);
-    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${defaultType(entry.bodyTypes)}); any other than JSON is sent as given`]);
+    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)}); any other than JSON is sent as given`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
   const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
@@ -625,7 +628,8 @@ async function command(entry, argv, env, io) {
     else if (h.required) throw usageError(`${usageOf(entry)} needs --${flag(h.name)}.`);
   }
   if (entry.secretBody) refuseInline(entry.command.join(" "), values.body);
-  const type = values["body-type"] ?? (entry.hasBody ? defaultType(entry.bodyTypes) : undefined);
+  const fieldsGiven = entry.bodyFlags.some((f) => values[flag(f.name)] !== undefined);
+  const type = values["body-type"] ?? (entry.hasBody ? defaultTypeOf(entry, fieldsGiven) : undefined);
   if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !entry.bodyTypes.includes("*/*")) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
   let body = values.body === undefined ? undefined : await readBody(values.body, io.stdin);
   const fields = entry.bodyFlags.filter((f) => values[flag(f.name)] !== undefined).map((f) => [f.name, coerce(f, values[flag(f.name)])]);
