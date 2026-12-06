@@ -794,6 +794,8 @@ test("agentrun codex: --max-cost-usd on a run already started (--run, or the liv
   assert.equal(back.code, 0, back.err);
   assert.match(back.err, /^agentrun codex: --max-cost-usd 5 is not applied: run run-7 keeps its cap of \$2\.00\. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\n/m);
   assert.deepEqual(again.seen.requests, [], "nothing but the run's reads and the attach: the cap is not changed");
+  // Said again once the TUI is gone, last before the leave's words: a TUI that clears the screen hid the first.
+  assert.match(back.err, /\nagentrun codex: --max-cost-usd 5 is not applied: run run-7 keeps its cap of \$2\.00\. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\nagentrun codex: run run-7's session goes on\./);
 
   const live = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true, cap: null });
   const joined = await cli(env, ["codex", "--max-cost-usd", "5", "--base-url", live.base, "--codex", codex], { cwd });

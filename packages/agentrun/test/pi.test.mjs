@@ -638,6 +638,24 @@ test("agentrun pi imports its TUI (seconds, cold) while the pane starts, not aft
 });
 
 
+test("agentrun pi: a --max-cost-usd not applied is said again once the TUI is gone (a TUI clears the screen it draws on), last before the leave's words", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pi-cap-after");
+  const silent = await silentServer(t, { cap: 2 });
+  const base = silent.url.replace(/^ws/, "http").replace(/\/runs\/.*$/, "");
+  const said = [];
+  // One terminal: what the CLI says and what the TUI draws, which starts by clearing the screen.
+  const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: (text) => (said.push(String(text)), true) }, stderr: { write: (text) => (said.push(String(text)), true) } };
+  const CLEAR = "\x1b[2J\x1b[H";
+  const loadTui = async () => ({ runPiTui: async () => (said.push(`${CLEAR}[pi's screen]`), {}) });
+  const code = await runLocal({ ...PI, loadTui }, ["pi", "--run", "run-7", "--max-cost-usd", "5", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN, GIT_DIR: "/nonexistent-git-dir" }, io);
+  const out = said.join("");
+  assert.equal(code, 0, out);
+  const line = "agentrun pi: --max-cost-usd 5 is not applied: run run-7 keeps its cap of $2.00. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\n";
+  assert.ok(out.startsWith(line), `said before the TUI: ${JSON.stringify(out)}`);
+  const shown = out.slice(out.lastIndexOf(CLEAR));
+  assert.ok(shown.includes(`${line}agentrun pi: run run-7's session goes on.`), `said again after the TUI cleared the screen: ${JSON.stringify(out)}`);
+});
+
 test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever CLI made it), else one made for pi; a live pane joined; a new session, resume's pick, or with --run the session as left", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("pi-pane-of");
   delete env.AGENTRUN_PI_AGENT;

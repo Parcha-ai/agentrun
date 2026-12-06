@@ -35,14 +35,15 @@ export function ptyHello(values, args, joined = false) {
 export const newRefused = (say, values, args) =>
   values.new === true && (values.continue === true || args[0] === "resume") ? `${say} takes --new or ${values.continue === true ? "--continue" : "resume"}, not both.` : undefined;
 
-/** The run a command attaches to, and its first attach's ask. Starts the agent's pane, or joins the one live. Flags are
- *  checked by the caller. `spec`: the command's (ptyCommand). */
+/** The run a command attaches to, its first attach's ask, and `capLine`: a --max-cost-usd not applied (sayCapKept), to
+ *  say again once the terminal is left. Starts the agent's pane, or joins the one live. Flags are checked by the caller.
+ *  `spec`: the command's (ptyCommand). */
 export async function ptyPane(spec, { values, args, env, io, cli, target }) {
   const say = `agentrun ${spec.name}`;
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   if (values.run !== undefined) {
-    await sayCapKept({ cli, target, io, say, runId: values.run, cap });
-    return { runId: values.run, hello: ptyHello(values, args, true) };
+    const capLine = await sayCapKept({ cli, target, io, say, runId: values.run, cap });
+    return { runId: values.run, hello: ptyHello(values, args, true), ...(capLine ? { capLine } : {}) };
   }
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the command's default agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
@@ -52,8 +53,8 @@ export async function ptyPane(spec, { values, args, env, io, cli, target }) {
   const body = { input: { content: values.task ?? `${spec.label} session` }, pane: spec.pane, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const { runId, existing } = await startPane({ cli, target, io, agent, body });
   io.stderr.write(existing ? `${say}: joining run ${runId}, the agent's live ${spec.label}\n` : `${say}: run ${runId}\n`);
-  if (existing) await sayCapKept({ cli, target, io, say, runId, cap });
-  return { runId, hello: ptyHello(values, args, existing) };
+  const capLine = existing ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
+  return { runId, hello: ptyHello(values, args, existing), ...(capLine ? { capLine } : {}) };
 }
 
 /** A command for a terminal-UI pane. `spec`: `name` (the command's word), `pane` (the CLI as the server names it),
@@ -93,7 +94,7 @@ export function ptyCommand(spec) {
       if (values.effort !== undefined && !["low", "medium", "high"].includes(values.effort)) throw cli.fail(REFUSED, `--effort ${values.effort}: low, medium or high.`);
       if (!io.stdin?.isTTY || !io.stdout?.isTTY) throw cli.fail(REFUSED, `${say} shows ${label}'s terminal: run it in a terminal.`);
       const target = cli.targetOf(values, env);
-      const { runId, hello } = await ptyPane(spec, { values, args, env, io, cli, target });
+      const { runId, hello, capLine } = await ptyPane(spec, { values, args, env, io, cli, target });
       const path = attachPath(target, runId, pane);
       const up = { cli, target, io, runId, path, name, label: `${label} session` };
       await paneUp(up);
@@ -118,6 +119,8 @@ export function ptyCommand(spec) {
       });
       clearInterval(watch);
       if (values.stats === true) io.stderr.write(`${say}: ${statsLine(result.stats)}\n`);
+      // Said before the terminal opened, where a CLI that clears its screen (agy) hid it: said again, now it is left.
+      if (capLine) io.stderr.write(`${capLine}\n`);
       if (result.ended) {
         io.stderr.write(`${say}: run ${runId} ended (${result.ended}): its ${label} session with it\n`);
         return leaveWith(io, 0);
