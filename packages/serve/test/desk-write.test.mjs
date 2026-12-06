@@ -55,3 +55,15 @@ test("deskWriter: a file written whole by one PUT, named as the disk holds it or
   assert.match(big.text, /desk_write writes at most 131072/);
   assert.equal(disk.puts.length, 2, "nothing refused was written");
 });
+
+test("deskWriter: a call stopped before its write ran (cancelled while it waited in the pane's queue) writes nothing and says so", async () => {
+  const disk = diskOf();
+  const write = deskWriter(disk, "claude");
+  const stopped = new AbortController();
+  stopped.abort();
+  const answer = await write("desk/notes.md", "late", stopped.signal);
+  assert.equal(answer.ok, false);
+  assert.match(answer.text, /^Nothing was written to desk\/notes\.md: the call was stopped before its write ran\.$/);
+  assert.deepEqual(disk.puts, [], "the shared file is left as it was");
+  assert.ok((await write("desk/notes.md", "now", new AbortController().signal)).ok, "a live call writes");
+});
