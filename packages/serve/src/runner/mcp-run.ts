@@ -186,6 +186,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   const held = new AbortController();
   const githubApp = options.githubAppAccess ? await options.githubAppAccess(options.store, options.sealKey, options.launchInput) : undefined;
   const writeAudit = auditWriter(options.harness);
+  // The runner's 1Password names (its own token, the fake's fixture): the lease's, and the fallback listing's for a revision
+  // with no pin (vaultEnvOf takes those names alone).
+  const vaultEnv = options.vaultEnv ?? withSecrets(process.env);
   let step: McpClaimStep;
   try {
     step = await mcpClaim({
@@ -195,7 +198,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       sealKey: options.sealKey,
       signal: held.signal,
       // A run whose revision has no pin (one made before the upgrade) pins it here, listing as a save does.
-      pinListing: registryListing(options.store, options.sealKey, { loopback: options.loopback === true, own: options.own ?? [], ...(options.network ? { network: options.network } : {}), ...(githubApp ? { githubApp } : {}), ...(options.githubMcpOrigin ? { appOrigin: options.githubMcpOrigin } : {}), ...(options.composioMcpOrigin ? { composioOrigin: options.composioMcpOrigin } : {}) }),
+      pinListing: registryListing(options.store, options.sealKey, { vault: vaultEnv, loopback: options.loopback === true, own: options.own ?? [], ...(options.network ? { network: options.network } : {}), ...(githubApp ? { githubApp } : {}), ...(options.githubMcpOrigin ? { appOrigin: options.githubMcpOrigin } : {}), ...(options.composioMcpOrigin ? { composioOrigin: options.composioMcpOrigin } : {}) }),
       ...(options.bounds ? { bounds: options.bounds } : {}),
       ...(options.network ? { network: options.network } : {}),
       ...(options.loopback ? { loopback: true } : {}),
@@ -208,7 +211,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       // A header saved as a 1Password reference: resolved through the claim's one lease (shared with its other uses),
       // carried into the run's redactor before it is sent, and each grant or refusal on the run's timeline.
       vault: {
-        lease: () => leaseFor(options.claim, { store: options.store, sealKey: options.sealKey, env: options.vaultEnv ?? withSecrets(process.env) }),
+        lease: () => leaseFor(options.claim, { store: options.store, sealKey: options.sealKey, env: vaultEnv }),
         carry: (values) => redact.carry(options.claim.runId, values),
         audit: (lines) => void writeAudit(lines),
       },

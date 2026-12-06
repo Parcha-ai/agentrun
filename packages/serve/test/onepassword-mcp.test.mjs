@@ -176,3 +176,25 @@ test("pi: a run that calls no tool of the server still shows each grant its clai
   assert.match(summaries, /Granted authorization from 1Password \(mcp:echo\)/);
   assert.match(summaries, /Granted x-region-key from 1Password \(mcp:echo\)/);
 });
+
+test("a runner's listing for a revision with no pin (registryListing) resolves a saved header's reference on the runner's own token, with only its 1Password names passed in", { timeout: 60_000 }, async (t) => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { registryListing, vaultEnvOf } = await import("../dist/mcp-pin-first.js");
+  const { sealMcpCredential } = await import("../dist/store/index.js");
+  const fx = onePasswordFixture(await scratch(t));
+  const key = randomBytes(32);
+  const { store } = await storeOn(t);
+  const fake = await startFakeMcp({ token: fx.values.github });
+  t.after(() => fake.close());
+  // 1Password connected only through the runner's OP_SERVICE_ACCOUNT_TOKEN: no token saved in the store.
+  await store.mcp.put({ name: "echo", url: fake.url, auth: "headers", tools: [], sealed: sealMcpCredential(key, "echo", { type: "headers", headers: { authorization: "Bearer op://Panes/GitHub Token/password" } }, fake.url) });
+  const runnerEnv = { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path, HOME: "/elsewhere", SOME_OTHER_KEY: "not for the registry" };
+  assert.deepEqual(vaultEnvOf(runnerEnv), { OP_SERVICE_ACCOUNT_TOKEN: fx.token, AGENTRUN_1PASSWORD_FAKE: fx.path }, "the 1Password names alone");
+  const listing = await registryListing(store, key, { loopback: true, vault: runnerEnv })("echo");
+  // The fake serves only a caller whose bearer is the GitHub value: listed means the reference resolved and was sent.
+  assert.equal(fake.log.filter((entry) => entry.method === "tools/list").length, 1, "listed with the value as its bearer");
+  assert.equal(JSON.stringify(listing).includes(fx.values.github), false, "no value in the listing");
+  // No token in the runner's environment, none saved: refused by header name, the server never asked.
+  await assert.rejects(registryListing(store, key, { loopback: true, vault: { AGENTRUN_1PASSWORD_FAKE: fx.path } })("echo"), /authorization/i);
+  assert.equal(fake.log.filter((entry) => entry.method === "tools/list").length, 1, "not listed without a value");
+});
