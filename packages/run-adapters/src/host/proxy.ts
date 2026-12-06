@@ -1006,6 +1006,21 @@ export type ProviderHeard = () => void;
  *  last call stands. A network fetch never calls it, so a provider cannot set it. */
 export type ProviderInputRead = (read: InputRead) => void;
 
+/** What a host's route read of an answer that ended in an error (ProviderAnsweredError): the usage its provider reported
+ *  before the error, and the cost it stated. */
+export interface AnsweredErrorRead {
+  usage?: { input: number; output: number; cacheRead: number; cacheWrite?: number };
+  usd?: number;
+}
+
+/** Called by a host's route (ModelProxyOptions.fetch), given it on the request's init as `answeredError`, when the error
+ *  answer it returns (a status that is not ok) stands for a request its provider answered and may have billed: a model
+ *  that ran, then failed in a way the route answers its client as an error whole (a request not streamed). With what the
+ *  route read of that answer (`read`). The proxy books the error answer as one that ended in its error, in its words: at
+ *  the cost stated, else the usage reported at the table's price, else at an unknown cost. Never a provider's error status
+ *  at nothing, nor a gateway's timeout. A network fetch never calls it. */
+export type ProviderAnsweredError = (read?: AnsweredErrorRead) => void;
+
 /** A header a host may not set on forwarded requests: the credential's, the transport's, and the provider's protocol. */
 const RESERVED_HEADER = /^(?:authorization|proxy-authorization|x-api-key|host|content-length|content-type|transfer-encoding|connection|cookie|anthropic-.*)$/i;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
@@ -2114,6 +2129,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const inputRead: ProviderInputRead = (read) => {
       routeInput = inputReadOf(read) ?? routeInput;
     };
+    /** What the host's route said of its error answer (ProviderAnsweredError), once it said it. */
+    let answeredErrorRead: AnsweredErrorRead | undefined;
+    const answeredError: ProviderAnsweredError = (read) => {
+      answeredErrorRead = read ?? {};
+    };
     /** The last characters the client was written: whether it stands between two events, for the stall's own event. */
     let sentEnd = "";
     /** Set once the provider's content-filter stop was told: the answer is read on to its end for its usage, though the
@@ -2262,7 +2282,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       waitProvider();
       sentAt = clock();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, inputRead } as RequestInit);
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, inputRead, answeredError } as RequestInit);
       waitProvider();
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
@@ -2539,7 +2559,30 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A provider's error answer was not a paid response: it costs nothing. But a gateway's 504 or 524 says only that
       // the gateway gave up: the provider was still at work, and bills it.
       usage = { input: 0, output: 0, cacheRead: 0 };
-      if (!isGatewayTimeout(began?.status ?? 0)) {
+      // An error answer the host's route said its provider answered (ProviderAnsweredError): an answer that ended in its
+      // error, in its words, at the cost the route read (stated, else its usage at the table's price), else unknown.
+      if (answeredErrorRead !== undefined) {
+        erredIn = wordsOf(providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`).words ?? "");
+        const read = answeredErrorRead.usage;
+        const counts = read ? [read.input, read.output, read.cacheRead, read.cacheWrite ?? 0] : [];
+        if (read && counts.every((count) => Number.isSafeInteger(count) && count >= 0) && counts.some((count) => count > 0)) {
+          usage = { input: read.input, output: read.output, cacheRead: read.cacheRead, ...(read.cacheWrite === undefined ? {} : { cacheWrite: read.cacheWrite }) };
+          try {
+            const priced = options.price?.(asked, usage);
+            usd = typeof priced === "number" && Number.isFinite(priced) ? priced : null;
+          } catch (error) {
+            say(`model proxy (${policy.id}): the price could not be computed; the request is booked at an unknown cost`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+            usd = null;
+          }
+        }
+        const stated = answeredErrorRead.usd;
+        if (typeof stated === "number" && Number.isFinite(stated) && stated > 0) {
+          tableUsd = usd;
+          usd = stated;
+          own = true;
+        }
+      }
+      if (!isGatewayTimeout(began?.status ?? 0) && answeredErrorRead === undefined) {
         usd = 0;
         own = true;
         // What the provider said, told to the host (providerError): from the body as it was read, whole or its ends.
@@ -2672,7 +2715,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
         : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted, ...(stopInput === undefined ? {} : { input: stopInput }) }
         : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
-        : !seen.ok ? (isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
+        : !seen.ok ? (answeredErrorRead !== undefined ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
         : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
         : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filteredTold ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }), ...(usd === null && noUsage && bounded ? { streamedTokens: streamed + unseenCounted } : {}) };
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.

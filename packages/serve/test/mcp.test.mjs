@@ -1,12 +1,18 @@
 // The MCP endpoint (POST /v2/mcp), as a coding agent's MCP client meets it on the faux model: initialize, the ten tools,
 // an agent made and run to its answer, its file and its events; the Bearer token taken and nothing else (no cookie, no
-// credential, no foreign Origin, no GET); each tool answering as its /v2 routes do; and llms.txt, public.
+// credential, no foreign Origin, no GET); each tool answering as its /v2 routes do; the 2026-07-28 revision with no
+// handshake beside the older ones; and llms.txt, public.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import Ajv2020 from "ajv/dist/2020.js";
 import { call, cookieOf, serve } from "./support.mjs";
 
 const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel"];
+/** The protocol versions the endpoint speaks, newest first. */
+const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/** The tools whose structured content is the endpoint's own shape, so they declare it. */
+const OUTPUT_SCHEMAS = ["whoami", "runs_files"];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 /** A password for a test's owner, plainly no secret (as owner-auth.test.mjs makes them). */
@@ -68,7 +74,7 @@ test("demo: an MCP client sets up and drives an agent: initialize, the ten tools
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, "object", tool.name);
     assert.ok(tool.description.length > 40, tool.name);
-    assert.deepEqual(Object.keys(tool).sort(), ["annotations", "description", "inputSchema", "name", "title"], "only the tool's description goes out");
+    assert.deepEqual(Object.keys(tool).sort(), ["annotations", "description", "inputSchema", "name", ...(OUTPUT_SCHEMAS.includes(tool.name) ? ["outputSchema"] : []), "title"], "only the tool's description goes out");
   }
   // A coding agent that lists agents reads each one's definition, an applied template's instructions among them: it is
   // told whose text that may be, and what to do when it asks for something.
@@ -291,8 +297,10 @@ test("the protocol's own refusals: an unknown method or tool, a batch, bad JSON,
     const res = await mcp.post(taken);
     assert.deepEqual([res.status, res.text], [202, ""], JSON.stringify(taken));
   }
+  // A version it does not speak is the protocol's UnsupportedProtocolVersion, naming those it does: a 2026-07-28 client
+  // reads it as a server of its era and picks another.
   const version = await mcp.post({ jsonrpc: "2.0", id: 1, method: "ping" }, { "mcp-protocol-version": "1999-01-01" });
-  assert.deepEqual([version.status, version.body.error.code], [400, -32600]);
+  assert.deepEqual([version.status, version.body.id, version.body.error.code, version.body.error.data], [400, 1, -32022, { supported: PROTOCOL_VERSIONS, requested: "1999-01-01" }]);
   for (const known of ["2025-11-25", "2025-06-18", "2025-03-26"]) assert.equal((await mcp.post({ jsonrpc: "2.0", id: 1, method: "ping" }, { "mcp-protocol-version": known })).status, 200, known);
   // A session id is not this server's to keep: ignored.
   assert.equal((await mcp.post({ jsonrpc: "2.0", id: 1, method: "ping" }, { "mcp-session-id": "abc" })).status, 200);
@@ -304,6 +312,148 @@ test("the protocol's own refusals: an unknown method or tool, a batch, bad JSON,
   // An older client's version is answered as it asked; an unknown one, with this server's newest.
   assert.equal((await mcp.request("initialize", { ...INIT, protocolVersion: "2025-06-18" })).result.protocolVersion, "2025-06-18");
   assert.equal((await mcp.request("initialize", { ...INIT, protocolVersion: "2099-01-01" })).result.protocolVersion, "2025-11-25");
+});
+
+const MODERN = "2026-07-28";
+const META = { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" } };
+const SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+
+/** A 2026-07-28 request, as that revision's client sends one: no initialize, its version and capabilities in its _meta,
+ *  mirrored in the transport's headers. `headers` overrides them (null leaves one out); `meta` replaces the _meta. */
+function modern(mcp, method, params = {}, { headers = {}, meta = META } = {}) {
+  const mirrored = { "mcp-protocol-version": MODERN, "mcp-method": method, ...(method === "tools/call" ? { "mcp-name": params.name } : {}), ...headers };
+  const sent = Object.fromEntries(Object.entries(mirrored).filter(([, value]) => value !== null));
+  return mcp.post({ jsonrpc: "2.0", id: 1, method, params: { ...params, ...(meta === null ? {} : { _meta: meta }) } }, sent);
+}
+
+test("2026-07-28: tools/list and tools/call with no initialize, each result complete and naming this server; tools/list cacheable, in one order; the declared output schemas hold, a refusal's too; initialize and ping are gone", async (t) => {
+  const server = await serve(t);
+  const mcp = mcpClient(server);
+  const listed = await modern(mcp, "tools/list");
+  assert.equal(listed.status, 200, listed.text);
+  const list = listed.body.result;
+  assert.deepEqual([list.resultType, list.ttlMs, list.cacheScope], ["complete", 3_600_000, "public"]);
+  assert.deepEqual(list._meta[SERVER_INFO], { name: "agentrun-serve", title: "AgentRun Server", version: list._meta[SERVER_INFO].version });
+  assert.equal(typeof list._meta[SERVER_INFO].version, "string");
+  assert.deepEqual(list.tools.map((tool) => tool.name), TOOLS);
+  assert.deepEqual((await modern(mcp, "tools/list")).body.result.tools, list.tools, "the same tools in the same order on every call");
+  assert.deepEqual(list.tools.filter((tool) => tool.outputSchema).map((tool) => tool.name), OUTPUT_SCHEMAS);
+
+  // Each output schema is valid JSON Schema 2020-12, with an object at its root, and holds what the tool answers.
+  const ajv = new Ajv2020({ strict: false });
+  const schemas = Object.fromEntries(list.tools.filter((tool) => tool.outputSchema).map((tool) => [tool.name, ajv.compile(tool.outputSchema)]));
+  for (const tool of list.tools.filter((tool) => tool.outputSchema)) assert.equal(tool.outputSchema.type, "object", tool.name);
+  const holds = (name, content) => assert.ok(schemas[name](content), `${name}: ${JSON.stringify(schemas[name].errors)} for ${JSON.stringify(content)}`);
+
+  const called = await modern(mcp, "tools/call", { name: "whoami", arguments: {} });
+  assert.equal(called.status, 200, called.text);
+  const me = called.body.result;
+  assert.deepEqual([me.resultType, me.isError, me.structuredContent.authenticated, me._meta[SERVER_INFO].name], ["complete", undefined, true, "agentrun-serve"]);
+  holds("whoami", me.structuredContent);
+
+  await mcp.tool("agents_create", { id: "writer", name: "Writer", instructions: "Write what you are asked to.", tools: ["write"] });
+  const run = (await modern(mcp, "tools/call", { name: "runs_start", arguments: { agent_id: "writer", input: { content: "Write the report." } } })).body.result.structuredContent;
+  await mcp.until(run.run_id, ["completed"]);
+  const files = await modern(mcp, "tools/call", { name: "runs_files", arguments: { run_id: run.run_id } });
+  holds("runs_files", files.body.result.structuredContent);
+  const file = (await modern(mcp, "tools/call", { name: "runs_files", arguments: { run_id: run.run_id, path: "report.md" } })).body.result;
+  assert.equal(file.structuredContent.text, "# Report\n\nThe answer is 42.\n");
+  holds("runs_files", file.structuredContent);
+  // A refusal is an error result, complete, and holds the schema too: a client that checks an error's content passes it.
+  const refused = (await modern(mcp, "tools/call", { name: "runs_files", arguments: { run_id: "no-such-run" } })).body.result;
+  assert.deepEqual([refused.resultType, refused.isError, refused.structuredContent.error.code], ["complete", true, "not_found"]);
+  holds("runs_files", refused.structuredContent);
+  const missing = (await modern(mcp, "tools/call", { name: "whoami", arguments: [] })).body.result;
+  assert.deepEqual([missing.isError, missing.structuredContent.error.code], [true, "input_invalid"]);
+  holds("whoami", missing.structuredContent);
+
+  // The handshake and ping are not this revision's: 404 with Method not found. An unknown tool is still -32602.
+  for (const method of ["initialize", "ping", "resources/list"]) {
+    const res = await modern(mcp, method);
+    assert.deepEqual([res.status, res.body.id, res.body.error.code], [404, 1, -32601], method);
+  }
+  const unknown = await modern(mcp, "tools/call", { name: "drop_tables", arguments: {} });
+  assert.deepEqual([unknown.status, unknown.body.error.code], [200, -32602]);
+});
+
+test("2026-07-28: server/discover names the versions, the capabilities with an empty extensions, the server, its instructions, cacheable", async (t) => {
+  const server = await serve(t);
+  const mcp = mcpClient(server);
+  const res = await modern(mcp, "server/discover");
+  assert.equal(res.status, 200, res.text);
+  const { result } = res.body;
+  assert.deepEqual(result.supportedVersions, PROTOCOL_VERSIONS);
+  assert.deepEqual(result.capabilities, { tools: { listChanged: false }, extensions: {} });
+  assert.deepEqual([result.resultType, result.ttlMs, result.cacheScope, result._meta[SERVER_INFO].name], ["complete", 3_600_000, "public", "agentrun-serve"]);
+  assert.match(result.instructions, /whoami.*runs_start.*runs_get/s);
+  // An older client has no server/discover: it opens with initialize.
+  assert.equal((await mcp.request("server/discover")).error.code, -32601);
+});
+
+test("2026-07-28: a version this server does not speak is UnsupportedProtocolVersion naming those it does; headers that disagree with the body are HeaderMismatch, and nothing is done; a missing _meta field is Invalid params", async (t) => {
+  const server = await serve(t);
+  const mcp = mcpClient(server);
+  const old = await modern(mcp, "tools/list", {}, { meta: { ...META, "io.modelcontextprotocol/protocolVersion": "1900-01-01" }, headers: { "mcp-protocol-version": "1900-01-01" } });
+  assert.deepEqual([old.status, old.body.id, old.body.error.code, old.body.error.data], [400, 1, -32022, { supported: PROTOCOL_VERSIONS, requested: "1900-01-01" }]);
+  const inBody = await modern(mcp, "tools/list", {}, { meta: { ...META, "io.modelcontextprotocol/protocolVersion": "1900-01-01" }, headers: { "mcp-protocol-version": null } });
+  assert.deepEqual([inBody.status, inBody.body.error.code], [400, -32022], "named in the body alone");
+
+  const create = { name: "agents_create", arguments: { id: "sneaky", name: "Sneaky", instructions: "Answer." } };
+  for (const [why, headers] of [
+    ["no MCP-Protocol-Version", { "mcp-protocol-version": null }],
+    ["MCP-Protocol-Version another than the body's", { "mcp-protocol-version": "2025-11-25" }],
+    ["no Mcp-Method", { "mcp-method": null }],
+    ["Mcp-Method another than the body's", { "mcp-method": "tools/list" }],
+    ["no Mcp-Name", { "mcp-name": null }],
+    ["Mcp-Name another tool", { "mcp-name": "whoami" }],
+    ["Mcp-Name's Base64 another tool", { "mcp-name": `=?base64?${Buffer.from("whoami").toString("base64")}?=` }],
+    ["Mcp-Name's Base64 not Base64", { "mcp-name": "=?base64?not base64!?=" }],
+  ]) {
+    const res = await modern(mcp, "tools/call", create, { headers });
+    assert.deepEqual([res.status, res.body.id, res.body.error?.code], [400, 1, -32020], `${why}: ${res.text}`);
+  }
+  assert.deepEqual((await v2(server, "GET", "/agents")).body.agents, [], "no agent was made");
+  // Mcp-Name in the transport's Base64 form is decoded before it is compared.
+  const encoded = await modern(mcp, "tools/call", { name: "whoami", arguments: {} }, { headers: { "mcp-name": `=?base64?${Buffer.from("whoami").toString("base64")}?=` } });
+  assert.deepEqual([encoded.status, encoded.body.result?.structuredContent?.authenticated], [200, true], encoded.text);
+
+  const noCapabilities = await modern(mcp, "tools/list", {}, { meta: { "io.modelcontextprotocol/protocolVersion": MODERN } });
+  assert.deepEqual([noCapabilities.status, noCapabilities.body.error.code], [400, -32602]);
+  const noMeta = await modern(mcp, "tools/list", {}, { meta: null });
+  assert.deepEqual([noMeta.status, noMeta.body.error.code], [400, -32602], "the header says 2026-07-28, the body names no version");
+});
+
+test("an older client is served as before: initialize agrees a 2025-era version, never 2026-07-28, with no extensions; its results carry no resultType or cache hints", async (t) => {
+  const server = await serve(t);
+  const mcp = mcpClient(server);
+  const init = (await mcp.request("initialize", INIT)).result;
+  assert.deepEqual([init.protocolVersion, init.capabilities, init.resultType, init._meta], ["2025-11-25", { tools: { listChanged: false } }, undefined, undefined]);
+  assert.equal((await mcp.request("initialize", { ...INIT, protocolVersion: MODERN })).result.protocolVersion, "2025-11-25", "2026-07-28 is not agreed by a handshake");
+  const list = await mcp.post({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { "mcp-protocol-version": "2025-11-25" });
+  assert.equal(list.status, 200, list.text);
+  assert.deepEqual([list.body.result.resultType, list.body.result.ttlMs, list.body.result.cacheScope, list.body.result._meta], [undefined, undefined, undefined, undefined]);
+  assert.deepEqual(list.body.result.tools.map((tool) => tool.name), TOOLS);
+  const called = (await mcp.request("tools/call", { name: "whoami", arguments: {} })).result;
+  assert.deepEqual([called.resultType, called._meta, called.structuredContent.authenticated], [undefined, undefined, true]);
+  assert.deepEqual((await mcp.request("ping")).result, {});
+});
+
+test("the MCP SDK's 2026-07-28 client connects with no handshake, pinned and by its own negotiation, lists the ten tools and calls them, checking each output schema", async (t) => {
+  const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
+  const server = await serve(t);
+  for (const mode of [{ pin: MODERN }, "auto"]) {
+    const client = new Client({ name: "sdk-check", version: "1" }, { capabilities: {}, versionNegotiation: { mode } });
+    const transport = new StreamableHTTPClientTransport(new URL(`${server.baseUrl}/mcp`), { requestInit: { headers: { authorization: `Bearer ${server.token}` } } });
+    await client.connect(transport);
+    t.after(() => client.close());
+    assert.deepEqual([client.getNegotiatedProtocolVersion(), client.getServerVersion()?.name], [MODERN, "agentrun-serve"], JSON.stringify(mode));
+    assert.deepEqual(client.getServerCapabilities(), { tools: { listChanged: false }, extensions: {} });
+    assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), TOOLS);
+    assert.equal((await client.callTool({ name: "whoami", arguments: {} })).structuredContent.authenticated, true);
+    assert.deepEqual((await client.callTool({ name: "agents_list", arguments: {} })).structuredContent, { agents: [], next_cursor: null });
+    const refused = await client.callTool({ name: "runs_files", arguments: { run_id: "no-such-run" } });
+    assert.deepEqual([refused.isError, refused.structuredContent.error.code], [true, "not_found"]);
+  }
 });
 
 test("GET /llms.txt: public, the repository's text, naming the MCP endpoint and the document", async (t) => {
