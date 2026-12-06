@@ -33,7 +33,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
+import { fitResponsesBody, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -543,6 +543,9 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     watch: options.announce ? () => watchResponse(options.announce!) : undefined,
     unwatched: options.announce ? () => options.announce!.failed() : undefined,
     modelOf: (body) => (typeof body.model === "string" ? body.model : undefined),
+    // Codex resends its whole conversation; a long run's earlier reasoning and images grow it past the proxy's bound
+    // without counting toward the context its compaction watches (fit.ts).
+    fit: fitResponsesBody,
     outputAsked: responsesOutputAsked,
     outputLeast: responsesOutputLeast,
     effortOf: responsesEffort,

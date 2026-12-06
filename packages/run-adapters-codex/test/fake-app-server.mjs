@@ -85,6 +85,11 @@
  * - `turn/interrupt` kills the running command and ends the turn interrupted;
  * - `recall` answers with the code word an earlier message of the thread
  *   ("the code word is …") named, from the rollout it resumed;
+ * - `FAKE_CODEX_INSTRUCTIONS=history`: a thread's `developerInstructions` are
+ *   its first `response_item` (a developer message), as Codex keeps them, and
+ *   `thread/resume` ignores the ones it is given: the thread keeps the ones it
+ *   started with (Codex 0.164, README's "ignores new developer instructions on
+ *   resume");
  * - `thread/start` refuses a dynamic tool named `mcp` or `mcp__…`, as Codex
  *   0.164 does (its own MCP client's names are reserved);
  * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
@@ -135,6 +140,7 @@ const write = (type, payload) => {
 const ensureMeta = () => {
   if (thread.lines.length > 0 || existsSync(thread.path)) return;
   write('session_meta', { id: thread.id, session_id: thread.id, cwd: thread.cwd, cli_version: 'fake', model_provider: 'gateway', dynamic_tools: thread.dynamicTools });
+  if (thread.developer) write('response_item', { type: 'message', role: 'developer', content: [{ type: 'input_text', text: thread.developer }] });
 };
 const request = (method, params) =>
   new Promise((resolve, reject) => {
@@ -566,7 +572,7 @@ async function handle(m) {
       const path = join(home, 'sessions', '2026', '10', '06', `rollout-2026-10-06T00-00-00-${id}.jsonl`);
       const reserved = (p.dynamicTools ?? []).find((t) => t?.name === 'mcp' || String(t?.name ?? '').startsWith('mcp__'));
       if (reserved) return fail(-32600, `dynamic tool name is reserved: ${reserved.name}`);
-      thread = { id, path, cwd: p.cwd, dynamicTools: p.dynamicTools ?? [], lines: [], planted: projectConfig(p.cwd) };
+      thread = { id, path, cwd: p.cwd, dynamicTools: p.dynamicTools ?? [], lines: [], planted: projectConfig(p.cwd), ...(process.env.FAKE_CODEX_INSTRUCTIONS === 'history' && p.developerInstructions ? { developer: p.developerInstructions } : {}) };
       // `FAKE_CODEX_OFFERED`: the dynamic tools the thread was given, one JSON line of their names at each start and resume,
       // for a test to read.
       if (process.env.FAKE_CODEX_OFFERED) appendFileSync(process.env.FAKE_CODEX_OFFERED, `${JSON.stringify(thread.dynamicTools.map((t) => t.name))}\n`);

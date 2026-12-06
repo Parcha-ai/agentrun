@@ -1,4 +1,6 @@
 {
+  "@1password/sdk-core@0.6.0": "MIT",
+  "@1password/sdk@0.6.0": "MIT",
   "@agentclientprotocol/sdk@2.7.0": "Apache-2.0",
   "@ai-sdk/gateway@4.0.149": "Apache-2.0",
   "@ai-sdk/provider-utils@5.0.82": "Apache-2.0",

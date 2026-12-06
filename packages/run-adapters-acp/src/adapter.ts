@@ -130,6 +130,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         tools: spec.tools.map((tool) => bridgeTool(tool)),
         ...budget,
         ...(instructions ? { instructions } : {}),
+        ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         dir,
         ...(io.cwd ? { cwd: io.cwd } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
