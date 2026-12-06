@@ -284,14 +284,13 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         HTTP_PROXY: NOWHERE,
         NO_PROXY: "127.0.0.1,localhost",
       };
-      const base = [
-        "--agent", AGY_PANE_AGENT,
-        "--model", `${opts.route.model}-${AGY_PANE_LEVEL}`,
-        ...(opts.effort ? ["--effort", opts.effort] : []),
-      ];
+      const base = ["--model", `${opts.route.model}-${AGY_PANE_LEVEL}`, ...(opts.effort ? ["--effort", opts.effort] : [])];
       return async (ask: PtyAsk): Promise<PtyProgram> => {
         const last = ask.continue ? await agyLastConversation(opts.home, opts.cwd) : undefined;
-        return { file: opts.binary, args: [...base, ...agyResumeArgs(ask, last)], cwd: opts.cwd, env };
+        const resume = agyResumeArgs(ask, last);
+        // A resumed conversation keeps the agent it began with: agy ignores --agent there and prints a warning above its
+        // first screen saying so.
+        return { file: opts.binary, args: [...(resume.length ? [] : ["--agent", AGY_PANE_AGENT]), ...base, ...resume], cwd: opts.cwd, env };
       };
     },
   });

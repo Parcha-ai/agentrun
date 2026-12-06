@@ -321,9 +321,15 @@ export const agyCwd = (host: PaneHost, run: PaneRun) => join(host.paneAgy?.cwds 
 
 /** The files of agy's home a conversation is, kept whole (they are rewritten in place: SQLite stores and protobufs), under
  *  its settings folder: each conversation's store and its implicit context, the summaries' store, its artifacts, the
- *  last conversation of each working directory, and its own state. Its settings (written fresh at every start), its logs,
- *  its MCP schemas, its built-in files and its locks are not. */
-export const AGY_STATE_PATHS: readonly string[] = ["conversations", "implicit", "brain", "conversation_summaries.db", "conversation_summaries.db-wal", "cache/last_conversations.json", "jetski_state.pbtxt", "jetbox_summaries_proto.pb"].map((path) => `.gemini/antigravity-cli/${path}`);
+ *  last conversation of each working directory, and its own state; and the projects its conversations belong to, with
+ *  the one a new conversation joins. agy makes its project once and records that in its state, so a home restored with
+ *  the state and without the project never gets it back, and each conversation there says its project is no longer valid.
+ *  Its settings (written fresh at every start), its MCP config (the claim's tokens), its logs, its MCP schemas, its
+ *  built-in files and its locks are not kept. */
+export const AGY_STATE_PATHS: readonly string[] = [
+  ...["conversations", "implicit", "brain", "conversation_summaries.db", "conversation_summaries.db-wal", "cache/last_conversations.json", "cache/default_project_id.txt", "jetski_state.pbtxt", "jetbox_summaries_proto.pb"].map((path) => `.gemini/antigravity-cli/${path}`),
+  ".gemini/config/projects",
+];
 
 /** The route agy's pane runs on: a Gemini model on Gemini's API, serve's gateway's or one the route translates onto it
  *  (harness-agy.ts agyModel, provider.ts providerFor): its id as its proxy's path names it, its price, its upstream. */
