@@ -56,7 +56,7 @@ const HARNESSES = {
     style: 'antigravity',
     api: 'gemini',
     model: 'gemini-4-neon',
-    // agy asks what half the run has left buys, 32,768 to 65,535 tokens (AGY_OUTPUT_SHARE): 65,535 cost $0.79, so a $1
+    // agy asks what half the run has left buys, its least to 65,535 tokens (AGY_OUTPUT_SHARE): 65,535 cost $0.79, so a $1
     // cap leaves a request about 41,000.
     asked: 65_535,
     cap: 1,

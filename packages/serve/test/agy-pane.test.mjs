@@ -19,7 +19,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
 const { claudeBinOf } = await import("../dist/runner/claude-attach.js");
-const { startAgyAttach, agyCapWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
+const { startAgyAttach, agyCapWords, agyCapCutWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
@@ -641,6 +641,19 @@ test("what agy is told: its working directory is the workspace, its tools the sa
   assert.match(told, /\n\nBe brief\.$/);
 });
 
+const { default: xterm } = await import("@xterm/headless");
+/** What a person's terminal of `columns` x `rows` shows after `bytes` (scrollback too), its rows joined and whitespace
+ *  collapsed: agy draws with cursor moves, so its raw bytes hold a line in pieces. */
+async function rendered(bytes, columns = 120, rows = 40) {
+  const screen = new xterm.Terminal({ cols: columns, rows, scrollback: 2_000, allowProposedApi: true });
+  await new Promise((resolve) => screen.write(bytes, resolve));
+  const buffer = screen.buffer.active;
+  const lines = [];
+  for (let i = 0; i < buffer.length; i++) lines.push(buffer.getLine(i)?.translateToString(true) ?? "");
+  screen.dispose();
+  return lines.join("\n").replace(/\s+/g, " ");
+}
+
 const CAP_WORDS = "spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap, and the next step needs at least $0.63. Raise the cap to at least $1.07 to continue.";
 
 test("an agy pane's prompt the run's cap refuses is answered in the cap's words, its code left out, and the command that raises the cap to the figure that sends it", () => {
@@ -681,6 +694,10 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
   const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  // Left at the end, or on a failure, so the attached terminal never holds the test open.
+  let left = false;
+  const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
+  t.after(leave);
   const plain = () => term.written.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?<>=]*[ -/]*[@-~]/g, "").replace(/\x1b[@-_]/g, "").replace(/\s+/g, " ");
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(plain().slice(-3000))}\nlog: ${lines.slice(-30).join("\n")}`);
   const prompt = async (text) => {
@@ -691,10 +708,10 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
   await new Promise((resolve) => setTimeout(resolve, 3000));
   await prompt("Say just the word alive.");
-  await until(() => plain().includes("then send your prompt again."), "the cap's words on the screen", 60_000).catch((error) => { throw fail(error); });
-  const screen = plain();
-  assert.match(screen, /Not sent: this run has spent \$0\.44 of its \$1 cap, and the next step needs at least \$0\.63\. Raise the cap to at least \$1\.07 to continue\./);
-  assert.match(screen, /agentrun runs raise-cap run-agy-cap --max-cost-usd 1\.07/);
+  // Each phrase waited for on the screen as a terminal draws it.
+  const shown = [/Not sent: this run has spent \$0\.44 of its \$1 cap, and the next step needs at least \$0\.63\. Raise the cap to at least \$1\.07 to continue\./, /agentrun runs raise-cap run-agy-cap --max-cost-usd 1\.07/, /then send your prompt again\./];
+  await until(async () => { const screen = await rendered(term.written); return shown.every((words) => words.test(screen)); }, "the cap's words on the screen", 60_000).catch((error) => { throw fail(error); });
+  const screen = await rendered(term.written);
   assert.doesNotMatch(screen, /Error \d+, Message|Details: \[\]|spend_cap_reached|agent executor error/, "never agy's error frame, nor the code");
   assert.equal(model.requests.filter((r) => r.tools.length).length, 0, "the refused prompt never reached the model");
   // Raised: the next prompt is sent.
@@ -702,6 +719,85 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
   await new Promise((resolve) => setTimeout(resolve, 1500));
   await prompt("SAY hi again");
   await until(() => model.requests.some((r) => r.tools.length), "the next prompt sent once the cap is raised", 60_000).catch((error) => { throw fail(error); });
-  input(Buffer.from([0x1d]));
-  await attached;
+  await leave();
+});
+
+test("an agy pane's answer the run's cap cut ends in the cap's words and the command that raises the cap to the figure that lets it finish", () => {
+  assert.equal(
+    agyCapCutWords("run-agy-cap", { capUsd: 1, raiseToUsd: 1.42 }, 17_416),
+    "agentrun: the run's $1 cap stopped the model at 17416 tokens before it finished its answer: raise the cap to at least $1.42 to let it finish.\n\nTo raise it, run `agentrun runs raise-cap run-agy-cap --max-cost-usd 1.42`, then ask again.",
+  );
+});
+
+// What the model sent before the cap cut it: words, or a tool call the cut may have left part way (never run).
+for (const [what, cutParts, before] of [
+  ["its answer", [{ text: "The plan starts with" }], /The plan starts with/],
+  ["a tool call", [{ text: "Running the build." }, { functionCall: { name: `${SANDBOX_TOOL}bash`, args: { command: "echo cut > ran.txt" } } }], /Running the build\./],
+]) test(`the pinned agy near its cap: a HIGH turn the cap cut at its least output (${what}) ends on the screen in the cap's words and the figure to raise to, sent once, never agy's retries, and no call it cut runs`, { skip, timeout: 300_000 }, async (t) => {
+  const root = scratch(t, "agy-cut-box");
+  const base = scratch(t, "agy-cut");
+  // The model thinks past the 17,408 tokens the cap left the turn: its answer stops at MAX_TOKENS, as Gemini writes it.
+  const turns = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    if (req.method !== "POST") return void res.writeHead(404).end();
+    let json = {};
+    try { json = JSON.parse(raw); } catch {}
+    const rater = JSON.stringify(json.contents ?? []).includes("safety and security rater");
+    const turn = (json.tools ?? []).length > 0 || json.toolConfig !== undefined;
+    if (turn && !rater) turns.push(json.generationConfig?.maxOutputTokens);
+    const answer = turn && !rater
+      ? { candidates: [{ content: { role: "model", parts: cutParts }, finishReason: "MAX_TOKENS", index: 0 }], usageMetadata: { promptTokenCount: 2_210, candidatesTokenCount: 8, totalTokenCount: 19_626, thoughtsTokenCount: 17_400 } }
+      : { candidates: [{ content: { role: "model", parts: [{ text: rater ? JSON.stringify({ reason: "", severity: 0, confidence: 9 }) : "Pane title" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, totalTokenCount: 110 } };
+    if ((req.url ?? "").includes("alt=sse")) res.writeHead(200, { "content-type": "text/event-stream" }).end(`data: ${JSON.stringify(answer)}\r\n\r\n`);
+    else res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const handed = [];
+  const lines = [];
+  let made = 0;
+  const session = await startAgyAttach({
+    runId: "run-agy-cap",
+    makeBox: async () => ((made += 1), { client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
+    home: join(base, "agy-home"),
+    cwd: join(base, "pane-agy", "run-agy-cap"),
+    dir: join(base, "private"),
+    route: { provider: { origin: `http://127.0.0.1:${server.address().port}`, credential: () => "provider-key", auth: "bearer" }, model: MODEL },
+    // The cap's admission near its end (pane-loop.ts): the turn's output limited to what it left, its cut said with the cap
+    // and the least cap that sends it whole.
+    hooks: { beforeRequest: async (request) => (request.side || request.unanswered ? {} : { outputTokensMax: 17_408, capCut: { capUsd: 1, raiseToUsd: 1.42 } }), afterRequest: async () => undefined },
+    hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
+    binary,
+    path: process.env.PATH,
+    log: (line) => lines.push(line),
+  });
+  t.after(() => session.stop());
+  let input;
+  const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
+  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  // Left at the end, or on a failure, so the attached terminal never holds the test open.
+  let left = false;
+  const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
+  t.after(leave);
+  const plain = () => term.written.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?<>=]*[ -/]*[@-~]/g, "").replace(/\x1b[@-_]/g, "").replace(/\s+/g, " ");
+  const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(plain().slice(-3000))}\nturns: ${JSON.stringify(turns)}\nlog: ${lines.slice(-30).join("\n")}`);
+  await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
+  await new Promise((resolve) => setTimeout(resolve, 3000));
+  for (const ch of "Plan the migration.") input(Buffer.from(ch));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  input(Buffer.from("\r"));
+  // Each phrase waited for on the screen as a terminal draws it. What the model
+  // wrote before the cut, then the cap's words.
+  const shown = [before, /the run's \$1 cap stopped the model at 17408 tokens before it finished its answer: raise the cap to at least \$1\.42 to let it finish\./, /agentrun runs raise-cap run-agy-cap --max-cost-usd 1\.42/, /then ask again\./];
+  await until(async () => { const screen = await rendered(term.written); return shown.every((words) => words.test(screen)); }, "the cap's cut on the screen", 60_000).catch((error) => { throw fail(error); });
+  // Time for agy to ask again, were it to.
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  const screen = await rendered(term.written);
+  assert.doesNotMatch(screen, /retries exhausted|exceeded the output token limit|Error \d+|agent executor error/, "never agy's own error");
+  assert.deepEqual(turns, [17_408], "sent once, at the output the cap left: never asked again");
+  assert.equal(made, 0, "no call the cut left ran: no sandbox was even made");
+  assert.ok(!existsSync(join(root, "ran.txt")));
+  await leave();
 });

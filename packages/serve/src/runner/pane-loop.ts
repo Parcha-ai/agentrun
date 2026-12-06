@@ -643,7 +643,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     clock.work.end(Date.now());
                     throw error;
                   }
-                  return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}) };
+                  // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
+                  return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
                 });
                 admitting = admit.catch(() => undefined);
                 return admit;

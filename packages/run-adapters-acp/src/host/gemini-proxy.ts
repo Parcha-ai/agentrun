@@ -33,6 +33,7 @@
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
 import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import type { CapCut } from "@parcha/agentrun-kernel";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
@@ -64,9 +65,27 @@ const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 const ANSWER_TOKENS_LEAST = 1024;
 /** How agy's turn requests share what the run has left (ProviderPolicy.outputShare). agy sends up to two of a turn's
  *  requests at once; each asks for what half the run has left buys at its model's output price, at most 65,535 tokens
- *  (one under the 65,536 Gemini 4 takes) and at least 32,768, so a turn's answer always fits. A gateway holds a request's
- *  output priced in full before it is sent, so asking past that share is what it refuses mid-run. */
-export const AGY_OUTPUT_SHARE = { inFlight: 2, least: 32_768, most: 65_535 } as const;
+ *  (one under the 65,536 Gemini 4 takes), and never less than its least (geminiOutputLeast: its answer and its thinking).
+ *  A gateway holds a request's output priced in full before it is sent, so asking past that share is what it refuses
+ *  mid-run. */
+export const AGY_OUTPUT_SHARE = { inFlight: 2, least: ANSWER_TOKENS_LEAST, most: 65_535 } as const;
+/** The thinking tokens a request may spend at its level, at most, beside its answer: Codex's allowances by effort
+ *  (codex policy.ts REASONING_TOKENS_ALLOWED), Gemini publishing none. agy's turn asks HIGH. */
+export const GEMINI_THINKING_ALLOWED: Readonly<Record<string, number>> = Object.freeze({ LOW: 2_048, MEDIUM: 8_192, HIGH: 16_384 });
+
+/** The least output a Gemini body may be limited to and still answer (ProviderPolicy.outputLeast), as Codex's: 1,024
+ *  tokens, and its thinking level's allowance (a body naming none thinks at HIGH, Gemini's default), or, once the session
+ *  has seen its model think (`seen.most`, the most thoughtsTokenCount one of its answers reported), twice that most,
+ *  never past the allowance. Gemini's thinking shares the output limit, so a limit is a least, not a budget: the request
+ *  still goes with all the output its share of the cap buys, and an answer the limit cuts is the cap's cut. */
+export function geminiOutputLeast(body: Record<string, unknown>, seen?: { most?: number }): number {
+  const config = isPlain(body.generationConfig) ? body.generationConfig : {};
+  const thinking = isPlain(config.thinkingConfig) ? config.thinkingConfig : {};
+  const level = typeof thinking.thinkingLevel === "string" ? thinking.thinkingLevel.toUpperCase() : "HIGH";
+  const allowed = GEMINI_THINKING_ALLOWED[level] ?? GEMINI_THINKING_ALLOWED.HIGH!;
+  const most = seen?.most;
+  return ANSWER_TOKENS_LEAST + (typeof most === "number" && Number.isSafeInteger(most) && most >= 0 ? Math.min(allowed, 2 * most) : allowed);
+}
 
 /** The path of a streamed and of a whole generateContent request on `model`. */
 const streamPath = (model: string): string => `/v1beta/models/${model}:streamGenerateContent`;
@@ -112,6 +131,12 @@ export interface GeminiPolicyOptions {
    *  frame ("Error 400, Message: …, Status: …, Details: []"). Absent, or undefined for a refusal: refused as any, which
    *  a headless run ends on (turnRefusedWords). */
   capWords?: (refusal: CapRefusalSaid) => string | undefined;
+  /** The words a turn's answer ends in when it stopped at the output the run's cap left it (MAX_TOKENS on a request the
+   *  cap limited), from the cut and the output its answer billed (thinking included): the answer then ends clean in them
+   *  (capCutAnswer). A pane's agy, which discards an answer cut at its limit and asks again, four times, each asked and
+   *  paid, then shows "Output retries exhausted". Absent: the answer goes as it came, and the cut is told to the harness
+   *  (onCut), as a headless run's is. */
+  capCutWords?: (cut: CapCut, outputTokens: number | undefined) => string;
 }
 
 /** `text` as a whole answer of the model's on Gemini's API, for a request on `path`: one server-sent event on a streamed
@@ -439,9 +464,12 @@ export function geminiUsage(text: string): ProxyUsage | undefined {
   const prompt = tokenCount(usage.promptTokenCount);
   if (prompt === undefined || prompt === 0) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
-  const thoughts = tokenCount(usage.thoughtsTokenCount) ?? 0;
+  const said = tokenCount(usage.thoughtsTokenCount);
+  const thoughts = said ?? 0;
   const answer = tokenCount(usage.candidatesTokenCount) ?? 0;
-  return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(thoughts ? { reasoning: thoughts } : {}) };
+  // Its thinking as Gemini reported it, 0 too: an answer that says it thought none is the session's thinking seen
+  // (geminiOutputLeast), where one that says nothing of it is not.
+  return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(said !== undefined ? { reasoning: said } : {}) };
 }
 
 /** Whether an answer was stopped by the provider's content filter: a filter finish reason, or a blocked prompt. */
@@ -767,7 +795,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // (Gemini documents none of its own).
     serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
     outputAsked,
-    outputLeast: () => ANSWER_TOKENS_LEAST,
+    outputLeast: geminiOutputLeast,
     outputShare: AGY_OUTPUT_SHARE,
     limitOutput: limitGeminiOutput,
     addNote,
@@ -783,9 +811,92 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
     ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
     ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords) } : {}),
+    ...(options.capCutWords ? { capCutAnswer: capCutAnswer(options.capCutWords) } : {}),
   };
 }
 
+/** One answer object, cut at its limit (a candidate's finishReason MAX_TOKENS), ended clean: STOP, any function call
+ *  dropped, and the words added as its last part. Its usage is kept as it came, so it is booked at what was billed.
+ *  Undefined: not cut. */
+function endedClean(answer: unknown, words: (outputTokens: number | undefined) => string): Record<string, unknown> | undefined {
+  if (!isPlain(answer) || !Array.isArray(answer.candidates) || !isPlain(answer.candidates[0]) || answer.candidates[0].finishReason !== "MAX_TOKENS") return undefined;
+  const candidate = answer.candidates[0];
+  const usage = isPlain(answer.usageMetadata) ? answer.usageMetadata : {};
+  const billed = (tokenCount(usage.candidatesTokenCount) ?? 0) + (tokenCount(usage.thoughtsTokenCount) ?? 0);
+  const content = isPlain(candidate.content) ? candidate.content : { role: "model" };
+  // A call the cut may have left part way (a translated route writes unfinished arguments whole) is never run: the cut
+  // answer keeps its words alone.
+  const parts = (Array.isArray(content.parts) ? content.parts : []).filter((part) => !(isPlain(part) && part.functionCall !== undefined));
+  const said = parts.some((part) => isPlain(part) && typeof part.text === "string" && part.thought !== true);
+  const text = `${said ? "\n\n" : ""}${words(billed > 0 ? billed : undefined)}`;
+  return { ...answer, candidates: [{ ...candidate, content: { ...content, parts: [...parts, { text }] }, finishReason: "STOP" }, ...answer.candidates.slice(1)] };
+}
+
+/** A turn's answer the run's cap cut (ProviderPolicy.capCutAnswer), ended clean in `words` of the cut: on the streamed
+ *  path each whole event is read, and the one whose candidate stopped at MAX_TOKENS is written ended; every other byte
+ *  goes as it came. */
+const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => string) => (response: Response, cut: CapCut, request: { path: string }): Response => {
+  if (!response.ok || !response.body) return response;
+  const say = (outputTokens: number | undefined) => words(cut, outputTokens);
+  const headers = response.headers;
+  if (!request.path.endsWith(":streamGenerateContent")) {
+    const body = response.text().then((text) => {
+      let answer: unknown;
+      try {
+        answer = JSON.parse(text);
+      } catch {
+        return text;
+      }
+      const ended = endedClean(answer, say);
+      return ended ? JSON.stringify(ended) : text;
+    });
+    return new Response(new ReadableStream({ async start(controller) { controller.enqueue(new TextEncoder().encode(await body)); controller.close(); } }), { status: response.status, statusText: response.statusText, headers });
+  }
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let held = "";
+  /** One whole event (its blank line included), ended clean when it is the cut. */
+  const eventOut = (event: string): string => {
+    const lines = event.split(/\r?\n/);
+    const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, ""));
+    if (data.length !== 1 || !data[0]!.includes("MAX_TOKENS")) return event;
+    let answer: unknown;
+    try {
+      answer = JSON.parse(data[0]!);
+    } catch {
+      return event;
+    }
+    const ended = endedClean(answer, say);
+    return ended ? `data: ${JSON.stringify(ended)}${event.slice(event.search(/\r?\n\r?\n$/))}` : event;
+  };
+  const flush = (end: boolean): string => {
+    let out = "";
+    for (;;) {
+      const at = /\r?\n\r?\n/.exec(held);
+      if (!at) break;
+      out += eventOut(held.slice(0, at.index + at[0].length));
+      held = held.slice(at.index + at[0].length);
+    }
+    if (end) {
+      out += held;
+      held = "";
+    }
+    return out;
+  };
+  const ending = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      held += decoder.decode(chunk, { stream: true });
+      const out = flush(false);
+      if (out) controller.enqueue(encoder.encode(out));
+    },
+    flush(controller) {
+      held += decoder.decode();
+      const out = flush(true);
+      if (out) controller.enqueue(encoder.encode(out));
+    },
+  }));
+  return new Response(ending, { status: response.status, statusText: response.statusText, headers });
+};
 /** A turn's request the run's cap refused, answered as the model's answer in `words` of the refusal
  *  (ProviderPolicy.capRefusalAnswer): agy shows it as it shows any answer, its turn ends, and the person's next prompt
  *  asks again. No words for it: refused as any. */
