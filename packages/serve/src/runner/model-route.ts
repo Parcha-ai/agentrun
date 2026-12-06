@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
@@ -645,9 +645,15 @@ export function forMessagesClients(route: typeof fetch): typeof fetch {
     const answer = await route(url, asked);
     if (streamed || answer.status !== 200) return answer;
     const sse = await heardText(answer, (init as { heard?: ProviderHeard }).heard);
-    // One that failed after it began, or in words alone, goes as it came: the proxy books it by its stream (what it
-    // reported, else an unknown cost), which an error joined whole would leave at nothing.
-    return joinable(sse) ? wholeOf(sse) : new Response(sse, { status: 200, headers: answer.headers });
+    if (joinable(sse)) return wholeOf(sse);
+    // One that failed after it began, or in words alone (a provider's 5xx, a transport error): the model may have run
+    // and been billed. Its client, which asked for an answer whole, reads a Messages error whole, never a stream, and the
+    // proxy is told the provider answered (ProviderAnsweredError), with the usage and cost the stream reported before its
+    // error (readOf), so it books it at those, else at an unknown cost, never at nothing. Not asked again
+    // (`x-should-retry: false`): the route already asked its provider, and each ask would be held at its cost.
+    (init as { answeredError?: ProviderAnsweredError }).answeredError?.(readOf(sse));
+    const failed = failureOf(sse);
+    return messagesError(failed.words, failed.status, failed.type, { "x-should-retry": "false" });
   }) as typeof fetch;
 }
 
@@ -722,7 +728,64 @@ function wholeOf(sse: string): Response {
 }
 
 /** A Messages error answer: `words` its message, 500 api_error unless said otherwise. */
-const messagesError = (words: string, status = 500, type = "api_error"): Response => Response.json({ type: "error", error: { type, message: words } }, { status });
+const messagesError = (words: string, status = 500, type = "api_error", headers?: Record<string, string>): Response => Response.json({ type: "error", error: { type, message: words } }, { status, ...(headers ? { headers } : {}) });
+
+/** What a stream reported of its cost before it failed (forMessagesClients): its usage, the message_start's with each
+ *  message_delta's over it, when any count is above 0, and the cost it stated in that usage (`cost`, OpenRouter's). */
+function readOf(sse: string): AnsweredErrorRead {
+  let said: Record<string, unknown> = {};
+  for (const frame of sse.replace(/\r\n|\r/g, "\n").split("\n\n")) {
+    const data = frame.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice("data: ".length)).join("\n");
+    let event: { type?: unknown; message?: { usage?: Record<string, unknown> }; usage?: Record<string, unknown> };
+    try {
+      event = JSON.parse(data) as typeof event;
+    } catch {
+      continue;
+    }
+    if (event?.type === "message_start" && event.message?.usage) said = { ...said, ...event.message.usage };
+    else if (event?.type === "message_delta" && event.usage) said = { ...said, ...event.usage };
+  }
+  const count = (value: unknown): number => (typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0);
+  const usage = { input: count(said.input_tokens), output: count(said.output_tokens), cacheRead: count(said.cache_read_input_tokens), cacheWrite: count(said.cache_creation_input_tokens) };
+  const cost = said.cost;
+  return {
+    ...(usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0 ? { usage } : {}),
+    ...(typeof cost === "number" && Number.isFinite(cost) && cost > 0 ? { usd: cost } : {}),
+  };
+}
+
+/** The failure a stream that cannot be joined ended in (forMessagesClients): its error event's words, from its JSON (the
+ *  provider's own) or as they are (a translation's words, which start with the provider's status where it had one:
+ *  "502 {...}"), a server error's status (the words' own 5xx, else 500). A stream with no error event (one that does not
+ *  read) is said as wholeOf says it. */
+function failureOf(sse: string): { words: string; status: number; type: string } {
+  for (const frame of sse.replace(/\r\n|\r/g, "\n").split("\n\n")) {
+    const lines = frame.split("\n");
+    if (lines.find((line) => line.startsWith("event: "))?.slice("event: ".length) !== "error") continue;
+    const data = lines.filter((line) => line.startsWith("data: ")).map((line) => line.slice("data: ".length)).join("\n");
+    let words = data;
+    try {
+      const said = JSON.parse(data) as { error?: { message?: unknown }; message?: unknown };
+      words = String(said.error?.message ?? said.message ?? data);
+    } catch {
+      // Its words alone (sendWords), not JSON.
+    }
+    // A translation's words lead with the provider's status, then its body ("502 {...}", "502: {...}"): the status is
+    // the answer's, and the body's own message the words (a client writes the status beside them).
+    const led = /^(5\d\d)\b:?\s*([\s\S]*)$/.exec(words);
+    if (led) {
+      try {
+        const body = JSON.parse(led[2]!) as { error?: { message?: unknown }; message?: unknown };
+        const inner = body.error?.message ?? body.message;
+        if (typeof inner === "string" && inner) words = inner;
+      } catch {
+        // The words after the status are not JSON: kept whole.
+      }
+    }
+    return { words, status: Number(led?.[1] ?? 500), type: "api_error" };
+  }
+  return { words: "The model's answer could not be read whole: a part of it is not JSON.", status: 500, type: "api_error" };
+}
 
 /** wholeOf's reading, which throws on a part that is not JSON. */
 function wholeRead(sse: string): Response {
