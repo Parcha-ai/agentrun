@@ -42,7 +42,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLive, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
@@ -814,6 +814,19 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  a run this start made. */
 export type StartedRun = RunRow & { existing?: true };
 
+/** The CLI pane run `runId` is a session of, as its launch names it (undefined when it names none). */
+async function paneCliOf(store: Store, runId: string): Promise<unknown> {
+  return ((await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+}
+
+/** Live pane `runId` answered to a start of a `cli` pane (`existing`), when it is a session of that CLI and has not ended;
+ *  else undefined, for the start to go on as one. */
+async function liveOfCli(store: Store, runId: string, cli: string): Promise<StartedRun | undefined> {
+  const live = await store.runs.get(runId);
+  if (!live || FINAL_STATES.includes(live.state) || (await paneCliOf(store, runId)) !== cli) return undefined;
+  return { ...live, existing: true };
+}
+
 export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
@@ -831,6 +844,16 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
+  // EXPERIMENTAL: a pane start of an agent whose pane of the same CLI is live answers that pane (as create's PaneLive
+  // does below), before any check of a new run's. The live run keeps its own cap, model and runner, so a start's checks
+  // (its cap against its harness's first request, the runners' presence) are not its, and a join is never refused by
+  // them. A pane of another CLI, or none live, starts as before: create decides under its lock.
+  const asked = isObject(body) && typeof body.pane === "string" ? body.pane : undefined;
+  const livePane = asked !== undefined ? await store.runs.livePane(entry.agent.id) : undefined;
+  if (livePane !== undefined && asked !== undefined) {
+    const joined = await liveOfCli(store, livePane, asked);
+    if (joined) return joined;
+  }
   const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -864,7 +887,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     if (error instanceof PaneLive) {
       const live = await store.runs.get(error.runId);
       if (live) {
-        const cli = ((await store.runs.launch(error.runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+        const cli = await paneCliOf(store, error.runId);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
         return { ...live, existing: true };
       }

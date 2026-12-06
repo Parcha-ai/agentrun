@@ -1286,6 +1286,10 @@ export interface Runs {
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
    *  none (it was not started with one), never a default. */
   launch(runId: string): Promise<RunLaunchRow>;
+  /** EXPERIMENTAL: the id of agent `agentId`'s pane that has not ended (create's `pane`), else undefined. Read under no
+   *  lock: the pane may end before its reader acts on it, and create's own check (PaneLive) decides a start that makes
+   *  one. */
+  livePane(agentId: string): Promise<string | undefined>;
   /** Writes `learning` as run `runId`'s learning start, in place of the one its launch body named (the body's `learning`
    *  member; nothing else of the launch changes): a claim that read its seed again once its agent's open rounds ended
    *  (runner/learning-reseed.ts), before the run's spec reads its launch. Fenced by that claim (fence.ts claimFence):
