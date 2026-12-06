@@ -35,6 +35,11 @@
 # 0711; another process of this user can open /proc/<pid>/fd/N of any other program while it runs
 # (docker/dumpable-check.mjs), and /proc/self/fd/N of this sh is its own alone.
 set -u
+# Start with this script's own variables unset: a variable the caller's environment holds stays exported under its name,
+# so whatever this script puts in one of the same name would go into the environment of every process it starts.
+unset alone arg browser cli code data drain faux fd hand_secrets health held here host len listen loops module name \
+  outcome own pad pid port runner runner_code runner_held runner_len runner_pid server server_code server_pid stopping \
+  tries value waiter want what
 
 case $0 in */*) here=${0%/*}/.. ;; *) here=.. ;; esac
 hand_secrets=$here/docker/secrets-hand.mjs

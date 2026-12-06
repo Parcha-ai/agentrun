@@ -23,6 +23,9 @@ const DOCKER = fileURLToPath(new URL("../docker/", import.meta.url));
 /** The programs a secret may pass through: the image makes each root's and 0711. */
 const UNREAD = new Set(["node", "sh", "dash", "tini"]);
 const CANARY = "not-a-secret-canary";
+/** The canary as it reads inside base64 (start.sh holds its secrets so), at each of the three byte offsets it may fall
+ *  at, less the characters its neighbours change. */
+const CANARY_B64 = [0, 1, 2].map((offset) => Buffer.concat([Buffer.alloc(offset), Buffer.from(CANARY)]).toString("base64").slice(4, -4));
 const SECRETS = { AGENTRUN_TOKEN: `${CANARY}-1`, OPENAI_API_KEY: `${CANARY}-2`, AGENTRUN_SEAL_KEY: `${CANARY}-3`, AGENTRUN_STORE_URL: `postgres://u:${CANARY}-4@db/x` };
 const RUNNER_SECRETS = Object.fromEntries(Object.entries(SECRETS).filter(([name]) => name !== "AGENTRUN_TOKEN"));
 
@@ -46,7 +49,9 @@ if (process.env.AGENTRUN_SECRETS_FD !== undefined) {
   }
   secrets = bytes.toString("utf8");
 }
-appendFileSync(process.env.STUB_LOG, JSON.stringify({ role, args, pipe, secrets, argv: process.argv }) + "\n");
+const forms = ["not-a-secret-canary", ...CANARY_FORMS];
+const environ = Object.keys(process.env).filter((name) => forms.some((form) => process.env[name].includes(form)));
+appendFileSync(process.env.STUB_LOG, JSON.stringify({ role, args, pipe, secrets, argv: process.argv, environ }) + "\n");
 if (process.env.STUB_STAY && role === "server") {
   const port = Number(args[args.indexOf("--port") + 1]);
   const server = createServer((req, res) => res.writeHead(req.url === "/v2/health" ? 200 : 404).end()).listen(port, "127.0.0.1");
@@ -61,17 +66,17 @@ if (process.env.STUB_STAY && role === "server") {
  *  (fd=target), whether its environment holds a canary, and its arguments, one line to `log`, then runs `real` as it was
  *  asked to (`then`, when given, runs after it). */
 const shim = (name, real, log, then = "") => `#!/bin/sh
-held=
+shim_fds=
 for f in /proc/$$/fd/*; do
   case \${f##*/} in
     0 | 1 | 2) [ -p "$f" ] || continue ;;
     3 | 4 | 5 | 6 | 7 | 8 | 9) [ -e "$f" ] || continue ;;
     *) continue ;;
   esac
-  held="$held \${f##*/}=$(/usr/bin/readlink "$f" 2>/dev/null)"
+  shim_fds="$shim_fds \${f##*/}=$(/usr/bin/readlink "$f" 2>/dev/null)"
 done
-case "$(export -p)" in *${CANARY}*) environ=canary ;; *) environ=clean ;; esac
-printf '%s\\t%s\\t%s\\t%s\\n' '${name}' "$held" "$environ" "$*" >>'${log}'
+case "$(export -p)" in *${CANARY}*${CANARY_B64.map((form) => ` | *${form}*`).join("")}) environ=canary ;; *) environ=clean ;; esac
+printf '%s\\t%s\\t%s\\t%s\\n' '${name}' "$shim_fds" "$environ" "$*" >>'${log}'
 ${then ? `'${real}' "$@" || exit\n${then}` : `exec '${real}' "$@"`}
 `;
 
@@ -142,7 +147,7 @@ async function scratch(t, { attack } = {}) {
   await copyFile(LAUNCHER, join(pkg, "launcher", "agentrun-serve"));
   await chmod(join(pkg, "launcher", "agentrun-serve"), 0o755);
   for (const name of readdirSync(DOCKER).filter((name) => name === "start.sh" || name.startsWith("secrets-"))) await copyFile(join(DOCKER, name), join(pkg, "docker", name));
-  await writeFile(join(pkg, "dist", "cli.js"), STUB);
+  await writeFile(join(pkg, "dist", "cli.js"), STUB.replace("...CANARY_FORMS", CANARY_B64.map((form) => JSON.stringify(form)).join(", ")));
   await writeFile(join(pkg, "package.json"), '{ "type": "module" }\n');
   const programs = join(dir, "programs.log");
   await writeFile(join(dir, "attacker.mjs"), ATTACKER);
@@ -153,10 +158,10 @@ async function scratch(t, { attack } = {}) {
 
 /** Runs the launcher with `args` and every secret set; with `stay`, until both the server and the runner have read
  *  theirs, then SIGTERM. Answers what the stand-ins wrote down. */
-async function launch(at, args, { stay = false, path = at.path } = {}) {
+async function launch(at, args, { stay = false, path = at.path, env: given = {} } = {}) {
   const out = openSync(join(at.dir, "out.log"), "w");
   const err = openSync(join(at.dir, "err.log"), "w");
-  const env = { PATH: path, HOME: at.dir, TMPDIR: join(at.dir, "tmp"), STUB_LOG: at.stub, ...SECRETS, ...(stay ? { STUB_STAY: "1" } : {}) };
+  const env = { ...given, PATH: path, HOME: at.dir, TMPDIR: join(at.dir, "tmp"), STUB_LOG: at.stub, ...SECRETS, ...(stay ? { STUB_STAY: "1" } : {}) };
   const child = spawn(join(at.pkg, "launcher", "agentrun-serve"), args, { env, stdio: ["ignore", out, err] });
   closeSync(out);
   closeSync(err);
@@ -391,11 +396,57 @@ test("where its sh is one its user can't read, the launcher refuses a PATH with 
   }
 });
 
+/** The variables each script sets, read from its code (comments left out): what it assigns, and each `for` and `read`. */
+function assigned(source) {
+  const code = source.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
+  const names = new Set();
+  for (const match of code.matchAll(/(?:^|[\s;(&|"'])([a-z_][a-z0-9_]*)=/g)) names.add(match[1]);
+  for (const match of code.matchAll(/\bfor ([a-z_][a-z0-9_]*)\b/g)) names.add(match[1]);
+  for (const match of code.matchAll(/\bread -r ([a-z_ ]+)/g)) for (const name of match[1].trim().split(/\s+/)) names.add(name);
+  names.delete("_");
+  return names;
+}
+
+/** The names a script's first `unset` names. */
+const unsetFirst = (source) => new Set(/\nunset ((?:\\\n|[^\n])+)/.exec(source)?.[1].replace(/\\\n/g, " ").trim().split(/\s+/) ?? []);
+
+test("each script starts with its own variables unset: every variable it sets is named in its first unset", () => {
+  for (const script of [LAUNCHER, join(DOCKER, "start.sh")]) {
+    const source = readFileSync(script, "utf8");
+    const first = unsetFirst(source);
+    assert.ok(first.size > 5, `${script} starts with an unset`);
+    assert.deepEqual([...assigned(source)].filter((name) => !first.has(name)), [], `${script}: variables it sets that its first unset does not name`);
+  }
+  assert.ok(unsetFirst(readFileSync(LAUNCHER, "utf8")).has("SECRETS"), "the launcher's list of names too");
+  assert.match(readFileSync(LAUNCHER, "utf8"), /\nfor name in \$SECRETS; do unset "agentrun_secret_\$name"; done\n/, "and each secret's own variable");
+});
+
+test("a variable the caller's environment holds under a name either script sets never comes out of either holding a secret", { skip: process.platform !== "linux" && "/proc is Linux's", timeout: 90_000 }, async (t) => {
+  const names = new Set([...assigned(readFileSync(LAUNCHER, "utf8")), ...assigned(readFileSync(join(DOCKER, "start.sh"), "utf8")), ...Object.keys(SECRETS).map((name) => `agentrun_secret_${name}`)]);
+  const env = Object.fromEntries([...names].map((name) => [name, "set-by-the-caller"]));
+  assert.ok(env.value && env.given && env.held && env.runner_held && env.len, "the scratch names each script uses");
+  const at = await scratch(t);
+  const alone = await launch(at, ["--data", join(at.dir, "data"), "--port", "0"], { env });
+  assert.equal(alone.code, 0, alone.said);
+  assert.deepEqual(alone.stubs.map((stub) => stub.environ), [[]], "no variable of the server's holds a secret");
+  await rm(at.stub, { force: true });
+  await rm(at.programs, { force: true });
+  const port = await freePort();
+  const run = await launch(at, ["--", "/bin/sh", join(at.pkg, "docker", "start.sh"), "server-and-runner", "--data", join(at.dir, "data"), "--port", String(port)], { stay: true, env });
+  const server = run.stubs.find((stub) => stub.role === "server");
+  const runner = run.stubs.find((stub) => stub.role === "runner");
+  assert.ok(server && runner, `both started: ${run.said}`);
+  assert.equal(sorted(server.secrets), pairs(SECRETS), "the server still got every secret on its pipe");
+  for (const stub of [server, runner]) assert.deepEqual(stub.environ, [], `no variable of the ${stub.role}'s holds a secret`);
+  assert.deepEqual(exposed(run), [], "and none of a readable program's");
+});
+
 // Where its sh is unreadable, the launcher tries the kernel's word before it takes a secret: it starts its sh again and,
-// once that child has execed, opens its /proc/<pid>/environ and fd/0, each of which must refuse it. A copy whose child
+// once that child has execed, opens its /proc/<pid>/environ, which must refuse it (the kernel keeps its descriptors and
+// memory behind the same check). A copy whose child
 // is a readable sh stands for a kernel or container that lets them open: it refuses to start. The copy as it is starts.
 const PROBE = `"$this_sh" -c 'echo; read -r _' <&6 >&9 6<&- 7>&- 8<&- 9>&- &`;
-test("where its sh is one its user can't read, the launcher refuses to start unless a process of that sh refuses its environment and descriptors to another process of this user", { skip: (process.platform !== "linux" && "a Linux /proc") || (process.getuid?.() === 0 && "root reads anywhere"), timeout: 60_000 }, async (t) => {
+test("where its sh is one its user can't read, the launcher refuses to start unless a process of that sh refuses its environment to another process of this user", { skip: (process.platform !== "linux" && "a Linux /proc") || (process.getuid?.() === 0 && "root reads anywhere"), timeout: 60_000 }, async (t) => {
   const at = await scratch(t);
   const source = readFileSync(LAUNCHER, "utf8");
   assert.ok(source.includes(`\n  ${PROBE}\n`), "the launcher starts its own sh again, to try it");
