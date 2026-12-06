@@ -850,6 +850,11 @@ test("agy's least is its answer and its thinking level's allowance, shrunk to tw
   const { post, turn } = await started(t, { asks, origin: { usage }, before: capped(10) });
   for (let i = 0; i < 2; i++) assert.equal((await post(turn, agyBody())).status, 200);
   assert.deepEqual(asks.map((ask) => ask.outputTokensLeast), [17_408, 4_024]);
+  // An answer whose usage says it thought none (thoughtsTokenCount 0): the next request's least is its answer's alone.
+  const none = [];
+  const unthinking = await started(t, { asks: none, origin: { usage: { ...usage, thoughtsTokenCount: 0, totalTokenCount: 2_251 } }, before: capped(10) });
+  for (let i = 0; i < 2; i++) assert.equal((await unthinking.post(unthinking.turn, agyBody())).status, 200);
+  assert.deepEqual(none.map((ask) => ask.outputTokensLeast), [17_408, 1_024]);
 });
 
 test("a pane's agy answer the run's cap cut (MAX_TOKENS on the output the cap left) ends clean, in the cap's words and the figure to raise to, so agy shows it and never asks again; any other answer is passed as it came", async () => {
@@ -873,6 +878,10 @@ test("a pane's agy answer the run's cap cut (MAX_TOKENS on the output the cap le
   const empty = { candidates: [{ content: { role: 'model' }, finishReason: 'MAX_TOKENS', index: 0 }], usageMetadata: usage };
   const whole = await read(policy.capCutAnswer(new Response(JSON.stringify(empty), { headers: { 'content-type': 'application/json' } }), cut, { path: `/v1beta/models/${MODEL}:generateContent` }));
   assert.deepEqual(JSON.parse(whole.text).candidates[0], { content: { role: 'model', parts: [{ text: 'cut at 17416, raise to 1.42' }] }, finishReason: 'STOP', index: 0 });
+  // A call the cut left is dropped, never run: its words alone end the answer.
+  const called = { candidates: [{ content: { role: 'model', parts: [{ text: 'Running it.' }, { functionCall: { name: 'mcp_agentrun_files_bash', args: { command: 'rm -rf bui' } }, thoughtSignature: 'c2ln' }] }, finishReason: 'MAX_TOKENS', index: 0 }], usageMetadata: usage };
+  const calledOut = await read(policy.capCutAnswer(new Response(`data: ${JSON.stringify(called)}\r\n\r\n`, { headers: { 'content-type': 'text/event-stream' } }), cut, { path: `/v1beta/models/${MODEL}:streamGenerateContent` }));
+  assert.deepEqual(JSON.parse(calledOut.text.slice(6)).candidates[0].content.parts, [{ text: 'Running it.' }, { text: '\n\ncut at 17416, raise to 1.42' }]);
   // An answer that ended on its own is passed byte for byte.
   const clean = stream.replace('MAX_TOKENS', 'STOP');
   assert.equal((await read(policy.capCutAnswer(new Response(clean, { headers: { 'content-type': 'text/event-stream' } }), cut, { path: `/v1beta/models/${MODEL}:streamGenerateContent` }))).text, clean);

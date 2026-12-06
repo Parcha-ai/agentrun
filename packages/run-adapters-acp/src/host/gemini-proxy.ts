@@ -464,9 +464,12 @@ export function geminiUsage(text: string): ProxyUsage | undefined {
   const prompt = tokenCount(usage.promptTokenCount);
   if (prompt === undefined || prompt === 0) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
-  const thoughts = tokenCount(usage.thoughtsTokenCount) ?? 0;
+  const said = tokenCount(usage.thoughtsTokenCount);
+  const thoughts = said ?? 0;
   const answer = tokenCount(usage.candidatesTokenCount) ?? 0;
-  return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(thoughts ? { reasoning: thoughts } : {}) };
+  // Its thinking as Gemini reported it, 0 too: an answer that says it thought none is the session's thinking seen
+  // (geminiOutputLeast), where one that says nothing of it is not.
+  return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(said !== undefined ? { reasoning: said } : {}) };
 }
 
 /** Whether an answer was stopped by the provider's content filter: a filter finish reason, or a blocked prompt. */
@@ -812,15 +815,18 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   };
 }
 
-/** One answer object, cut at its limit (a candidate's finishReason MAX_TOKENS), ended clean: STOP, and the words added as
- *  its last part. Its usage is kept as it came, so it is booked at what was billed. Undefined: not cut. */
+/** One answer object, cut at its limit (a candidate's finishReason MAX_TOKENS), ended clean: STOP, any function call
+ *  dropped, and the words added as its last part. Its usage is kept as it came, so it is booked at what was billed.
+ *  Undefined: not cut. */
 function endedClean(answer: unknown, words: (outputTokens: number | undefined) => string): Record<string, unknown> | undefined {
   if (!isPlain(answer) || !Array.isArray(answer.candidates) || !isPlain(answer.candidates[0]) || answer.candidates[0].finishReason !== "MAX_TOKENS") return undefined;
   const candidate = answer.candidates[0];
   const usage = isPlain(answer.usageMetadata) ? answer.usageMetadata : {};
   const billed = (tokenCount(usage.candidatesTokenCount) ?? 0) + (tokenCount(usage.thoughtsTokenCount) ?? 0);
   const content = isPlain(candidate.content) ? candidate.content : { role: "model" };
-  const parts = Array.isArray(content.parts) ? content.parts : [];
+  // A call the cut may have left part way (a translated route writes unfinished arguments whole) is never run: the cut
+  // answer keeps its words alone.
+  const parts = (Array.isArray(content.parts) ? content.parts : []).filter((part) => !(isPlain(part) && part.functionCall !== undefined));
   const said = parts.some((part) => isPlain(part) && typeof part.text === "string" && part.thought !== true);
   const text = `${said ? "\n\n" : ""}${words(billed > 0 ? billed : undefined)}`;
   return { ...answer, candidates: [{ ...candidate, content: { ...content, parts: [...parts, { text }] }, finishReason: "STOP" }, ...answer.candidates.slice(1)] };

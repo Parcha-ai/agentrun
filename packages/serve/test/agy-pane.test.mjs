@@ -654,7 +654,11 @@ test("an agy pane's answer the run's cap cut ends in the cap's words and the com
   );
 });
 
-test("the pinned agy near its cap: a HIGH turn the cap cut at its least output ends on the screen in the cap's words and the figure to raise to, sent once, never agy's retries", { skip, timeout: 300_000 }, async (t) => {
+// What the model sent before the cap cut it: words, or a tool call the cut may have left part way (never run).
+for (const [what, cutParts, before] of [
+  ["its answer", [{ text: "The plan starts with" }], /The plan starts with/],
+  ["a tool call", [{ text: "Running the build." }, { functionCall: { name: `${SANDBOX_TOOL}bash`, args: { command: "echo cut > ran.txt" } } }], /Running the build\./],
+]) test(`the pinned agy near its cap: a HIGH turn the cap cut at its least output (${what}) ends on the screen in the cap's words and the figure to raise to, sent once, never agy's retries, and no call it cut runs`, { skip, timeout: 300_000 }, async (t) => {
   const root = scratch(t, "agy-cut-box");
   const base = scratch(t, "agy-cut");
   // The model thinks past the 17,408 tokens the cap left the turn: its answer stops at MAX_TOKENS, as Gemini writes it.
@@ -669,7 +673,7 @@ test("the pinned agy near its cap: a HIGH turn the cap cut at its least output e
     const turn = (json.tools ?? []).length > 0 || json.toolConfig !== undefined;
     if (turn && !rater) turns.push(json.generationConfig?.maxOutputTokens);
     const answer = turn && !rater
-      ? { candidates: [{ content: { role: "model", parts: [{ text: "The plan starts with" }] }, finishReason: "MAX_TOKENS", index: 0 }], usageMetadata: { promptTokenCount: 2_210, candidatesTokenCount: 8, totalTokenCount: 19_626, thoughtsTokenCount: 17_400 } }
+      ? { candidates: [{ content: { role: "model", parts: cutParts }, finishReason: "MAX_TOKENS", index: 0 }], usageMetadata: { promptTokenCount: 2_210, candidatesTokenCount: 8, totalTokenCount: 19_626, thoughtsTokenCount: 17_400 } }
       : { candidates: [{ content: { role: "model", parts: [{ text: rater ? JSON.stringify({ reason: "", severity: 0, confidence: 9 }) : "Pane title" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, totalTokenCount: 110 } };
     if ((req.url ?? "").includes("alt=sse")) res.writeHead(200, { "content-type": "text/event-stream" }).end(`data: ${JSON.stringify(answer)}\r\n\r\n`);
     else res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
@@ -678,9 +682,10 @@ test("the pinned agy near its cap: a HIGH turn the cap cut at its least output e
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const handed = [];
   const lines = [];
+  let made = 0;
   const session = await startAgyAttach({
     runId: "run-agy-cap",
-    makeBox: async () => ({ client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
+    makeBox: async () => ((made += 1), { client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
     home: join(base, "agy-home"),
     cwd: join(base, "pane-agy", "run-agy-cap"),
     dir: join(base, "private"),
@@ -710,12 +715,14 @@ test("the pinned agy near its cap: a HIGH turn the cap cut at its least output e
   input(Buffer.from("\r"));
   // Each phrase waited for on the screen as a terminal draws it. What the model
   // wrote before the cut, then the cap's words.
-  const shown = [/The plan starts with/, /the run's \$1 cap stopped the model at 17408 tokens before it finished its answer: raise the cap to at least \$1\.42 to let it finish\./, /agentrun runs raise-cap run-agy-cap --max-cost-usd 1\.42/, /then ask again\./];
+  const shown = [before, /the run's \$1 cap stopped the model at 17408 tokens before it finished its answer: raise the cap to at least \$1\.42 to let it finish\./, /agentrun runs raise-cap run-agy-cap --max-cost-usd 1\.42/, /then ask again\./];
   await until(async () => { const screen = await rendered(term.written); return shown.every((words) => words.test(screen)); }, "the cap's cut on the screen", 60_000).catch((error) => { throw fail(error); });
   // Time for agy to ask again, were it to.
   await new Promise((resolve) => setTimeout(resolve, 2000));
   const screen = await rendered(term.written);
   assert.doesNotMatch(screen, /retries exhausted|exceeded the output token limit|Error \d+|agent executor error/, "never agy's own error");
   assert.deepEqual(turns, [17_408], "sent once, at the output the cap left: never asked again");
+  assert.equal(made, 0, "no call the cut left ran: no sandbox was even made");
+  assert.ok(!existsSync(join(root, "ran.txt")));
   await leave();
 });
