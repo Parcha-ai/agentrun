@@ -3,6 +3,7 @@
 // an attach, keystrokes and their echo, the size (the latest active viewer's), a terminal's end, terminals by id, a
 // viewer that falls behind, and the stop.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -294,4 +295,26 @@ test("a stop while a terminal is starting ends that terminal too, when its start
   await stopped;
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.deepEqual(h.terminals(), [], "no terminal outlives the stop");
+});
+
+test("a mask of what the CLI draws: a value written in two pieces is *s for a viewer as it comes and in the screen a later viewer attaches to", async (t) => {
+  const { streamMask } = await import("../dist/onepassword/screen-mask.js");
+  const value = `tok_${randomBytes(12).toString("hex")}`;
+  const { h } = await host(t, `printf 'A %s' '${value.slice(0, 10)}'; sleep 0.3; printf '%s B\\n' '${value.slice(10)}'; echo DRAWN; exec cat`, { mask: () => streamMask(() => [value]) });
+  const first = await viewer(h);
+  await first.sees("DRAWN");
+  assert.match(first.screen, new RegExp(`A \\*{${value.length}} B`));
+  assert.equal(first.screen.includes(value.slice(0, 10)) || first.screen.includes(value.slice(10)), false, "no piece of it");
+  // The kept screen parses what it is written as it can: a viewer that attaches before it caught up is sent the screen
+  // as it was, so attach again until the snapshot has it all.
+  let later;
+  for (const deadline = Date.now() + 15_000; ; ) {
+    later = await viewer(h);
+    const whole = await later.until((v) => v.screen.includes("DRAWN"), "DRAWN", 1_500).then(() => true, () => false);
+    if (whole) break;
+    later.ws.close();
+    if (Date.now() > deadline) throw new Error(`the kept screen never had it all: ${JSON.stringify(later.screen)}`);
+  }
+  assert.match(later.screen, new RegExp(`A \\*{${value.length}} B`), "the kept screen is the masked one");
+  assert.equal(later.screen.includes(value.slice(0, 10)), false);
 });
