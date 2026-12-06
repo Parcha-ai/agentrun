@@ -208,7 +208,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       // A header saved as a 1Password reference: resolved through the claim's one lease (shared with its other uses),
       // carried into the run's redactor before it is sent, and each grant or refusal on the run's timeline.
       vault: {
-        lease: () => leaseFor(options.claim.runId, { store: options.store, sealKey: options.sealKey, env: options.vaultEnv ?? withSecrets(process.env) }),
+        lease: () => leaseFor(options.claim, { store: options.store, sealKey: options.sealKey, env: options.vaultEnv ?? withSecrets(process.env) }),
         carry: (values) => redact.carry(options.claim.runId, values),
         audit: (lines) => void writeAudit(lines),
       },
@@ -348,7 +348,12 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       await step.fresh();
       return unconnectedNow();
     },
-    settleOpen: () => gateway.settleOpen(),
+    // Before the run's end or park is written (the spec's beforeRelease), the grants not written yet are: a claim opens
+    // its servers before the run's root exists, and a run that makes no MCP call would otherwise drop them.
+    settleOpen: async () => {
+      await gateway.settleOpen();
+      await writeAudit([]);
+    },
     release: () => held.abort(),
   };
 }

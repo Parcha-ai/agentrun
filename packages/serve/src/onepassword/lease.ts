@@ -49,6 +49,8 @@ export class VaultLease {
   private readonly held = new Map<string, { value: string; at: number }>();
   private failed: string | undefined;
   private reading: Promise<void> | undefined;
+  /** The connection being made, shared: callers that come while it is made get the same one. */
+  private connecting: Promise<Connection | undefined> | undefined;
   private dropped = false;
 
   constructor(private readonly deps: LeaseDeps) {
@@ -59,6 +61,17 @@ export class VaultLease {
   /** Every reference this claim was asked for so far: the only ones it reads, and an Environment's variables kept are
    *  those these name. Whoever asks decides it may (an owner-written slot, a grant); the lease reads nothing else. */
   private readonly asked = new Map<string, VaultRef>();
+
+  /** References the claim will ask for (every server it opens names them), told before any is read: an Environment
+   *  read for one of them keeps the variables each of these names too, so two servers that share it read it once. Reads
+   *  nothing, and grants nothing until asked. One that does not parse is left out. */
+  expect(refs: readonly string[]): void {
+    if (this.dropped) return;
+    for (const text of refs) {
+      const ref = parseRef(text);
+      if (!("error" in ref)) this.asked.set(text, ref);
+    }
+  }
 
   /** The answer for each of `refs`, by its text. One that does not parse is refused unread. */
   async grant(refs: readonly string[]): Promise<Map<string, Granted>> {
@@ -88,8 +101,11 @@ export class VaultLease {
       // One read at a time: an ask that comes while one runs waits for it, then reads what is still stale.
       while (this.reading) await this.reading.catch(() => undefined);
       const wanted = known.filter(stale);
-      if (wanted.length) {
-        this.reading = this.read(connection, wanted);
+      // The connection as it is now: one made again while this ask waited (a token saved, a purge) is the one to read
+      // with; none left, the ask is refused below with why.
+      const current = this.connection;
+      if (wanted.length && current) {
+        this.reading = this.read(current, wanted);
         try {
           await this.reading;
         } finally {
@@ -135,7 +151,11 @@ export class VaultLease {
       }
       if (this.dropped || this.connection !== connection) return;
       this.failed = undefined;
-      for (const ref of refs) {
+      // Each Environment read answers every reference of it the claim named (told ahead or asked before), not only the
+      // ones this read was for: the next ask of one is served without reading it again.
+      const answered = new Set(refs.map((ref) => ref.ref));
+      const also = [...this.asked.values()].filter((ref) => ref.kind === "environment" && environments.get(ref.environment) instanceof Map && !answered.has(ref.ref));
+      for (const ref of [...refs, ...also]) {
         const environment = ref.kind === "environment" ? environments.get(ref.environment) : undefined;
         const answer: Granted =
           ref.kind === "item" ? (got.get(ref.ref) ?? { refused: "1Password did not answer for it" })
@@ -168,7 +188,14 @@ export class VaultLease {
 
   /** The connection to read with: the token read again (the environment's, else the saved row's), and the reader kept
    *  while it is the same token. A token removed purges the lease; one replaced starts it again. */
-  private async connect(): Promise<Connection | undefined> {
+  private connect(): Promise<Connection | undefined> {
+    // One at a time: two asks that both find the token changed make one connection, never one each, the second
+    // replacing the first while its read runs.
+    this.connecting ??= this.connectOnce().finally(() => (this.connecting = undefined));
+    return this.connecting;
+  }
+
+  private async connectOnce(): Promise<Connection | undefined> {
     const own = this.deps.env[TOKEN_ENV];
     let token: string | undefined;
     let version: string;
@@ -211,20 +238,31 @@ export class VaultLease {
   }
 }
 
-/** The runner's leases, one per run it holds a claim of. */
-const leases = new Map<string, VaultLease>();
+/** The runner's leases, one per run it holds a claim of, each with its claim's epoch. */
+const leases = new Map<string, { epoch: number; lease: VaultLease }>();
 
-/** Run `runId`'s lease while this runner holds its claim: made at its first ask, shared by every consumer of the claim
- *  (an MCP server's headers, a pane's commands), so an Environment is read once for all of them. */
-export function leaseFor(runId: string, deps: LeaseDeps): VaultLease {
-  let lease = leases.get(runId);
-  if (!lease) leases.set(runId, (lease = new VaultLease(deps)));
+/** The lease of `claim` while this runner holds it: made at its first ask, shared by every consumer of the claim (an MCP
+ *  server's headers, a pane's commands), so an Environment is read once for all of them. A claim of the run taken again
+ *  (a later epoch) gets a new lease, and the earlier one is dropped: no value read for one claim serves another. An
+ *  earlier claim still asking gets a lease that refuses everything. */
+export function leaseFor(claim: { readonly runId: string; readonly epoch: number }, deps: LeaseDeps): VaultLease {
+  const had = leases.get(claim.runId);
+  if (had?.epoch === claim.epoch) return had.lease;
+  const lease = new VaultLease(deps);
+  if (had && had.epoch > claim.epoch) {
+    lease.drop();
+    return lease;
+  }
+  had?.lease.drop();
+  leases.set(claim.runId, { epoch: claim.epoch, lease });
   return lease;
 }
 
-/** The claim of run `runId` let go (runner.ts, beside its carried values): its lease forgets every value, and a consumer
- *  still holding it is refused from here on. A next claim makes a new one. */
-export function dropLease(runId: string): void {
-  leases.get(runId)?.drop();
-  leases.delete(runId);
+/** `claim` let go (runner.ts, beside its carried values): its lease forgets every value, and a consumer still holding it
+ *  is refused from here on. A later claim's lease is not touched. */
+export function dropLease(claim: { readonly runId: string; readonly epoch: number }): void {
+  const had = leases.get(claim.runId);
+  if (had?.epoch !== claim.epoch) return;
+  had.lease.drop();
+  leases.delete(claim.runId);
 }

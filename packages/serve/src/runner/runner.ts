@@ -1361,9 +1361,10 @@ export function startRunner(options: RunnerOptions): Runner {
       if (runs.get(claim.runId) === held) {
         runs.delete(claim.runId);
         redact.dropCarried(claim.runId);
-        // Its 1Password lease too: every value it read is forgotten, and the next claim reads again.
-        dropLease(claim.runId);
       }
+      // Its 1Password lease, by its own epoch, whether or not the run was claimed again meanwhile: every value it read
+      // is forgotten, and a later claim's lease is its own.
+      dropLease(claim);
     }
   };
 
