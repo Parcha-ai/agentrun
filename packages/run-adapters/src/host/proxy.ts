@@ -18,7 +18,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { CONTENT_FILTERED, type CapCut, type NoteRequest, type OutputShare } from "../types.js";
-import { type Ended, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
+import { type Ended, type InputRead, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
 import type { FitReport } from "./fit.js";
@@ -206,6 +206,11 @@ export interface ProviderPolicy {
    *  arguments, UTF-8, never the framing around them (ids, indexes, sequence numbers). A stopped request counts what of
    *  this reached its client, as pi counts the blocks it streamed. Absent: the bytes as sent. */
   contentBytesOf?(event: string): number;
+  /** The input the response reported before its end (Anthropic's message_start usage, Gemini's usageMetadata): its
+   *  uncached input and its cache reads and writes, from the response's text as kept (its start and its end). A stopped
+   *  request's input is priced by it (InputRead), its cache reads at the cache-read rate; none, or every count 0: its
+   *  whole input bound uncached. */
+  inputReadOf?(text: string): InputRead | undefined;
   /** The body `apply` returned with its output limited to `max` tokens, thinking included (what is left of a spend cap
    *  can buy): never more than it asked for, and never longer as sent, since its input bound was measured on it. A host
    *  that limits a request's output needs it: without it such a request is refused, never sent unlimited. */
@@ -867,7 +872,7 @@ export interface ModelProxyOptions {
   headers?: Readonly<Record<string, string>>;
   /** The fetch the proxy forwards with: the host's route for a model it translates onto the wire (a test's recorder,
    *  too); absent, the network. Each request's init carries `heard` (ProviderHeard), for a route that holds back what its
-   *  provider sends. */
+   *  provider sends, and `inputRead` (ProviderInputRead), for a route that writes its own start before its provider's. */
   fetch?: typeof fetch;
   /** Told, with CONTENT_FILTERED, once an answer the provider stopped on its content filter has been passed and booked
    *  (`ProviderPolicy.filtered`): the harness halts the turn with it, before its client asks for the answer again. */
@@ -1022,6 +1027,12 @@ const eventClose = (sentEnd: string): string =>
  *  it reads whole): the proxy's stall bound counts the provider's silence, not the route's. A network fetch never calls
  *  it. */
 export type ProviderHeard = () => void;
+
+/** Called by a host's route (ModelProxyOptions.fetch), given it on the request's init as `inputRead`, with the input its
+ *  provider reported at its answer's start (a translation that writes its own start, its usage 0, before the provider's
+ *  came). A stop of that request prices its input by it, as the policy's `inputReadOf` reads a provider's own start. The
+ *  last call stands. A network fetch never calls it, so a provider cannot set it. */
+export type ProviderInputRead = (read: InputRead) => void;
 
 /** What a host's route read of an answer that ended in an error (ProviderAnsweredError): the usage its provider reported
  *  before the error, and the cost it stated. */
@@ -2158,6 +2169,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const heard: ProviderHeard = () => {
       if (stallRuns && !stalled) waitProvider();
     };
+    /** The input the host's route said its provider reported at its answer's start (ProviderInputRead). */
+    let routeInput: InputRead | undefined;
+    const inputRead: ProviderInputRead = (read) => {
+      routeInput = inputReadOf(read) ?? routeInput;
+    };
     /** What the host's route said of its error answer (ProviderAnsweredError), once it said it. */
     let answeredErrorRead: AnsweredErrorRead | undefined;
     const answeredError: ProviderAnsweredError = (read) => {
@@ -2311,7 +2327,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       waitProvider();
       sentAt = clock();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, answeredError } as RequestInit);
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, inputRead, answeredError } as RequestInit);
       waitProvider();
       // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutOf((ticket as { capCut?: unknown }).capCut) : undefined;
@@ -2733,6 +2749,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // in is its text, never 12 s at the fastest speed). The time bound counts only for a stop with no content seen (an
       // Esc during thinking that never streams), and there it is the most it counts, never more than the budget.
       const contentSeen = policy.contentBytesOf !== undefined && wholeBody !== true && streamed > 0;
+      // The input a stopped answer reported at its start (its route's word, else the policy's reading of what was kept):
+      // the stop's input is priced by it, its cache reads at their rate, never its whole bound uncached.
+      let stopInput: InputRead | undefined;
+      if (stoppedByClient && usd === null) {
+        try {
+          stopInput = routeInput ?? inputReadOf(policy.inputReadOf?.(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`));
+        } catch (error) {
+          say(`model proxy (${policy.id}): the input its answer reported could not be read; the stop counts its whole input bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
       const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
       // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
       // part, bounded as above.
@@ -2741,7 +2767,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // content, and the part of its hidden reasoning budget counted above. A streamed answer that said no usage says the
       // same of itself, so it is priced by them, never more than its hold.
       const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
-        : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted }
+        : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted, ...(stopInput === undefined ? {} : { input: stopInput }) }
         : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
         : !seen.ok ? (answeredErrorRead !== undefined ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
         : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
