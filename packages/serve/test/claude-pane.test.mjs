@@ -98,6 +98,15 @@ test("a Claude pane's proxy takes the betas the pinned CLI's terminal UI sends (
   assert.throws(() => policy.header("anthropic-beta", "files-api-2025-04-14"), /not one the pinned CLI sends/);
 });
 
+test("a Claude pane's proxy takes the beta the pinned CLI adds when it asks again after a model's refusal, so its retry is not refused as a sign-in failure", async () => {
+  const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
+  // Recorded behind the run's proxy (CLI 2.1.286): the request after a `stop_reason: "refusal"`, which the CLI sends
+  // "continuing once with that noted"; refused, it reads the 403 as "Please run /login".
+  const retry = `claude-code-20250219,interleaved-thinking-2025-05-14,${CLAUDE_PANE_BETA},fallback-credit-2026-06-01`;
+  assert.equal(policy.header("anthropic-beta", retry), retry);
+  assert.throws(() => policy.header("anthropic-beta", `${retry},server-side-fallback-2026-06-01`), /not one the pinned CLI sends/, "the fallback to another model stays refused");
+});
+
 test("the session's file server has a name no agent's MCP server can take, so an agent's server named `sandbox` sits beside it and never replaces it", () => {
   assert.ok(!MCP_SERVER_NAME.test(SANDBOX_MCP), `${SANDBOX_MCP} is no name a saved MCP server can have`);
   const mcp = { name: "agentrun", url: "http://127.0.0.1:4100/mcp", token: "pane-token", tools: ["web_search"], servers: [{ name: "sandbox", url: "http://127.0.0.1:4100/mcp/sandbox", tools: ["read"] }] };
