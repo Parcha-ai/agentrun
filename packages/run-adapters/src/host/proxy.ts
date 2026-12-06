@@ -194,8 +194,9 @@ export interface ProviderPolicy {
   /** The most output tokens a second, reasoning included, the body's model can stream (read from each request's own
    *  model: a session's small model may be another's): a stopped request, or an answer that ended with no usage, counts
    *  of its reasoning budget that never streamed at most this many for each second it was open (sent to the provider until
-   *  its client left, or its answer ended), never past the budget. Absent, or undefined for a body: the proxy's own figure
-   *  for any model (OUTPUT_TOKENS_PER_SECOND_MOST). */
+   *  its client left, or its answer ended), never past the budget. Only while none of its content streamed: once some did
+   *  (`contentBytesOf`), it counts that content and none of the budget. Absent, or undefined for a body: the proxy's own
+   *  figure for any model (OUTPUT_TOKENS_PER_SECOND_MOST). */
   outputTokensPerSecondMost?(body: Record<string, unknown>): number | undefined;
   /** The bytes of reasoning one whole server-sent event of the response carries (a reasoning summary's or a thinking
    *  delta's text, UTF-8), 0 for any other event. A stopped request subtracts what reached its client from the budget
@@ -2630,7 +2631,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const bounded = openMs !== undefined && wholeBody !== true;
       // A millisecond more than the clock read: it counts whole milliseconds, so a stop that reads 0 ms open was open up
       // to one, and the bound stays the most it can have streamed.
-      const unseenCounted = bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
+      // Once the model's content streamed (where the policy reads it), the stop counts that content and nothing of the
+      // budget: the model was writing, and the time it was open is no price for what it wrote (a long answer stopped 12 s
+      // in is its text, never 12 s at the fastest speed). The time bound counts only for a stop with no content seen (an
+      // Esc during thinking that never streams), and there it is the most it counts, never more than the budget.
+      const contentSeen = policy.contentBytesOf !== undefined && wholeBody !== true && streamed > 0;
+      const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
       // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
       // part, bounded as above.
       const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}) } : {};
