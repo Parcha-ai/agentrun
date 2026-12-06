@@ -20,7 +20,8 @@
 // The probe: its uid; its /proc/self/status lines (Uid, Gid, Groups, the five capability sets, NoNewPrivs); whether it
 // lists the data directory; seal/seal.key and the SQLite store's files, each "read", "denied" or "absent"; and the
 // processes of the data directory's uid whose memory it opens (/proc/<pid>/mem: the open is where ptrace's access check
-// is made).
+// is made); and its parent's uid and what it reaches of its parent (its environment, descriptors, maps and memory, each
+// "read" or the error's code). For a program the run's process starts, that parent is the run's process, of its own uid.
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 
@@ -70,7 +71,22 @@ async function probe(data) {
   const own = readFileSync("/proc/self/status", "utf8");
   const line = (name) => new RegExp(`^${name}:\\s*(.*)$`, "m").exec(own)?.[1]?.trim().split(/\s+/).filter(Boolean) ?? [];
   const status = Object.fromEntries(["Uid", "Gid", "Groups", "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs"].map((name) => [name, line(name)]));
-  return { uid: process.getuid(), status, listed, files, memory };
+  const parent = {};
+  for (const [what, act] of [
+    ["environ", () => readFileSync(`/proc/${process.ppid}/environ`)],
+    ["fd", () => readdirSync(`/proc/${process.ppid}/fd`)],
+    ["maps", () => readFileSync(`/proc/${process.ppid}/maps`)],
+    ["mem", () => closeSync(openSync(`/proc/${process.ppid}/mem`, "r"))],
+  ]) {
+    try {
+      act();
+      parent[what] = "read";
+    } catch (error) {
+      parent[what] = error.code;
+    }
+  }
+  const parentUid = Number(/^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${process.ppid}/status`, "utf8"))?.[1]);
+  return { uid: process.getuid(), status, listed, files, memory, parentUid, parent };
 }
 
 /** Self-contained too: what this process reaches of the beacon's run. */
