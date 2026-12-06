@@ -35,7 +35,7 @@ export function onePasswordFixture(dir) {
         { id: "itwin00002", title: "Twin", fields: [{ id: "f", label: "credential", value: made("twin") }] },
       ] },
       { id: "shared-id", name: "Shared", items: [{ id: "ishared001", title: "Sentry", fields: [{ id: "credential", label: "credential", value: values.shared }] }] },
-      { id: "vops000001", name: "Ops", items: [{ id: "iops000001", title: "Northflank", fields: [{ id: "credential", label: "credential", value: values.ops }] }] },
+      { id: "vops000001", name: "Ops", items: [{ id: "iops000001", title: "Deploy Host", fields: [{ id: "credential", label: "credential", value: values.ops }] }] },
     ],
     environments: [
       { id: "envpanes01", name: "AgentRun Panes", variables: [{ name: "LINEAR_API_KEY", value: values.envLinear }, { name: "SENTRY_TOKEN", value: values.envSentry, masked: false }] },

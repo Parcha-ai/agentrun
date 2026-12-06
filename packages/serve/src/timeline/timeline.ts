@@ -250,6 +250,11 @@ export const REQUEST_CONTINUED = "agentrun.request_continued";
  *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
  *  request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
+/** A secret granted to the run, or refused it, from the operator's vault (onepassword/resolve.ts SecretAudit): `name` (the
+ *  slot: a header's or a variable's name), `to` (where it went: `mcp:<server>`, `exec`, `tool`), `source`, `outcome`, and a
+ *  refusal's `reason`. Never the value, never the reference. One `phase` row: "Granted NAME from 1Password (to)", or
+ *  "Refused NAME (to): reason". No request, no cost. */
+export const SECRET_AUDIT = "agentrun.secret";
 const COMPACTION = "compaction";
 const isCompaction = (entry: EntryLike) => obj(entry.data)?.request === COMPACTION;
 /** Whether `entry` is pi's compaction entry answering its summary request, the one rule both journal counters read (this
@@ -1257,6 +1262,14 @@ function createProjector(options: TimelineOptions) {
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
       const summary = str(obj(entry.data)?.summary);
       if (summary) add(make("phase", conv, base, { summary: firstLine(summary) }));
+    } else if (entry.kind === SECRET_AUDIT) {
+      const data = obj(entry.data);
+      if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;
+      const name = firstLine(str(data?.name) ?? "").slice(0, 128);
+      const to = firstLine(str(data?.to) ?? "").slice(0, 128);
+      const vault = str(data?.source) === "1password" ? "1Password" : "the vault";
+      if (name && data?.outcome === "granted") add(make("phase", conv, base, { summary: `Granted ${name} from ${vault}${to ? ` (${to})` : ""}` }));
+      else if (name && data?.outcome === "refused") add(make("phase", conv, base, { summary: `Refused ${name}${to ? ` (${to})` : ""}: ${firstLine(str(data?.reason) ?? "no reason given")}` }));
     } else if (entry.kind === RUN_RESUMED) {
       const data = obj(entry.data);
       if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;

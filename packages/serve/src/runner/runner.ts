@@ -8,6 +8,7 @@
 //   signal aborted, and the journal handed to it refuses every later commit (ClaimLost) before it reaches the store;
 // - the store refuses any write under an epoch another claim moved past (Fenced): the backstop for a runner that froze.
 import { randomUUID } from "node:crypto";
+import { dropLease } from "../onepassword/lease.js";
 import { hostname } from "node:os";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -1360,6 +1361,8 @@ export function startRunner(options: RunnerOptions): Runner {
       if (runs.get(claim.runId) === held) {
         runs.delete(claim.runId);
         redact.dropCarried(claim.runId);
+        // Its 1Password lease too: every value it read is forgotten, and the next claim reads again.
+        dropLease(claim.runId);
       }
     }
   };

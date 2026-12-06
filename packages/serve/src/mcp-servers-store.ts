@@ -11,7 +11,7 @@ import { outsideWorkspace, workspaceNow } from "./workspace-scope.js";
 import { heldApiOnlyMcpOrigins, offApiOnlyMcpOrigins, onPublicHttpsAlone, workspaceMcpRow } from "./mcp-api-only-origins.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import {
-  type Auth, authOf, canonical, credentialInQuery, credentialInQueryWords, credentialMissing, type HeaderMap, savedOrGiven, shownUrl, type Listed, listServer, marked, MAX_OAUTH_VALUE_BYTES, type McpPrices,
+  type Auth, authOf, vaultRefIssues, canonical, credentialInQuery, credentialInQueryWords, credentialMissing, type HeaderMap, savedOrGiven, shownUrl, type Listed, listServer, marked, MAX_OAUTH_VALUE_BYTES, type McpPrices,
   type McpTool, nameOf, notFound, oauthValueValid, pricesListed, pricesOf, scopesValid, urlOf,
 } from "./mcp-probe.js";
 import { listMcpServers, openMcpRow, putPendingSignIn, removeMcpServer, removeMcpServerIfCredential, rewriteMcpServer, saveMcpServerIfCredential, takePendingSignIn, type RemovedMcpServer } from "./mcp-store.js";
@@ -32,7 +32,9 @@ import { toolEffect } from "./tool-gate.js";
 import { HARNESSES } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
 import { droppedWords, mcpGrantNameProblem, mcpToolName } from "./tool-names.js";
-import { type McpCredential, type McpCredentialMark, type Mcp, type McpOauth, type McpOwnersMark, type McpServerRow, type Settings, type Store } from "./store/index.js";
+import { type McpCredential, type McpCredentialMark, type Mcp, type McpOauth, type McpOwnersMark, type McpServerRow, type SealedKeys, type Settings, type Store } from "./store/index.js";
+import { VaultLease } from "./onepassword/lease.js";
+import { holdsRef, resolveSlots } from "./onepassword/resolve.js";
 import { isObject, unknownFields } from "./validate.js";
 import { MCP_ALLOW_LOOPBACK_ENV, restartToAllow } from "./start-switches.js";
 import { BODY_FIELDS } from "./body-fields.js";
@@ -51,7 +53,7 @@ const MAX_VALUE_BYTES = MAX_OAUTH_VALUE_BYTES;
 
 /** The store slice this layer reads and writes; `settings` for the private-network OAuth hosts the owner allows and each
  *  server's source and toolkit (mcp-sources.ts). */
-type McpServersStore = { readonly mcp: Mcp; readonly mcpOauth: McpOauth; readonly settings: Pick<Settings, "get" | "put" | "remove" | "removeIf">; flush: Store["flush"] };
+type McpServersStore = { readonly mcp: Mcp; readonly mcpOauth: McpOauth; readonly settings: Pick<Settings, "get" | "put" | "remove" | "removeIf">; flush: Store["flush"]; readonly sealedKeys?: Pick<SealedKeys, "get"> };
 
 /** The row a conditional save wrote, or the refusal when it wrote nothing: the server's credential changed while the save
  *  listed its tools (another save, a sign-in or a removal landed), and writing would drop or undo it. */
@@ -256,7 +258,7 @@ export class McpServersOverStore {
     // Not over a server the token saved, for anyone but the token (givenUrl): its whole address is given.
     const { name: editing, ...asked } = body;
     const saved = editing === undefined ? undefined : await this.store.mcp.server(String(editing));
-    const { url, auth } = this.admit({ ...asked, ...(asked.url !== undefined ? { url: await this.givenUrl(asked.url, saved, byToken) } : {}) });
+    const { url, auth } = this.admit({ ...asked, ...(asked.url !== undefined ? { url: await this.givenUrl(asked.url, saved, byToken) } : {}) }, false, byToken);
     // A github_app server's credential is a token of the App, minted here, as for a saved one: its static headers are optional.
     // A per_run server's are optional too: they only list its tools, for a server that lists them only to a caller it knows.
     if (auth.type !== "none" && auth.type !== "github_app" && auth.type !== "per_run" && !auth.headers) throw invalid([credentialMissing(auth.type, "A preview needs the credential it is to connect with.")]);
@@ -329,7 +331,7 @@ export class McpServersOverStore {
     const was = await this.store.mcp.server(name);
     // Its URL as every read shows it (shownUrl), sent back unchanged: the saved one; over a server the token saved, only
     // in the token's own save (givenUrl).
-    const { url, auth, prices, toolkit, standIn } = this.admit({ ...body, ...(body.url !== undefined ? { url: await this.givenUrl(body.url, was, byToken) } : {}) }, true);
+    const { url, auth, prices, toolkit, standIn } = this.admit({ ...body, ...(body.url !== undefined ? { url: await this.givenUrl(body.url, was, byToken) } : {}) }, true, byToken);
     // What the server is (its source and toolkit, mcp-sources.ts): from what made it and the owner's toolkit, over what it
     // is now, checked before anything is listed; written once the server is, for the row it wrote.
     const sourceIssues: InputIssue[] = [];
@@ -762,9 +764,25 @@ export class McpServersOverStore {
 
   /** `perRun`: the server is a per-run Composio server, whose saved address names no user, which Composio refuses even
    *  for a listing: listed as composio-preset.ts COMPOSIO_LISTING_USER, at that address alone. */
-  private listServer(url: URL, headers: HeaderMap, send: typeof fetch, stop?: AbortSignal, perRun = false): Promise<Listed> {
+  private async listServer(url: URL, headers: HeaderMap, send: typeof fetch, stop?: AbortSignal, perRun = false): Promise<Listed> {
     // The shared probe (mcp-probe.listServer), bound also to this server's own stop, each request sent as `send` (reached).
-    return listServer(perRun ? composioListingAddress(url) : url, headers, this.version, AbortSignal.any([this.stopped.signal, ...(stop ? [stop] : [])]), send);
+    const sent = holdsRef(headers) ? await this.vaultHeaders(headers) : headers;
+    return listServer(perRun ? composioListingAddress(url) : url, sent, this.version, AbortSignal.any([this.stopped.signal, ...(stop ? [stop] : [])]), send);
+  }
+
+  /** `headers` with each 1Password reference resolved for one listing, through a lease of its own that is dropped when it
+   *  is done: the values go to this listing alone, and the row keeps the references. Only the owner's credential holds
+   *  one (vaultRefIssues refuses it anywhere else). A reference refused is the save's or preview's 422, by header name. */
+  private async vaultHeaders(headers: HeaderMap): Promise<HeaderMap> {
+    const lease = new VaultLease({ store: { sealedKeys: this.store.sealedKeys ?? { get: async () => undefined } }, sealKey: this.sealKey, env: this.env });
+    try {
+      const got = await resolveSlots(headers, { lease, carry: () => undefined, to: "listing" });
+      const refused = Object.entries(got.refused);
+      if (refused.length) throw invalid(refused.map(([name, why]) => ({ field: `auth.headers.${name}`, reason: "refused", message: `The ${name} header's 1Password reference was refused: ${why}.` })));
+      return Object.assign(Object.create(null) as HeaderMap, got.values);
+    } finally {
+      lease.drop();
+    }
   }
 
   /** Whether the saved server `row` (named `name`) is a per-run Composio server (composio-made.ts composioPerRun). */
@@ -1011,10 +1029,12 @@ export class McpServersOverStore {
   }
 
   /** A body's URL, auth and prices, and a save's source and toolkit (`priced`: a save's body), or 422. */
-  private admit(body: Record<string, unknown>, priced = false): { url: URL; auth: Auth; prices?: McpPrices; toolkit: string | null | undefined; standIn?: SourceRecord } {
+  private admit(body: Record<string, unknown>, priced = false, byToken = false): { url: URL; auth: Auth; prices?: McpPrices; toolkit: string | null | undefined; standIn?: SourceRecord } {
     const issues: InputIssue[] = unknownFields(body, priced ? ["url", "auth", "prices", "toolkit", ...(this.standIns ? ["source"] : [])] : ["url", "auth"]);
     const url = urlOf(body.url, issues);
     const auth = authOf(body.auth, issues);
+    // A 1Password reference only where the owner saves a headers or bearer credential (vaultRefIssues).
+    if (auth) issues.push(...vaultRefIssues(auth, !byToken && workspaceNow() === undefined));
     const prices = pricesOf(body.prices, issues);
     const toolkit = priced ? toolkitGiven(body, issues) : undefined;
     const standIn = priced && this.standIns ? standInGiven(body, toolkit, issues) : undefined;
