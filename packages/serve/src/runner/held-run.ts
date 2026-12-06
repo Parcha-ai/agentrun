@@ -8,14 +8,14 @@
 // last pass left it. A new claim has a new computer: a hold an earlier claim left open is gone with that claim's computer.
 //
 // A process the owner started in the background (process.start through the channel: POST /runs/{id}/computer/call, or
-// the MCP tool computers_call over it) that still runs keeps the computer too. When the count runs out, the hold asks the computer which of those still run
-// (process.list, `running`); while one does, the count starts again from then, and the journal says so (a hold entry of
-// the same state, `kept`), so the run's read says when it lapses next. One seen to have ended since the last check
-// starts the count again too, so the owner has the hold's whole minutes after the end to read what it left (seen on the
-// runner's clock, never the computer's: the hold lapses no sooner than its minutes after the end, and no later than
-// twice them). Only the owner's own starts count, never the
-// agent's, and each lives no longer than the computer it runs on (its lifetime: the leak bound). A process.list that
-// fails or does not answer in PROBE_MS counts as none running: the hold lapses as it would have.
+// the MCP tool computers_call over it) that still runs keeps the computer too. When the count runs out, the hold asks
+// the computer which of those still run (process.list, `running`); while one does, the count starts again from then,
+// and the journal says so (a hold entry of the same state, `kept`), so the run's read says when it lapses next. One
+// seen to have ended since the last check starts the count again too, so the owner has the hold's whole minutes after
+// the end to read what it left (seen on the runner's clock, never the computer's: the hold lapses no sooner than its
+// minutes after the end, and no later than twice them). Only the owner's own starts count, never the agent's, and each
+// lives no longer than the computer it runs on (its lifetime: the leak bound). A process.list that fails or does not
+// answer in PROBE_MS counts as none running: the hold lapses as it would have.
 import { type ComputerClient, listProcesses } from "@parcha/agentrun-computer";
 import { HOST_PHASE } from "../timeline/index.js";
 import { COMPUTER_RELEASE, COMPUTER_START, HELD_COMMANDS, HELD_KIND, heldIn, type HeldRead, type HeldState, heldWords } from "../computer-held.js";
