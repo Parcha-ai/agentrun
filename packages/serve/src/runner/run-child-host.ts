@@ -958,12 +958,16 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let mountedFolder: Workspace | undefined;
   /** Mode 2's Archil claim, made once for the claim on the runner, its folder the run's. */
   let archil: Promise<Awaited<ReturnType<typeof archilClaim>> | undefined> | undefined;
+  /** The claim's run is a computer held with no agent (hold.agent false), as this runner reads its launch, whatever its
+   *  process asks: no Archil claim (its Workspace the local one, Mode 1), no inputs laid, and its computer mounting no run's
+   *  folder (noFolder), as its spec asks (adapter-run-spec.ts, cli-run-spec.ts). */
+  const agentless = launch.hold?.agent === false;
   const archilOf = () =>
     (archil ??= (async () => {
       const at = stepNow();
       const settings = await loadArchilSettings(store, deps.env);
       stepMarks(claim.runId, log)("claim.archil.settings", at);
-      if (settings === undefined) return undefined;
+      if (settings === undefined || agentless) return undefined;
       const minted = stepNow();
       const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
       // The disk's check (made where the run has none) and the claim's mount credential minted.
@@ -1319,6 +1323,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
           ...(typeof ask.onMade === "function" ? { onMade: async (kind: string) => void (await ask.onMade!(String(kind))) } : {}),
           ...(ask.startNow === true ? { startNow: true as const } : {}),
+          // Read off the launch here, never the process's ask.
+          ...(agentless ? { noFolder: true as const } : {}),
         } as never,
       );
       // The run's computer had by this runner (none included), its parts the computer.* marks inside it.
@@ -1440,7 +1446,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
-      await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      // A computer held with no agent has none: nothing is written in its Workspace.
+      if (!agentless) await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();

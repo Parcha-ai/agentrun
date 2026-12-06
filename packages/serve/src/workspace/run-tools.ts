@@ -72,8 +72,9 @@ import { type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
  * The run's computer, as runTools takes it, by its kind:
- * - sandbox: the run's folder is mounted in it, always; `check` is the mount check attach runs (the claim's epoch bound
- *   in);
+ * - sandbox: the run's folder is mounted in it; `check` is the mount check attach runs (the claim's epoch bound in).
+ *   Only a computer held with no agent (resolveComputer's noFolder) has none: nothing is attached, the run has no shell
+ *   and nothing is written in its folder;
  * - desktop: the computer's tools; the folder is attached only when its provider mounts it (`check` given) and its
  *   hello offers files and exec, whatever its agent's exec;
  * - phone: the computer's tools; never attached;
@@ -84,7 +85,7 @@ import { type Workspace, WorkspaceError } from "./workspace.js";
  * whose folder is attached then.
  */
 export type RunComputer =
-  | { readonly kind: "sandbox"; readonly computer: AttachableComputer; readonly check: MountCheck; readonly lazy?: LazySandbox }
+  | { readonly kind: "sandbox"; readonly computer: AttachableComputer; readonly check?: MountCheck; readonly lazy?: LazySandbox }
   | ({ readonly kind: "desktop"; readonly computer: AttachableComputer; readonly hello: HelloResult; readonly check?: MountCheck } & AgentComputer)
   | ({ readonly kind: "phone"; readonly computer: { readonly client: ComputerClient }; readonly hello: HelloResult } & AgentComputer)
   | { readonly kind: "browser"; readonly browser: ClaimBrowser };
@@ -132,10 +133,11 @@ function agentsOwn(computer: RunComputer | undefined): RunComputer | undefined {
 export async function attachedIn(workspace: Workspace, claimed: RunComputer | undefined, signal?: AbortSignal): Promise<Workspace | undefined> {
   // A sandbox made at the run's first call of it: the folder as it is (lazyAttached's `following`), never making it. Its
   // attach comes once a call has made it, cut then by the claim's `signal` as an eager one's is here.
-  if (claimed?.kind === "sandbox" && claimed.lazy) {
+  if (claimed?.kind === "sandbox" && claimed.lazy && claimed.check) {
+    const check = claimed.check;
     return (await lazyAttached(workspace, () => {
       const cut = claimCut(claimed, signal);
-      return { mounted: cut.computer as typeof claimed, release: cut.release };
+      return { mounted: { computer: (cut.computer as typeof claimed).computer, check }, release: cut.release };
     }, claimed.lazy)).following;
   }
   // The attach cut by the claim's `signal` (claimCut), its read-back among it; what the Workspace does after it is not.
@@ -175,11 +177,11 @@ function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefi
   return { computer: { ...claimed, computer: { ...own, client: cut.client, ...readBack } } as RunComputer, release: cut.release };
 }
 
-/** The computer the run's folder is attached to, with its check: a sandbox, or a desktop whose own hello has files and
+/** The computer the run's folder is attached to, with its check: a sandbox that mounts it, or a desktop whose own hello has files and
  *  exec and whose provider mounts the folder; none for any other. Read off the computer as it is, never its agent's card:
  *  the attach is serve's own calls on it, so a desktop whose agent has exec off is mounted all the same. */
 function mountedIn(computer: RunComputer | undefined): { readonly computer: AttachableComputer; readonly check: MountCheck } | undefined {
-  if (computer?.kind === "sandbox") return computer;
+  if (computer?.kind === "sandbox") return computer.check ? { computer: computer.computer, check: computer.check } : undefined;
   if (computer?.kind === "desktop" && computer.check && computer.hello.groups.includes("files") && computer.hello.groups.includes("exec")) return { computer: computer.computer, check: computer.check };
   return undefined;
 }
@@ -429,7 +431,10 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const cut = claimCut(claimed, options.signal);
   const computer = agentsOwn(cut.computer);
   const mounted = mountedIn(cut.computer);
-  const shell = noPrograms(computer) ? "none" : shellPlaceOf(mounted !== undefined, options.mode, options.noExec);
+  // A sandbox that holds no run's folder (a computer held with no agent): the run gets no shell, and nothing of the
+  // run's (its scratch folder) is written in its folder.
+  const folderless = cut.computer?.kind === "sandbox" && mounted === undefined;
+  const shell = noPrograms(computer) || folderless ? "none" : shellPlaceOf(mounted !== undefined, options.mode, options.noExec);
   // A sandbox made at the run's first call of it is attached then (lazyAttached); any other now.
   // Its calls are cut by the run's own cut (above) until its end, so making it lets go of nothing.
   const lazy = cut.computer?.kind === "sandbox" && cut.computer.lazy && mounted ? await lazyAttached(workspace, () => ({ mounted, release: () => {} }), cut.computer.lazy, true, options.mark) : undefined;
@@ -442,7 +447,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const cwd = mounted === undefined && here !== undefined ? here : COMPUTER_ROOT;
   const names = [cwd, ...(here !== undefined && here !== cwd ? [here] : []), ...(options.aliases ?? [])];
   const maxExecS = mounted === undefined && options.mode === 2 ? ARCHIL_MAX_EXEC_S : MAX_EXEC_S;
-  if (!lazy) {
+  if (!lazy && !folderless) {
     at = stepNow();
     await attached.mkdir(TMP_DIR);
     options.mark?.(mounted === undefined ? "workspace.scratch" : "computer.scratch", at);
@@ -489,8 +494,8 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
       // machine, which no delegation holds); a Mode 2 one keeps its scratch, said by the release's log.
       // The claim is asked again before each delete: a remove on a computer that stopped answering waits out the end's
       // cut, not the claim's signal, and the run's folder may be a later claim's by its end. A sandbox never made wrote
-      // neither.
-      if (lazy && !(await lazy.isMade())) return;
+      // neither, nor did a sandbox that holds no run's folder.
+      if (folderless || (lazy && !(await lazy.isMade()))) return;
       for (const dir of [OUTPUT_DIR, TMP_DIR]) {
         if (!(await holds())) return;
         try {

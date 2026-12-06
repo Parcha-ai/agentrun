@@ -346,11 +346,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
               const box = computer.computer;
-              if (!box || box.kind !== "sandbox") {
+              if (!box || box.kind !== "sandbox" || !box.check) {
                 await computer.release("ended").catch(() => undefined);
                 throw new Error(`A ${name} pane's commands run in a sandbox, and this agent's computer is none.`);
               }
-              return { box, fresh: computer.fresh === true, release: () => computer.release("ended") };
+              return { box: { ...box, check: box.check }, fresh: computer.fresh === true, release: () => computer.release("ended") };
             };
             // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom). The last one's
             // release while it runs: its mount holds the disk till it ends.
