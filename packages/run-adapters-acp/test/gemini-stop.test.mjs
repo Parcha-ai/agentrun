@@ -148,3 +148,12 @@ test("an agy request through a gateway's translation, whose pieces say no usage 
   const { ended } = await escAt(t, bare([{ text: 'The essay begins.' }]), 3_000);
   assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('The essay begins.') });
 });
+
+test("the input a usageMetadata reports, read by the Gemini policy: a cache count that is not a count makes the reading none, never 0", async () => {
+  const { geminiInputRead } = await import('../dist/host/gemini-proxy.js');
+  const piece = (usageMetadata) => `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'x' }], role: 'model' }, index: 0 }], usageMetadata, modelVersion: MODEL })}\r\n\r\n`;
+  assert.deepEqual(geminiInputRead(piece({ promptTokenCount: 101_200, cachedContentTokenCount: 100_000 })), { input: 1_200, cacheRead: 100_000 });
+  assert.deepEqual(geminiInputRead(piece({ promptTokenCount: 4_000 })), { input: 4_000, cacheRead: 0 }, 'no cache count: none cached');
+  for (const bad of [1.5, -1, '100000']) assert.equal(geminiInputRead(piece({ promptTokenCount: 101_200, cachedContentTokenCount: bad })), undefined, `cached ${JSON.stringify(bad)}`);
+  assert.equal(geminiInputRead(piece({ promptTokenCount: 0 })), undefined, 'no prompt counted: none');
+});

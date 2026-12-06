@@ -440,7 +440,12 @@ export function geminiInputRead(text: string): { input: number; cacheRead: numbe
   if (!usage) return undefined;
   const prompt = tokenCount(usage.promptTokenCount);
   if (prompt === undefined || prompt === 0) return undefined;
-  const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
+  // A cache count it names that is not a count makes the reading none, never 0 (which would price the cached tokens as
+  // fresh input and leave none at the cache rate: a different figure, not the bound). Absent (or null): none cached.
+  const said = usage.cachedContentTokenCount;
+  const cachedCount = said === undefined || said === null ? 0 : tokenCount(said);
+  if (cachedCount === undefined) return undefined;
+  const cached = Math.min(cachedCount, prompt);
   return { input: prompt - cached, cacheRead: cached };
 }
 
