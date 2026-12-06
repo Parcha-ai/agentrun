@@ -5405,7 +5405,9 @@ refusal of the message (a blank answer, one too long) is the update's error, `-3
 to the run's page when it declares `elicitation.url`; a wait it can show neither way stays `working`, its
 `statusMessage` saying what the run waits on and how it is settled (a hand-back: what to do, when it is done, and its
 hand-back route). A workflow run a person paused stays `working`, its `statusMessage` saying how it is resumed.
-`tasks/cancel` cancels the run. Each takes the task id as its `Mcp-Name`; an unknown task is `-32602`, and a
+`tasks/cancel` cancels the run; one that already ended is acknowledged, and a refusal of the cancel (a run only its own
+application can stop, an SDK run or a CLI session's, is `409` `not_continuable`) is its error, `-32602` with the
+route's `code` in its `data`. Each takes the task id as its `Mcp-Name`; an unknown task is `-32602`, and a
 caller that does not declare the extension is `400` `MissingRequiredClientCapability` (-32021). A client that does not
 declare it gets the queued run, as before. Its ten tools (and the five computer tools under `AGENTRUN_MCP_COMPUTERS=1`,
 below):

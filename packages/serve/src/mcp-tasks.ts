@@ -53,7 +53,10 @@ const refusalOf = (bytes: Buffer): { code: string; message: string; details?: Js
     return { code: "unknown", message: "no message" };
   }
 };
-const routeError = (bytes: Buffer): string => refusalOf(bytes).message;
+/** A route's refusal as a tasks/* error, `what` saying what was not done: the caller's (-32602) for a 4xx, the server's
+ *  (-32603) for a 5xx, the route's status, code and details in its data. */
+const refused = (status: number, refusal: ReturnType<typeof refusalOf>, what: string): TaskError =>
+  new TaskError(status >= 500 ? INTERNAL : INVALID_PARAMS, `${what}: ${refusal.message}`, { status, code: refusal.code, ...(refusal.details ? { details: refusal.details } : {}) });
 
 /** The run as runs_get answers it: its tool result, and the run in it. Not found is the task's error. */
 async function readRun(id: string, context: Context): Promise<{ result: Json; run: Json }> {
@@ -159,14 +162,16 @@ const RUNS: TaskKind = {
     // The question is no longer the one the run waits on (answered meanwhile, here or on its page): the key is not
     // outstanding, so the response is ignored. Every other refusal is the caller's to see.
     if (sent.status === 412 && refusal.details?.reason === "question_not_pending") return;
-    const data = { status: sent.status, code: refusal.code, ...(refusal.details ? { details: refusal.details } : {}) };
-    throw new TaskError(sent.status >= 500 ? INTERNAL : INVALID_PARAMS, `the answer was not sent: ${refusal.message}`, data);
+    throw refused(sent.status, refusal, "the answer was not sent");
   },
-  // The run's cancel route; a run that already ended is acknowledged as it is (the extension's cancel is cooperative).
+  // The run's cancel route. A run that already ended is acknowledged as it is (the route's 202 already_terminal: the
+  // extension's cancel is cooperative, and the task already reads its end). A refusal is the cancel's error, never an
+  // acknowledgement: a run only its own application can stop (an SDK run, a CLI session's: 409 not_continuable) has not
+  // been cancelled, and the caller is told so with the route's words and code.
   async cancel(id, context) {
     const sent = await context.call({ method: "POST", path: `${runPath(id)}/cancel` });
     if (sent.status === 404) throw notFound(`run:${id}`);
-    if (sent.status >= 500) throw new TaskError(INTERNAL, `the run could not be cancelled: ${routeError(sent.bytes)}`);
+    if (sent.status >= 400) throw refused(sent.status, refusalOf(sent.bytes), "the run was not cancelled");
   },
 };
 

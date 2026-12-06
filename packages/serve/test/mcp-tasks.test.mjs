@@ -276,6 +276,31 @@ test("tasks/update sends its answer as the answer to its question alone, ignores
   assert.deepEqual((await update(() => ({ status: 404, body: { error: { code: "not_found" } } }))).answered.error.code, -32602);
 });
 
+test("tasks/cancel returns the route's refusal as its error: a run only its own application can stop is not acknowledged as cancelled", async () => {
+  const cancel = async (status, body) => {
+    const { context, calls } = scripted(waitingOn(null), () => ({ status, body }));
+    return { answered: await TASKS_EXTENSION.answer("tasks/cancel", { taskId: "run:run-1" }, context, declared()), calls };
+  };
+  const sent = await cancel(202, { run_id: "run-1", cancel_requested: true, already_terminal: false, status: "working" });
+  assert.deepEqual(sent.answered, { result: {} });
+  assert.deepEqual(sent.calls, [{ method: "POST", path: "/runs/run-1/cancel" }]);
+  // Already ended: the route acknowledges it, and so does the task (its tasks/get reads the end).
+  assert.deepEqual((await cancel(202, { run_id: "run-1", cancel_requested: false, already_terminal: true, status: "completed" })).answered, { result: {} });
+  const sdk = "This agent runs in your backend SDK. Cancel it using the original application's cancellation signal; its wrapper will report that outcome here.";
+  const cases = [
+    [409, { code: "not_continuable", message: sdk }, -32602],
+    [409, { code: "not_continuable", message: "This run belongs to your existing CLI session.", details: { reason: "session" } }, -32602],
+    [403, { code: "forbidden", message: "no" }, -32602],
+    [503, { code: "unavailable", message: "later" }, -32603],
+  ];
+  for (const [status, error, code] of cases) {
+    const { answered } = await cancel(status, { error: { retryable: false, ...error } });
+    assert.deepEqual(answered.error, { code, message: `the run was not cancelled: ${error.message}`, data: { status, code: error.code, ...(error.details ? { details: error.details } : {}) } });
+  }
+  const missing = (await cancel(404, { error: { code: "not_found", message: "no run" } })).answered.error;
+  assert.deepEqual([missing.code, missing.message], [-32602, "Failed to retrieve task: no task run:run-1 here"]);
+});
+
 test("tasks/cancel cancels the run and is acknowledged again once it ended; a failed run is a completed task whose result is an error", async (t) => {
   const server = await serve(t);
   await agent(server, "slow");
