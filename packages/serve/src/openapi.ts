@@ -1565,6 +1565,7 @@ const WORKSPACE_DISK_VIEW = closed({
       pending: { type: "boolean", description: "Made, and not yet read available at Archil: POST again to wait for it." },
       folders: { type: "array", items: { type: "string" }, description: "The folders at the disk's root: `wt/` (a folder per pane, each written by its own pane alone), `repos/` (the server's bare mirrors), `desk/` (what every agent of the workspace reads) and `agents/` (a folder per agent, with its AGENTS.md)." },
       desk: { type: "string", description: "The workspace's instructions file, from the disk's root: `desk/AGENTS.md`." },
+      agents: { type: "array", description: "Each of the workspace's unarchived agents, by id: its folder on the disk and its instructions file there.", items: closed({ agent_id: { type: "string" }, folder: { type: "string" }, instructions: { type: "string" } }) },
     }), { type: "null" }],
     description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
   },
@@ -2600,6 +2601,12 @@ const HOME_PATH = {
   description: "A path relative to the agent's home. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
   schema: { type: "string", minLength: 1, maxLength: 1024 },
 };
+/** A path on a workspace's own disk, from its root (workspace-disk-files.ts). */
+const WORKSPACE_DISK_PATH = {
+  name: "path", in: "path", required: true,
+  description: "A path from the workspace disk's root, such as `desk/AGENTS.md`. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
+  schema: { type: "string", minLength: 1, maxLength: 1024 },
+};
 const RAW = { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } }, "*/*": { schema: { type: "string" } } };
 const HOME_PATHS = "A path with an empty, `.` or `..` segment, a backslash, a NUL or a leading `/`, a segment that is not plain text (not its own NFC form, or holding a default-ignorable code point), or over 1024 characters, is `400 invalid_file_path`; a segment that starts with `.` is `403 system_file_forbidden`.";
 const HOME_WRITES = "A path more than 16 directories deep, past where the list goes, is `400 invalid_file_path`. A path at or under one of `capabilities.home.host_owned` (`learning/`, `sign-ins/`) is `403 system_file_forbidden` with `details.reason` `host_owned`: matched on the path as normalized, by its first segment folded (compatibility form, any case, no combining marks), so `./Learning/x` too. A link on the way, or as the file, is `403 system_file_forbidden` with `details.reason` `link`: never followed. A path that names a directory, or runs through a file, is `400 invalid_file_path`. An archived agent's home is written as any other's. Where \`capabilities.home.writes\` is false (no /proc/self/fd, as on macOS), the write or delete is \`501 unsupported_here\`.";
@@ -3221,6 +3228,35 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 412, 429, 500, 503),
         "424": { description: "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.", content: { "application/json": { schema: ref("schemas/Error") } } },
       },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/files": {
+    get: {
+      operationId: "listWorkspaceDiskFiles", tags: ["agents"], summary: "EXPERIMENTAL: files on the workspace's own disk",
+      description: "Every regular file under `desk/` and `agents/` (what people write), or under the folder `under` names (a pane's `wt/<pane>`, say), listed as an agent's home is: reached through no link, a name that starts with `.` left out, up to 2,000 files (`truncated` past that, or past 16 folders deep). Paths are from the disk's root. 404 when the workspace has no disk yet.",
+      parameters: [{ name: "under", in: "query", required: false, description: "A folder of the disk to list instead of `desk/` and `agents/`, from its root.", schema: { type: "string", minLength: 1, maxLength: 1024 } }],
+      responses: { "200": json(closed({ files: { type: "array", items: HOME_FILE }, complete: { type: "boolean" }, truncated: { type: "boolean" } }), "The files."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/files/{path}": {
+    get: {
+      operationId: "readWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: one file of the workspace's own disk, raw",
+      description: `Raw bytes with the file's content type, as an agent's home file is read. Any file on the disk is read, every pane's folder included, as it is now. ${HOME_PATHS} 404 when the workspace has no disk yet, or no such file.`,
+      parameters: [WORKSPACE_DISK_PATH, { name: "download", in: "query", required: false, description: "`1` forces a download.", schema: { type: "integer", enum: [0, 1], default: 0 } }],
+      responses: {
+        "200": { description: "The whole file.", headers: { "Content-Disposition": ref("headers/ContentDisposition"), "X-Content-Type-Options": ref("headers/NoSniff") }, content: RAW },
+        ...errors(400, 401, 403, 404, 429, 500, 503),
+      },
+      ...ARCHIL_MARK,
+    },
+    put: {
+      operationId: "writeWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: write one file under desk/ or an agent's folder",
+      description: `The raw body becomes the file, whole; of two writes at once the last wins. Only under \`desk/\` (such as \`desk/AGENTS.md\`) and an agent's folder \`agents/<agent>/\` (such as its \`AGENTS.md\`): \`wt/\` (each pane writes its own folder alone), \`repos/\` (the server's mirrors) and the disk's root are \`403 system_file_forbidden\` with \`details.reason\` \`not_written_here\`. ${HOME_PATHS} A path more than 16 directories deep is \`400 invalid_file_path\`. 404 when the workspace has no disk yet; 424 when the disk does not take the write.`,
+      parameters: [WORKSPACE_DISK_PATH],
+      requestBody: { required: true, content: RAW },
+      responses: { "200": json(HOME_FILE, "The file, as the list shows it."), ...errors(400, 401, 403, 404, 413, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not take the write.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
     },
   },
