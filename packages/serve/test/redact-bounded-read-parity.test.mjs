@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import { test } from "node:test";
-import { redactedCall } from "../dist/key-refusal.js";
+import { redactedCall, withheldWhole } from "../dist/key-refusal.js";
 import { heldNeedles } from "../dist/learn/secrets.js";
 import { holds, scanned } from "../dist/redact/match.js";
 
@@ -17,36 +16,15 @@ test("the property-name view counts nested names and skips values", () => {
   assert.ok(scanned.chars > before, "the property-name pass records its scan work");
 });
 
-test("a bounded call result follows the nested property-name check", async (t) => {
-  const matcher = new URL("../dist/redact/match.js", import.meta.url).href;
-  const isolated = new URL("../dist/key-refusal.js?property-name-check", import.meta.url).href;
-  const stub = `data:text/javascript,${encodeURIComponent(`
-    export * from ${JSON.stringify(matcher)};
-    export const calls = [];
-    export function holds(text, needles, options) {
-      calls.push({ text, options });
-      return options?.propertyNamesOnly === true;
-    }
-  `)}`;
-  const hooks = registerHooks({
-    resolve(specifier, context, next) {
-      const resolved = next(specifier, context);
-      if (context.parentURL === isolated && resolved.url === matcher) return { url: stub, shortCircuit: true };
-      return resolved;
-    },
-  });
-  t.after(() => hooks.deregister());
+test("a bounded call result reads nested property names as the whole text does", () => {
+  const first = "Kq7Vb2NxR4mT9wLp";
+  const second = "Hs3Dj8Fz1Gc6Ya5E";
+  const held = first + second;
+  const inner = `{\\"${first}\\": ${"1".repeat(1000)}, \\"${second}\\": 1}`;
+  const report = `${"log line ".repeat(870)}\n{"out": "${inner}"}`;
 
-  const { redactedCall: redact } = await import(isolated);
-  const report = JSON.stringify({ data: JSON.stringify({ note: "Report complete. ".repeat(800) }) });
-
-  assert.ok(redact(report, ["unrelated-sample-value"], 200) === "[redacted]", "the result follows the property-name check");
-  const { calls } = await import(stub);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].text, report);
-  const [[readTo, end]] = calls[0].options.cuts;
-  assert.ok(readTo > 0 && readTo < end);
-  assert.equal(end, report.length);
+  assert.equal(withheldWhole(report, [held]), true);
+  assert.equal(redactedCall(report, [held], 200), "[redacted]");
 });
 
 test("a bounded call result still shows ordinary nested JSON with short keys", () => {
