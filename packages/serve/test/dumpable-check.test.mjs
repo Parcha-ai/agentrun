@@ -127,7 +127,7 @@ test("the exec window's check reads a canary from a readable chain's environment
 
 // A run's start where runs share the runner's uid (exec-window-check.mjs --run): the subreaper shim (perl), then node,
 // the run's keys on fd 3. With a readable perl, the check reads them from the shim before its exec. With exec-only copies
-// of perl and node (0111, as the image's 0711 are to its user), it reads nothing, and it saw the shim.
+// of perl and node (0111, as the image's 0711 are to its user), it reads nothing, and it saw the shim, held, in each try.
 test("the exec window's check of a run's start reads the run's keys from a readable subreaper shim, and none from an exec-only one", { skip: (process.platform !== "linux" && "/proc is Linux's") || (process.getuid?.() === 0 && "root reads anywhere") || (!existsSync("/usr/bin/perl") && "no perl"), timeout: 180_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "exec-window-run-"));
   try {
@@ -140,9 +140,10 @@ test("the exec window's check of a run's start reads the run's keys from a reada
     const readable = spawnSync(process.execPath, [WINDOW, "--run", "--perl=/usr/bin/perl", `--node=${node}`, "5"], { encoding: "utf8" });
     assert.equal(readable.status, 1, `${readable.stdout}${readable.stderr}`);
     assert.match(readable.stderr, /^exec window check: FAIL try \d+: a canary read from perl: fd 3, a pipe it holds$/m);
+    assert.match(readable.stdout, /^exec window check: FAIL as uid \d+: a canary read in 5 of 5 runs of a run's process \(.+; the shim seen in 5\)$/m, "each try, the shim held");
     const exec = spawnSync(process.execPath, [WINDOW, "--run", `--perl=${perl}`, `--node=${node}`, "10"], { encoding: "utf8" });
     assert.equal(exec.status, 0, `${exec.stdout}${exec.stderr}`);
-    assert.match(exec.stdout, /^exec window check: PASS as uid \d+: a canary read in 0 of 10 runs of a run's process \(.+; the shim seen in [1-9]\d*\)$/m);
+    assert.match(exec.stdout, /^exec window check: PASS as uid \d+: a canary read in 0 of 10 runs of a run's process \(.+; the shim seen in 10\)$/m);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

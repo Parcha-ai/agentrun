@@ -10,8 +10,10 @@
 // --run on a run's process started as the runner starts one where runs share its uid (AGENTRUN_RUN_USER=same,
 // run-child-host.ts): the subreaper shim (dist/runner/subreaper.js subreaperPrefix, perl), which execs node, the run's
 // keys on fd 3 (a pipe of no name here, so it is read only through /proc/<pid>/fd/3) and its two AGENTRUN_SECRETS_
-// variables set. That run also fails when the shim is refused here (subreaper.ts probeSubreaper), or when no turn of
-// any try saw the shim before its exec, which would prove nothing. A reviewer can run any other chain with
+// variables set. The shim is held HOLD_S before its script runs (PERL5OPT=-d and a PERL5DB of one BEGIN block, which
+// perl runs first), so every try reads it while it holds the keys: a hold changes when perl runs its script, not how it
+// was started. That run also fails when the shim is refused here (subreaper.ts probeSubreaper), or when no turn of any
+// try saw the shim before its exec, which would prove nothing. A reviewer can run any other chain with
 // `-- COMMAND...`: it is started in a session of its own, with the canaries in its environment, and is read until it
 // exits or WINDOW_MS pass.
 //
@@ -27,6 +29,8 @@ import { fileURLToPath } from "node:url";
 const LAUNCHER = fileURLToPath(new URL("../launcher/agentrun-serve", import.meta.url));
 const CANARY = "not-a-secret-canary";
 const WINDOW_MS = 3_000;
+/** How long --run holds the shim before its script runs, in seconds. */
+const HOLD_S = 0.5;
 // The server's stand-in: reads its pipe 300 ms after it starts, as a server still loading its code would.
 const READER = 'setTimeout(() => { const fs = require("node:fs"); const n = Number(process.env.AGENTRUN_SECRETS_LEN); const b = Buffer.alloc(n); for (let r = 0; r < n; ) { const g = fs.readSync(Number(process.env.AGENTRUN_SECRETS_FD), b, r, n - r, null); if (!g) process.exit(3); r += g; } process.exit(0); }, 300)';
 const IMAGE = [LAUNCHER, "--", "/usr/bin/tini", "-s", "--", "/usr/local/bin/node", "-e", READER];
@@ -105,6 +109,8 @@ async function once() {
     rmSync(dir, { recursive: true, force: true });
     const pairs = `${names.map((name, i) => `${name}=${CANARY}-key-${i}`).slice(0, 3).join("\0")}\0`;
     writeSync(keys, pairs);
+    env.PERL5OPT = "-d";
+    env.PERL5DB = `BEGIN { select(undef, undef, undef, ${HOLD_S}) } sub DB::DB {}`;
     env.AGENTRUN_SECRETS_FD = "3";
     env.AGENTRUN_SECRETS_LEN = String(Buffer.byteLength(pairs));
   }
