@@ -26,6 +26,9 @@ export type PaneSecretsDeps = {
 /** Where a pane's owner fixes a refusal: the grants and the connection's page. */
 export const GRANTS_PAGE = "Settings → API Keys → 1Password";
 
+/** Why a name a command of the claim was given is refused once its grant is taken back. */
+export const WITHDRAWN = "its grant was taken back";
+
 /** Where the timeline says a pane's keys went. */
 export const PANE_TO = "pane";
 
@@ -40,7 +43,15 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
     async grant(names) {
       const granted = grantedTo(await readGrants(deps.settings), deps.agentId);
       const missing = names.filter((name) => !granted.has(name));
-      if (missing.length) return { refused: `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}` };
+      if (missing.length) {
+        // A grant taken back since a command of this claim was given the name: a refusal on the timeline, so it no longer
+        // reads as granted, and a grant given back shows again. A name never granted here stays off the timeline (an
+        // agent guessing names writes nothing there).
+        const withdrawn = missing.filter((name) => audited.get(name) === "granted");
+        for (const name of withdrawn) audited.set(name, `refused:${WITHDRAWN}`);
+        if (withdrawn.length) deps.audit(withdrawn.map((name) => ({ name, to: PANE_TO, source: "1password", outcome: "refused", reason: WITHDRAWN })));
+        return { refused: `${missing.join(", ")} ${missing.length > 1 ? "are" : "is"} not granted to this agent: its owner grants keys in ${GRANTS_PAGE}` };
+      }
       const got = await resolveSlots(Object.fromEntries(names.map((name) => [name, granted.get(name)!])), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
       const changed = got.audit.filter((line) => {
         const outcome = line.outcome === "granted" ? "granted" : `refused:${line.reason}`;
