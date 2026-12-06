@@ -103,15 +103,17 @@ export async function makerFor(env: NodeJS.ProcessEnv): Promise<ClientMaker> {
 }
 
 /** A reader over `token`. Each read makes its client the first time and keeps it; a failure drops it, so the next read
- *  signs in again (a token revoked since is refused there). */
+ *  signs in again (a token revoked since is refused there). A failure drops only the client it came from: one that comes
+ *  late from an older client leaves the client made since. */
 export function vaultReader(token: string, maker: ClientMaker): VaultReader {
   let client: Promise<VaultClient> | undefined;
   const using = async <T>(read: (client: VaultClient) => Promise<T>): Promise<T> => {
+    let mine: Promise<VaultClient> | undefined;
     try {
-      client ??= maker(token);
-      return await read(await client);
+      mine = client ??= maker(token);
+      return await read(await mine);
     } catch (error) {
-      client = undefined;
+      if (client === mine) client = undefined;
       throw failureOf(error);
     }
   };
