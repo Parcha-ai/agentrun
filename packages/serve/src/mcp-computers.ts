@@ -33,7 +33,8 @@ import { isObject, type Json } from "./validate.js";
 
 /** What the computer tools read beyond the routes: the server's providers (its kind registry's, --faux's under --faux),
  *  each as this server has it now (registryHere: the image its operator names here, namedImage, as a run's start reads
- *  it), the measured table they are ranked by, and the clock a conformance pass's age is read on. */
+ *  it), the measured table they are ranked by, and the clock each pick's age_days is read on (shown only: the rank and
+ *  the skips are the table's own, judged against its newest measurement). */
 export interface ComputerToolsDeps {
   readonly providers: () => Promise<readonly ProviderEntry[]>;
   readonly table: readonly RouteRow[];
@@ -43,8 +44,10 @@ export interface ComputerToolsDeps {
   readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number };
 }
 
-/** A conformance pass older than this many days does not count: its provider is not offered. */
+/** A conformance pass more than this many days before the table's newest measurement does not count: its provider is
+ *  not offered. The clock never enters it. */
 export const MAX_AGE_DAYS = 14;
+const DAY_MS = 86_400_000;
 /** How long computers_start waits for one provider's computer to come up, and how many providers it tries. */
 export const START_MS = 90_000;
 export const MAX_TRIES = 3;
@@ -122,12 +125,15 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
   };
 }
 
-/** A pick as the tools answer it: its numbers, where and when they were measured, and its last conformance pass (nulls
- *  for a provider the table has no row of); and what it offers (offersOf). */
-function pickOf(pick: RoutePick, offers: Json): Json {
-  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: null, measured_from: null, measured_at: null, conformance_passed_at: null, ...offers };
+/** A pick as the tools answer it: its numbers, where and when they were measured, how many whole days before `now` that
+ *  was (age_days, shown only: it never reorders or removes a pick), its last conformance pass, and why it is demoted when
+ *  the sweep measured it with no pass (nulls for a provider the table has no row of); and what it offers (offersOf). */
+function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
+  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: null, measured_from: null, measured_at: null, age_days: null, conformance_passed_at: null, demoted: null, ...offers };
   const row = pick.why;
-  return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, conformance_passed_at: row.conformancePassedAt ?? null, ...offers };
+  const measured = Date.parse(row.measuredAt);
+  const ageDays = Number.isFinite(measured) ? Math.max(0, Math.floor((now.getTime() - measured) / DAY_MS)) : null;
+  return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, age_days: ageDays, conformance_passed_at: row.conformancePassedAt ?? null, demoted: pick.demoted ?? null, ...offers };
 }
 
 type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason: string }[] };
@@ -141,6 +147,7 @@ async function routeOf(context: Context, deps: ComputerToolsDeps, kinds: readonl
   if (answer.status >= 400) return resultOf(answer);
   const view = json(answer) as { kinds?: { kind: string; providers?: { id: string; ready?: boolean; why?: string; runs_refused?: string | null }[] }[] };
   const here = await deps.providers();
+  const now = deps.now();
   return kinds.map((kind) => {
     const listed = new Map((view.kinds?.find((one) => one.kind === kind)?.providers ?? []).map((one) => [one.id, one]));
     const ready = (provider: string): string | undefined => {
@@ -150,9 +157,9 @@ async function routeOf(context: Context, deps: ComputerToolsDeps, kinds: readonl
       return one.ready === true ? undefined : (one.why ?? "it is not ready on this server");
     };
     const providers = here.filter((one) => one.kinds.includes(kind as ComputerSettingKind));
-    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { now: deps.now(), maxAgeDays: MAX_AGE_DAYS });
+    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick) => offersOf(providers.find((one) => one.id === pick.provider), kind as ComputerSettingKind, needs);
-    return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick))), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
+    return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
   });
 }
 
@@ -341,7 +348,7 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
   return [
     {
       name: "computers_providers", title: "Rank computer providers", annotations: READ,
-      description: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers, ranked by measured boot time, round trip and price). With gpu, image or isolation, only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at) and its last conformance pass; unmeasured: true is a provider with no measurement, ranked after every measured one. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, null for none) and images (the names image takes; empty: the kind's default alone). A provider whose conformance pass is older than ${MAX_AGE_DAYS} days is skipped. With kind, the answer is {kind, picks, skipped}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
+      description: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers, ranked by measured boot time, round trip and price). With gpu, image or isolation, only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at), how many days ago that was on this server's clock (age_days: shown only, it never reorders or removes a pick) and its last conformance pass (conformance_passed_at); unmeasured: true is a provider with no measurement, ranked after every measured one that passed. A provider measured with no conformance pass on record is offered last, demoted saying why (demoted); one whose last pass is more than ${MAX_AGE_DAYS} days before the table's newest measurement is skipped. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, null for none) and images (the names image takes; empty: the kind's default alone). With kind, the answer is {kind, picks, skipped}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
       inputSchema: { type: "object", properties: { kind: KIND, prefer: PREFER, region: REGION, ...NEEDS } },
       run: async (args, context) => {
         const kind = args.kind === undefined ? undefined : choice(args, "kind", HELD_KINDS);

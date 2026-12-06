@@ -4,10 +4,13 @@
 // provider.ts checkGpu), read off its descriptor's configurations alone, so the router never picks one a save would
 // refuse; whether it can run here (its keys, its network) is the caller's word, ready(id).
 // The order is read from a table of measurements, each row one provider's kind measured from one place on one day: its
-// boot time, its round trip, its price, its last conformance pass. A measured provider whose kind passed no conformance
-// within maxAgeDays is dropped. A provider with no row is offered last, unmeasured: the table says nothing of it, fast
-// or slow, passing or not. Rows measured from the caller's region rank before the others, since a round trip measured
-// from elsewhere is not the caller's. Pure: no I/O, no clock (now comes in), no environment.
+// boot time, its round trip, its price, its last conformance pass. The table is a prior that ranks providers, and its age
+// is its own: a pass counts when it is within maxAgeDays of the table's sweep (sweptAt, its newest measurement), never of
+// the clock, so the answer is the same however old the install that ships the table is. A measured provider whose last
+// pass is older than that is dropped (it fell out of the sweeps); one the sweep measured with no pass is offered after
+// every other, demoted, saying why. A provider with no row is offered after every measured one that passed, unmeasured:
+// the table says nothing of it, fast or slow, passing or not. Rows measured from the caller's region rank before the
+// others, since a round trip measured from elsewhere is not the caller's. Pure: no I/O, no clock, no environment.
 import { configurationOf, imageChoicesOf, type ProviderEntry, selectingImage, servingRefusals } from "./kinds.js";
 import { checkGpu, type GpuSpec, type Isolation } from "./provider.js";
 import type { ComputerSettingKind } from "./setting-kinds.js";
@@ -58,17 +61,18 @@ export interface RouteRow {
 }
 
 export interface RouteOptions {
-	readonly now: Date;
-	/** The oldest conformance pass, in days before now, that still counts. */
+	/** The oldest conformance pass that still counts, in days before the table's newest measuredAt (sweptAt). */
 	readonly maxAgeDays: number;
 }
 
 /**
  * A provider picked. Measured: the row its rank was read from, whole (the numbers, where and when they were measured),
- * and whether that place is the request's region. Unmeasured: no row of its kind, so it ranks after every measured one.
+ * and whether that place is the request's region; demoted, when the sweep measured its kind but has no conformance pass
+ * of it on record: why it ranks after every unmeasured one. Unmeasured: no row of its kind, so it ranks after every
+ * measured one that passed.
  */
 export type RoutePick =
-	| { readonly provider: string; readonly unmeasured: false; readonly inRegion: boolean; readonly why: RouteRow }
+	| { readonly provider: string; readonly unmeasured: false; readonly inRegion: boolean; readonly why: RouteRow; readonly demoted?: string }
 	| { readonly provider: string; readonly unmeasured: true };
 
 /** A provider not picked, and why, in one sentence. */
@@ -82,22 +86,29 @@ const DAY_MS = 86_400_000;
 /** The providers that can give what `request` asks, best first (the fallback order), and each one that can't, with why. */
 export function routeComputer(request: RouteRequest, candidates: RouteCandidates, table: readonly RouteRow[], options: RouteOptions): { picks: RoutePick[]; skipped: RouteSkip[] } {
 	const measured: Extract<RoutePick, { unmeasured: false }>[] = [];
+	const demoted: Extract<RoutePick, { unmeasured: false }>[] = [];
 	const unmeasured: RoutePick[] = [];
 	const skipped: RouteSkip[] = [];
+	const sweptAt = latest(table)?.measuredAt;
 	for (const entry of candidates.providers) {
 		const rows = table.filter((row) => row.provider === entry.id && row.kind === request.kind);
-		const reason = offerRefusal(request, entry) ?? candidates.ready(entry.id) ?? (rows.length > 0 ? conformanceRefusal(request.kind, rows, options) : undefined);
+		const conformance = rows.length > 0 ? conformanceOf(request.kind, rows, sweptAt, options) : undefined;
+		const reason = offerRefusal(request, entry) ?? candidates.ready(entry.id) ?? conformance?.stale;
 		if (reason !== undefined) skipped.push({ provider: entry.id, reason });
 		else if (rows.length === 0) unmeasured.push({ provider: entry.id, unmeasured: true });
 		else {
 			const why = latest(rows.filter((row) => row.measuredFrom === request.region)) ?? latest(rows)!;
-			measured.push({ provider: entry.id, unmeasured: false, inRegion: request.region !== undefined && why.measuredFrom === request.region, why });
+			const inRegion = request.region !== undefined && why.measuredFrom === request.region;
+			if (conformance?.unpassed === undefined) measured.push({ provider: entry.id, unmeasured: false, inRegion, why });
+			else demoted.push({ provider: entry.id, unmeasured: false, inRegion, why, demoted: conformance.unpassed });
 		}
 	}
 	const order = request.prefer === "fast" ? fastOrder : cheapOrder;
-	measured.sort((a, b) => Number(b.inRegion) - Number(a.inRegion) || order(a.why, b.why) || byId(a.provider, b.provider));
+	const rank = (a: Extract<RoutePick, { unmeasured: false }>, b: Extract<RoutePick, { unmeasured: false }>) => Number(b.inRegion) - Number(a.inRegion) || order(a.why, b.why) || byId(a.provider, b.provider);
+	measured.sort(rank);
+	demoted.sort(rank);
 	unmeasured.sort((a, b) => byId(a.provider, b.provider));
-	return { picks: [...measured, ...unmeasured], skipped };
+	return { picks: [...measured, ...unmeasured, ...demoted], skipped };
 }
 
 /**
@@ -140,13 +151,19 @@ export function offerRefusal(request: Omit<RouteRequest, "prefer" | "region">, e
 	return undefined;
 }
 
-/** Why a measured provider's kind does not count as passing: no pass on record, or its latest is older than maxAgeDays. */
-function conformanceRefusal(kind: string, rows: readonly RouteRow[], { now, maxAgeDays }: RouteOptions): string | undefined {
+/**
+ * A measured provider's kind as its conformance passes read: unpassed, the sweep measured it with no pass on record (it
+ * is offered, demoted); stale, its latest pass is more than maxAgeDays before the table's sweep, sweptAt (it is
+ * skipped); neither, it passed. A table with no readable measuredAt has no sweep to judge a pass's age by: any counts.
+ */
+function conformanceOf(kind: string, rows: readonly RouteRow[], sweptAt: string | undefined, { maxAgeDays }: RouteOptions): { unpassed?: string; stale?: string } {
 	const passes = rows.flatMap((row) => (row.conformancePassedAt !== undefined && Number.isFinite(Date.parse(row.conformancePassedAt)) ? [row.conformancePassedAt] : []));
-	if (passes.length === 0) return `its ${kind} has no conformance pass on record`;
+	if (passes.length === 0) return { unpassed: `its ${kind} has no conformance pass on record` };
 	const last = passes.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a));
-	const days = (now.getTime() - Date.parse(last)) / DAY_MS;
-	return days <= maxAgeDays ? undefined : `its ${kind} last passed conformance on ${last}, ${Math.floor(days)} days ago, more than ${maxAgeDays}`;
+	const swept = sweptAt === undefined ? Number.NaN : Date.parse(sweptAt);
+	if (!Number.isFinite(swept)) return {};
+	const days = (swept - Date.parse(last)) / DAY_MS;
+	return days <= maxAgeDays ? {} : { stale: `its ${kind} last passed conformance on ${last}, ${Math.floor(days)} days before the table's newest measurement (${sweptAt}), more than ${maxAgeDays}` };
 }
 
 /** The row measured last (an unreadable date the oldest); of two at one time, the first in the table. */
