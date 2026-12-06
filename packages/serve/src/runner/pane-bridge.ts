@@ -98,9 +98,10 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       let env: Record<string, string> | undefined;
       let prelude = "";
       if (ask) {
-        const refuse = (words: string) => (output(Buffer.from(`agentrun-secret: ${words}\n`)), { exitCode: 2 });
+        // One line, naming the fix: 1Password's own words may hold a line break.
+        const refuse = (words: string) => (output(Buffer.from(`agentrun-secret: ${words.replace(/\s+/g, " ")}\n`)), { exitCode: 2 });
         if ("refused" in ask) return refuse(ask.refused);
-        if (!opts.secrets) return refuse("this pane has no keys: its runner reads no 1Password");
+        if (!opts.secrets) return refuse("this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does");
         const secrets = opts.secrets;
         if (ask.keys.length) {
           const got = await secrets.grant(ask.keys);

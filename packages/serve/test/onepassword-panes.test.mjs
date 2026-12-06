@@ -5,7 +5,7 @@
 // this machine (workspace-fake-processes.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -63,14 +63,14 @@ test("grants: each {agent, name, ref} checked in words; an agent's own grant of 
 });
 
 /** A bridge over a sandbox of real processes, with `secrets`. */
-async function bridged(t, secrets) {
+async function bridged(t, secrets, wrap = (client) => client) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-"));
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-private-"));
   t.after(() => (rmSync(root, { recursive: true, force: true }), rmSync(dir, { recursive: true, force: true })));
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
   const clock = activityClock();
-  const box = sharedBox(async () => ((made += 1), { client: computer.client, release: async () => undefined }), 60_000, clock);
+  const box = sharedBox(async () => ((made += 1), { client: wrap(computer.client), release: async () => undefined }), 60_000, clock);
   const bridge = await startPaneBridge({ box, dir, clock, ...(secrets ? { secrets } : {}) });
   t.after(async () => (await bridge.close(), await box.drop("the test's end")));
   const sh = async (command) => {
@@ -78,17 +78,17 @@ async function bridged(t, secrets) {
     const code = await runInBox(command, bridge.env, (data) => out.push(data), () => undefined, new AbortController().signal);
     return { code, out: Buffer.concat(out).toString("utf8") };
   };
-  return { sh, made: () => made };
+  return { sh, made: () => made, root };
 }
 
 /** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
-async function paneKeys(t, grants) {
+async function paneKeys(t, grants, events = []) {
   const fx = onePasswordFixture(await scratch(t));
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
   const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
-  const secrets = paneSecrets({ agentId: "triage", settings: { get: async (key) => rows.get(key) }, lease: () => lease, carry: (values) => carried.push(...values), audit: (lines) => audit.push(...lines) });
+  const secrets = paneSecrets({ agentId: "triage", settings: { get: async (key) => rows.get(key) }, lease: () => lease, carry: (values) => (events.push({ carried: [...values] }), carried.push(...values)), audit: (lines) => audit.push(...lines) });
   return { fx, secrets, carried, audit, rows };
 }
 
@@ -114,6 +114,54 @@ test("a pane's command gets its granted keys in its own process's environment, b
   assert.equal(process.env.GH_TOKEN === fx.values.github, false, "never in the runner's own environment");
 });
 
+test("the syntax inside a quoted string or a heredoc still asks: each name through the grant check, the union of every use in one command, granted names only, and the keys in that one command's environment alone", async (t) => {
+  const grants = [...GRANTS, { agent: "triage", name: "SENTRY_TOKEN", ref: "op-env://envpanes01/SENTRY_TOKEN" }];
+  const { fx, secrets } = await paneKeys(t, grants);
+  const { sh, made, root } = await bridged(t, secrets);
+  // Text that only names the command (an echo's quoted argument, a heredoc's body) is a use of it: a name not granted
+  // refuses the whole command, and nothing runs.
+  const quoted = await sh(`echo "agentrun-secret exec --keys OPS_KEY -- x" > quoted.txt`);
+  assert.deepEqual(quoted, { code: 2, out: "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n" });
+  const heredoc = await sh("cat > heredoc.txt <<'EOF'\nagentrun-secret exec --keys OPS_KEY -- x\nEOF");
+  assert.equal(heredoc.code, 2);
+  assert.match(heredoc.out, /^agentrun-secret: OPS_KEY is not granted/);
+  assert.equal(made(), 0, "neither ran: no sandbox was asked for");
+  assert.equal(existsSync(join(root, "quoted.txt")) || existsSync(join(root, "heredoc.txt")), false);
+  // Granted, the quoted text asks for the key as a use would: the command runs with it, and the text is written as is.
+  const granted = await sh(`echo "agentrun-secret exec --keys GH_TOKEN -- x" > quoted.txt && printenv GH_TOKEN | tr -d '\\n' | wc -c`);
+  assert.deepEqual(granted, { code: 0, out: `${fx.values.github.length}\n` });
+  assert.equal(readFileSync(join(root, "quoted.txt"), "utf8"), "agentrun-secret exec --keys GH_TOKEN -- x\n");
+  // Two uses with different keys: the command's environment holds the union of the names asked, and only those: not
+  // SENTRY_TOKEN, granted but not asked, nor another agent's OPS_KEY.
+  const names = "env | grep -E '^(GH_TOKEN|LINEAR_API_KEY|SENTRY_TOKEN|OPS_KEY)=' | cut -d= -f1 | sort";
+  const union = await sh(`agentrun-secret exec --keys GH_TOKEN -- true && agentrun-secret exec --keys LINEAR_API_KEY -- ${names}`);
+  assert.deepEqual(union, { code: 0, out: "GH_TOKEN\nLINEAR_API_KEY\n" });
+  // One name in the union not granted refuses all of it, by that name alone.
+  const mixed = await sh("agentrun-secret exec --keys GH_TOKEN -- true; agentrun-secret exec --keys OPS_KEY,LINEAR_API_KEY -- touch mixed");
+  assert.deepEqual([mixed.code, mixed.out], [2, "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n"]);
+  assert.equal(existsSync(join(root, "mixed")), false);
+  // The next command, which does not ask, has none of them: each command's environment is its own process's.
+  assert.deepEqual(await sh(names), { code: 0, out: "" });
+});
+
+test("a command's values go into the run's redactor before the sandbox is asked to start it; a refused one starts nothing", async (t) => {
+  const events = [];
+  const { fx, secrets } = await paneKeys(t, GRANTS, events);
+  const wrap = (client) => ({
+    ...client,
+    call: (method, params) => {
+      if (method === "process.start") events.push({ started: Object.keys(params.env ?? {}).sort() });
+      return client.call(method, params);
+    },
+  });
+  const { sh } = await bridged(t, secrets, wrap);
+  assert.equal((await sh("agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- true")).code, 0);
+  assert.deepEqual(events, [{ carried: [fx.values.github, fx.values.envLinear] }, { started: ["GH_TOKEN", "LINEAR_API_KEY"] }], "carried first, then started with them");
+  events.length = 0;
+  assert.equal((await sh("agentrun-secret exec --keys OPS_KEY -- true")).code, 2);
+  assert.deepEqual(events, [], "nothing carried, nothing started");
+});
+
 test("a key not granted, one 1Password refuses, a malformed use, or a pane with no keys: refused by name, and nothing runs in the sandbox", async (t) => {
   const { fx, secrets, audit } = await paneKeys(t, GRANTS);
   const { sh, made } = await bridged(t, secrets);
@@ -126,12 +174,12 @@ test("a key not granted, one 1Password refuses, a malformed use, or a pane with 
   fx.edit((fixture, token) => (fixture.tokens[token].revoked = true));
   const revoked = await sh("agentrun-secret exec --keys GH_TOKEN -- touch ran");
   assert.equal(revoked.code, 2);
-  assert.match(revoked.out, /GH_TOKEN from 1Password was refused \(1Password refused the connection \(.*revoked\)\)/);
+  assert.match(revoked.out, /^agentrun-secret: 1Password refused GH_TOKEN \(1Password refused the connection \(.*revoked\)\): its owner checks the connection and each grant's reference in Settings → API Keys → 1Password\n$/);
   assert.deepEqual(audit.map((line) => [line.name, line.outcome]), [["GH_TOKEN", "refused"]]);
   assert.equal(made(), 0, "no sandbox was asked for");
   const { sh: bare, made: bareMade } = await bridged(t, undefined);
   const none = await bare("agentrun-secret ls");
-  assert.deepEqual([none.code, none.out], [2, "agentrun-secret: this pane has no keys: its runner reads no 1Password\n"]);
+  assert.deepEqual([none.code, none.out], [2, "agentrun-secret: this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does\n"]);
   assert.equal(bareMade(), 0);
 });
 

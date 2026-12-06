@@ -38,6 +38,11 @@ const { FAUX_ENV } = await import("../dist/model.js");
 const { firecrawlServer } = await import("./fixtures/fake-firecrawl.mjs");
 const { FAUX } = await import("./support.mjs");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { FAKE_ENV, TOKEN_ENV } = await import("../dist/onepassword/vault.js");
+const { SECRET_GRANTS_KEY } = await import("../dist/onepassword/grants.js");
+const { SECRET_AUDIT } = await import("../dist/timeline/index.js");
+const { onePasswordFixture } = await import("./fixtures/onepassword.mjs");
 
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-pi-pane";
@@ -172,7 +177,7 @@ async function messagesGateway(t) {
 }
 
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
-async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code." } = {}) {
+async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code.", env = {} } = {}) {
   const dir = scratch(t, "pi-pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -196,7 +201,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp,
   const webEnvs = [];
   const firecrawl = await firecrawlServer(t);
   const host = {
-    env: { PATH: process.env.PATH, [FAUX_ENV]: FAUX, [FAUX_FIRECRAWL_ENV]: firecrawl.url },
+    env: { PATH: process.env.PATH, [FAUX_ENV]: FAUX, [FAUX_FIRECRAWL_ENV]: firecrawl.url, ...env },
     data: dir,
     journal: (claim) => store.journal(claim),
     store,
@@ -418,6 +423,70 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.equal(runReadState(row, "agentic"), "stopped", "the stopped pane reads as ended");
   assert.equal(await paneAttach(server, SEAL_KEY, RUN, "pi", { waitMs: 0 }), undefined, "no attach wakes it");
   assert.ok(row.costUsd > parked.costUsd, "the woken claim's request booked on the same run");
+});
+
+test("a pi pane's bash asks for 1Password keys as the model wrote the command: quoted text and a heredoc go through the grant check, two uses get the union of granted names, each command's environment is its own, and no value reaches the journal or the session's mirror", { timeout: 180_000 }, async (t) => {
+  const fx = onePasswordFixture(scratch(t, "op-fixture"));
+  const grants = [
+    { agent: "agent-1", name: "GH_TOKEN", ref: "op://Panes/GitHub Token/password" },
+    { agent: "agent-1", name: "LINEAR_API_KEY", ref: "op-env://envpanes01/LINEAR_API_KEY" },
+    { agent: "agent-1", name: "SENTRY_TOKEN", ref: "op-env://envpanes01/SENTRY_TOKEN" },
+    { agent: "someone-else", name: "OPS_KEY", ref: "op://Ops/Deploy Host/credential" },
+  ];
+  // Connected as the owner connects it: the token sealed in the store; the grants in Settings.
+  const revised = async (server) => {
+    await putSealedKey(server, SEAL_KEY, TOKEN_ENV, fx.token);
+    await server.settings.put(SECRET_GRANTS_KEY, { grants });
+    return {};
+  };
+  const { server, logged, plan, entries, folder } = await piPaneRun(t, { revised, env: { [FAKE_ENV]: fx.path } });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+  const client = await rpcClient(t, handover);
+  const names = "env | grep -E '^(GH_TOKEN|LINEAR_API_KEY|SENTRY_TOKEN|OPS_KEY)=' | cut -d= -f1 | sort | tr '\\n' ' '";
+  const turn = async (...commands) => {
+    plan.push(...commands.map((command) => ({ name: "bash", arguments: { command } })));
+    const from = client.seen.length;
+    await client.send({ type: "prompt", message: "go" });
+    await until(() => client.seen.slice(from).some((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+    return client.seen.slice(from).filter((m) => m.type === "tool_execution_end").map((m) => ({ error: m.isError, text: m.result?.content?.map((part) => part.text ?? "").join("") ?? "" }));
+  };
+  const [quoted, heredoc, granted, union, mixed, after, listed, printed] = await turn(
+    `echo "agentrun-secret exec --keys OPS_KEY -- x" > quoted.txt`,
+    "cat > heredoc.txt <<'EOF'\nagentrun-secret exec --keys OPS_KEY -- x\nEOF",
+    `echo "agentrun-secret exec --keys GH_TOKEN -- x" > quoted.txt && printenv GH_TOKEN | tr -d '\\n' | wc -c`,
+    `agentrun-secret exec --keys GH_TOKEN -- true && agentrun-secret exec --keys LINEAR_API_KEY -- ${names}`,
+    "agentrun-secret exec --keys GH_TOKEN -- true; agentrun-secret exec --keys OPS_KEY,LINEAR_API_KEY -- touch mixed",
+    `${names}; echo end`,
+    "agentrun-secret ls | tr '\\n' ' '",
+    // A command that prints a value: pi has its output (PR 4 cuts what a pane is shown), the journal never does.
+    "agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN",
+  );
+  assert.equal(printed.text.trim(), fx.values.github, "the stand-in sandbox ran it with the value");
+  assert.equal(quoted.error, true, JSON.stringify(quoted));
+  assert.match(quoted.text, /agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password/);
+  assert.match(heredoc.text, /agentrun-secret: OPS_KEY is not granted/);
+  assert.equal(existsSync(join(folder, "heredoc.txt")), false, "a refused command runs nothing");
+  assert.equal(granted.error, false, JSON.stringify(granted));
+  assert.equal(granted.text.trim(), String(fx.values.github.length), "the quoted use asked for the key, and the command had it");
+  assert.equal(readFileSync(join(folder, "quoted.txt"), "utf8"), "agentrun-secret exec --keys GH_TOKEN -- x\n");
+  assert.equal(union.text.trim(), "GH_TOKEN LINEAR_API_KEY", "the union of the names asked, granted names only");
+  assert.equal(mixed.error, true);
+  assert.match(mixed.text, /agentrun-secret: OPS_KEY is not granted/);
+  assert.equal(existsSync(join(folder, "mixed")), false);
+  assert.equal(after.text.trim(), "end", "the next command has none of them");
+  assert.equal(listed.text.trim(), "GH_TOKEN LINEAR_API_KEY SENTRY_TOKEN");
+  // The run's root names each grant and refusal, by name; no value is in any entry, the session's mirror included.
+  const all = await until(async () => {
+    const now = await entries();
+    // Mirrored past the printing command's result: its output there is the redactor's cut.
+    const mirrored = JSON.stringify(now.filter((e) => e.kind === ROLLOUT));
+    return /printenv GH_TOKEN[\s\S]*\[redacted\]/.test(mirrored) && now.filter((e) => e.kind === SECRET_AUDIT).length >= 2 ? now : undefined;
+  }, `the grants journaled and the session mirrored past the printed value: ${said()}`);
+  // A name not granted is refused before 1Password is asked, so only what was read is on the timeline: once each.
+  assert.deepEqual(all.filter((e) => e.kind === SECRET_AUDIT).map((e) => [e.data.name, e.data.to, e.data.outcome]), [["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"]]);
+  const journaled = JSON.stringify(all);
+  for (const value of [fx.values.github, fx.values.envLinear, fx.values.envSentry]) assert.equal(journaled.includes(value), false, "no value in the journal");
 });
 
 test("a pi pane's system prompt carries the agent's own instructions, as a headless run's does; its sandbox found lost is let go, so the next tool call makes a new one, and a loss told again for the one let go drops nothing", { timeout: 180_000 }, async (t) => {
