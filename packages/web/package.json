@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-web",
-  "version": "0.1.0-beta.83",
+  "version": "0.1.0-beta.352",
   "description": "Web search and web fetch for agents: providers asked in an order given as data, a breaker per provider, a per-run page cache read in parts, and a direct fetch through an injected public-host guard.",
   "keywords": [
     "agentrun",
@@ -50,8 +50,8 @@
     "undici": "^8.14.0"
   },
   "devDependencies": {
-    "@parcha/agentrun-jev": "0.1.0-beta.83",
-    "@parcha/pi-browser": "0.1.0-beta.83"
+    "@parcha/agentrun-jev": "0.1.0-beta.352",
+    "@parcha/pi-browser": "0.1.0-beta.352"
   },
   "repository": {
     "type": "git",
