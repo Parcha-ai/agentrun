@@ -623,6 +623,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               await openTools().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened: ${(error as Error)?.message ?? error}`));
             }
             const hooks: ModelProxyHooks = {
+              // A pane with no cap holds nothing, so its proxy measures none of its requests.
+              measures: () => capUsd !== undefined,
               beforeRequest: async (request) => {
                 const admit = admitting.then(async () => {
                   const next = turn + 1;

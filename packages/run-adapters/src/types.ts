@@ -356,6 +356,9 @@ export interface ModelPort {
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
+  /** Whether the host judges this session's requests against a spend cap (ModelProxyHooks.measures): false, its model
+   *  proxy measures none of them. Absent: measured. */
+  measures?(): boolean;
   /** The host's cut of what its session's model requests carry (ModelProxyHooks.cutRequest): each string of every request
    *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
    *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
