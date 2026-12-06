@@ -16,9 +16,10 @@ const NAME = SECRET_NAME.source.replace(/^\^|\$$/g, "");
 /** Not part of a longer word: no letter, digit, _ or - on either side. */
 const WORD = (body: string) => new RegExp(`(?<![A-Za-z0-9_-])${body}(?![A-Za-z0-9_-])`, "g");
 const ANY = WORD(SECRET_PROGRAM);
-/** `ls` ends its shell word and takes no arguments: what may follow is the end, a redirection, a separator or a closing
- *  quote (Claude Code's `eval '…'`). `agentrun-secret ls --keys A; touch x` is not a list, so it is refused. */
-const LS = new RegExp(`(?<![A-Za-z0-9_-])${SECRET_PROGRAM}\\s+ls(?=[ \\t]*(?:$|[0-9]*[<>]|[;&|)\\n\\r'"\`]))`, "g");
+/** `ls` ends its shell word and takes no arguments: what may follow is the end, a redirection, a separator, a closing
+ *  quote (Claude Code's `eval '…'`) or a comment. `agentrun-secret ls --keys A; touch x` is not a list, so it is
+ *  refused. */
+const LS = new RegExp(`(?<![A-Za-z0-9_-])${SECRET_PROGRAM}\\s+ls(?=[ \\t]*(?:$|[0-9]*[<>]|[;&|)\\n\\r'"\`])|[ \\t]+#)`, "g");
 const EXEC = new RegExp(`(?<![A-Za-z0-9_-])${SECRET_PROGRAM}\\s+exec\\s+--keys(?:\\s+|=)(${NAME}(?:,${NAME})*)\\s+--(?=\\s)`, "g");
 
 /** What a pane is told when it uses the command any other way. */
