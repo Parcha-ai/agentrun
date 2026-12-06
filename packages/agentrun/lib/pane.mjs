@@ -191,7 +191,8 @@ export function capKeptLine(say, runId, asked, kept) {
 
 /** Says capKeptLine for `runId`, a run this command attaches to without starting it, when --max-cost-usd `cap` was given:
  *  the run read for its cap (`cost.cap_usd`, absent when it has none), for CAP_READ_MS at most. No cap given: no read,
- *  nothing said. */
+ *  nothing said. The line said, for the command to say again once its TUI is gone (a TUI clears the screen it starts on,
+ *  as agy does), else undefined. */
 export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   if (cap === undefined) return;
   const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(CAP_READ_MS) }).catch(() => undefined);
@@ -199,6 +200,7 @@ export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   const kept = !read?.answer ? undefined : typeof capUsd === "number" ? capUsd : null;
   const line = capKeptLine(say, runId, cap, kept);
   if (line) io.stderr.write(`${line}\n`);
+  return line;
 }
 
 /** The server's socket for `base` (http or https). */
