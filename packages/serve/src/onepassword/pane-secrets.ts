@@ -13,6 +13,15 @@ export interface PaneSecrets {
   /** `names`' values for one command, in its environment; or, when any is not granted or has no value, why (every one
    *  named) and the fix, in one line, and nothing is run. */
   grant(names: readonly string[]): Promise<{ env: Record<string, string> } | { refused: string }>;
+  /** Every value a command of the pane was given so far, and every value prime read: what the pane's views cut
+   *  (screen-mask.ts). */
+  shown(): readonly string[];
+  /** Reads the value of every name granted to the pane's agent, before the claim serves anything, to cut it from the
+   *  start: a command of an earlier claim or run may have saved one in the agent's workspace, which outlives both, where
+   *  a plain read would show it. Each is carried into the run's redactor and cut from the pane's views; none is given to
+   *  a command (a command still asks), and none is on the timeline, which names what commands were given. Never
+   *  rejects: what it could not read is named in `unread`. */
+  prime(): Promise<{ held: string[]; unread: string[] }>;
 }
 
 export type PaneSecretsDeps = {
@@ -33,7 +42,21 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   // Each name's last outcome on the timeline: a line when it changes (a first grant, a refusal, a grant again), never at
   // every command that asks for it again.
   const audited = new Map<string, string>();
+  const given = new Set<string>();
+  const held = new Set<string>();
   return {
+    shown: () => [...new Set([...given, ...held])],
+    async prime() {
+      try {
+        const granted = grantedTo(await readGrants(deps.settings), deps.agentId);
+        if (!granted.size) return { held: [], unread: [] };
+        const got = await resolveSlots(Object.fromEntries(granted), { lease: deps.lease(), carry: deps.carry, to: PANE_TO });
+        for (const value of Object.values(got.values)) held.add(value);
+        return { held: Object.keys(got.values).sort(), unread: Object.keys(got.refused).sort() };
+      } catch {
+        return { held: [], unread: ["(the grants could not be read)"] };
+      }
+    },
     async names() {
       return [...grantedTo(await readGrants(deps.settings), deps.agentId).keys()].sort();
     },
@@ -51,6 +74,8 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       if (changed.length) deps.audit(changed);
       const refused = Object.entries(got.refused);
       if (refused.length) return { refused: `1Password refused ${refused.map(([name, why]) => `${name} (${why})`).join(", ")}: its owner checks the connection and each grant's reference in ${GRANTS_PAGE}` };
+      // Each value is cut from what the pane is shown before the command that gets it runs.
+      for (const value of Object.values(got.values)) given.add(value);
       return { env: got.values };
     },
   };
