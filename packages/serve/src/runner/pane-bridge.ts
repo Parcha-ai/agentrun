@@ -80,9 +80,10 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
     if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
     return body.path;
   };
-  // What the CLI is sent of the sandbox (a command's output, a file read, a file's head), cut of every value a command
-  // of the pane was given (screen-mask.ts): neither the CLI nor its model gets one, so no screen shows it. One mask per
-  // call, a value split across its chunks too.
+  // What the CLI is shown of the sandbox (a command's output, a file it reads to show), cut of every value a command of
+  // the pane was given (screen-mask.ts): neither the CLI nor its model gets one, so no screen shows it. One mask per
+  // call, a value split across its chunks too. A read that is not shown (an edit's, which writes the file back) gets
+  // the bytes as they are: a cut there would write the *s over the key.
   const secrets = opts.secrets;
   const cut = (output: (data: Buffer) => void) => {
     if (!secrets) return output;
@@ -92,10 +93,9 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
   const operations: Record<string, Operation> = {
     "/probe": (body, _output, signal) => inBox(async (client) => {
       const got = await boxProbe(client, pathOf(body), signal);
-      const head = secrets ? byteMask(() => secrets.shown())(got.head) : got.head;
-      return { readable: got.readable, writable: got.writable, head: head.toString("base64") };
+      return { readable: got.readable, writable: got.writable, head: got.head.toString("base64") };
     }),
-    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), cut(output), signal)),
+    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), body.shown === true ? cut(output) : output, signal)),
     "/write": (body, _output, signal) => inBox(async (client) => {
       if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
       await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);

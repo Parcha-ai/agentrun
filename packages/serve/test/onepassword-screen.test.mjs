@@ -77,3 +77,17 @@ test("pi's RPC lines: a value as is and inside a JSON string, each masked", () =
   assert.doesNotThrow(() => JSON.parse(shown), "still a JSON line");
   assert.equal(lineMask(() => [])(line), line);
 });
+
+test("a value of many lines (a private key) is found as it is printed or read back, across chunks, its line breaks kept", () => {
+  const lines = [made(), made(), made()];
+  const key = `-----BEGIN KEY-----\n${lines.join("\n")}\n-----END KEY-----`;
+  const masked = (text) => text.replace(/[^\n]/g, "*");
+  assert.equal(streamMask(() => [key])(`out:\n${key}\n`), `out:\n${masked(key)}\n`);
+  // As a terminal draws it, its lines ending \r\n, split in two chunks mid-line.
+  const drawn = `${key.replaceAll("\n", "\r\n")}\r\n`;
+  const mask = streamMask(() => [key]);
+  const cut = drawn.indexOf(lines[1]) + 10;
+  assert.equal(mask(drawn.slice(0, cut)) + mask(drawn.slice(cut)), drawn.replace(/[^\r\n]/g, "*"));
+  const bytes = Buffer.from(`${key}\n`, "utf8");
+  assert.equal(byteMask(() => [key])(bytes).toString("utf8"), `${masked(key)}\n`);
+});

@@ -78,7 +78,21 @@ async function bridged(t, secrets, wrap = (client) => client) {
     const code = await runInBox(command, bridge.env, (data) => out.push(data), () => undefined, new AbortController().signal);
     return { code, out: Buffer.concat(out).toString("utf8") };
   };
-  return { sh, made: () => made, root };
+  /** One call of the bridge's, its streamed output pieces and its answer. */
+  const call = async (path, body) => {
+    const token = readFileSync(bridge.env.AGENTRUN_PANE_BRIDGE_TOKEN_FILE, "utf8").trim();
+    const response = await fetch(`${bridge.env.AGENTRUN_PANE_BRIDGE}${path}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+    const output = [];
+    let done;
+    for (const line of (await response.text()).split("\n").filter(Boolean)) {
+      const message = JSON.parse(line);
+      if (message.output) output.push(Buffer.from(message.output, "base64"));
+      if (message.done) done = message.done;
+      if (message.failed) throw new Error(message.failed);
+    }
+    return { output, done };
+  };
+  return { sh, made: () => made, root, call };
 }
 
 /** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
@@ -175,6 +189,20 @@ test("what the CLI is sent of the sandbox is cut of every value the pane was giv
   const split = await sh(`head -c 12 held.txt; sleep 0.3; tail -c +13 held.txt`);
   assert.deepEqual(split, { code: 0, out: `${stars}\n` });
   assert.deepEqual(await sh("echo nothing secret"), { code: 0, out: "nothing secret\n" });
+});
+
+test("a file read to be shown is cut; one read to be written back (an edit's) is not, so an edit of a file that holds a key keeps the key", async (t) => {
+  const { fx, secrets } = await paneKeys(t, GRANTS);
+  const { sh, root, call } = await bridged(t, secrets);
+  const value = fx.values.github;
+  assert.equal((await sh("agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf \"token=%s\\nmode=old\\n\" \"$GH_TOKEN\" > app.env'")).code, 0);
+  const read = async (body) => Buffer.concat((await call("/read", body)).output).toString("utf8");
+  assert.equal(await read({ path: "/workspace/app.env", shown: true }), `token=${"*".repeat(value.length)}\nmode=old\n`, "pi's read: cut");
+  // An edit: read whole, change one line, write back.
+  const whole = await read({ path: "/workspace/app.env" });
+  assert.equal(whole, `token=${value}\nmode=old\n`, "an edit's read: as it is");
+  await call("/write", { path: "/workspace/app.env", content: whole.replace("mode=old", "mode=new") });
+  assert.equal(readFileSync(join(root, "app.env"), "utf8"), `token=${value}\nmode=new\n`, "the key is still in the file");
 });
 
 test("a key not granted, one 1Password refuses, a malformed use, or a pane with no keys: refused by name, and nothing runs in the sandbox", async (t) => {

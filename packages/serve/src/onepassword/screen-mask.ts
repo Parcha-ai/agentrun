@@ -75,13 +75,17 @@ function wholes(text: string, forms: readonly string[], marks: Set<number>, at: 
   }
 }
 
+/** A form as a stream mask looks for it: what a person sees of it, so a value of many lines (a private key) is found
+ *  as its output is, past its own line breaks and the spaces that start its lines. */
+const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }).text;
+
 /** A stream mask over text of `encode`'s alphabet: one per stream, chunk by chunk. */
 function chunks(values: () => readonly string[], encode: (form: string) => string): (chunk: string) => string {
   const scan: Scan = { mode: "text", afterBreak: false };
   /** The values the last chunk ended part way into: each form, and how much of it came. */
   let open: { form: string; at: number }[] = [];
   return (chunk) => {
-    const forms = formsOf(values(), encode);
+    const forms = [...new Set(formsOf(values(), encode).map(seenForm))].filter((form) => form.length >= MIN_SECRET);
     const seen = visible(chunk, scan);
     if (!forms.length) {
       open = [];
