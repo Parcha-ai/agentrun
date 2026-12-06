@@ -53,7 +53,7 @@ test("references resolve by name (any case) or ID, with a section; each one that
     "op://Panes/GitHub Token/API/token",
     "op://Shared/Sentry/credential",
     "op://Panes/Linear/credential?attribute=id",
-    "op://Ops/Northflank/credential",
+    "op://Ops/Deploy Host/credential",
     "op://Panes/Nope/credential",
     "op://Panes/Linear/nope",
     "op://Panes/Twin/credential",
@@ -67,7 +67,7 @@ test("references resolve by name (any case) or ID, with a section; each one that
     "op://Shared/Sentry/credential": { value: fx.values.shared },
     "op://Panes/Linear/credential?attribute=id": { value: "credential" },
     // A vault the token can't read is not found, as 1Password answers a service account.
-    "op://Ops/Northflank/credential": { refused: "no vault of that name or ID that the service account can read" },
+    "op://Ops/Deploy Host/credential": { refused: "no vault of that name or ID that the service account can read" },
     "op://Panes/Nope/credential": { refused: "no item of that name or ID in the vault" },
     "op://Panes/Linear/nope": { refused: "no field of that name or ID in the item" },
     "op://Panes/Twin/credential": { refused: "more than one item has that name: use its ID" },
