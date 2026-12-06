@@ -1482,6 +1482,8 @@ test("a pane's model request is judged by the cap's rule before it is sent: one 
   await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the stand-in went on past its refused request: ${said()}`);
   assert.equal(requests.length, 0, `no request reached the model: ${requests.join(" | ")}`);
   assert.deepEqual((await entries()).filter((e) => e.kind.startsWith("runner.")), [], "nothing booked for a request never sent");
+  // Refused as the cap's, by its code: what a CLI's proxy answers the cap's refusal by (agy's in plain words).
+  assert.match(said(), /model: model proxy \([^)]*\): refused \{[^\n]*"code":"spend_cap_reached"/, `the refusal carries the cap's code: ${said()}`);
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 0.0000001 } });
   await until(async () => (await server.commands(RUN, 0)).find((one) => one.kind === "raise")?.refused, `a lower cap is refused: ${said()}`);
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
@@ -1582,6 +1584,14 @@ for (const [how, instructions, ends, rule] of [
     await until(() => requests.length === 2 || /spend_cap_reached/.test(said()), "the waiting request judged again once the first was booked", 10_000).catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
     if (requests.length === 1) assert.match(said(), /this run has spent \$[0-9.]+ of its \$0\.02 cap/, "refused in words of what the run spent");
     assert.doesNotMatch(said(), /for steps still running/, "never for a hold still counted");
+    // A request sent is answered whole, and booked only once its answer is read: wait for that before reading the books.
+    if (requests.length === 2) {
+      await until(async () => {
+        const all = await entries();
+        const second = all.find((e) => e.kind === "runner.request" && e.data.turn !== first.data.turn);
+        return second && all.some((e) => e.kind === "runner.turn" && e.data.turn === second.data.turn);
+      }, "the request sent once the first was booked is booked for its answer").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    }
     const asked = (await entries()).filter((e) => e.kind === "runner.request");
     const turns = (await entries()).filter((e) => e.kind === "runner.turn");
     assert.deepEqual(asked.map((e) => e.data.turn), turns.map((e) => e.data.turn), `every request admitted is booked, none left holding: ${await state()}`);

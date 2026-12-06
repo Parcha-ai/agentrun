@@ -6,6 +6,7 @@ import { RunError } from "@/components/RunError";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { HarnessName } from "@/components/HarnessIcon";
 import { SecretRow } from "@/components/SecretRow";
+import { SecretGrants } from "@/components/SecretGrants";
 import { ListSkeleton } from "@/components/Skeleton";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
@@ -135,6 +136,7 @@ export function KeysPage({ v2, onChange, writable, whyNot = "sign_in", plan, har
               <ul className="border">{g.kind === "model" && plan}{g.keys.map(row)}</ul>
             </SettingsSection>
           ))}
+          {groups.some((g) => g.kind === "vault") && <SecretGrants v2={v2} writable={writable} />}
           {harnesses && <WhatRunsHere harnesses={harnesses} />}
         </div>
       </div>

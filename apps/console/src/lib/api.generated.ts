@@ -704,6 +704,7 @@ export interface components {
       at_rest: "sealed";
       harnesses: string[];
       composio_key_envs?: string[];
+      composio_max_tools?: number;
       composio_per_run: boolean;
     };
     tool_permissions?: boolean;
@@ -865,6 +866,7 @@ export interface components {
   };
   MessageCreate: {
     content: string;
+    question_asked_at?: string;
     said?: string;
     learn?: boolean;
     model_key?: string;
@@ -4059,6 +4061,16 @@ export interface operations {
       learning: unknown;
     };
   };
+  getSecretGrants: {
+    body: never;
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
+    };
+  };
   getSlack: {
     body: never;
     answer: {
@@ -6616,6 +6628,22 @@ export interface operations {
     };
     answer: {
       hosts: string[];
+    };
+  };
+  putSecretGrants: {
+    body: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
+    };
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
     };
   };
   putToolSettings: {

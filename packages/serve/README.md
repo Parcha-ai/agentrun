@@ -3372,6 +3372,60 @@ read, so a server with no 1Password never loads it. `AGENTRUN_1PASSWORD_FAKE=<fi
 the SDK's own shapes and error classes instead (`src/onepassword/fake.ts` documents the fixture): for tests and for
 trying it with no vault. Swapping the fake for 1Password is unsetting that variable and saving a real token.
 
+#### References in an MCP server's headers
+
+An MCP server's saved headers (`auth.type` `headers`, or a `bearer` token) may hold 1Password references in place of
+values. The server keeps the references, never a value, and resolves them each time it sends them:
+
+```sh
+curl -X PUT "$BASE/v2/settings/mcp-servers/linear" -H 'content-type: application/json' --cookie "$OWNER" \
+  -d '{"url": "https://mcp.linear.app/mcp", "auth": {"type": "headers", "headers": {
+        "Authorization": "Bearer op://Agents/Linear/credential",
+        "X-Region-Key": "op-env://<environment-id>/REGION_KEY"}}}'
+```
+
+- A header's value is a reference whole (`op://vault/item[/section]/field`, 1Password's own syntax with its
+  `?attribute=` and `?ssh-format=` queries, or `op-env://<environment-id>/<VARIABLE>` for a variable of a 1Password
+  Environment), or `Bearer ` and a reference. Anything else is a value, sent as it is.
+- Only the owner's session saves a reference, on a shared server. The API token, a workspace's server, a `per_run`
+  server, a `github_app` server's headers and a run's `mcp_auth` are refused one in words: there, it would let whoever
+  sends it read the vault.
+- The save and a preview list the server's tools with the values, resolved on the server for that one listing. A
+  reference 1Password refuses refuses the save, by header name.
+- A run's claim resolves them as it opens the server, then again at each call. Values are held in the runner's memory
+  for that claim alone, at most 5 minutes before they are read again, and dropped when the claim ends; each is cut from
+  the run's journal and what it shows from the first byte. An Environment is read once a claim, and only the variables
+  named are kept.
+- The run's timeline has one row per header the first time it is granted or refused, by name only:
+  `Granted authorization from 1Password (mcp:linear)`, or `Refused …: <why>`.
+- Fail closed: a token 1Password refuses (revoked, expired) or 1Password out of reach drops every value the claim
+  holds, and the server's next call is refused unsent, naming each header and why; it is tried again 30 s later. A
+  rate limit refuses what the claim does not hold yet and keeps what it does. A value shorter than 8 characters is
+  refused: it could not be cut from what the run writes.
+
+#### Keys for a pane's commands
+
+The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/secret-grants` with
+`{"grants": [{"agent": "<agent id, or *>", "name": "GH_TOKEN", "reference": "op://Agents/GitHub/token"}]}`, or the
+**Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
+changes the list. An agent's own grant of a name wins over one to every agent.
+
+In a pane (pi, Claude Code, agy), a command asks for granted names:
+
+```sh
+agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
+agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- ./sync.sh | tee out.txt
+agentrun-secret ls        # the names granted to this agent
+```
+
+The pane's tool bridge finds `agentrun-secret exec --keys … --` in the command it is sent, reads the values through the
+run's claim, and runs the command in the sandbox with them in that process's environment alone: never in the CLI's
+environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
+run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
+(`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
+`agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
+and are not covered yet.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of
@@ -3519,7 +3573,8 @@ What can go wrong, told apart:
 - `424 upstream_failed`: the server could not be reached, did not answer within 15 s (30 s for the whole listing),
   answered 5xx or more than 4 MiB at once, or failed to list its tools; `details.status` is its HTTP status, if any.
 
-A server is kept with at most 500 tools and 1 MiB of tool names, descriptions and schemas: past either, the listing
+A server is kept with at most 2000 tools and 4 MiB of tool names, descriptions and schemas (room for a whole Composio
+toolkit as large as GitHub's 1,332 actions): past either, the listing
 stops at that page and the answer is `422 input_invalid` (field `url`, reason `too_many_tools` or `tools_too_large`),
 naming the limit and how many tools were read.
 
@@ -4515,7 +4570,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. |
 | `GET /runs/{id}` | The run: its revision, kind, status, state, result, error, `pending` (this server's own, `pending/1`: what a waiting run waits on, by `kind`: `{kind: "question", question, asked_at}` for a question it asked a person (a backend that sets the question a deadline adds `expires_at`; this server sets none); `approval` for a tool call held for a person's approval, with the tool, its arguments and its price; `budget` for a run paused at its cap ([a run paused at its cap](#a-run-paused-at-its-cap)); `{kind: "browser", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner in its browser; or `{kind: "computer", computer: "desktop" \| "phone", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner on its desktop or phone; else null, a stopped turn's included) and cost (`basis` `reported`, `estimate` or `unpriced`, with its model requests' `tokens`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis); $0 before its first model request, a cancelled run's included). |
 | `GET /runs/{id}/timeline` | JSON pages with the change-number cursor (`after`, `next_after`, `reset`, `drop`, `has_more`, `final`, `wait_ms` long poll, and this server's own `limit`, 1 to 500 rows a page, default 500), or server-sent events with `Accept: text/event-stream` (`id` is the cursor, `Last-Event-ID` resumes). Rows sort by `seq`; the usage row (`Cost so far`), the run's running total, is always the last row, and moves to the end when a row comes after it. Beside the rows, `in_flight`: what a live run waits on now, each model request sent and not answered (from its booking's `runner.request`, stamped `at` when it left) and each tool call not returned, from when it was sent; empty once the run is final. A request sent or answered is a change of the page, as a row is. |
-| `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run, an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. |
+| `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run, an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. A client that answers one question (a form it showed for it) sends that question's `pending.asked_at` as `question_asked_at` (`messagequestion/1`): the message is then that answer or nothing, `412 precondition_failed` with `details.reason` `question_not_pending` once the run waits on another question or none (answered meanwhile, here or in the console), never a steer or a follow-up; it is checked in the message's write turn, so two answers to one question sent to this server at once write one. |
 | `POST /runs/{id}/stop`, `POST /runs/{id}/cancel` | Stop ends an agentic run's turn and leaves the run `input_required` and idle. Cancel ends a run `cancelled` once its process has exited. |
 | `POST /runs/{id}/archive`, `POST /runs/{id}/unarchive` | [Archiving](#archiving) one run. Answers the run, with `archived_at`. |
 | `GET /runs/{id}/files`, `GET /runs/{id}/files/{path}` | The files under the run's `work/`, raw, one byte range at a time on asking (`Range`, `206`); and its screen recordings under `recordings/` ([A video of each run](#computers)). |
@@ -4539,7 +4594,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET` and `POST /triggers`, `GET`, `PATCH` and `DELETE /triggers/{id}`, `POST /triggers/{id}/fire`, `GET /triggers/{id}/firings`, `POST` and `PUT /triggers/{id}/secret`, `POST /hooks/{id}` (no token: [signed](#webhook-triggers)) | [Schedules](#schedules), this server's own routes (`x-agentrun-serve: "trigger/1"`): schedules that start an agent's capped runs, each firing once, and their history. |
 | `GET /templates`, `POST /templates/{name}/apply` | [Templates](#templates), this server's own routes (`x-agentrun-serve: "templates/1"`): the template packages it ships, and an apply that makes one's agent and triggers, all or nothing. |
 | `GET /marketplace/templates` | [Templates](#templates), this server's own route (`x-agentrun-serve: "marketplace/1"`): marketplace.agentrun.ai's templates as this server read them, each with the package here that it is. |
-| `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`initialize`, `ping`, `tools/list`, `tools/call`), answered as JSON, stateless. Its ten tools call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
+| `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`server/discover`, `tools/list`, `tools/call`, and the Tasks extension's `tasks/get`, `tasks/update` and `tasks/cancel`, at protocol 2026-07-28, with no handshake; `initialize`, `ping`, `tools/list`, `tools/call` at the 2025 and 2024 revisions), answered as JSON, stateless. Its ten tools (fifteen under `AGENTRUN_MCP_COMPUTERS=1`) call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
 | `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
 
 Quotes answer `501 unsupported_here` naming the feature. Home export and import (`GET` and `PUT /agents/{id}/home`) and
@@ -5380,7 +5435,37 @@ server's root and without a credential, is the API in brief ([`src/llms.txt`](sr
 server's.
 
 `POST /v2/mcp` is the MCP endpoint: Streamable HTTP in its simplest form, one JSON-RPC message per POST answered as JSON,
-with no stream and no session. Its ten tools:
+with no stream and no session. It speaks protocol revision 2026-07-28 and the ones before it (2025-11-25, 2025-06-18,
+2025-03-26, 2024-11-05). A 2026-07-28 request needs no handshake: it names its version and its client's capabilities in
+its `_meta`, and its `MCP-Protocol-Version`, `Mcp-Method` and (for `tools/call`) `Mcp-Name` headers say what its body
+says, else it is `400` `HeaderMismatch` (-32020). `server/discover` answers the versions, the capabilities (`tools`, and
+`extensions`: the Tasks extension, below) and the instructions; it and `tools/list` say a client may keep them for an
+hour (`ttlMs`, `cacheScope` `public`). Each 2026-07-28 result is `resultType` `complete` and names this server in its
+`_meta`; a method the endpoint lacks there (`initialize` and `ping` among them) is `404`. A version it does not speak is
+`400` `UnsupportedProtocolVersion` (-32022), listing those it does. An older client opens with `initialize`, which agrees
+its version (else 2025-11-25), and is answered as before. `whoami` and `runs_files` declare an `outputSchema`; the
+others' structured content is their route's JSON.
+
+A 2026-07-28 client that declares the [Tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview)
+(`io.modelcontextprotocol/tasks` in its `clientCapabilities.extensions`) gets `runs_start`'s run as a task:
+`resultType` `task`, `taskId` `run:<run_id>`, `ttlMs` null (a run is kept until it is deleted) and the run's
+`poll_after_ms` as `pollIntervalMs`. A task is the run itself, read through the run routes with the caller's token, never
+a record of its own. `tasks/get` says `working` while it runs; `completed` with `runs_get`'s answer as its `result` once
+it ends (a failed run too, its result marked `isError`, as the extension keeps `failed` for JSON-RPC errors); and
+`cancelled`. A run's question is `input_required`, its `inputRequests` a form for the answer when the client declares
+`elicitation`, which `tasks/update` sends as the answer to that question alone (`question_asked_at`): an answer that
+lands after the question was answered (another update, or the console) is acknowledged and dropped, and any other
+refusal of the message (a blank answer, one too long) is the update's error, `-32602` with the route's `code` in its
+`data`. An approval, a spend cap, or a hand-back the agent asked for in its browser or on its desktop or phone is a URL
+to the run's page when it declares `elicitation.url`; a wait it can show neither way stays `working`, its
+`statusMessage` saying what the run waits on and how it is settled (a hand-back: what to do, when it is done, and its
+hand-back route). A workflow run a person paused stays `working`, its `statusMessage` saying how it is resumed.
+`tasks/cancel` cancels the run; one that already ended is acknowledged, and a refusal of the cancel (a run only its own
+application can stop, an SDK run or a CLI session's, is `409` `not_continuable`) is its error, `-32602` with the
+route's `code` in its `data`. Each takes the task id as its `Mcp-Name`; an unknown task is `-32602`, and a
+caller that does not declare the extension is `400` `MissingRequiredClientCapability` (-32021). A client that does not
+declare it gets the queued run, as before. Its ten tools (and the five computer tools under `AGENTRUN_MCP_COMPUTERS=1`,
+below):
 
 | Tool | Routes |
 | --- | --- |
@@ -5399,6 +5484,8 @@ run is started, then polled with `runs_get`; no call is held open for one, and a
 `input_required` state, for `runs_respond` or a person in the console. The endpoint takes the Bearer token only (the
 page's session cookie is never taken there), refuses a browser `Origin` other than this server's own, and on loopback
 refuses a `Host` that is not a loopback name, as every route does.
+
+**Computer tools: `AGENTRUN_MCP_COMPUTERS=1`.** Off by default. On, the endpoint adds five tools that get a client a held computer from the best provider here and let it go: `computers_providers` (Settings → Computers' ready providers, ranked by measured boot time, round trip and price), `computers_start` (an inline run with `hold: true`, falling back to the next pick when one is at capacity), `computers_call` (`POST /runs/{id}/computer/call`), `computers_list` and `computers_release`. Every token gets a computer on this server's provider accounts, so turn it on only where every token holder may spend them. Off, `tools/list` names none of them and a call of one is answered as an unknown tool.
 
 ```sh
 claude mcp add --transport http agentrun "$AGENTRUN_BASE_URL/mcp" --header "Authorization: Bearer $AGENTRUN_API_KEY"
