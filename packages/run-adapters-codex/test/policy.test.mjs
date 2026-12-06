@@ -738,9 +738,10 @@ test("a Codex request whose hidden reasoning (a short summary) came before 8,000
   const reports = [];
   let reported;
   const done = new Promise((resolve) => (reported = resolve));
-  // The provider holds the stream open after the text, until the proxy aborts it (the client left).
+  // The provider holds the stream open after the text, until the proxy aborts it (the client left). A speed no model
+  // reaches: its stop comes at once, and the budget its summary left counts whole.
   const p = await startModelProxy({
-    policy: codexPolicy({ model: 'session-model', tools: ['lookup'] }),
+    policy: { ...codexPolicy({ model: 'session-model', tools: ['lookup'] }), outputTokensPerSecondMost: () => 1e12 },
     hooks: { beforeRequest: async () => {}, afterRequest: async (u) => { reports.push(u); reported(); } },
     model: 'session-model',
     origin: 'https://provider.invalid',

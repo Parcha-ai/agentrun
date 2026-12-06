@@ -50,7 +50,7 @@ const UNREADABLE = "can't be opened: paste it again";
 
 /** The keys page's groups, in order: the model providers' keys, then the tools'. `label` is the heading here, and how
  *  words elsewhere name the group ("Settings → Model keys"). */
-export const KEY_GROUPS = [{ kind: "model", label: "Model keys" }, { kind: "tool", label: "Tool keys" }] as const;
+export const KEY_GROUPS = [{ kind: "model", label: "Model keys" }, { kind: "tool", label: "Tool keys" }, { kind: "vault", label: "Vaults" }] as const;
 
 /** The word on a model key, said wherever the console asks for one: an OpenRouter key runs every model, Jev included. */
 export const KEY_ADVICE = "We recommend an OpenRouter key with a dollar cap and an expiration date. Do not share this key with anyone.";
@@ -90,7 +90,9 @@ export function KeysPage({ v2, onChange, writable, whyNot = "sign_in", plan, har
   const reenter = view.reenter;
   // The model providers' keys first, then the tools': a group with no key listed is left out, and a lone group needs no
   // heading.
-  const groups = KEY_GROUPS.map((g) => ({ ...g, keys: view.keys.filter((k) => (k.kind === "model") === (g.kind === "model")) })).filter((g) => g.keys.length);
+  // A server older than the vault row names no `vault` kind: each row goes in its own kind's group, and an unknown kind in Tool keys.
+  const groupOf = (kind: string) => (KEY_GROUPS.some((g) => g.kind === kind) ? kind : "tool");
+  const groups = KEY_GROUPS.map((g) => ({ ...g, keys: view.keys.filter((k) => groupOf(k.kind) === g.kind) })).filter((g) => g.keys.length);
   const row = (k: ToolKey) => (
     <KeyRow key={k.id} tool={k} writable={writable} again={!!reenter && k.fields.some((f) => f.stored_unreadable || reenter.fields.includes(f.name))}
       open={open?.id === k.id ? open.mode : null} problem={problem?.id === k.id ? problem : null}
@@ -180,7 +182,7 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
             {again && <Chip tone="warning">enter again</Chip>}
           </p>
           <p className="mt-1.5 font-mono text-small text-muted-foreground">
-            {k.kind === "model" ? "Model provider" : `Unlocks ${k.unlocks.join(", ")}`}
+            {k.kind === "model" ? "Model provider" : k.kind === "vault" ? "Service account: no run is handed it; runs get only the values granted to them" : `Unlocks ${k.unlocks.join(", ")}`}
             {/* A key no harness reads (one only a decision provider uses) names no harnesses, not an empty list. */}
             {k.harnesses.length > 0 && <> · {k.harnesses.length === 1 ? "Harness" : "Harnesses"} {k.harnesses.map((h, i) => <span key={h}>{i ? ", " : ""}<HarnessName harness={h} /></span>)}{k.harnesses.length === 1 && " only"}</>}
           </p>
