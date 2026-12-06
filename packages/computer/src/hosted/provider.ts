@@ -2051,10 +2051,17 @@ export class HostedProvider implements ComputerProvider {
 			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
-			// Every computer this provider lists recording a mount of the same folder: the takeover's boxGone.
+			// Every computer this provider lists recording a mount of the same folder, with or without the view at /ws (a
+			// box of that folder made before the view, or without it, holds it just the same): the takeover's boxGone.
 			holders: async () => {
-				const listed = await this.list({ [MOUNT_LABEL]: archilLabels(mount)[MOUNT_LABEL]! }, signal ? { signal } : {});
-				return listed.ok ? ok(listed.value.map((one) => one.ref)) : listed;
+				const { view: _view, ...bare } = mount;
+				const refs: ComputerRef[] = [];
+				for (const one of [bare, { ...bare, view: true }]) {
+					const listed = await this.list({ [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! }, signal ? { signal } : {});
+					if (!listed.ok) return listed;
+					for (const { ref } of listed.value) if (!refs.some((seen) => seen.id === ref.id)) refs.push(ref);
+				}
+				return ok(refs);
 			},
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),

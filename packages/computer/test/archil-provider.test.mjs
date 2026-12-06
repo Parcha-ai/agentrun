@@ -679,6 +679,17 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	noToken(attached.spec, "the attached spec");
 	made(await provider.release(computer, "delete"));
 
+	// A box of the same folder made without the view (before it, or apart from it) still holds the folder: boxGone is
+	// false while it is listed, whatever its label says of /ws.
+	let tries = 0;
+	const { provider: p3 } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+	const { view: _view, ...bare } = PANE;
+	const older = made(await p3.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
+	const seen = [];
+	made(await p3.create(spec, { requestId: `req-${++requests}`, archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), { ok: true, value: undefined }) }).then(async (one) => (one.ok ? (await p3.release(one.value, "delete"), one) : one)));
+	assert.deepEqual(seen, [false], "the box without the view is listed as a holder");
+	made(await p3.release(older, "delete"));
+
 	// No takeover given: a held folder is refused, and nothing is forced.
 	const { vendor: v2, provider: p2 } = await setup({}, { host: { ...QUIET.host, archil: { mount: { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } } } });
 	const refused = await p2.create(spec, { requestId: `req-${++requests}` });

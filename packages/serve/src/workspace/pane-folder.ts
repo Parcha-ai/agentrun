@@ -87,16 +87,26 @@ async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string): Prom
   return undefined;
 }
 
+/** How long a pane's start waits for one folder's instructions on the workspace disk (instructionLayers). */
+export const LAYER_MS = 5_000;
+
 /** The instruction layers people write on a workspace disk, read at a pane's claim: the workspace's desk/AGENTS.md and
- *  agent `agentId`'s agents/<agent>/AGENTS.md (each CLAUDE.md where there is no AGENTS.md). A layer that can't be read
- *  is said on `log` and left out: the pane starts with the others. */
-export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void): Promise<{ workspace?: string; agent?: string }> {
+ *  agent `agentId`'s agents/<agent>/AGENTS.md (each CLAUDE.md where there is no AGENTS.md). A layer that can't be read,
+ *  or isn't read within `ms`, is said on `log` and left out: the pane starts with the others, never held by a slow disk. */
+export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS): Promise<{ workspace?: string; agent?: string }> {
   const read = async (folder: string): Promise<string | undefined> => {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      return await layerOf(disk, folder);
+      const late = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), ms); });
+      const got = await Promise.race([layerOf(disk, folder), late]);
+      if (got !== "late") return got;
+      log(`the instructions in ${folder}/ on the workspace disk were not read in ${ms} ms, so the pane starts without them`);
+      return undefined;
     } catch (error) {
       log(`the instructions in ${folder}/ on the workspace disk could not be read, so the pane starts without them: ${error instanceof Error ? error.message : String(error)}`);
       return undefined;
+    } finally {
+      clearTimeout(timer);
     }
   };
   const [workspace, agent] = await Promise.all([read("desk"), read(agentFolderKey(agentId))]);

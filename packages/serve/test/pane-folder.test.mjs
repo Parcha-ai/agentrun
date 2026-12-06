@@ -105,4 +105,12 @@ test("instructionLayers: the workspace's desk/AGENTS.md and the agent's agents/<
   const failing = diskOf({ [`${agentFolder}/AGENTS.md`]: "mine" }, { broken: "desk/" });
   assert.deepEqual(await instructionLayers(failing, "claude", (line) => lines.push(line)), { agent: "mine" });
   assert.match(lines.join("\n"), /desk\/ on the workspace disk could not be read, so the pane starts without them: Archil answered 503/);
+
+  // A disk that never answers holds the pane's start no longer than the deadline: the late layer is said and left out.
+  const slow = { getRange: (key) => (key.startsWith("desk/") ? new Promise(() => {}) : Promise.resolve({ status: 206, body: Buffer.from("mine") })) };
+  const late = [];
+  const started = Date.now();
+  assert.deepEqual(await instructionLayers(slow, "claude", (line) => late.push(line), 50), { agent: "mine" });
+  assert.ok(Date.now() - started < 2_000, "the start waited past the deadline");
+  assert.match(late.join("\n"), /desk\/ on the workspace disk were not read in 50 ms, so the pane starts without them/);
 });
