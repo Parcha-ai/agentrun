@@ -49,7 +49,13 @@ import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
+import { registerNotSecretWrite } from "./secret-writes.js";
 import { isObject, type Json } from "./validate.js";
+
+// Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
+registerNotSecretWrite("startHeldComputer", "A held computer's start makes a run on the provider keys saved here and writes none.");
+registerNotSecretWrite("callHeldComputer", "A protocol call goes to the held computer and writes no key.");
+registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends its run and writes no key.");
 
 /** What the held computers' routes read beyond the routes: the server's providers (its kind registry's, --faux's under
  *  --faux), each as this server has it now (registryHere: the image its operator names here, namedImage, as a run's

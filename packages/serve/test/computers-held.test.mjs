@@ -107,6 +107,56 @@ test("POST /computers/held with an Idempotency-Key, retried, answers the same co
   assert.equal((await runsLabelled(server)).length, 1, "still no second run");
 });
 
+test("a start's Idempotency-Key and a plain POST /runs under the same key are two keys, in either order: neither answers, releases or cancels the other's run", { timeout: 240_000 }, async (t) => {
+  const { server, seam } = await heldServer(t);
+  const plainBody = { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true };
+  const upHeld = async (runId) => {
+    for (let at = Date.now(); (await server.api("GET", `/runs/${runId}`)).body.computer?.held?.state !== "waiting";) {
+      assert.ok(Date.now() - at < 60_000, `${runId}'s computer came up held`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const asItWas = async (runId) => {
+    const run = (await server.api("GET", `/runs/${runId}`)).body;
+    assert.deepEqual([run.status, run.computer?.held?.state, run.labels ?? {}], ["queued", "waiting", {}], `the plain run is as it was: ${JSON.stringify(run)}`);
+  };
+
+  // (a) The plain run first, then a start under its key: the start makes a computer of its own; its retry answers that.
+  const plain = await server.api("POST", "/runs", plainBody, { "idempotency-key": "job-9" });
+  assert.equal(plain.status, 202, JSON.stringify(plain.body));
+  await upHeld(plain.body.run_id);
+  const held = await server.api("POST", "/computers/held", { kind: "desktop" }, { "idempotency-key": "job-9" });
+  assert.equal(held.status, 201, JSON.stringify(held.body));
+  assert.notEqual(held.body.id, plain.body.run_id);
+  assert.notEqual(held.body.why, "replayed");
+  const again = await server.api("POST", "/computers/held", { kind: "desktop" }, { "idempotency-key": "job-9" });
+  assert.deepEqual([again.status, again.body.id, again.body.why], [201, held.body.id, "replayed"]);
+  await asItWas(plain.body.run_id);
+  assert.equal((await server.api("GET", `/computers/held/${plain.body.run_id}`)).status, 404, "the plain run is no held computer of these routes");
+  assert.equal((await server.api("POST", "/runs", {}, { "idempotency-key": "job-9", "agentrun-replay-only": "true" })).body.run_id, plain.body.run_id, "its key still names the plain run alone");
+
+  // (b) A start first, then POST /runs under its key: nothing is under the raw key, so POST /runs makes (and then
+  // replays) a run of its own, never the held computer's.
+  const first = await server.api("POST", "/computers/held", { kind: "desktop" }, { "idempotency-key": "job-10" });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  assert.equal((await server.api("POST", "/runs", {}, { "idempotency-key": "job-10", "agentrun-replay-only": "true" })).status, 404, "no run is under the raw key");
+  const other = await server.api("POST", "/runs", plainBody, { "idempotency-key": "job-10" });
+  assert.equal(other.status, 202, JSON.stringify(other.body));
+  assert.notEqual(other.body.run_id, first.body.id);
+  const otherAgain = await server.api("POST", "/runs", plainBody, { "idempotency-key": "job-10" });
+  assert.deepEqual([otherAgain.body.run_id, otherAgain.headers.get("idempotent-replayed")], [other.body.run_id, "true"], "POST /runs replays its own run");
+  await upHeld(other.body.run_id);
+  const still = await server.api("GET", `/computers/held/${first.body.id}`);
+  assert.deepEqual([still.status, still.body.state], [200, "waiting"], "the held computer is untouched");
+  const replayed = await server.api("POST", "/computers/held", { kind: "desktop" }, { "idempotency-key": "job-10" });
+  assert.deepEqual([replayed.body.id, replayed.body.why], [first.body.id, "replayed"], "the start's retry still answers its own computer");
+  await asItWas(other.body.run_id);
+  assert.deepEqual(seam.opened, { "faux-desktop": 2, "faux-dial": 2 }, "one computer each: two plain runs, two starts");
+
+  for (const id of [held.body.id, first.body.id]) await server.api("DELETE", `/computers/held/${id}`);
+  for (const id of [plain.body.run_id, other.body.run_id]) await server.api("POST", `/runs/${id}/computer/release`, {});
+});
+
 test("POST /computers/held with wait: false answers 202 at once, and each GET of its id moves the start on until the computer is up", { timeout: 240_000 }, async (t) => {
   const seam = claimSeam(await scratch(t), { full: ["faux-dial"] });
   const { server } = await heldServer(t, { seam });
