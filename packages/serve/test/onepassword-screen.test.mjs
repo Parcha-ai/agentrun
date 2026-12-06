@@ -153,3 +153,37 @@ test("a person's answer to a dialog that went out masked goes back with what the
   assert.equal(dialogAnswer(input, typed, [value]), typed);
   assert.equal(dialogAnswer("not json", typed, [value]), typed);
 });
+
+test("pi's streamed deltas: a value split across a block's text_delta events, at any point, never comes whole to a client that appends them; blocks are kept apart, and a tool call's JSON arguments too", () => {
+  const value = made();
+  const update = (type, contentIndex, delta) => JSON.stringify({ type: "message_update", assistantMessageEvent: { type, contentIndex, ...(delta === undefined ? {} : { delta }) } });
+  const deltasOf = (lines) => lines.map((line) => JSON.parse(line).assistantMessageEvent?.delta ?? "").join("");
+  const text = `the key is ${value}, kept`;
+  for (let cut = 1; cut < text.length; cut++) {
+    const mask = lineMask(() => [value]);
+    const sent = [update("text_start", 0), update("text_delta", 0, text.slice(0, cut)), update("text_delta", 0, text.slice(cut))].map(mask);
+    for (const line of sent) JSON.parse(line);
+    const drawn = deltasOf(sent);
+    assert.equal(drawn.includes(value), false, `cut at ${cut}: ${drawn}`);
+    assert.equal(drawn.length, text.length, "the same length: *s of the value's");
+  }
+  // Two blocks streaming at once (thinking and text): each block's deltas are matched on their own.
+  const mask = lineMask(() => [value]);
+  const half = value.length / 2;
+  const both = [
+    update("thinking_delta", 0, `x ${value.slice(0, half)}`),
+    update("text_delta", 1, "plain "),
+    update("thinking_delta", 0, `${value.slice(half)} y`),
+  ].map(mask);
+  const thinking = both.filter((line) => JSON.parse(line).assistantMessageEvent.contentIndex === 0).map((line) => JSON.parse(line).assistantMessageEvent.delta).join("");
+  assert.equal(thinking.includes(value), false, thinking);
+  assert.equal(JSON.parse(both[1]).assistantMessageEvent.delta, "plain ");
+  // A tool call's arguments, streamed as serialized JSON: the value as JSON writes it, split.
+  const args = JSON.stringify({ command: `echo "${value}"` });
+  const at = args.indexOf(value) + 5;
+  const call = [update("toolcall_delta", 2, args.slice(0, at)), update("toolcall_delta", 2, args.slice(at))].map(lineMask(() => [value]));
+  assert.equal(deltasOf(call).includes(value), false, deltasOf(call));
+  // A block's end carries its whole content: masked as any string.
+  const end = lineMask(() => [value])(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text } }));
+  assert.equal(end.includes(value), false);
+});

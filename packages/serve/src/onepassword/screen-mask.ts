@@ -208,6 +208,11 @@ export function dialogAnswer(request: string, answer: Record<string, unknown>, v
  *  that starts with a quote, once matched across one, would break the line). A line that is not JSON is masked as
  *  text, each value as written and as JSON writes it. */
 export function lineMask(values: () => readonly string[]): (line: string) => string {
+  // pi streams an answer as deltas of each content block (message_update: text_delta, thinking_delta, toolcall_delta,
+  // by contentIndex), which a client appends: a value split across two deltas is whole on its screen. Each block's deltas
+  // go through a stream mask of their own, from its start to its end; the block's end carries its whole content, which
+  // the walk below masks as any string.
+  const blocks = new Map<string, (chunk: string) => string>();
   return (line) => {
     const given = values().filter((value) => value.length >= MIN_SECRET);
     if (!given.length) return line;
@@ -218,6 +223,24 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
       return masked(line, formsOf(given, (form) => form));
     }
     let changed = false;
+    const event = parsed as { type?: unknown; assistantMessageEvent?: { type?: unknown; contentIndex?: unknown; delta?: unknown } } | null;
+    if (event?.type === "message_start" || event?.type === "message_end") blocks.clear();
+    const part = event?.type === "message_update" ? event.assistantMessageEvent : undefined;
+    if (part && typeof part.type === "string" && part.type.includes("_")) {
+      const at = part.type.lastIndexOf("_");
+      const key = `${part.type.slice(0, at)}:${String(part.contentIndex)}`;
+      const step = part.type.slice(at + 1);
+      if (step === "start" || step === "end") blocks.delete(key);
+      else if (step === "delta" && typeof part.delta === "string") {
+        let mask = blocks.get(key);
+        if (!mask) blocks.set(key, (mask = streamMask(values)));
+        const out = mask(part.delta);
+        if (out !== part.delta) {
+          part.delta = out;
+          changed = true;
+        }
+      }
+    }
     const walk = (node: unknown): unknown => {
       if (typeof node === "string") {
         const out = masked(node, given);
