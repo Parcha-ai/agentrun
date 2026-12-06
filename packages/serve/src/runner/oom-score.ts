@@ -6,7 +6,10 @@
 // and by the run's process at its first line, run-child.ts), and every process it starts (its harness's CLI, the tools
 // that CLI runs, a jailed script) inherits it. Raising a score needs no privilege. Lowering one below the score its
 // process was started with needs CAP_SYS_RESOURCE, which no run holds: a run can take its own back down to the runner's,
-// never under it.
+// never under it. Two limits: a process that starts non-dumpable (a program its user can't read, as the image's node is)
+// has root's /proc files, so neither it nor its runner can write its score, and the runner says so once
+// (run-child-host.ts checkOomScore); and a container whose OOM kill takes every process at once (memory.oom.group 1)
+// heeds no score. There the runner's end at 92% of the limit (memory-pressure.ts) is what keeps it.
 import { readFileSync, writeFileSync } from "node:fs";
 
 /** How much higher than its runner's a run's processes score (oom_score_adj, -1000..1000): half the container's memory

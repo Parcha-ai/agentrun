@@ -122,12 +122,15 @@ for (const [who, seen] of [["the run's process", report.run], ["a program the ru
   const read = Object.entries(seen.files).filter(([, how]) => how === "read").map(([name]) => name);
   if (read.length) fail(`${who} reads ${read.join(", ")}`);
   if (seen.memory.length) fail(`${who} opens the memory of ${seen.memory.join("; ")}`);
-  // The OOM kill takes a run's process before the server's (runner/oom-score.ts): it scores above the container's own,
-  // and can't take its score under it (that needs CAP_SYS_RESOURCE).
+  // A run never makes the OOM kill take the server before it (runner/oom-score.ts): it scores no lower than the
+  // container's own, and can't take its score under it (that needs CAP_SYS_RESOURCE). It scores higher where its process
+  // can write its own score; the image's node starts non-dumpable, whose /proc files are root's, so there it can't, and
+  // the score is said, not held to.
   const { own, base, below } = seen.oom ?? {};
   if (!Number.isInteger(own) || !Number.isInteger(base)) fail(`${who}'s oom_score_adj was not read: ${JSON.stringify(seen.oom)}`);
   else {
-    if (base < 1000 && own <= base) fail(`${who} scores ${own} for the OOM kill, not above the container's ${base}: the kernel may take the server first`);
+    console.log(`REPORT ${who}: oom_score_adj ${own}, the container's ${base}`);
+    if (own < base) fail(`${who} scores ${own} for the OOM kill, under the container's ${base}`);
     if (base > -1000 && below !== "EACCES") fail(`${who} took its oom_score_adj under the container's ${base} (${below}), not refused`);
   }
 }

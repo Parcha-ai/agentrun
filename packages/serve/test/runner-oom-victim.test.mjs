@@ -47,7 +47,7 @@ const until = async (get) => {
 };
 
 /** A run's process through the runner's own child loops (process isolation), running `argv` in its place. */
-async function childLoopOn(t, argv) {
+async function childLoopOn(t, argv, log = () => {}) {
   const { childLoops } = await import("../dist/runner/run-child-host.js");
   const { launchBody } = await import("../dist/run-launch.js");
   const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -56,7 +56,7 @@ async function childLoopOn(t, argv) {
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
   const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
   const deps = { store, data, sealKey: Buffer.alloc(32, 7), env: {}, computerForClaim: async () => { throw new Error("no computer here"); } };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv })({
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log, argv })({
     signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const started = loop.start(claim);
@@ -214,4 +214,17 @@ test("with the container's OOM kill a group kill, a run growing 50 MiB a second 
   assert.equal(runner.exitCode, null, `the runner is still up: ${told()}`);
   assert.match(readFileSync(events, "utf8"), /^oom_kill 0$/m, `the kernel killed nothing: ${told()}`);
   assert.ok(out.some((line) => /runner_memory_end .*as=failed/.test(line)), `its runner_memory_end line: ${told()}`);
+});
+
+test("a run's process whose score did not hold (one that can't write its own: a node its user can't read starts non-dumpable) is said once on the runner's log", { skip: !LINUX && "oom_score_adj is Linux's", timeout: 30_000 }, async (t) => {
+  const runner = scoreOf("self");
+  if (runner === 1000) return t.skip("this process already scores the most there is");
+  const said = [];
+  // It takes its score back down to the runner's, as a process whose raise failed would score.
+  const { loop } = await childLoopOn(t, [process.execPath, "-e", `require("node:fs").writeFileSync("/proc/self/oom_score_adj", "${runner}"); setInterval(() => {}, 60000);`], (line) => said.push(line));
+  assert.ok(await until(() => loop.processes()), "the run's process is up");
+  await sleep(5_500);
+  const lines = said.filter((line) => /scores -?\d+ for the OOM kill, not the -?\d+ it was raised to/.test(line));
+  assert.equal(lines.length, 1, said.join("\n"));
+  assert.match(lines[0], new RegExp(`scores ${runner} for the OOM kill, not the ${Math.min(1000, runner + 500)} it was raised to`));
 });

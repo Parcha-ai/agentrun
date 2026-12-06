@@ -97,7 +97,7 @@ import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
 import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
-import { oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
+import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
@@ -1494,6 +1494,26 @@ export const OOM_KILLED =
 /** How long a run's process whose channel closed is waited for to exit, to read whether the OOM kill took it, ms. */
 const OOM_EXIT_WAIT_MS = 2_000;
 
+/** How long after its spawn a run's process's score is read (checkOomScore), ms: past its first line. */
+const OOM_SCORE_CHECK_MS = 5_000;
+
+/** The runners (their child loops' options) that said already a run's score did not hold. */
+const scoreTold = new WeakSet<ChildLoopsOptions>();
+
+/** Reads `child`'s oom_score_adj OOM_SCORE_CHECK_MS after its spawn and, the first time one under `score` is read for
+ *  this runner, says so on its log: the OOM kill may then take the runner, and only its end at 92% keeps it. */
+function checkOomScore(options: ChildLoopsOptions, child: ChildProcess, score: number): void {
+  if (scoreTold.has(options)) return;
+  const timer = setTimeout(() => {
+    if (scoreTold.has(options) || child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+    const now = oomScoreOf(child.pid);
+    if (now === undefined || now >= score) return;
+    scoreTold.add(options);
+    options.log(`runner: a run's process scores ${now} for the OOM kill, not the ${score} it was raised to: it can't write its own oom_score_adj (a node its user can't read starts non-dumpable, its /proc files root's). The kernel's OOM kill may take this runner and every run on it; its end at ${MEMORY_END_PCT}% of the memory limit is what keeps them`);
+  }, OOM_SCORE_CHECK_MS);
+  timer.unref?.();
+}
+
 /** The oom_score_adj a run's process takes under `options` (ChildLoopsOptions.oomScore), or undefined for none. */
 const runScoreOf = (options: ChildLoopsOptions): number | undefined => {
   if (options.oomScore === false) return undefined;
@@ -1990,8 +2010,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
           // Under process isolation the runner raises it too, now, before the process has started anything: the run's
           // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no
-          // one's to write): there the process's own first line is the one.
+          // one's to write): there the process's own first line is the one. A process that starts non-dumpable (a node its
+          // user can't read, as the image's) has root's /proc files, which neither it nor the runner can write: the score
+          // is checked once its first line has run, and a raise that did not hold is said once on the runner's log.
           if (score !== undefined && isolation.kind !== "uid" && child.pid !== undefined) raiseOomScore(score, child.pid);
+          if (score !== undefined && child.pid !== undefined) checkOomScore(options, child, score);
           // The spawn call alone; the process's own start to its first line is its `child.import` (run-child.ts).
           mark("child.spawn", at);
           // The process holds the viewer's socket now: the runner's own copy goes, so only the run's viewer takes its
