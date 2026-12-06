@@ -2,13 +2,17 @@
 // shows is pty-pane.mjs's (pty-pane.test.mjs); the pane's session, the real Claude Code under the runner's terminal host,
 // is serve's claude-pane.test.mjs.
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { CLAUDE, claudeHello, claudePane } from "../lib/claude.mjs";
 import { LOCAL } from "../lib/local.mjs";
-import { checkout, paneOf, projectServer } from "./pane-support.mjs";
+import { checkout, paneOf, projectServer, silentServer } from "./pane-support.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const TOKEN = "claude-test-token-0123456789";
+const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
+/** util-linux's script(1), which gives the command a terminal of its own; without it the exit test is skipped. */
+const SCRIPT = spawnSync("script", ["--version"]).status === 0;
 
 test("agentrun claude is a command of this CLI's, beside codex and pi", () => {
   assert.ok(LOCAL.includes(CLAUDE));
@@ -104,4 +108,35 @@ test("agentrun claude --new refuses -c and resume, before any request", { timeou
     assert.equal(out.code, 2, `${args.join(" ")}: ${out.err}`);
     assert.match(out.err, /--new .*not both/, `${args.join(" ")}: says --new goes alone`);
   }
+});
+
+test("agentrun claude exits once its terminal is gone, even when the server never answers the WebSocket's close", { timeout: 60_000, skip: SCRIPT ? false : "no script(1) here to give the command a terminal" }, async (t) => {
+  // As `agentrun pi` and `agentrun agy` (pane.mjs leaveWith): Node's WebSocket waits for the server's answer to its close
+  // with no bound, its socket holding the process open, so on a deployed server the command said how to attach again
+  // and then did not exit for 20 s and more.
+  const silent = await silentServer(t);
+  const base = silent.url.replace(/^ws/, "http").replace(/\/runs\/.*$/, "");
+  const { env } = scratch("claude-exit");
+  const command = [process.execPath, BIN, "claude", "--run", "run-7", "--base-url", base].map((word) => `'${word}'`).join(" ");
+  const child = spawn("script", ["-qfec", command, "/dev/null"], { env: { ...env, AGENTRUN_API_KEY: TOKEN, TERM: "xterm-256color" }, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => child.exitCode === null && child.kill("SIGKILL"));
+  let out = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  child.stderr.on("data", (chunk) => (out += chunk));
+  const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+  const until = async (check, what, ms = 20_000) => {
+    const end = Date.now() + ms;
+    while (!check()) {
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(out)}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  };
+  // Its probe of the session, then the terminal's own WebSocket.
+  await until(() => silent.held.length >= 2, "the terminal's WebSocket");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  child.stdin.write("\x1d");
+  await until(() => /To attach again: agentrun claude --run run-7/.test(out), "the leave's words");
+  const within = (ms) => Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve("still running"), ms))]);
+  assert.equal(await within(5_000), 0, `the process exits with the command's code: ${JSON.stringify(out)}`);
+  assert.equal(silent.held.length, 2, "no WebSocket opened again after the leave");
 });
