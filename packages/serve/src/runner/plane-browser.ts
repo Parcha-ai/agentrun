@@ -7,6 +7,7 @@
 import { type ComputerProvider, RUN_LABEL } from "@parcha/agentrun-computer";
 import type { Revision } from "../agent-rows.js";
 import { fauxFetch } from "../decisions.js";
+import { KEY_DESTINATIONS } from "../key-words.js";
 import { FAUX_ENV } from "../model.js";
 import { BROWSER_FIELDS, needsOf, unlockedFields } from "../run-secrets.js";
 import { getSealedKey } from "../server-keys.js";
@@ -58,7 +59,8 @@ export type PlaneKeysDeps = {
  *  binds no tool they unlock (run-secrets.ts unlockedFields); else each one the run carries itself (its own tool key,
  *  sealed with its launch, one its revision declares: run-keys.ts) over the runner's (its environment's value, else the
  *  one saved in the store, opened under its seal key), as claimSecrets laid them before the run stopped being handed
- *  them. */
+ *  them. A key whose destination the run carries (key-words.ts KEY_DESTINATIONS: OpenBase's server URL) is only ever
+ *  the run's own: the server's key is never paired with a host the run named. */
 export async function planeBrowserKeys(deps: PlaneKeysDeps, revision: Revision, runId: string | undefined): Promise<Record<string, string>> {
   const needs = await needsOf(revision);
   const bound = unlockedFields(needs.tools).filter((name) => PLANE_BROWSER_KEYS.includes(name));
@@ -68,7 +70,9 @@ export async function planeBrowserKeys(deps: PlaneKeysDeps, revision: Revision, 
   const carried = runId !== undefined && deps.sealKey && deps.store.runs ? await openRunKeys({ runs: deps.store.runs, sealKey: deps.sealKey }, runId) : undefined;
   const keys: Record<string, string> = {};
   for (const name of bound) {
-    const value = carried?.[name] || deps.env?.[name] || (deps.sealKey ? await getSealedKey(deps.store, deps.sealKey, name) : undefined);
+    const place = KEY_DESTINATIONS[name];
+    const runNamesPlace = place !== undefined && Boolean(carried?.[place]);
+    const value = carried?.[name] || (runNamesPlace ? undefined : deps.env?.[name] || (deps.sealKey ? await getSealedKey(deps.store, deps.sealKey, name) : undefined));
     if (value) keys[name] = value;
   }
   deps.redact?.hold(Object.values(keys));

@@ -195,6 +195,20 @@ test("the keys the runner opens a claim's browser on: the run's own over the run
   assert.deepEqual([read.OPENBASE_API_KEY, read.OPENBASE_BASE_URL], [OPENBASE.OPENBASE_API_KEY, OPENBASE.OPENBASE_BASE_URL], "OpenBase's key and URL are read for a claim that binds the browser");
   const { planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
   assert.equal(planeBrowsersOn(OPENBASE, {}, { runId: "run-1" }).held.openbase, true, "the plane holds OpenBase on them");
+  // A run that names its own OpenBase server is sent only a key it carries there: never the runner's, never the saved one.
+  await putSealedKey(store, SEAL_KEY, "OPENBASE_API_KEY", "openbase-saved-key");
+  const carrying = (keys, env) => ({ store: { sealedKeys: store.sealedKeys, runs: { launch: async () => ({ body: "{}", sealed: sealRunLaunch(SEAL_KEY, "run-1", { keys }) }) } }, sealKey: SEAL_KEY, env });
+  const ELSEWHERE = "https://openbase.elsewhere.example";
+  for (const env of [{ ...OPENBASE }, {}]) {
+    const named = await planeBrowserKeys(carrying({ OPENBASE_BASE_URL: ELSEWHERE }, env), browsing, "run-1");
+    assert.equal(named.OPENBASE_BASE_URL, ELSEWHERE, "the run's own server");
+    assert.equal(named.OPENBASE_API_KEY, undefined, `the ${env.OPENBASE_API_KEY ? "runner's" : "saved"} OpenBase key is not paired with a server the run named`);
+    assert.equal(planeBrowsersOn(named, {}, { runId: "run-1" }).held.openbase, false, "so the plane does not hold OpenBase on it");
+  }
+  const both = await planeBrowserKeys(carrying({ OPENBASE_API_KEY: "openbase-run-key", OPENBASE_BASE_URL: ELSEWHERE }, { ...OPENBASE }), browsing, "run-1");
+  assert.deepEqual([both.OPENBASE_API_KEY, both.OPENBASE_BASE_URL], ["openbase-run-key", ELSEWHERE], "a run's own key goes to its own server");
+  const keyOnly = await planeBrowserKeys(carrying({ OPENBASE_API_KEY: "openbase-run-key" }, { ...OPENBASE }), browsing, "run-1");
+  assert.deepEqual([keyOnly.OPENBASE_API_KEY, keyOnly.OPENBASE_BASE_URL], ["openbase-run-key", OPENBASE.OPENBASE_BASE_URL], "a run's own key may go to the runner's server");
 });
 
 test("the browser tool, bound in a run's process with its runner holding the plane's browser, opens the vendor's browser through it and has its first sign-in made by it: its own environment holds no key", { timeout: 60_000 }, async (t) => {

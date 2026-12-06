@@ -28,6 +28,11 @@ export const TOOL_KEY_ROWS = [
   { id: "fal", kind: "tool", label: "fal", fields: ["FAL_KEY"], unlocks: ["fal"] },
 ] as const;
 
+/** A field that names where a key is sent, by that key: OpenBase's server URL for OpenBase's key. A run that carries the
+ *  place opens the vendor only on a key it carries too (runner/plane-browser.ts planeBrowserKeys): the server's key never
+ *  goes to a host the run named. */
+export const KEY_DESTINATIONS: Readonly<Record<string, string>> = Object.freeze({ OPENBASE_API_KEY: "OPENBASE_BASE_URL" });
+
 /** Every key Settings → API Keys saves, tool keys and model keys alike (a saved model key reaches every run): its label
  *  and fields. */
 const SAVABLE: readonly { label: string; fields: readonly string[] }[] = [
