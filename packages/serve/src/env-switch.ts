@@ -14,6 +14,9 @@ export const NO_COST_WORDS_ENV = "AGENTRUN_NO_COST_WORDS";
 /** On an API-only server, a workspace's per_run MCP server saved at any public https origin, not only the operator's MCP
  *  origins (api-only.ts apiOnlyMcpSave; the serve README's API-only section). */
 export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS";
+/** The MCP endpoint's computer tools (mcp-computers.ts): off by default, since until each account has an egress tier of
+ *  its own they hand any token a computer on the operator's provider accounts. */
+export const MCP_COMPUTERS_ENV = "AGENTRUN_MCP_COMPUTERS";
 
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const MEANS = {
@@ -23,6 +26,7 @@ const MEANS = {
   [WEB_JEV_OFF_ENV]: ["the web tools run without Jev", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
+  [MCP_COMPUTERS_ENV]: ["the MCP endpoint's computer tools start computers on this server's providers for any caller with a token", "the MCP endpoint has no computer tools"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
 /** Whether `env` turns setting `name` on: `1` or `true` on; unset, empty, `0` or `false` off. Any other value is refused

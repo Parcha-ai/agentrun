@@ -100,6 +100,25 @@ test("a clean image's decodings are read as binary: a few short runs of text at 
   assert.ok(chars < 4096, `${chars} characters read from the image's decodings`);
 });
 
+test("with a held value of the shortest length (8 characters), a clean 4.9 MiB image is read for its 8-byte runs and sent as it came, at most twice the cost of a long value's cut and a second", { timeout: 120_000 }, () => {
+  // The floor of a binary read is the shortest held form: ~110,000 characters of 8-byte runs from a 5 MiB image's 4
+  // alignments, far under the read budget, about a second of matching; an image is never withheld for it.
+  const data = randomBytes(Math.round(4.9 * 1024 * 1024)).toString("base64");
+  const reads = decodedReads(data, undefined, 8);
+  assert.ok(reads !== undefined, "under the read budget");
+  const chars = reads.reduce((sum, read) => sum + read.length, 0);
+  assert.ok(chars < 250_000, `${chars} characters read from the image's decodings`);
+  const timed = (value) => {
+    const cut = requestCut(heldRedactor(secretRedactor([value])));
+    const start = performance.now();
+    return { sent: cut(data), ms: performance.now() - start };
+  };
+  const long = timed(C);
+  const short = timed("ns-a1b2c");
+  assert.ok(long.sent === data && short.sent === data, "the image is sent as it came");
+  assert.ok(short.ms < 2 * long.ms + 1000, `cut in ${Math.round(short.ms)} ms (a long value's: ${Math.round(long.ms)} ms)`);
+});
+
 /** `text` cut once: what is sent, how long the cut took and how far it raised the process's peak memory. */
 function measured(text) {
   const cut = requestCut(heldRedactor(secretRedactor([C])));

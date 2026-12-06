@@ -272,7 +272,7 @@ import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.j
 import { COMPUTER_ROUTES, computerHoldOf, computerRoute, runComputerKind } from "./computer-routes.js";
 import { runOver } from "./computer-commands.js";
 import { mintViewerCredential, VIEWER_PARAM, viewerCookie, viewerCredentialFor, viewerCredentialKey, viewerCredentialOf } from "./viewer-credential.js";
-import { ATTACH_PATH, AttachHub, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
+import { ATTACH_PATH, AttachHub, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { type AttachTiming, createAttachRoutes, liveRelays, pairedView } from "./computer-attach.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
@@ -454,6 +454,12 @@ export type ServeOptions = {
   /** The no-cost-words setting (AGENTRUN_NO_COST_WORDS=1): a served Timeline row's words say no cost, for a host that
    *  prices runs its own way; each row's `usage` still carries it (TimelineOptions.costWords). */
   noCostWords?: boolean;
+  /** The MCP endpoint's computer tools (AGENTRUN_MCP_COMPUTERS=1, mcp-computers.ts): off unless set, since until each
+   *  account has an egress tier of its own they hand any token a computer on the operator's provider accounts. */
+  mcpComputers?: boolean;
+  /** A test's seam: the table the computer tools rank providers by (default the computer package's ROUTE_TABLE). No
+   *  environment variable, flag or setting maps onto it. */
+  mcpRouteTable?: readonly RouteRow[];
   /** Another Archil control plane than the key's region's, and its fetch, and another maker of a disk's file API: a
    *  test's fakes, for the server's own Archil calls (a launch's disk read, the settings' test, an agent's disk removed,
    *  a deleted agent's run folder removed from a disk its launch named). */
@@ -8232,8 +8238,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     throw new ApiError("not_found", `no route ${path}`);
   }
 
-  // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts).
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION });
+  // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts). Its computer tools
+  // (mcp-computers.ts) only under AGENTRUN_MCP_COMPUTERS=1, ranking the providers Settings → Computers lists (--faux's under
+  // --faux) on the measured table, a conformance pass's age read on this server's clock.
+  const mcpComputers = options.mcpComputers === true ? { providers: () => (options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date() } : undefined;
+  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(mcpComputers ? { computers: mcpComputers } : {}) });
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
     const text = JSON.stringify(body);
