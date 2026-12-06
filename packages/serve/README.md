@@ -3437,6 +3437,10 @@ gets them, and a dialog a person answers is answered with what it hid. That cut 
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
 
+A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
+LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
+value. An agent granted nothing, and a codex pane, get no such section.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of
