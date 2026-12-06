@@ -39,9 +39,11 @@ export function deskRefusal(rel: string, agentId: string): string | undefined {
   return `a pane writes desk/ and its own agent's folder, ${own}/`;
 }
 
-/** desk_write for agent `agentId`'s pane on workspace disk `disk` (pane-mcp.ts PaneMcpOptions.desk). */
-export function deskWriter(disk: ArchilDisk, agentId: string): (path: string, content: string) => Promise<DeskAnswer> {
-  return async (path, content) => {
+/** desk_write for agent `agentId`'s pane on workspace disk `disk` (pane-mcp.ts PaneMcpOptions.desk). A call whose
+ *  `signal` was stopped before its write runs (cancelled while it waited in the pane's queue behind another call) writes
+ *  nothing: one PUT, once started, lands whole or not at all. */
+export function deskWriter(disk: ArchilDisk, agentId: string): (path: string, content: string, signal?: AbortSignal) => Promise<DeskAnswer> {
+  return async (path, content, signal) => {
     let rel: string;
     try {
       rel = diskFilePath(onDisk(path), true, { decoded: true });
@@ -52,6 +54,7 @@ export function deskWriter(disk: ArchilDisk, agentId: string): (path: string, co
     if (refusal !== undefined) return { ok: false, refused: true, text: `Nothing was written to ${rel}: ${refusal}.` };
     const bytes = Buffer.from(content, "utf8");
     if (bytes.length > DESK_WRITE_BYTES) return { ok: false, refused: true, text: `Nothing was written to ${rel}: it is ${bytes.length} bytes, and desk_write writes at most ${DESK_WRITE_BYTES}.` };
+    if (signal?.aborted) return { ok: false, text: `Nothing was written to ${rel}: the call was stopped before its write ran.` };
     const cut = rel.indexOf("/");
     await archilWorkspace(disk, rel.slice(0, cut)).write(rel.slice(cut + 1), bytes);
     return { ok: true, text: `Wrote ${rel} (${bytes.length} bytes). Every pane reads it at ${WORKSPACE_VIEW_PREFIX}${rel} within a few seconds.` };
