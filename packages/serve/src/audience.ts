@@ -26,13 +26,13 @@ const CUSTOMER = [
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
   "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
-  "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers",
+  "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
-  "readRunFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
+  "readRunFile", "readWorkspaceDiskFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
   "retireLearningFile", "reviewSourceProject", "revokeCaller", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",
   "setCurrent", "setSourceSync", "setTriggerSecret", "startRun", "startSdkRun", "stopRun", "takeOverRunComputer",
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
-  "verifyNative", "writeHomeFile",
+  "verifyNative", "writeHomeFile", "writeWorkspaceDiskFile",
 ];
 
 const OWNER = [
