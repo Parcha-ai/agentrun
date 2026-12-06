@@ -334,11 +334,12 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
 }
 
 /** The endpoint: `route` serves each tool, `authorized` checks an Authorization header against the server's tokens (and keeps which one opened `req`).
- *  `computers`: the computer tools' deps (mcp-computers.ts), given only on a server started with AGENTRUN_MCP_COMPUTERS=1;
- *  absent, the endpoint has no computer tool at all: tools/list names none and a call of one is a tool it does not have. */
-export function mcpEndpoint({ route, authorized, authFailed, version, computers }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; computers?: ComputerToolsDeps }) {
-  const tools = computers ? [...TOOLS, ...computerTools(computers)] : TOOLS;
-  const instructions = computers ? `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}` : INSTRUCTIONS;
+ *  `computers`: the computer tools' deps (mcp-computers.ts). The computer tools are always listed (tools/list is the
+ *  same for every caller and clients keep it): with no provider ready, computers_providers says why for each, and
+ *  computers_start is refused computer_unavailable. */
+export function mcpEndpoint({ route, authorized, authFailed, version, computers }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; computers: ComputerToolsDeps }) {
+  const tools = [...TOOLS, ...computerTools(computers)];
+  const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}`;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
     res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
     res.end(body === undefined ? undefined : JSON.stringify(body));
