@@ -1,0 +1,22 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { redactedCall } from "../dist/key-refusal.js";
+import { heldNeedles } from "../dist/learn/secrets.js";
+import { holds } from "../dist/redact/match.js";
+
+test("the property-name view counts nested names and skips values", () => {
+  const report = JSON.stringify({ document: JSON.stringify({ "report-category": "completion-summary" }) });
+  const name = heldNeedles(["report-category"]);
+  const value = heldNeedles(["completion-summary"]);
+
+  assert.equal(holds(report, name, { propertyNamesOnly: true }), true);
+  assert.equal(holds(report, value), true);
+  assert.equal(holds(report, value, { propertyNamesOnly: true }), false, "the property-name view leaves nested values out");
+});
+
+test("a bounded call result still shows ordinary nested JSON with short keys", () => {
+  const body = JSON.stringify({ id: "r1", note: "Report complete. ".repeat(800), ok: true });
+  const report = JSON.stringify({ data: body });
+
+  assert.match(redactedCall(report, ["unrelated-sample-value"], 200), /Report complete/);
+});
