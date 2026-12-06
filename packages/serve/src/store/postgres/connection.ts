@@ -110,6 +110,8 @@ const IDLE_IN_TRANSACTION_SLACK_MS = 5_000;
 /** TCP keepalives, on both ends: a peer that vanished without a word is found dead in about 25 s (10 s idle, then 3 probes
  *  5 s apart on the database's end; the OS default waits 2 h). */
 const KEEPALIVE_IDLE_S = 10;
+/** How long a lost LISTEN connection for queued runs (PgConnection.listenQueued) waits before it is opened again (ms). */
+const LISTEN_RETRY_MS = 2_000;
 
 /** A statement the database never answered within its bound: its connection taken as silent and let go. For a COMMIT,
  *  whether it landed is unknown. */
@@ -465,6 +467,13 @@ export class PgConnection implements StoreConnection {
   /** The bound on a wait for a busy pool's connection to come free (PgConnectionOptions.poolWaitMs), and the pool's size. */
   readonly #poolWait: { readonly ms: number; readonly size: number };
   #closed = false;
+  /** The database's URL, for the connection that listens for queued runs (listenQueued); set by open. */
+  #url: string | undefined;
+  /** Whom a queued run's NOTIFY wakes (listenQueued), and the connection that listens while any does. */
+  readonly #queuedListeners = new Set<(runId: string) => void>();
+  #listener: pg.Client | undefined;
+  /** Set while a listening connection is being opened, or waited for after its loss (LISTEN_RETRY_MS). */
+  #listening = false;
   /** Set while the owner lock is not held (its connection ended or failed, and it is being taken back), and for good once
    *  another server has the schema: every call is refused with it meanwhile. */
   #ownerLost: StoreOwned | undefined;
@@ -626,7 +635,84 @@ export class PgConnection implements StoreConnection {
       each.on("error", () => undefined);
       each.on("connect", (fresh) => fresh.on("error", () => undefined));
     }
-    return new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, readyPool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck } : undefined);
+    const made = new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, readyPool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck } : undefined);
+    made.#url = url;
+    return made;
+  }
+
+  /** The channel a run queued in this schema is told on (NOTIFY): its run id as the payload, a hint to claim now and never
+   *  a source of truth (a runner's poll finds the run without it). One per schema, within Postgres's 63-byte names. */
+  get #queuedChannel(): string {
+    return `agentrun_queued_${this.schema}`.slice(0, 63);
+  }
+
+  /** Tells every runner listening on this schema (listenQueued), in any process, that run `runId` was just committed
+   *  queued. After the commit, on its own: a NOTIFY that fails is never the write's failure. */
+  notifyQueued(runId: string): void {
+    if (this.#closed || this.#ownerLost) return;
+    void this.#call(() => this.#pool.query("SELECT pg_notify($1, $2)", [this.#queuedChannel, runId])).catch(() => undefined);
+  }
+
+  /** Calls `listener` with each run id queued in this schema by any process (notifyQueued), over one connection of its
+   *  own held while any listener is: LISTEN. A lost connection is opened again after LISTEN_RETRY_MS; what is queued
+   *  meanwhile the runner's poll finds. Answers the unsubscribe. */
+  listenQueued(listener: (runId: string) => void): () => void {
+    this.#queuedListeners.add(listener);
+    void this.#listen();
+    return () => {
+      this.#queuedListeners.delete(listener);
+      if (this.#queuedListeners.size === 0) this.#unlisten();
+    };
+  }
+
+  async #listen(): Promise<void> {
+    if (this.#listener || this.#listening || this.#closed || this.#url === undefined || this.#queuedListeners.size === 0) return;
+    this.#listening = true;
+    const client = new (storeClient(this.#connectMs))({ connectionString: this.#url, types, application_name: `agentrun-store-listen:${this.schema}`, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 });
+    const lost = () => {
+      if (this.#listener !== client) return;
+      this.#listener = undefined;
+      void client.end().catch(() => undefined);
+      this.#retryListen();
+    };
+    client.on("error", lost);
+    client.on("end", lost);
+    client.on("notification", (message) => {
+      if (message.channel !== this.#queuedChannel) return;
+      for (const listener of [...this.#queuedListeners]) {
+        try {
+          listener(message.payload ?? "");
+        } catch {
+          // A listener's failure is its own.
+        }
+      }
+    });
+    try {
+      await client.connect();
+      await answered(client.query(`LISTEN "${this.#queuedChannel}"`), OWNER_ASK_MS, "the LISTEN for queued runs");
+    } catch {
+      await destroyed(client);
+      this.#listening = false;
+      return this.#retryListen();
+    }
+    this.#listening = false;
+    if (this.#closed || this.#queuedListeners.size === 0) return void (await client.end().catch(() => undefined));
+    this.#listener = client;
+  }
+
+  #retryListen(): void {
+    if (this.#closed || this.#queuedListeners.size === 0 || this.#listening) return;
+    this.#listening = true;
+    setTimeout(() => {
+      this.#listening = false;
+      void this.#listen();
+    }, LISTEN_RETRY_MS).unref();
+  }
+
+  #unlisten(): void {
+    const client = this.#listener;
+    this.#listener = undefined;
+    void client?.end().catch(() => undefined);
   }
 
   /** `work`, counted in flight, refused after close. A connection it never got in time is StoreDeadline, naming the
@@ -918,6 +1004,8 @@ export class PgConnection implements StoreConnection {
     await this.#pool.end().catch(() => undefined);
     await this.#leasePool.end().catch(() => undefined);
     await this.#readyPool.end().catch(() => undefined);
+    this.#queuedListeners.clear();
+    this.#unlisten();
     await this.#owner?.client.end().catch(() => undefined);
   }
 }

@@ -3527,12 +3527,27 @@ class SqliteStore implements Store {
   }
 
   watchCommands(listener: (event: { readonly runId: string; readonly what: "written" | "answered" | "queued" }) => void): () => void {
-    return watchCommandsAt(this.where, listener);
+    const own = watchCommandsAt(this.where, listener);
+    // A database other processes share (Postgres) tells this one of the runs they queued too, so a runner in a process
+    // of its own claims a run when it is queued, not at its next poll.
+    const shared = this.#db.listenQueued?.((runId) => {
+      try {
+        listener({ runId, what: "queued" });
+      } catch {
+        // A listener's failure is its own.
+      }
+    });
+    return () => {
+      own();
+      shared?.();
+    };
   }
 
-  /** `run`, just committed queued: this process's runners are told it is claimable now (watchCommands' "queued"). */
+  /** `run`, just committed queued: this process's runners are told it is claimable now (watchCommands' "queued"), and on a
+   *  database other processes share, theirs (notifyQueued). */
   #queued<R extends { readonly id: string }>(run: R): R {
     wakeCommands(this.where, { runId: run.id, what: "queued" });
+    this.#db.notifyQueued?.(run.id);
     return run;
   }
 
