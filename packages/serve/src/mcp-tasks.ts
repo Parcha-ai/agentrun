@@ -4,7 +4,8 @@
 // token, so the routes' access checks are the task's and the store stays the truth. A run is the one kind so far: a
 // client that declares the extension gets a task from runs_start in place of the queued run. Another kind of long work
 // (a held computer's start, a long exec on it) is another entry in KINDS, with its own prefix.
-import type { Context, Extension, Failure } from "./mcp.js";
+import type { Extension, Failure } from "./mcp.js";
+import type { Context } from "./mcp-tool.js";
 import { sentence } from "./errors.js";
 import { isObject, type Json } from "./validate.js";
 

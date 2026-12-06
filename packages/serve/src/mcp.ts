@@ -18,7 +18,10 @@ import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
 import { createdRunTask, declaresTasks, TASKS_EXTENSION } from "./mcp-tasks.js";
+import { COMPUTER_INSTRUCTIONS, type ComputerToolsDeps, computerTools } from "./mcp-computers.js";
+import { type Answered, ArgumentError, type Call, type Context, id, json, MAX_ANSWER, MAX_TEXT, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, without, WRITE } from "./mcp-tool.js";
 
+export { MAX_TEXT };
 export const MCP_PATH = "/v2/mcp";
 /** The protocol versions this endpoint speaks, newest first. A request at a MODERN_VERSIONS one declares it in its own
  *  `_meta`; an older one is agreed by `initialize`, which answers the client's when it is one of the older ones, else
@@ -52,56 +55,13 @@ export type Extension = {
 const EXTENSIONS: readonly Extension[] = [TASKS_EXTENSION];
 const extensionOf = (method: string): Extension | undefined => EXTENSIONS.find((extension) => Object.hasOwn(extension.methods, method));
 const MAX_BODY = 1 << 20;
-/** The most a route's answer may hold here; a file is read up to MAX_TEXT. */
-const MAX_ANSWER = 4 << 20;
-/** The most of a file `runs_files` returns as text: a client's tool output is short (Claude Code's is about 25k tokens). */
-export const MAX_TEXT = 64 << 10;
 /** `runs_events`' page when the caller names no limit: small enough for a client's tool output. */
 const EVENTS_LIMIT = 100;
 
 /** A route of this server: server.ts's `route`, which throws ApiError for a refusal. */
 export type Route = (req: IncomingMessage, res: ServerResponse, url: URL, path: string) => Promise<void>;
-type Call = { method: "GET" | "POST" | "PUT"; path: string; query?: Json; body?: Json; headers?: Record<string, string> };
-/** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
-type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
-/** What a tool or an extension's method works with: a route's answer, as the caller; another tool's result, as the
- *  caller would get it; and the caller's client capabilities (2026-07-28; none for an older client). */
-export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; tool: (name: string, args: Json) => Promise<Json>; client: Json; origin: string; version: string; requestId: string };
-type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json> };
 
-/** An argument the tool cannot take: answered as the routes answer a body they refuse (422, by field). */
-class ArgumentError extends Error {
-  constructor(readonly field: string, readonly reason: string, message: string) {
-    super(message);
-  }
-}
-const text = (args: Json, name: string): string => {
-  const value = args[name];
-  if (typeof value !== "string" || !value) throw new ArgumentError(name, value === undefined ? "missing" : "wrong_type", `${name} is a non-empty string`);
-  return value;
-};
-const optionalText = (args: Json, name: string): string | undefined => (args[name] === undefined ? undefined : text(args, name));
-const id = encodeURIComponent;
-const pick = (args: Json, keys: string[]): Json => Object.fromEntries(keys.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
-const without = (args: Json, keys: string[]): Json => Object.fromEntries(Object.entries(args).filter(([k]) => !keys.includes(k)));
-
-/** A route's JSON answer as a tool's result: the body as structured content and, for a client without it, as text; a
- *  refusal (4xx, 5xx) as an error result holding the route's error envelope. */
-function resultOf(answer: Answered): Json {
-  if (answer.tooBig) return { content: [{ type: "text", text: `The answer is over ${MAX_ANSWER >> 20} MiB.` }], isError: true };
-  const refused = answer.status >= 400;
-  const parsed = answer.bytes.length ? (JSON.parse(answer.bytes.toString("utf8")) as unknown) : {};
-  const body = isObject(parsed) ? parsed : { value: parsed };
-  return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, ...(refused ? { isError: true } : {}) };
-}
-const json = (answer: Answered): Json => JSON.parse(answer.bytes.toString("utf8")) as Json;
-/** A tool that is one route: its answer is the tool's. */
-const routed = (build: (args: Json) => Call) => async (args: Json, context: Context) => resultOf(await context.call(build(args)));
-
-const READ = { readOnlyHint: true, openWorldHint: false };
-const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const AGENT_ID = { type: "string", description: "The agent's id." };
-const RUN_ID = { type: "string", description: "The run's id." };
 const DEFINITION = {
   instructions: { type: "string", description: "What the agent does and how: its system prompt." },
   harness: { type: "string", enum: [...HARNESSES], description: `What runs it (default ${DEFAULT_HARNESS}). whoami says which this server runs.` },
@@ -389,8 +349,12 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
   res.end(req.method === "HEAD" ? undefined : body);
 }
 
-/** The endpoint: `route` serves each tool, `authorized` checks an Authorization header against the server's tokens (and keeps which one opened `req`). */
-export function mcpEndpoint({ route, authorized, authFailed, version }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string }) {
+/** The endpoint: `route` serves each tool, `authorized` checks an Authorization header against the server's tokens (and keeps which one opened `req`).
+ *  `computers`: the computer tools' deps (mcp-computers.ts), given only on a server started with AGENTRUN_MCP_COMPUTERS=1;
+ *  absent, the endpoint has no computer tool at all: tools/list names none and a call of one is a tool it does not have. */
+export function mcpEndpoint({ route, authorized, authFailed, version, computers }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; computers?: ComputerToolsDeps }) {
+  const tools = computers ? [...TOOLS, ...computerTools(computers)] : TOOLS;
+  const instructions = computers ? `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}` : INSTRUCTIONS;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
     res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
     res.end(body === undefined ? undefined : JSON.stringify(body));
@@ -431,7 +395,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version }: { route:
   function contextOf(req: IncomingMessage, requestId: string, client: Json): Context {
     const context: Context = {
       call: (call, limit) => dispatch(call, req, requestId, limit),
-      tool: (name, args) => TOOLS.find((tool) => tool.name === name)!.run(args, context),
+      tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
       client, origin: ownOrigin(req), version, requestId,
     };
     return context;
@@ -447,19 +411,19 @@ export function mcpEndpoint({ route, authorized, authFailed, version }: { route:
         if (modern) break;
         const asked = isObject(params) ? params.protocolVersion : undefined;
         const protocolVersion = typeof asked === "string" && HANDSHAKE_VERSIONS.includes(asked) ? asked : HANDSHAKE_VERSIONS[0];
-        return { result: { protocolVersion, capabilities: capabilities(false), serverInfo, instructions: INSTRUCTIONS } };
+        return { result: { protocolVersion, capabilities: capabilities(false), serverInfo, instructions } };
       }
       case "ping":
         if (modern) break;
         return { result: {} };
       case "server/discover":
         if (!modern) break;
-        return { result: { supportedVersions: PROTOCOL_VERSIONS, capabilities: capabilities(true), instructions: INSTRUCTIONS, ...CACHED } };
+        return { result: { supportedVersions: PROTOCOL_VERSIONS, capabilities: capabilities(true), instructions, ...CACHED } };
       case "tools/list":
-        return { result: { tools: TOOLS.map(({ run: _run, ...tool }) => tool), ...(modern ? CACHED : {}) } };
+        return { result: { tools: tools.map(({ run: _run, ...tool }) => tool), ...(modern ? CACHED : {}) } };
       case "tools/call": {
         if (!isObject(params) || typeof params.name !== "string") return { error: { code: -32602, message: "tools/call takes {name, arguments}" } };
-        const tool = TOOLS.find((t) => t.name === params.name);
+        const tool = tools.find((t) => t.name === params.name);
         if (!tool) return { error: { code: -32602, message: `no tool ${params.name}: tools/list names them` } };
         try {
           if (params.arguments !== undefined && !isObject(params.arguments)) throw new ArgumentError("arguments", "wrong_type", "arguments is an object");
