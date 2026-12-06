@@ -501,6 +501,31 @@ test("a pi pane's bash asks for 1Password keys as the model wrote the command: q
   assert.deepEqual(all.filter((e) => e.kind === SECRET_AUDIT).map((e) => [e.data.name, e.data.to, e.data.outcome]), [["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"]]);
   const journaled = JSON.stringify(all);
   for (const value of [fx.values.github, fx.values.envLinear, fx.values.envSentry]) assert.equal(journaled.includes(value), false, "no value in the journal");
+
+  // A dialog that holds a value (/resume offering a session a person began by pasting one) goes out masked, to a client
+  // that attaches while it is open too; the masked option a person picks is the session pi switches to.
+  const sessionTurn = async (message) => {
+    const from = client.seen.length;
+    await client.send({ type: "prompt", message });
+    await until(() => client.seen.slice(from).some((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+  };
+  await client.send({ type: "new_session" });
+  await sessionTurn(`keep ${fx.values.github} handy`);
+  const holding = (await client.send({ type: "get_state" })).data.sessionId;
+  await client.send({ type: "new_session" });
+  await sessionTurn("a third session");
+  const resumed = client.send({ type: "prompt", message: "/resume" });
+  const pick = await until(() => client.seen.find((m) => m.type === "extension_ui_request" && m.method === "select"), "the resume's pick");
+  const offered = pick.options.find((option) => option.includes(`keep ${stars} handy`));
+  assert.ok(offered, `the session holding the value is offered, masked: ${JSON.stringify(pick.options)}`);
+  const late = await rpcClient(t, handover);
+  const repeated = await until(() => late.seen.find((m) => m.type === "extension_ui_request" && m.id === pick.id), "the open pick, sent again to a client that attached since");
+  assert.deepEqual(repeated, pick, "masked for the client that attached since, as for the first");
+  late.ws.send(JSON.stringify({ type: "extension_ui_response", id: pick.id, value: offered }));
+  assert.equal((await resumed).success, true);
+  assert.equal((await client.send({ type: "get_state" })).data.sessionId, holding, "the masked pick switched to the session it named");
+  const seen = JSON.stringify([client.seen, late.seen]);
+  for (const value of [fx.values.github, fx.values.envLinear, fx.values.envSentry]) assert.equal(seen.includes(value), false, "no value on either client's lines");
 });
 
 test("a pi pane's system prompt carries the agent's own instructions, as a headless run's does; its sandbox found lost is let go, so the next tool call makes a new one, and a loss told again for the one let go drops nothing", { timeout: 180_000 }, async (t) => {

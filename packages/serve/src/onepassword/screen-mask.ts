@@ -157,6 +157,52 @@ export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Bu
   };
 }
 
+/** `text` with each whole occurrence of each of `forms` put as `*`s. */
+function masked(text: string, forms: readonly string[]): string {
+  const marks = new Set<number>();
+  wholes(text, forms, marks);
+  return put(text, marks);
+}
+
+/** A person's answer to a dialog of pi's (pi-attach.ts), with what the mask hid put back, so pi gets an answer it can
+ *  match: the dialog went out masked (lineMask), and the person picked or edited what they were shown.
+ *
+ *  - `select`: a value pi offered as an option, picked by its masked text, goes back as pi offered it (pi finds the
+ *    option it offered by its text).
+ *  - `editor`: a run of `*`s as long as a value the prefill held goes back as that value, when no other value the
+ *    prefill held is as long (which of two the person kept could not be told).
+ *
+ *  Anything else (an input's text, a confirm, a cancel) goes as the person sent it. `request`: the dialog's line, as pi
+ *  wrote it. Never throws. */
+export function dialogAnswer(request: string, answer: Record<string, unknown>, values: readonly string[]): Record<string, unknown> {
+  const value = answer.value;
+  const given = values.filter((one) => one.length >= MIN_SECRET);
+  if (typeof value !== "string" || !value.includes("*") || !given.length) return answer;
+  let asked: { method?: unknown; options?: unknown; prefill?: unknown } | null;
+  try {
+    asked = JSON.parse(request) as typeof asked;
+  } catch {
+    return answer;
+  }
+  if (asked?.method === "select" && Array.isArray(asked.options)) {
+    const options = asked.options.filter((option): option is string => typeof option === "string");
+    if (options.includes(value)) return answer;
+    const offered = options.find((option) => masked(option, given) === value);
+    return offered === undefined ? answer : { ...answer, value: offered };
+  }
+  if (asked?.method === "editor" && typeof asked.prefill === "string") {
+    const prefill = asked.prefill;
+    const held = given.filter((one) => prefill.includes(one));
+    let out = value;
+    for (const one of held) {
+      if (held.some((other) => other !== one && other.length === one.length)) continue;
+      out = out.replace(new RegExp(`(?<!\\*)\\*{${one.length}}(?!\\*)`, "g"), () => one);
+    }
+    return out === value ? answer : { ...answer, value: out };
+  }
+  return answer;
+}
+
 /** A whole line with each value in it masked: pi's RPC lines, each whole and JSON. Each string in the line (a key's
  *  too) is masked as decoded, and the line written again, so a mask never touches the JSON around a string (a value
  *  that starts with a quote, once matched across one, would break the line). A line that is not JSON is masked as
@@ -165,21 +211,16 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
   return (line) => {
     const given = values().filter((value) => value.length >= MIN_SECRET);
     if (!given.length) return line;
-    const maskText = (text: string, forms: readonly string[]) => {
-      const marks = new Set<number>();
-      wholes(text, forms, marks);
-      return put(text, marks);
-    };
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      return maskText(line, formsOf(given, (form) => form));
+      return masked(line, formsOf(given, (form) => form));
     }
     let changed = false;
     const walk = (node: unknown): unknown => {
       if (typeof node === "string") {
-        const out = maskText(node, given);
+        const out = masked(node, given);
         if (out !== node) changed = true;
         return out;
       }

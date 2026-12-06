@@ -52,7 +52,7 @@ import { bearerIs, boxWork, startPaneBridge } from "./pane-bridge.js";
 import { boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
 import { SESSION_STATUS } from "./pi-session-status.js";
-import { lineMask } from "../onepassword/screen-mask.js";
+import { dialogAnswer, lineMask } from "../onepassword/screen-mask.js";
 
 /** The tools the session's pi offers its model: pi's own four, every one run in the sandbox through the bridge. */
 export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
@@ -589,7 +589,8 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
       if (!bearerIs(req.headers.authorization, token)) return void socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       wss.handleUpgrade(req, socket, head, (client) => {
         clients.add(client);
-        for (const line of asking.values()) client.send(line);
+        // A dialog still open, masked as it goes (with what is granted now: a value granted since it was asked too).
+        for (const line of asking.values()) client.send(shownLine(line));
         clock.attach.start();
         let gone = false;
         const close = () => {
@@ -621,9 +622,12 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
           };
           if ("refuse" in taken) return refuse(taken.refuse);
           // One command a frame, written as one line: whatever it held, re-serialised, so no frame can split into two.
+          // An answer to a dialog that went out masked, with what the mask hid put back, so pi can match it.
+          const request = type === "extension_ui_response" && typeof id === "string" && secrets ? asking.get(id) : undefined;
+          const send = request !== undefined ? dialogAnswer(request, taken.send, secrets!.shown()) : taken.send;
           let line: string;
           try {
-            line = JSON.stringify(taken.send);
+            line = JSON.stringify(send);
           } catch {
             return refuse(`${type as string} could not be read: it is nested too deep`);
           }

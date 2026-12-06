@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { byteMask, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
+import { byteMask, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
 
 const made = () => `tok_${randomBytes(12).toString("hex")}`;
 const stars = (text) => "*".repeat(text.length);
@@ -123,4 +123,33 @@ test("pi's lines stay JSON whatever the value: one that starts with a quote, mat
   assert.equal(parsed.other, `x ${stars(value)} y`);
   assert.equal(parsed.text, value.slice(1), "the string that only holds the value's rest is left as it is");
   assert.equal(lineMask(() => [value])("not json " + value), `not json ${stars(value)}`);
+});
+
+test("a person's answer to a dialog that went out masked goes back with what the mask hid: a select's option as offered, an editor's runs of *s as the values its prefill held", () => {
+  const value = made();
+  const other = made(); // the same length as `value`
+  const longer = `${made()}xyz`;
+  const select = JSON.stringify({ type: "extension_ui_request", id: "d1", method: "select", title: "Resume", options: [`paste ${value} here`, "plain", `* ${longer}`] });
+  const shown = JSON.parse(lineMask(() => [value, longer])(select));
+  assert.deepEqual(shown.options, [`paste ${stars(value)} here`, "plain", `* ${stars(longer)}`]);
+  for (const [i, option] of shown.options.entries()) {
+    assert.deepEqual(dialogAnswer(select, { type: "extension_ui_response", id: "d1", value: option }, [value, longer]), { type: "extension_ui_response", id: "d1", value: JSON.parse(select).options[i] });
+  }
+  // An option picked as offered (shown before the value was granted), a cancel, a confirm: as sent.
+  const asOffered = { type: "extension_ui_response", id: "d1", value: `paste ${value} here` };
+  assert.equal(dialogAnswer(select, asOffered, [value]), asOffered);
+  const cancel = { type: "extension_ui_response", id: "d1", cancelled: true };
+  assert.equal(dialogAnswer(select, cancel, [value]), cancel);
+  // An editor: the person's text, each run of *s as long as one value the prefill held put back; a run as long as two
+  // values the prefill held stays, as does a run the person typed of another length.
+  const editor = JSON.stringify({ type: "extension_ui_request", id: "d2", method: "editor", title: "Edit", prefill: `a=${value}\nb=${longer}` });
+  assert.deepEqual(dialogAnswer(editor, { type: "extension_ui_response", id: "d2", value: `a=${stars(value)}\nb=${stars(longer)}\nc=***` }, [value, longer]).value, `a=${value}\nb=${longer}\nc=***`);
+  const both = JSON.stringify({ type: "extension_ui_request", id: "d3", method: "editor", title: "Edit", prefill: `${value} ${other}` });
+  const kept = { type: "extension_ui_response", id: "d3", value: `${stars(value)} ${stars(other)}` };
+  assert.equal(dialogAnswer(both, kept, [value, other]), kept);
+  // An input's text, and a request that is not JSON: as sent.
+  const input = JSON.stringify({ type: "extension_ui_request", id: "d4", method: "input", title: "Name", placeholder: value });
+  const typed = { type: "extension_ui_response", id: "d4", value: stars(value) };
+  assert.equal(dialogAnswer(input, typed, [value]), typed);
+  assert.equal(dialogAnswer("not json", typed, [value]), typed);
 });
