@@ -319,9 +319,10 @@ function npmCommand(env: NodeJS.ProcessEnv): { command: string; args: string[] }
 }
 
 /** What npm reads beside its own settings: where programs, its home and the temp folder are, the locale, the CA bundle
- *  and the proxy. */
+ *  and the proxy, with Node's switches that make its fetch use them (the system CA store, the proxy variables). */
 export const NPM_ENV_NAMES: readonly string[] = [
   "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY",
   "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 ];
 

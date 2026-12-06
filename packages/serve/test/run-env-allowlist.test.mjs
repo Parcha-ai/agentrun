@@ -188,4 +188,7 @@ test("the desktop opener gets the person's desktop's and browser's variables, an
 test("npm, which a harness's first use runs, gets what npm reads and npm's own settings, and no platform variable, credential pointer, secret or key-shaped name", () => {
   assert.equal(typeof install.npmEnv, "function", "harness-install.ts has npmEnv");
   assert.deepEqual(install.npmEnv(EVERYTHING), { PATH: "/usr/bin:/bin", HOME: "/home/someone", TMPDIR: "/tmp", LANG: "C.UTF-8", LC_ALL: "C", npm_config_registry: "http://127.0.0.1:9/", NPM_CONFIG_OMIT: "optional" });
+  // Node's switches that make npm's fetch use the system CA store and the proxy variables reach npm too.
+  const switches = { NODE_USE_SYSTEM_CA: "1", NODE_USE_ENV_PROXY: "1", NODE_OPTIONS: "--require /tmp/x.js", NODE_PATH: "/tmp/lib" };
+  assert.deepEqual(install.npmEnv({ ...EVERYTHING, ...switches }), { ...install.npmEnv(EVERYTHING), NODE_USE_SYSTEM_CA: "1", NODE_USE_ENV_PROXY: "1" });
 });
