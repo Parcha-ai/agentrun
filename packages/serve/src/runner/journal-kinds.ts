@@ -9,6 +9,11 @@
 import type { MessageOrigin } from "../timeline/index.js";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 
+/** A pane's turn (pane-loop.ts): `{busy: true}` when its session's work starts (a model request, a call in its sandbox, a
+ *  person's command), `{busy: false}` once nothing has worked for the pane's settle time. The run's view reads the newest
+ *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
+export const PANE_TURN = "agentrun.pane.turn";
+
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 

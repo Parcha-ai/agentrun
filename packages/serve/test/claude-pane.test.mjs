@@ -366,3 +366,13 @@ test("a fresh claim's Claude pane passes the jail's probe: every path the jail i
 });
 
 test("a runner file the CLI names itself (an @path in a prompt) stays out of its reach", { todo: "known-open: Claude Code reads an @path on the runner itself, as the server's user; closed where the pane's jail holds it (tier A), not on a host that gives tier B alone" }, () => {});
+
+test("what Claude Code is told: its working directory is the workspace, the same files at /workspace in the sandbox; the system its own prompt describes is the runner's, not the sandbox's, which uname in its shell reads", async () => {
+  const { claudeTold } = await import("../dist/runner/claude-attach.js");
+  const told = claudeTold("/srv/data/run-1/pane-workspace", "Work on acme/widget.");
+  assert.match(told, /Your working directory, \/srv\/data\/run-1\/pane-workspace, is the agent's workspace/);
+  assert.match(told, /same files are at \/workspace/);
+  assert.match(told, /environment section[^.]*describes the machine that runs Claude Code, not the agent's sandbox/, "the runner's system is not where its commands run");
+  assert.match(told, /`uname -a`/, "the sandbox's own system, read in its shell");
+  assert.match(told, /\n\nWork on acme\/widget\.$/, "the agent's words after");
+});

@@ -1,17 +1,70 @@
 # @parcha/agentrun-workflow-ui
 
 React components that draw, edit and follow an [AgentRun](https://agentrun.ai) workflow: the workflow's graph, the
-editor's canvas, palette and node forms, and a run's graph with each node's state. The AgentRun console uses them, and a
-host app installs them to show the same views inside its own pages.
+editor's text, canvas, palette and node forms, and a run's graph with each node's state. The AgentRun console renders
+them, and a host app installs them to show the same views in its own pages.
 
-This package is held: it is built and checked with the workspace but not published yet. Its components still live in
-the console (`apps/console/src/workflow-ui`) and move here next. Once it is published, it will need:
+This package is held: it is built and verified with the workspace but not published yet.
 
-- `react` and `react-dom` 18 or 19, as peers.
-- `@parcha/agentrun-dsl`, at the same version, for the workflow document, its graph and its edits.
-- Its stylesheet, `@parcha/agentrun-workflow-ui/styles.css`: defaults for the `--wf-*` colours and every rule scoped under
-  one root class, with no reset of the host's own styles.
+## Install
+
+```sh
+npm install @parcha/agentrun-workflow-ui @parcha/agentrun-dsl react react-dom
+```
+
+- `react` and `react-dom` 18 or 19 are peers.
+- `@parcha/agentrun-dsl` comes in as a dependency, at the same version. The views use its `./graph`, `./edit`,
+  `./vocabulary`, `./pointer-warning` and `./system-one` entries, each of which runs in a browser.
+- The entry is one ES module with its declarations. It resolves under a bundler, and under TypeScript's `NodeNext` and
+  `Bundler` resolution.
+
+## Render
+
+```tsx
+import "@parcha/agentrun-workflow-ui/styles.css";
+import { WorkflowGraph } from "@parcha/agentrun-workflow-ui";
+import { workflowGraph } from "@parcha/agentrun-dsl/graph";
+
+export function Graph({ workflow }) {
+  return <div className="agentrun-wf"><WorkflowGraph graph={workflowGraph(workflow)} label={workflow.name} /></div>;
+}
+```
+
+The views ask nothing of a server themselves. Each request goes through a function the host passes them, so each host
+reaches its own server its own way:
+
+- `ValidateWorkflow`: the editor's check as you type (POST /v2/workflows/validate).
+- `LoadRunGraph`: one read of a run's graph (GET /v2/runs/{id}/graph). `useRunGraph` repeats it while the run goes.
+- `ReadRunFile`: a run file's bytes as a Blob, for an image the views draw from an object URL.
+- `GraphActions`: pause and resume.
+
+## Styles
+
+`@parcha/agentrun-workflow-ui/styles.css` holds:
+
+- The classes the views use, built with the AgentRun console's Tailwind theme.
+- The graph's rules.
+- `.caps`.
+- Defaults for the graph's own colours (`--wf-jev`, `--wf-parallel`, `--wf-openrouter`, `--wf-tool`, `--wf-exit`).
+
+Every rule is scoped under `.agentrun-wf`: put that class on an element around the views. Nothing else on the page is
+styled, and there is no reset of the host's elements (no Tailwind preflight). The colour defaults are the one exception:
+they are set on `:root` and `.dark` at no specificity, so a host that sets the variables itself wins. A host that
+sets them for its light theme sets its dark values under its own `.dark` selector too: the `.dark` defaults apply on the
+`.dark` element, so they would hide values it inherits from `:root`.
+
+A picker's open list and a dialog float above the page outside that element, at the end of the body, so they carry the
+class themselves: a dialog in Headless UI's portal, and a picker's list in a `div#agentrun-wf-portal-root` the views
+add to the body the first time they draw a picker. Elements under `.agentrun-wf` get Tailwind's `box-sizing:
+border-box` and its border defaults, which are what the views are drawn with.
+
+The host provides:
+
+- The design system's tokens as CSS variables, as the AgentRun consoles define them: `--background`, `--foreground`,
+  `--card`, `--muted-foreground`, `--border`, `--primary`, the radii, the control heights, the layers and durations.
+- `.dark` on an ancestor for the dark theme.
+- The fonts the classes name: JetBrains Mono and Schibsted Grotesk.
 
 ## License
 
-Apache-2.0, as every AgentRun package.
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

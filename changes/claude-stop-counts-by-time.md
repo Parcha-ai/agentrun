@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-kernel, @parcha/agentrun-harness-claude, @parcha/agentrun-serve
+kind: fix
+---
+A Claude request stopped part way (a person's Esc, a stop), or whose answer says no usage, no longer counts its whole unseen thinking budget against the run's spend cap. It counts at most what a Claude model can stream in the time the request was open, 1,000 tokens a second, priced as the cap prices a stop and never more than the request's hold. Before, an Esc 1.5 s into a turn with adaptive thinking counted all 128,000 tokens Claude Code asks for: $1.99 of a $2 cap. Now it counts cents. The figure (`CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST`) is about seven times the fastest Claude speed published: Opus 5 at about 54 tokens a second on Anthropic's API (Artificial Analysis), and fast mode at up to 2.5 times that. A model that is not Claude's keeps its whole budget, as does a policy built with `outputTokensPerSecondMost: null`. On experimental panes, a stopped request is now priced by what it can have streamed, as a headless run's is, not at its whole hold.

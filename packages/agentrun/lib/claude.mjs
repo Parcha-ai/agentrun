@@ -10,14 +10,17 @@
 // it parks once nothing has used it for a while, and `agentrun claude --run RUN_ID` attaches again (waking it) where it
 // was left; a dropped connection is attached again by itself. `agentrun runs stop RUN_ID` ends it.
 //
-// As `claude` on this machine: each `agentrun claude` is a new conversation, `-c` goes on with the last one (the
-// terminal still showing it, else the conversation resumed), and `agentrun claude resume [ID]` resumes one by its id or
-// picks it from Claude Code's own list. Each terminal of the pane is a conversation of its own, side by side.
+// Coming back is the conversation left: `agentrun claude` joining the agent's live pane, or `--run`, shows its last
+// terminal, as `-c` does (the terminal still showing it, else the conversation resumed). A pane it starts opens a new
+// conversation, as `claude` on this machine does; `--new` opens one beside the others, and `agentrun claude resume [ID]`
+// resumes one by its id or picks it from Claude Code's own list. Each terminal of the pane is a conversation of its own,
+// side by side.
 //
 // The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live Claude Code pane with that pane (`existing: true`), so `agentrun claude` in the same checkout joins it.
 import { attachPath, call, ENDED, githubRepo, ID, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { newRefused, ptyHello } from "./pty-cli.mjs";
 import { runPtyPane, statsLine } from "./pty-pane.mjs";
 
 /** The CLI a run's pane is a session of, as the server names it. */
@@ -27,20 +30,13 @@ const HARNESS = "claude-agent";
 /** The agent `agentrun claude` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "claude";
 
-/** The first attach's ask (pty-host.ts's hello): a new conversation's terminal, as `claude` opens one; with -c the last
- *  terminal, or the last conversation gone on with when none runs; with `resume ID` that conversation; with `resume`
- *  alone Claude Code's pick of one. With --run and nothing else, the terminal as it was left: the last. */
-export function claudeHello(values, args) {
-  if (args[0] === "resume") return args[1] !== undefined ? { pty: "new", resume: args[1] } : { pty: "new", pick: true };
-  if (values.continue === true || values.run !== undefined) return { pty: "last" };
-  return { pty: "new" };
-}
+/** The first attach's ask (pty-host.ts's hello), as every terminal-UI pane's (pty-cli.mjs ptyHello). */
+export const claudeHello = ptyHello;
 
 /** The run `agentrun claude` attaches to, and its first attach's ask. Starts the agent's pane, or joins the one live.
  *  Flags are checked by the caller. */
 export async function claudePane({ values, args, env, io, cli, target }) {
-  const hello = claudeHello(values, args);
-  if (values.run !== undefined) return { runId: values.run, hello };
+  if (values.run !== undefined) return { runId: values.run, hello: claudeHello(values, args, true) };
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default Claude Code agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env.AGENTRUN_CLAUDE_AGENT || DEFAULT_AGENT;
@@ -50,7 +46,7 @@ export async function claudePane({ values, args, env, io, cli, target }) {
   const body = { input: { content: values.task ?? "Claude Code session" }, pane: PANE, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const { runId, existing } = await startPane({ cli, target, io, agent, body });
   io.stderr.write(existing ? `agentrun claude: joining run ${runId}, the agent's live Claude Code\n` : `agentrun claude: run ${runId}\n`);
-  return { runId, hello };
+  return { runId, hello: claudeHello(values, args, existing) };
 }
 
 export const CLAUDE = {
@@ -61,19 +57,22 @@ export const CLAUDE = {
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its last terminal as it was left"],
-    ["-c, --continue", "go on with the last conversation: its terminal when it still runs, else the conversation resumed (default: a new conversation)"],
+    ["-c, --continue", "go on with the last conversation: its terminal when it still runs, else the conversation resumed (the default when joining the agent's live pane, or with --run)"],
+    ["--new", "a new conversation, beside the others the pane has (the default only for a pane this starts)"],
     ["--task TEXT", "the run's input, as its record names it (default: \"Claude Code session\")"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high: Claude Code's effort (default: the agent's)"],
     ["--stats", "at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way"],
     ["resume [ID]", "resume the conversation ID, or pick one from Claude Code's list of the pane's, as `claude --resume` does"],
   ],
-  options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, stats: { type: "boolean" } },
+  options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, stats: { type: "boolean" } },
   restArgs: true,
   async run({ values, args, env, io, cli }) {
     if (args.length > 2 || (args.length >= 1 && args[0] !== "resume")) throw cli.fail(REFUSED, `agentrun claude takes no argument but resume [ID], given ${args.join(" ")}.`);
     if (args[1] !== undefined && !ID.test(args[1])) throw cli.fail(REFUSED, `resume ${args[1]}: not a conversation's id.`);
     if (args[0] === "resume" && values.continue === true) throw cli.fail(REFUSED, "agentrun claude takes resume or --continue, not both.");
+    const alone = newRefused("agentrun claude", values, args);
+    if (alone) throw cli.fail(REFUSED, alone);
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun claude takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);

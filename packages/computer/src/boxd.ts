@@ -7,6 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { BOXD, BOXD_DEFAULT_IMAGE } from "./descriptors/boxd.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { MAX_DOWNLOAD_BYTES } from "./hosted/download.js";
 import { CALL_SLACK_MS, codeOfError, orThrow, pause, race, runChecked, until } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, mayHaveMade } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
@@ -44,6 +45,8 @@ export interface BoxdMachines {
 	delete(id: string): Promise<void>;
 	streamExec(id: string, params: { command: string }): BoxdExecStream;
 	readonly files: { upload(id: string, path: string, data: Uint8Array): Promise<number> };
+	/** A file's bytes as they arrive, read as the machine's user; stopping early cancels the transfer (MachineFs, fs.d.ts). */
+	readonly fs: { stat(id: string, path: string): Promise<{ size: number }>; readStream(id: string, path: string): AsyncIterable<Uint8Array> };
 	waitUntilReady(id: string, params: { timeout: number }): Promise<BoxdMachine>;
 	setEgressAllow(id: string, entries: string[]): Promise<string[]>;
 	setAutoHibernateTimeout(id: string, seconds: number): Promise<void>;
@@ -420,6 +423,57 @@ class BoxdHost implements MachineHost {
 
 	async upload(id: string, path: string, bytes: Uint8Array): Promise<void> {
 		await this.machines.files.upload(id, path, bytes);
+	}
+
+	/**
+	 * The bytes of the file at path, whole, through boxd's file API (machines.fs.readStream): read as the machine's user,
+	 * the user boxd's exec runs as, so a read copy, which is given to exec's calling user (read-stage, ./hosted/scripts.ts),
+	 * is one it can open. One stream, not the daemon's pages: a 10 MiB read took 25 s where the daemon's took 36 s in fra,
+	 * and 1.9 s where it took 2.9 s in nyc (12-05). boxd's rate per connection is the bound, and it falls with distance:
+	 * a region near the server (COMPUTER_BOXD_REGION) does more for a big read than anything here.
+	 * The copy's size is read first (fs.stat): one past maxBytes throws limit with no read, and the rest is read into one
+	 * buffer of that size, so the bytes are held once. A chunk that takes the read past maxBytes throws limit, and a read
+	 * that ends short, or runs past a size within maxBytes, throws vendor (a copy never changes). Each wait, the stat's and
+	 * each chunk's, ends at the caller's abort or ctx.timeoutMs, whichever comes first, as aborted or timeout: the buffer
+	 * is let go at once, and the stream is stopped, which cancels boxd's transfer. A stream stalled in the SDK stops when
+	 * it next moves, or at the client's own deadline (requestMs), the SDK's stream having no cancel of its own.
+	 */
+	async download(id: string, path: string, ctx: HostCall, maxBytes: number = MAX_DOWNLOAD_BYTES): Promise<Uint8Array> {
+		const what = `boxd's read of ${path}`;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let onAbort: (() => void) | undefined;
+		const stopped = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => reject(new HostError("timeout", `${what} took longer than its ${ctx.timeoutMs} ms`)), ctx.timeoutMs);
+			onAbort = () => reject(new HostError("aborted", `${what} was aborted`));
+			if (ctx.signal?.aborted) onAbort();
+			else ctx.signal?.addEventListener("abort", onAbort, { once: true });
+		});
+		stopped.catch(() => {});
+		const bounded = <T>(waiting: Promise<T>): Promise<T> => Promise.race([waiting, stopped]);
+		let stream: AsyncIterator<Uint8Array> | undefined;
+		try {
+			const { size } = await bounded(this.machines.fs.stat(id, path));
+			if (size > maxBytes) throw new HostError("limit", `${what}: boxd reads it as ${size} bytes, more than ${maxBytes}, the most it may hold`);
+			const bytes = Buffer.allocUnsafe(size);
+			let at = 0;
+			stream = this.machines.fs.readStream(id, path)[Symbol.asyncIterator]();
+			for (;;) {
+				const next = await bounded(stream.next());
+				if (next.done) break;
+				const chunk = next.value;
+				if (at + chunk.length > maxBytes) throw new HostError("limit", `${what} ran to more than ${maxBytes} bytes, the most it may hold`);
+				if (at + chunk.length > size) throw new HostError("vendor", `${what} ran past the ${size} bytes boxd's stat read`);
+				bytes.set(chunk, at);
+				at += chunk.length;
+			}
+			if (at !== size) throw new HostError("vendor", `${what} came ${at} bytes long, where boxd's stat read ${size}`);
+			return bytes;
+		} finally {
+			clearTimeout(timer);
+			if (onAbort) ctx.signal?.removeEventListener("abort", onAbort);
+			// Queued behind a pending next(), so it runs, and cancels boxd's call, once the SDK's stream moves.
+			stream?.return?.().catch(() => {});
+		}
 	}
 
 	/** The janitor's deadline label; the adapter holds it to the most the machine may live and reads it back. */

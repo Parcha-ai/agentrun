@@ -64,6 +64,7 @@
     "test:pg": "node scripts/test-pg.mjs"
   },
   "dependencies": {
+    "@1password/sdk": "0.6.0",
     "@earendil-works/pi-agent-core": "1.5.2",
     "@earendil-works/pi-codemode": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",

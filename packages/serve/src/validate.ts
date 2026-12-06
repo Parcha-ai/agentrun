@@ -422,6 +422,22 @@ export function inputIssues(input: Json, schema: Json, at = "input"): InputIssue
   return out;
 }
 
+/**
+ * The issue for an agentic run started with an input that says nothing: its `content` blank (empty, or spaces and line
+ * breaks alone) and no other field of its own given. Such a run has no message to work on: the Claude CLI sends the model
+ * "(no content)" for an empty one and makes no model call at all for a blank one, so the run either answers nothing or
+ * ends with no answer, and a gateway that drops an empty message sends its provider none. Undefined for any other input.
+ * Asked of a run a caller starts (POST /agents/{agent_id}/runs), never of a trigger's target, whose firing adds its line
+ * to `content`.
+ */
+export function blankInputIssue(input: Json, at = "input"): InputIssue | undefined {
+  if (!isObject(input)) return undefined;
+  const content = input.content;
+  if (content !== undefined && !(typeof content === "string" && content.trim() === "")) return undefined;
+  if (Object.entries(input).some(([key, value]) => key !== "content" && value !== undefined)) return undefined;
+  return issue(`${at}.content`, "missing", `${at}.content is empty: a run needs a message to work on`, `Send the run's message in ${at}.content.`);
+}
+
 /** The parts of a JSON Pointer as the compiler writes it (`/topics/0`, `#/properties/company`). */
 const pointerParts = (pointer: string) => pointer.replace(/^#/, "").split("/").slice(1).map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"));
 /** What `parts` name in `root`, or undefined. */

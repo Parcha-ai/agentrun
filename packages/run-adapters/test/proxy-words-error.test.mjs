@@ -9,6 +9,15 @@ import { request } from 'node:http';
 import { test } from 'node:test';
 import { startModelProxy } from '@parcha/agentrun-kernel/host';
 
+/** A streamed answer with no usage also says what it can have streamed (`streamedTokens`: its content, and the reasoning
+ *  its model can stream in the time it was open, OUTPUT_TOKENS_PER_SECOND_MOST), which a booking with a stop's price
+ *  prices it by, never past its hold; its cost is still unknown. The rest of its end, without that figure. */
+const counted = (ended) => {
+  assert.equal(typeof ended.streamedTokens, 'number', `what it can have streamed: ${JSON.stringify(ended)}`);
+  const { streamedTokens: _streamed, ...rest } = ended;
+  return rest;
+};
+
 const KEY = 'session-key-for-tests';
 const policy = {
   id: 'test',
@@ -47,10 +56,10 @@ test("a guard: a provider's own error event (JSON) before any token is read as b
 
 test('a guard: a stream with no error event is a plain answer, its usage unread an unknown cost', async (t) => {
   const ended = await endOf(t, `${START}event: message_stop\ndata: {"type":"message_stop"}\n\n`);
-  assert.deepEqual(ended, { end: 'answered', usd: null });
+  assert.deepEqual(counted(ended), { end: 'answered', usd: null });
 });
 
 test('a guard: words in a data line of an event that is no error event are no error', async (t) => {
   const ended = await endOf(t, `${START}event: ping\ndata: still here\n\n`);
-  assert.deepEqual(ended, { end: 'answered', usd: null });
+  assert.deepEqual(counted(ended), { end: 'answered', usd: null });
 });

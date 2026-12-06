@@ -25,7 +25,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
@@ -45,7 +45,7 @@ import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS, toolCalls } from "./journal-kinds.js";
+import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -72,6 +72,9 @@ const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: e
 
 /** How long a pane goes with nothing using it before it parks. */
 export const PANE_IDLE_MS = 30 * 60_000;
+/** How long a pane's session goes with nothing working before its turn reads ended: past the gap between a model's
+ *  answer and the tool call it asks for, or the CLI's next request. */
+export const PANE_TURN_SETTLE_MS = 1_500;
 /** How long a runner's shutdown waits for the threads' last mirror. */
 const LAST_MIRROR_MS = 10_000;
 /** How often the home's thread files are read for what they gained. */
@@ -224,6 +227,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const driver = paneDriverOf(launch.pane);
           const { cli, name } = driver;
           let session: PaneSession | undefined;
+          // The turn's listener and its settle timer (below): let go before the session stops, on every way out, so a stop's
+          // own end of work never writes a turn after the run's state is set.
+          let stopTelling: (() => void) | undefined;
+          let settling: ReturnType<typeof setTimeout> | undefined;
+          const quietTurn = () => {
+            stopTelling?.();
+            stopTelling = undefined;
+            clearTimeout(settling);
+          };
           const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
           let mirror: ((drain?: boolean) => Promise<void>) | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
@@ -468,6 +480,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const because = typeof answer === "object" && answer.because ? ` (${answer.because})` : "";
               return `${paneGate.askedAs?.(tool, input) ?? tool} is set to ask a person first${because}, and a pane's call has no one to ask: it was not run.`;
             };
+            // The session's one activity clock: its work (a model request, a request in the sandbox, a call of the pane's MCP
+            // server, a person's command) and its TUIs attached. The sandbox goes once nothing has worked for its idle time;
+            // the pane parks once, besides, no TUI has been attached for idleMs.
+            const clock = activityClock();
             paneMcp = await startPaneMcp({
               ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
               // In Mode 2 the session's sandbox mounts the agent's disk exclusively while it lives: a command on the disk waits
@@ -482,15 +498,29 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               gate: paneGated,
               ...(servers.length ? { servers } : {}),
               journal: (kind, data) => append(kind, data),
+              // A web call or a call of the agent's server is the session's work while it runs, as a model request is.
+              work: clock.work,
               redact,
               hold: (secrets) => deps.redact.hold(secrets),
               log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
             });
 
-            // The session's one activity clock: its work (a model request, a request in the sandbox, a person's command) and
-            // its TUIs attached. The sandbox goes once nothing has worked for its idle time; the pane parks once, besides, no
-            // TUI has been attached for idleMs.
-            const clock = activityClock();
+            // The turn, told to the run's view (PANE_TURN): busy as its work starts, idle once nothing has worked for the
+            // settle time. A pane let go mid-turn (parked, its runner lost) said busy last: it starts between turns.
+            const settleMs = host.paneTimes?.turnSettleMs ?? PANE_TURN_SETTLE_MS;
+            let turnBusy = (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true;
+            const tellTurn = (busy: boolean) => {
+              if (busy === turnBusy) return;
+              turnBusy = busy;
+              void append(PANE_TURN, { busy }).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`));
+            };
+            tellTurn(false);
+            stopTelling = clock.onWork((working) => {
+              clearTimeout(settling);
+              if (working) return tellTurn(true);
+              settling = setTimeout(() => tellTurn(false), settleMs);
+              settling.unref?.();
+            });
 
             // Each model request judged by the cap's one rule, through the run's booking (runCap, below): its input bound and
             // the output it asks priced at the session's model, beside what the run spent and what its requests in flight
@@ -522,6 +552,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const rule = cap.before;
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
             const flying = new Map<number, InFlight>();
+            // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
+            // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
+            const stoppedPrices = new Map<number, (streamedTokens: number) => number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
@@ -586,12 +619,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   turn = next;
+                  if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
                     await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
+                    stoppedPrices.delete(next);
                     clock.work.end(Date.now());
                     throw error;
                   }
@@ -604,13 +639,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 const at = (ticket as { turn?: number } | undefined)?.turn ?? turn;
                 try {
                   // Booked by the one rule every run's requests take (the kernel's bookRequest), at what the cap held for it:
-                  // one its client stopped part way (a person's Esc, the CLI gone) or lost counts at most its hold, never an
-                  // unknown, which would refuse every later request of a capped pane.
+                  // one its client stopped part way (a person's Esc, the CLI gone) counts what it can have streamed, priced
+                  // as its admission prices it, and one lost counts its hold: at most its hold, never an unknown, which would
+                  // refuse every later request of a capped pane.
                   const held = flying.get(at)?.holdUsd;
-                  const booking = ended ? bookRequest(ended, held === undefined ? {} : { hold: held }) : undefined;
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true, ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : {}) } : {}) });
+                  const stoppedPrice = stoppedPrices.get(at);
+                  const booking = ended ? bookRequest(ended, { ...(held === undefined ? {} : { hold: held }), ...(stoppedPrice ? { stoppedPrice } : {}) }) : undefined;
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true, ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
                 } finally {
                   flying.delete(at);
+                  stoppedPrices.delete(at);
                   clock.work.end(Date.now());
                 }
               },
@@ -709,6 +747,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
 
             // The session stopped first, so its files are whole; then their last growth mirrored. Its attached clients are
             // told why: a person's stop ends the run, anything else leaves it to attach to again.
+            // Its turn is told no more: the session's end, parked or stopped, is the run's state now.
+            quietTurn();
             await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
@@ -730,6 +770,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
             return { state: "parked" as const };
           } catch (error) {
+            quietTurn();
             // Drained only behind a stop that held: a session whose stop failed may still be writing.
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });

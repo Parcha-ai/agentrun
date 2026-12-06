@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pathFields, placedPaths, withPaths } from "./runInputs";
+import { pathFields, placedPaths, placeholderPaths, withPaths } from "./runInputs";
 
 describe("placedPaths", () => {
   it("places each file at inputs/<path>, a taken name suffixed as the server does, message.md the message's", () => {
@@ -44,5 +44,17 @@ describe("withPaths", () => {
     const empty = '{"documents": null}';
     expect(withPaths(empty, "documents", [], [])).toBe(empty);
     expect(withPaths(empty, "documents", ["inputs/a.pdf"], [])).toBe(empty);
+  });
+});
+
+describe("placeholderPaths", () => {
+  it("names the example's inputs/ paths in the field, and nothing a person keeps (a URL, a non-string)", () => {
+    const example = JSON.stringify({ documents: ["inputs/a.pdf", "https://example.com/b.pdf", 3, "inputs/c.pdf"], as_of: "2026-10-30" });
+    expect(placeholderPaths(example, "documents")).toEqual(["inputs/a.pdf", "inputs/c.pdf"]);
+    expect(placeholderPaths(example, "as_of")).toEqual([]);
+    expect(placeholderPaths(example, "")).toEqual([]);
+    expect(placeholderPaths("[]", "documents")).toEqual([]);
+    expect(placeholderPaths("{", "documents")).toEqual([]);
+    expect(placeholderPaths(undefined, "documents")).toEqual([]);
   });
 });

@@ -249,8 +249,9 @@ const usedEndpoints = new Set();
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
 const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
 const requiredFiles = {
-  // The workflow views a host app installs: the bundled entry, its declarations, and the files every package carries.
-  'workflow-ui': ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts'],
+  // The workflow views a host app installs: the bundled entry, its declarations, its stylesheet, and the files every
+  // package carries.
+  'workflow-ui': ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/styles.css'],
   // The session readers behind serve's import, and the CLI that prints a home's per-session totals.
   import: ['package/LICENSE', 'package/NOTICE', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/cli.js'],
   // serve's web_search and web_fetch machinery: a caller's entry, the server's pieces (./server), and the link finder
@@ -362,6 +363,72 @@ async function packAndInspect() {
   return tarballs;
 }
 
+/** The workflow views, from their archive and the DSL's, in an empty app on each React they take as a peer (18 and 19),
+ *  each with the newest release of that major from the registry: a NodeNext type-check of a page that renders them, and
+ *  the page run in jsdom, where the graph draws the workflow's nodes. Returns `{ react18: true, react19: true }`. */
+async function workflowUiSmoke(tarballs, packageDirectories) {
+  const archives = ['dsl', 'workflow-ui'].map(directory => tarballs[packageDirectories.indexOf(directory)]);
+  const typescript = (await json(join(root, 'node_modules', 'typescript', 'package.json'))).version;
+  const rendered = {};
+  for (const major of ['18', '19']) {
+    const app = join(temporary, `workflow-ui-react-${major}`);
+    await mkdir(app);
+    await writeFile(join(app, 'package.json'), JSON.stringify({ name: `workflow-ui-react-${major}`, version: '1.0.0', private: true, type: 'module' }));
+    await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', ...archives, `react@^${major}`, `react-dom@^${major}`], app);
+    await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-dev', '--save-exact', `typescript@${typescript}`, `@types/react@^${major}`, `@types/react-dom@^${major}`, 'jsdom@25.0.1'], app);
+    await writeFile(join(app, 'tsconfig.json'), JSON.stringify({ compilerOptions: { target: 'ES2023', module: 'NodeNext', moduleResolution: 'NodeNext', jsx: 'react-jsx', strict: true, noEmit: true, lib: ['ES2023', 'DOM'], types: [] }, include: ['page.tsx'] }));
+    await writeFile(join(app, 'page.tsx'), `import "@parcha/agentrun-workflow-ui/styles.css";
+import { workflowGraph } from "@parcha/agentrun-dsl/graph";
+import { GraphLegend, NodeForm, RunGraphView, WorkflowEditor, WorkflowGraph, type LoadRunGraph, type RunGraph, type ValidateWorkflow } from "@parcha/agentrun-workflow-ui";
+declare const workflow: Parameters<typeof workflowGraph>[0];
+declare const validate: ValidateWorkflow;
+declare const load: LoadRunGraph;
+export const page = <div className="agentrun-wf"><WorkflowGraph graph={workflowGraph(workflow)} label="smoke" /><GraphLegend run /></div>;
+export const parts: unknown[] = [RunGraphView, WorkflowEditor, NodeForm, validate, load, null as RunGraph | null];
+`);
+    await run(process.execPath, [join(app, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.json'], app);
+    await writeFile(join(app, 'render.mjs'), `import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { JSDOM } from 'jsdom';
+const dom = new JSDOM('<!doctype html><div class="agentrun-wf" id="root"></div>', { pretendToBeVisual: true });
+for (const name of ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'MutationObserver', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame']) Object.defineProperty(globalThis, name, { value: dom.window[name], configurable: true, writable: true });
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+const React = await import('react');
+const { createRoot } = await import('react-dom/client');
+const act = React.act ?? (await import('react-dom/test-utils')).act;
+const { WorkflowGraph } = await import('@parcha/agentrun-workflow-ui');
+const { workflowGraph } = await import('@parcha/agentrun-dsl/graph');
+const workflow = { v: 2, name: 'smoke', root: { node: 'chain', label: 'main', steps: [{ node: 'code', label: 'add', code: 's => s' }, { node: 'code', label: 'copy', code: 's => s' }] } };
+const root = createRoot(document.getElementById('root'));
+await act(async () => root.render(React.createElement(WorkflowGraph, { graph: workflowGraph(workflow), label: 'smoke' })));
+const svg = document.querySelector('.agentrun-wf svg.wf');
+assert.ok(svg, 'the graph is an svg.wf inside the root class');
+for (const label of ['add', 'copy']) assert.ok([...svg.querySelectorAll('.label')].some(node => node.textContent === label), 'the graph draws ' + label);
+assert.match(readFileSync(new URL(import.meta.resolve('@parcha/agentrun-workflow-ui/styles.css')), 'utf8'), /\.agentrun-wf svg\.wf \{/);
+await act(async () => root.unmount());
+console.log(JSON.stringify({ react: React.version }));
+`);
+    const { react } = JSON.parse((await run(process.execPath, ['render.mjs'], app)).stdout);
+    assert.equal(react.split('.')[0], major, `the app runs React ${major}`);
+    rendered[`react${major}`] = true;
+    // The views' production dependencies are in neither the server consumer nor the harness module, so their audit is
+    // here, on each app, under the same exceptions and the same AGENTRUN_AUDIT mode as the server consumer's.
+    const auditRun = await run('npm', ['audit', '--omit=dev', '--json'], app, true);
+    const audit = JSON.parse(auditRun.stdout);
+    assert.ok(audit.metadata?.vulnerabilities, `npm audit could not produce a vulnerability report for the React ${major} app`);
+    const appLock = JSON.parse(await readFile(join(app, 'package-lock.json'), 'utf8'));
+    const installed = Object.fromEntries(Object.values(audit.vulnerabilities ?? {}).flatMap(entry => entry.nodes ?? []).map(node => [node, appLock.packages[node]?.version]));
+    const { accepted, blocking } = auditBlockers(audit, Date.now(), undefined, installed);
+    (receipt.workflowUiAudit ??= {})[`react${major}`] = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed };
+    await writeFile(join(receiptDir, `npm-audit-workflow-ui-react-${major}.json`), JSON.stringify(audit, null, 2) + '\n');
+    if (blocking.length && process.env.AGENTRUN_AUDIT === 'report') console.log(`::warning::The workflow views' production dependencies on React ${major} have high or critical advisories: ${blocking.map(entry => entry.package).join(', ')} (AGENTRUN_AUDIT=report: reported, not blocking)`);
+    else assert.deepEqual(blocking, [], `The workflow views' production dependencies on React ${major} have high or critical advisories; see .release/npm-audit-workflow-ui-react-${major}.json`);
+    receipt.checks.push(`The workflow views, from their archive and the DSL's, type-checked under NodeNext and drew a workflow's graph in jsdom on React ${react}.`);
+    console.log(`Workflow views: NodeNext type-check and the graph drawn on React ${react}.`);
+  }
+  return rendered;
+}
+
 /** Installs `tarballs` in clean consumers (no lockfile: dependencies resolve from the registry) and runs the smoke, the type
  *  checks and the dependency audit there. This runs code from the registry, so the merge queue keeps the archives before it
  *  (--pack-only, then --packed in a job of its own). */
@@ -386,7 +453,7 @@ async function smoke(tarballs) {
   receipt.installedPermissions = { npmUmask, systemUmask: process.umask(), daemonMode: installedDaemonMode };
   // The workflow views are a browser package with React as a peer: in this consumer npm would install a React for them,
   // which @earendil-works/chord's optional React peer (one exact version) then refuses. The server's packages and the
-  // harness module below install without them; the views are smoked in consumers of their own.
+  // harness module below install without them; the views are smoked in apps of their own (workflowUiSmoke).
   const browserPackages = ['workflow-ui'];
   const together = tarballs.filter((_, index) => !browserPackages.includes(packageDirectories[index]));
   const installedTogether = receipt.packages.filter((_, index) => !browserPackages.includes(packageDirectories[index]));
@@ -574,7 +641,7 @@ assert.equal(typeof agentrunEve,'function'); assert.ok(eveWorkflow);
 { assert.ok(WORKFLOW_NODE_KINDS.includes('judge')); assert.deepEqual(parsePointerWarning(formatPointerWarning('X','/root','m')),{code:'X',pointer:'/root',message:'m'}); assert.equal(compileQuestions({type:'object',properties:{ok:{type:'boolean',description:'Okay?'}},required:['ok']}).ok,true,'the browser subpaths an editor reads: ./vocabulary, ./pointer-warning and ./system-one'); }
 console.log(JSON.stringify({core:true,jev:true,browser:true,serve:true,decisions:true,adapters:true,computer:true,import:true,web:true,client:true,eve:true,network:'prohibited'}));
 `);
-  const smoke = JSON.parse((await offlineNode(['smoke.mjs'])).stdout);
+  const smoke = { ...JSON.parse((await offlineNode(['smoke.mjs'])).stdout), workflowUi: await workflowUiSmoke(tarballs, packageDirectories) };
   assert.deepEqual(smoke, runtimeSmokeChecks);
   receipt.runtimeSmoke = smoke;
   assert.match((await offlineNode(['node_modules/@parcha/agentrun-serve/dist/cli.js', '--help'])).stdout, /^usage: agentrun-serve /, 'the installed agentrun-serve bin prints its usage');
@@ -645,7 +712,12 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   // advisory no exception accepts. Either way the advisories are written to .release/audit-advisories.md.
   const reportOnly = process.env.AGENTRUN_AUDIT === 'report';
   receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed: auditedVersions, exitCode: auditRun.exitCode, mode: reportOnly ? 'report' : 'block' };
-  await writeFile(join(receiptDir, 'audit-advisories.md'), advisoryReport(audit, accepted, blocking));
+  // The views' apps (workflowUiSmoke) follow, so the release notes and the nightly issue read their advisories as well.
+  const views = await Promise.all(Object.entries(receipt.workflowUiAudit ?? {}).map(async ([app, result]) => {
+    const viewsAudit = JSON.parse(await readFile(join(receiptDir, `npm-audit-workflow-ui-react-${app.slice('react'.length)}.json`), 'utf8'));
+    return `\nThe workflow views in a React ${app.slice('react'.length)} app: ${advisoryReport(viewsAudit, result.accepted, result.blocking)}`;
+  }));
+  await writeFile(join(receiptDir, 'audit-advisories.md'), [advisoryReport(audit, accepted, blocking), ...views].join(''));
   const unlisted = accepted.length + blocking.length !== audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical;
   const problems = [
     ...(unlisted ? ['npm audit counts high or critical advisories it does not list; see .release/npm-audit.json'] : []),

@@ -17,7 +17,7 @@ import { paneUp } from "../lib/pane.mjs";
 import { PI, piPane } from "../lib/pi.mjs";
 import { applyAssistantEvent, commandFor, DIALOG_CLOSED, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
-import { checkout, paneOf, projectServer as projectServerOf } from "./pane-support.mjs";
+import { checkout, paneOf, projectServer as projectServerOf, silentServer } from "./pane-support.mjs";
 
 const TOKEN = "pi-test-token-0123456789";
 const PI_CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
@@ -721,4 +721,45 @@ test("agentrun pi: a leave while the session's WebSocket is still opening closes
   await until(() => !tuiSocket(), "the TUI's socket let go", 5_000);
   assert.equal(held.length, 1, "no second WebSocket was opened after the leave");
   assert.doesNotMatch(term.text(), /attached/i, "nothing attached");
+});
+
+/** A process of its own running pi's TUI on `url` (with a terminal of its own), leaving once attached; then, with `bound`,
+ *  handing its code to leaveWith as `agentrun pi` does. It prints "left" once the TUI is gone. */
+const LEAVER = `
+import { runPiTui } from ${JSON.stringify(new URL("../lib/pi-tui.mjs", import.meta.url).href)};
+import { leaveWith } from ${JSON.stringify(new URL("../lib/pane.mjs", import.meta.url).href)};
+const [url, bound] = process.argv.slice(1);
+const terminal = { start: () => undefined, stop: () => undefined, drainInput: async () => undefined, write: () => undefined, columns: 110, rows: 60, kittyProtocolActive: false, moveBy() {}, hideCursor() {}, showCursor() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {} };
+let end;
+const ended = new Promise((resolve) => (end = resolve));
+setTimeout(() => end("cancelled"), 1_000);
+const result = await runPiTui({ url, token: "t", runId: "run-7", terminal, waitUp: async () => undefined, ended });
+process.stdout.write("left " + JSON.stringify(result) + "\\n");
+if (bound === "bound") leaveWith(process, 0);
+`;
+
+test("agentrun pi exits once its TUI is gone, even when the server never answers the WebSocket's close", { timeout: 60_000 }, async (t) => {
+  // Node's own WebSocket waits for the server's answer to a close with no bound, its socket holding the process open: on a
+  // deployed server `agentrun pi` said how to attach again and then did not exit for 20 s and more.
+  const silent = await silentServer(t);
+  const leaver = (bound) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", LEAVER, silent.url, bound], { stdio: ["ignore", "pipe", "pipe"] });
+    t.after(() => child.exitCode === null && child.kill("SIGKILL"));
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.stderr.on("data", (chunk) => (out += chunk));
+    const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+    return { child, exited, out: () => out };
+  };
+  const within = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve("still running"), ms))]);
+
+  const held = leaver("none");
+  await until(() => /^left /m.test(held.out()), `the unbounded TUI left: ${held.out()}`);
+  assert.match(held.out(), /left \{"ended":"cancelled"\}/);
+  assert.equal(await within(held.exited, 3_000), "still running", "without the bound, the unanswered close holds the process");
+
+  const bounded = leaver("bound");
+  await until(() => /^left /m.test(bounded.out()), `the bounded TUI left: ${bounded.out()}`);
+  assert.equal(await within(bounded.exited, 5_000), 0, `the process exits with the command's code: ${bounded.out()}`);
+  assert.equal(silent.held.length, 2, "one WebSocket each, none opened again after its leave");
 });

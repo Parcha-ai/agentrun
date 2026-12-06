@@ -7,7 +7,7 @@
 // AGENTRUN_AGY_REQUIRE_BINARY=1 fails instead), the model is a scripted Gemini API on loopback, and the sandbox the stand-in
 // whose process calls run on this machine over a folder bound at /workspace. Nothing leaves this machine.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -67,7 +67,9 @@ test("an agy pane: its CLI's words, its driver, its agent file and its flags", (
   assert.equal(paneDriverOf("agy"), agyDriver);
   assert.equal(agyDriver.sessions, undefined, "no files it only appends to");
   assert.ok(AGY_STATE_PATHS.includes(".gemini/antigravity-cli/conversations"));
-  assert.ok(!AGY_STATE_PATHS.some((path) => /settings|log|mcp|builtin/.test(path)), "settings, logs, schemas and built-ins are never kept");
+  assert.ok(!AGY_STATE_PATHS.some((path) => /settings|log|mcp|builtin/.test(path)), "settings, logs, schemas, built-ins and the MCP config's tokens are never kept");
+  assert.ok(AGY_STATE_PATHS.includes(".gemini/config/projects"), "the projects its conversations belong to");
+  assert.ok(!AGY_STATE_PATHS.includes(".gemini/config"), "never the whole config folder, where the MCP config holds the claim's tokens");
   // agy's working directory is beneath the run's own folders (its slot's, under uid isolation; the data folder is not),
   // the same at every claim, and named by the run's id, which -c finds a moved folder's conversation by.
   const RUN = { agentId: "agt_1", runId: "run_1" };
@@ -287,18 +289,56 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   await until(() => session.host.terminals().length === 0, "the CLI's end", 30_000);
   const view = person();
   const again = runPtyPane({ url, token: handed[0].token, terminal: view, hello: {}, WebSocketImpl: WebSocket, pingMs: 200 });
-  await until(() => view.written.includes("ALL-DONE"), "the conversation shown again", 60_000).catch((error) => { throw new Error(`${error.message}\nscreen: ${JSON.stringify(view.written.slice(-2000))}`); });
-  view.type("\x1d");
+  await shownClean(view, "the conversation shown again");
   assert.equal((await again).left, "escape");
   const [second] = session.host.terminals();
   assert.deepEqual(argsOf(second.pid).slice(-2), ["--conversation", id]);
+  assert.ok(!argsOf(second.pid).includes("--agent"), "a resumed conversation keeps its own agent: agy ignores --agent there, and says so");
   assert.deepEqual(conversations(), [`${id}.db`], "no new conversation for it");
 
   await session.stop();
   stopped = true;
   assert.ok(!existsSync(agentFile), "the agent file, with the claim's tokens, is gone at the stop");
   assert.ok(!existsSync(mcpConfig), "and agy's MCP config");
+
+  // A redeploy: the run's next claim starts on a fresh runner, agy's home holding only what the driver keeps (restored from
+  // the run's journal) and its working directory made anew. The conversation goes on with its project: agy records it as
+  // done once, in its state, and never makes it again.
+  const restored = join(base, "agy-home-restored");
+  for (const path of AGY_STATE_PATHS) if (existsSync(join(home, path))) cpSync(join(home, path), join(restored, path), { recursive: true });
+  rmSync(cwd, { recursive: true, force: true });
+  const reHanded = [];
+  const woken = await startAgyAttach({
+    runId: "run-agy-pane",
+    makeBox: async () => ({ client: computer.client, release: async () => undefined }),
+    home: restored,
+    cwd,
+    dir: join(base, "private"),
+    route: { provider: { origin: model.url, credential: () => "provider-key", auth: "bearer" }, model: MODEL },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => undefined },
+    hand: { put: async (handover) => (reHanded.push(handover), true), drop: async () => undefined },
+    binary,
+    path: process.env.PATH,
+    log: (line) => lines.push(line),
+  });
+  t.after(() => woken.stop());
+  const back = person();
+  const wake = runPtyPane({ url: `ws://127.0.0.1:${reHanded[0].port}`, token: reHanded[0].token, terminal: back, WebSocketImpl: WebSocket, pingMs: 200 });
+  await shownClean(back, "the conversation shown after the redeploy");
+  assert.equal((await wake).left, "escape");
+  assert.deepEqual(argsOf(woken.host.terminals()[0].pid).slice(-2), ["--conversation", id]);
 });
+
+/** Waits for a resumed conversation's answer (ALL-DONE) and the input box agy draws under it, leaves (Ctrl-]), then checks
+ *  the screen holds neither of agy's warnings for a resume gone wrong: its project gone, or its agent flag ignored. */
+async function shownClean(view, what) {
+  const box = () => view.written.indexOf("for shortcuts", Math.max(0, view.written.indexOf("ALL-DONE")));
+  await until(() => view.written.includes("ALL-DONE") && box() > 0, what, 60_000).catch((error) => { view.type("\x1d"); throw new Error(`${error.message}\nscreen: ${JSON.stringify(view.written.slice(-2000))}`); });
+  const screen = view.written;
+  view.type("\x1d");
+  assert.doesNotMatch(screen, /Invalid Project|no longer valid|\/fork/, `${what}: its project is there`);
+  assert.doesNotMatch(screen, /ignoring --agent/, `${what}: no warning about a flag agy ignores`);
+}
 
 test("an agy pane's side models: its title model (its tool rater's first look) and its tool rater's, each sent on the session's model", () => {
   assert.equal(AGY_SIDE_MODEL, "gemini-3.1-flash-lite-preview");
@@ -513,4 +553,15 @@ test("agy's pane refuses, in words, a model it has no price for under the run's 
   assert.equal(uncapped.model.price, undefined, "no price: its requests are booked at an unknown cost, with no cap to keep");
   // A priced one under a cap starts.
   assert.equal((await ask({ model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 })).name, "gemini-4-neon");
+});
+
+test("what agy is told: its working directory is the workspace, its tools the sandbox's; any system it was told of is the runner's, not the sandbox's, which uname in its shell reads", async () => {
+  const { agyTold } = await import("../dist/runner/agy-attach.js");
+  const told = agyTold("/srv/data/run-1/pane-agy/run-1", "sandbox", { name: "agentrun", servers: [{ name: "calc" }] }, "Be brief.");
+  assert.match(told, /Your working directory, \/srv\/data\/run-1\/pane-agy\/run-1, is the agent's workspace/);
+  assert.match(told, /Use the sandbox tools for files and commands; the agentrun tools search and fetch the web/);
+  assert.match(told, /The agent's own tools are on calc\./);
+  assert.match(told, /describes the machine that runs agy, not the agent's sandbox/, "the runner's system is not where its commands run");
+  assert.match(told, /`uname -a`/);
+  assert.match(told, /\n\nBe brief\.$/);
 });

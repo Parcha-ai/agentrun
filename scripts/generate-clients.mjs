@@ -279,12 +279,12 @@ export function publicFieldProblems(doc, map) {
 export const commandOf = (op, map) => map.commands[op.operationId] ?? [op.tags[0] ?? 'api', kebab(op.operationId)];
 
 /** What is wrong with the map against the operations: a name used twice, a name inside another, a reserved word, an
- *  entry (a name, a secret body, an omitted operation, a file path parameter) for an operation or a parameter the
+ *  entry (a name, a secret body, an omitted operation, a file path parameter, a help line) for an operation or a parameter the
  *  document no longer has. */
 export function problemsOf(ops, map) {
   const ids = new Set(ops.map((op) => op.operationId));
   const problems = [];
-  for (const id of [...Object.keys(map.commands), ...map.secretBody, ...Object.keys(map.omit), ...Object.keys(map.multiSegment), ...(map.machineKept ?? [])]) {
+  for (const id of [...Object.keys(map.commands), ...map.secretBody, ...Object.keys(map.omit), ...Object.keys(map.multiSegment), ...Object.keys(map.summaries ?? {}), ...(map.machineKept ?? [])]) {
     if (!ids.has(id)) problems.push(`${RESOURCES} names ${id}, which the document has no operation for`);
   }
   // Each operation says who it is for, so `emit` decides what the clients and the CLI are made for: none is left
@@ -362,7 +362,8 @@ export function commandsOf(ops, map) {
       ...(op.body?.example !== undefined && !secretBody ? { example: op.body.example } : {}),
       // A download: its answer is the file's bytes, written as received.
       raw: op.answers.length > 0 && !op.answers.includes('application/json'),
-      summary: op.summary,
+      // The CLI's own help line where the map gives one (summaries): the contract's summary is vendored and kept as it is.
+      summary: map.summaries?.[op.operationId] ?? op.summary,
     });
   }
   return entries.sort((a, b) => a.command.join(' ').localeCompare(b.command.join(' ')));

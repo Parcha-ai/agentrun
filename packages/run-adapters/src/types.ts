@@ -182,6 +182,12 @@ export interface SessionSpec {
    *  judges it at each claim. A harness that would resend an earlier launch's system prompt on a resume sends this
    *  claim's instead (claude-agent's `systemSnapshot: false`). */
   systemEachClaim?: boolean;
+  /** Digests of the parts of `system` that a later claim may withdraw: what a learning run is given of its learned
+   *  corrections, which the launch hook's host judges at each claim. Absent when nothing in `system` can be withdrawn.
+   *  Some harnesses keep the system text a thread started with in the thread itself: Codex, and an ACP agent with no
+   *  system prompt of its own. Such a harness records these digests when it starts a thread, and starts a new thread
+   *  (`withdrawnSince`) when one of them is missing from this list. */
+  withdrawable?: readonly string[];
   /** Exactly these tools (a run's remote MCP tools among them, as host tools); the harness's own stay off. */
   tools: HostTool[];
   context: "fresh" | "fork";
@@ -431,6 +437,14 @@ export interface OwnCalls {
 }
 
 /** `tool`, a tool the adapter adds of its own, made the host's (SessionIO.hostTool). */
+/** Whether a thread started with the `withdrawable` digests `started` holds text this claim withdrew (`now`, this claim's
+ *  SessionSpec.withdrawable). A session with nothing to withdraw (`now` absent) never does. A thread with no record of its
+ *  digests (started by an earlier build) may hold any of them: it does when this claim offers none. */
+export function withdrawnSince(started: readonly string[] | undefined, now: readonly string[] | undefined): boolean {
+  if (now === undefined) return false;
+  return started === undefined ? now.length === 0 : started.some((digest) => !now.includes(digest));
+}
+
 export const hostedTool = (io: Pick<SessionIO, "hostTool">, tool: HostTool): HostTool => (io.hostTool ? io.hostTool(tool) : tool);
 
 /** A call as the host's gate is asked about it. */

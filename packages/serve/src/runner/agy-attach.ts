@@ -40,7 +40,7 @@ import { claudeBinOf, linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attac
 import { BOX_CWD } from "./codex-attach.js";
 import { installOf, portOf } from "./pane-jail.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
-import type { PtyPane, PtyPaneCommon, PtyPaneJailed } from "./pty-pane.js";
+import { type PtyPane, type PtyPaneCommon, type PtyPaneJailed, runnerMachineNote } from "./pty-pane.js";
 
 /** The custom agent the pane's agy runs (`--agent`). */
 export const AGY_PANE_AGENT = "pane";
@@ -116,6 +116,18 @@ export type AgyServer = { readonly name: string; readonly url: string; readonly 
 
 /** The pane's MCP server as agy is given it, with the agent's own servers it serves (pane-drivers.ts claudeMcpOf). */
 export type AgyMcp = { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] };
+
+/** What agy is told in its agent file: a coding agent at a terminal; its working directory on the runner is the agent's
+ *  workspace, the same files at /workspace in the sandbox, its tools the sandbox's and the server's; the system it was
+ *  told of is the runner's (runnerMachineNote); then the agent's words. */
+export function agyTold(cwd: string, sandboxName: string, mcp: { readonly name?: string; readonly servers?: readonly { readonly name: string }[] } | undefined, instructions?: string): string {
+  return [
+    "You are a coding agent in a terminal, working on the agent's workspace with the person at the keyboard.",
+    `Your working directory, ${cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${cwd}). Use the ${sandboxName} tools for files and commands; the ${mcp?.name ?? "agentrun"} tools search and fetch the web, and push a branch or open a pull request.${mcp?.servers?.length ? ` The agent's own tools are on ${mcp.servers.map((server) => server.name).join(", ")}.` : ""}`,
+    runnerMachineNote("agy"),
+    ...(instructions ? [instructions] : []),
+  ].join("\n\n");
+}
 
 /** Every MCP server agy connects, in its MCP config and its agent file: the session's file server on its own token, the
  *  pane's server, and each of the agent's own servers on the pane's token (each served at its own URL), with its time
@@ -226,8 +238,11 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
   const link = linkScript(opts.cwd);
   const { startPtyPane, SANDBOX_MCP } = await import("./pty-pane.js");
   const acp = await import("@parcha/agentrun-harness-acp");
+  // A reply the person cuts off (Esc) is one agy drops from its conversation: the proxy keeps it and puts it back.
+  const replies = acp.interruptedReplies();
   const pane = await startPtyPane({
     ...opts,
+    route: { ...opts.route, fetch: replies.fetch(opts.route.fetch) },
     cli: AGY_CLI,
     tag: "agy-attach",
     cwd: opts.cwd,
@@ -244,15 +259,12 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         // AGY_SIDE_MODEL (its title model too) and escalates to AGY_RATER_MODEL. Refused, every tool call waits on the
         // rater and the turn stalls.
         sideModels: [acp.AGY_SIDE_MODEL, acp.AGY_RATER_MODEL],
+        replies,
         ...(opts.route.provider.auth === "x-api-key" ? { auth: "x-goog-api-key" as const } : {}),
       }),
     configure: async ({ bridge, sandbox, proxy }) => {
       await agyHomeFiles(opts.home, opts.cwd);
-      const told = [
-        "You are a coding agent in a terminal, working on the agent's workspace with the person at the keyboard.",
-        `Your working directory, ${opts.cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${opts.cwd}). Use the ${sandbox.name} tools for files and commands; the ${opts.mcp?.name ?? "agentrun"} tools search and fetch the web, and push a branch or open a pull request.${opts.mcp?.servers?.length ? ` The agent's own tools are on ${opts.mcp.servers.map((server) => server.name).join(", ")}.` : ""}`,
-        ...(opts.instructions ? [opts.instructions] : []),
-      ].join("\n\n");
+      const told = agyTold(opts.cwd, sandbox.name, opts.mcp, opts.instructions);
       const servers = agyServersOf(sandbox, opts.mcp);
       await mkdir(join(opts.cwd, ".agents", "agents"), { recursive: true, mode: 0o700 });
       await writeFile(agentFile, agyAgentFile(servers, told), { mode: 0o600 });
@@ -276,14 +288,13 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         HTTP_PROXY: NOWHERE,
         NO_PROXY: "127.0.0.1,localhost",
       };
-      const base = [
-        "--agent", AGY_PANE_AGENT,
-        "--model", `${opts.route.model}-${AGY_PANE_LEVEL}`,
-        ...(opts.effort ? ["--effort", opts.effort] : []),
-      ];
+      const base = ["--model", `${opts.route.model}-${AGY_PANE_LEVEL}`, ...(opts.effort ? ["--effort", opts.effort] : [])];
       return async (ask: PtyAsk): Promise<PtyProgram> => {
         const last = ask.continue ? await agyLastConversation(opts.home, opts.cwd) : undefined;
-        return { file: opts.binary, args: [...base, ...agyResumeArgs(ask, last)], cwd: opts.cwd, env };
+        const resume = agyResumeArgs(ask, last);
+        // A resumed conversation keeps the agent it began with: agy ignores --agent there and prints a warning above its
+        // first screen saying so.
+        return { file: opts.binary, args: [...(resume.length ? [] : ["--agent", AGY_PANE_AGENT]), ...base, ...resume], cwd: opts.cwd, env };
       };
     },
   });

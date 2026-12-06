@@ -272,10 +272,10 @@ test("a pause that lands while a map's other decisions are in flight keeps their
   }
   assert.equal(graph.run.status, "paused");
   assert.equal(await asked(), 4, "the four decisions in flight were asked, and item 4's was not");
-  // Paused: item 4, never asked, reads pending; the four whose decisions were answered never read pending.
+  // Paused: item 4, never asked, reads pending; the four whose decisions were answered read done, never working: nothing
+  // of them is in flight, and the resume asks none of them again.
   const paused = graph.nodes["/root/steps/0"].items.map((item) => item.status);
-  assert.equal(paused[4], "pending", JSON.stringify(paused));
-  assert.ok(paused.slice(0, 4).every((status) => status !== "pending"), JSON.stringify(paused));
+  assert.deepEqual(paused, ["done", "done", "done", "done", "pending"], JSON.stringify({ paused, decisions: graph.decisions.map((d) => [d.item, d.status]) }));
   assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
   await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
   const run = (await api("GET", `/runs/${id}`)).body;
@@ -284,6 +284,44 @@ test("a pause that lands while a map's other decisions are in flight keeps their
   assert.deepEqual(graph.nodes["/root/steps/0"].items.map((item) => item.status), items.map(() => "done"));
   assert.deepEqual(graph.decisions.map((d) => d.status), items.map(() => "answered"), "every decision ends answered, none cancelled");
   assert.equal(await asked(), items.length, "each decision is asked once");
+});
+
+// The same pause over a map whose body is a route: a route's answered decision only picks a branch, which has not run
+// yet, so an item whose route answered as the pause landed is not done. While paused, an item reads done only once its
+// branch's decision is answered too.
+test("a pause that lands while a map's routes are in flight reads an item done only once the branch it took has answered", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold, AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "3000" }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "AGENTRUN_SMOKE_DECISION_CALLS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const flow = heldFlow(4);
+  const judge = (label) => ({ node: "judge", label, state: { text: "branch for {item}" }, out: "Verdict", as: "verdict" });
+  flow.root.steps[0].body = { node: "route", label: "sort", state: { text: "{item}" }, instructions: "Which kind of document is this?", branches: { letter: { criteria: "a letter", body: judge("letter") }, form: { criteria: "a form", body: judge("form") } } };
+  const items = ["FAUX_HOLD doc 135", "FAUX_HOLD doc 363", "FAUX_HOLD doc 130", "FAUX_HOLD doc 127", "doc last"];
+  assert.equal((await api("POST", "/agents", flowAgent("held", flow))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items } })).body.run_id;
+  for (const end = Date.now() + 60_000; ; ) {
+    if ((await api("GET", `/runs/${id}/timeline`)).body.in_flight?.length === 4) break;
+    assert.ok(Date.now() < end, "the four routes are in flight within a minute");
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  await rm(hold);
+  let graph;
+  for (const end = Date.now() + 120_000; ; ) {
+    graph = (await api("GET", `/runs/${id}/graph`)).body;
+    if (["paused", "completed", "failed", "stopped", "escalated"].includes(graph.run.status)) break;
+    assert.ok(Date.now() < end, `the run is paused within two minutes: ${graph.run.status}`);
+    await sleep(100);
+  }
+  assert.equal(graph.run.status, "paused");
+  const items_ = graph.nodes["/root/steps/0"].items;
+  const branchAnswered = (index) => graph.decisions.some((d) => d.status === "answered" && String(d.executionPath).startsWith(`/root/steps/0/items/${index}/body/branches/`));
+  for (const item of items_) if (item.status === "done") assert.ok(branchAnswered(item.index), JSON.stringify({ item, decisions: graph.decisions.map((d) => [d.executionPath, d.status]) }));
+  assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+  await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "completed");
 });
 
 // The same map one item at a time: a pause while item 0's decision is in flight lets it finish, item 1's decision is
@@ -311,6 +349,10 @@ test("a pause while a map that runs one item at a time has a decision in flight:
     await sleep(100);
   }
   assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  // The pause waits for item 0's decision, held in flight, so the run still reads working; the graph says paused at once,
+  // as the pause answered, so a page that reads it right after the answer never shows the run going on.
+  const waiting = await graphOf();
+  assert.deepEqual({ status: waiting.run.status, paused: waiting.run.paused }, { status: "working", paused: true });
   await rm(hold);
   let graph;
   for (const end = Date.now() + 120_000; ; ) {
@@ -322,12 +364,50 @@ test("a pause while a map that runs one item at a time has a decision in flight:
   assert.equal(graph.run.status, "paused");
   assert.equal(await asked(), 1, "item 0's decision was asked, and item 1's was not");
   assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+  // Right after the resume answered, before the runner takes the run again, the graph no longer says paused.
+  assert.equal((await graphOf()).run.paused, false, "the graph says resumed as the resume answered");
   await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
   const run = (await api("GET", `/runs/${id}`)).body;
   graph = await graphOf();
   assert.equal(run.status, "completed", JSON.stringify({ status: run.status, summary: run.summary ?? null, items: graph.nodes["/root/steps/0"].items.map((item) => item.status), decisions: graph.decisions.map((d) => [d.item, d.status, d.error]) }));
   assert.deepEqual(graph.decisions.map((d) => d.status), items.map(() => "answered"));
   assert.equal(await asked(), items.length, "each decision is asked once");
+});
+
+// A pause asked while the run's last step is in flight, and a pause the run refuses once it ended: neither leaves a
+// finished run's graph saying paused. The first is taken (its command written) and the run ends anyway, its last step's
+// answer committing with no step left to pause at; the second is refused (409) and writes nothing.
+test("a finished run's graph never says paused: not after a pause that raced its end, nor after a refused one", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS", "AGENTRUN_SMOKE_DECISION_CALLS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const flow = heldFlow(1);
+  flow.root.steps = [flow.root.steps[0]];
+  flow.output = { schemaId: "Any", path: "verdicts" };
+  flow.schemas.Any = {};
+  assert.equal((await api("POST", "/agents", flowAgent("held", flow))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items: ["FAUX_HOLD FAUX_YES doc only"] } })).body.run_id;
+  for (const end = Date.now() + 60_000; ; ) {
+    if ((await api("GET", `/runs/${id}/timeline`)).body.in_flight?.length === 1) break;
+    assert.ok(Date.now() < end, "the one decision is in flight within a minute");
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  await rm(hold);
+  const { last } = await follow(api, id, ["paused", "completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  if (last.status === "paused") {
+    // The runner paused at the map's end instead: resume, and pause the finished run below.
+    assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+    await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  }
+  const ended = (await api("GET", `/runs/${id}/graph`)).body;
+  assert.equal(ended.run.status, "completed", JSON.stringify(ended.run));
+  assert.equal(ended.run.paused, false, "a finished run whose last command was a pause");
+  const refused = await api("POST", `/runs/${id}/pause`);
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal((await api("GET", `/runs/${id}/graph`)).body.run.paused, false, "a refused pause sets nothing");
 });
 
 test("a tool that fails in a map item fails that item only when the map collects: the others run, the run completes", async (t) => {

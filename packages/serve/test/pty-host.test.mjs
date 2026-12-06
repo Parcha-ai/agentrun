@@ -221,6 +221,16 @@ test("a CLI the stop ends is not told as its end: its viewers are let go as the 
   assert.equal(h.stats().exited, 1);
 });
 
+test("what a CLI the stop ends writes as it goes (its own farewell, a resume command of its own) is not sent to its viewers", async (t) => {
+  const { h } = await host(t, "trap 'echo FAREWELL-resume-with-c; exit 0' TERM; echo UP; while :; do sleep 0.05; done");
+  const v = await viewer(h);
+  await v.sees("UP");
+  await h.stop();
+  await v.until((s) => s.closed, "the close");
+  assert.equal(v.closed.code, 1001);
+  assert.ok(!v.screen.includes("FAREWELL"), JSON.stringify(v.screen.slice(-200)));
+});
+
 test("what a new terminal's program is asked: `last` with none running goes on with the CLI's latest conversation; `new` starts one; `pick` asks the CLI's own picker; a resume names one", async (t) => {
   const { h, asks } = await host(t, "echo UP; exec cat");
   const first = await viewer(h);

@@ -4,7 +4,7 @@ import { FilePicker, type UploadLimits, useAttachments } from "@/components/File
 import { Button, Dialog, Field, Picker, Textarea } from "@/components/ui";
 import type { Agent } from "@/lib/agentForm";
 import { type Client, ClientError, type FieldIssue } from "@/lib/client";
-import { pathFields, placedPaths, withPaths } from "@/lib/runInputs";
+import { pathFields, placedPaths, placeholderPaths, withPaths } from "@/lib/runInputs";
 import { exampleHint, exampleInput, keeper, startBody, submitStart } from "@/lib/runStart";
 import { type FetchSample, fetchSample as readSample, sampleStart, type TemplateSamples } from "@/lib/templateSamples";
 import { sendUpload, type Upload } from "@/lib/uploads";
@@ -14,7 +14,7 @@ type Sent = { status: number; runId?: string; problem?: { message: string; field
 /** Starts a run of the revision of a workflow agent the page shows (`agent.revision`, sent as the run's revision): its input as JSON (the workflow's example input to start from) and
  *  files for its `inputs/`, sent at once and named by the run (`file_ids`). Each sent file's path, as the run will find it
  *  (`inputs/<name>`), goes into the input's list of paths: its one field that is a list of strings, or the one the person
- *  picks when there are several; with none, the dialog names the paths. A started run opens on its live page; a
+ *  picks when there are several, in place of the example's placeholder paths there (`inputs/...`); with none, the dialog names the paths. A started run opens on its live page; a
  *  refusal is said in the server's words, and Start run sends the same request again (its Idempotency-Key kept), so a
  *  retry never starts a second run. Mounted while open: closing it deletes the files no run named. `samples`: the
  *  template's samples (the agent's template, as served now); picking one sets the input to its input and attaches its
@@ -41,12 +41,14 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
   useEffect(() => {
     const was = placed.current;
     const moved = was.field && was.field !== field ? withPaths(typed.current, was.field, was.paths, []) : typed.current;
-    const next = moved === null ? null : withPaths(moved, field, was.field === field ? was.paths : [], paths);
+    // Once a file is sent, the example's placeholder paths in the field (inputs/...) go: the run attaches only the sent files.
+    const stale = paths.length ? placeholderPaths(example?.text, field) : [];
+    const next = moved === null ? null : withPaths(moved, field, [...(was.field === field ? was.paths : []), ...stale], paths);
     setWaiting(next === null && (paths.length > 0 || was.paths.length > 0));
     if (next === null) return;
     placed.current = { field, paths };
     if (next !== typed.current) setText(next);
-  }, [field, paths, waiting ? text : ""]);
+  }, [field, paths, waiting ? text : "", example]);
   const [sample, setSample] = useState("");
   const [sampleProblem, setSampleProblem] = useState<string | null>(null);
   // A sample's files on their way here: Start waits for them, and for a sample whose files could not be read.

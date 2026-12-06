@@ -53,7 +53,7 @@ import type { RunTrigger } from "./triggers.js";
 import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
 import { clip } from "@parcha/agentrun-web/server";
-import { IDEMPOTENCY_TTL_S, isObject, type Json } from "./validate.js";
+import { blankInputIssue, IDEMPOTENCY_TTL_S, isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
 export type RunsStore = Pick<Store, "runs" | "command" | "commands" | "runOfOrigin">;
@@ -179,14 +179,16 @@ const PAUSE_TRIES = 3;
  *  earlier try whose answer was lost (a restart before its key was kept, or another server on the store): nothing is
  *  written, and `replayed` says so. Written only while the newest command of its kind is still the one read (CommandRaced),
  *  so two tries at once write it once. A command older than the key's window (IDEMPOTENCY_TTL_S, at `now`) is no match.
- *  The key is looked up before the run's state, so a retry after the run ended still replays the command it found.
+ *  The key is looked up before the run's state, so a retry after the run ended still replays the command it found. A run
+ *  that ends between its moment's read and the command's write is refused as ended (409, endedSince), never a 500.
  */
 async function pauseOrResume(store: RunsStore, moment: RunMoment, paused: boolean, key?: string, now = Date.now()): Promise<{ run_id: string; paused: boolean; replayed?: true }> {
   if (moment.kind !== "workflow") throw unsupported("runs.pause", "Only a workflow run pauses here: an agentic run's turn is stopped with POST /runs/{id}/stop.");
   const kind = paused ? "pause" : "resume";
   if (key === undefined) {
     if (moment.terminal || moment.cancelled) throw finished(moment);
-    await sendCommand(store, moment.id, { kind, body: {} });
+    try { await sendCommand(store, moment.id, { kind, body: {} }); }
+    catch (error) { throw error instanceof RunFinal ? await endedSince(store, moment) : error; }
     return { run_id: moment.id, paused };
   }
   for (let tries = 1; ; tries++) {
@@ -200,9 +202,19 @@ async function pauseOrResume(store: RunsStore, moment: RunMoment, paused: boolea
       await sendCommand(store, moment.id, { kind, body: { key } }, { after: { kind, id: commands.at(-1)?.id ?? 0 } });
       return { run_id: moment.id, paused };
     } catch (error) {
+      if (error instanceof RunFinal) throw await endedSince(store, moment);
       if (!(error instanceof CommandRaced) || tries >= PAUSE_TRIES) throw error;
     }
   }
+}
+
+/** The refusal of a pause or resume whose run ended after its moment was read: the store refuses the command (RunFinal), and
+ *  the run is told as ended (409, `finished`), in the words of the end its row holds now. A stopped row reads cancelled, as
+ *  the run's view reads it (store-view STATUS_OF). */
+async function endedSince(store: RunsStore, moment: RunMoment): Promise<ApiError> {
+  const row = await store.runs.get(moment.id);
+  const cancelled = row?.state === "stopped";
+  return finished({ ...moment, terminal: true, cancelled, terminalKind: cancelled ? "cancelled" : row?.state === "failed" ? "failed" : "completed" });
 }
 
 /** Pauses a workflow run (pauseRun), under the request's key's origin when it sent one. */
@@ -1095,6 +1107,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const input = body.input as Json;
   const wrong = await deps.inputIssuesOf(revision, input);
   if (wrong.length) throw deps.told(invalid(await deps.explainRun(wrong, body, revision)));
+  // A run a caller starts with an input that says nothing and no file has no message to work on (blankInputIssue): refused
+  // before anything is held or launched. A trigger's firing adds its own line to its content, and a pane is a session a
+  // person types into, so neither is refused here.
+  const blank = revision.kind === "agentic" && trigger === undefined && body.pane === undefined && fileIds.length === 0 ? blankInputIssue(input) : undefined;
+  if (blank) throw deps.told(invalid([blank]));
   // The tool keys the run carries (run-keys.ts), by name: each one a tool of its revision reads, or its template declared.
   const carried = keys ?? [];
   const undeclared = carried.length ? undeclaredKeys(carried, await declaredKeys(revision)) : [];
