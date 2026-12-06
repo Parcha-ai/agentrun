@@ -704,6 +704,7 @@ export interface components {
       at_rest: "sealed";
       harnesses: string[];
       composio_key_envs?: string[];
+      composio_max_tools?: number;
       composio_per_run: boolean;
     };
     tool_permissions?: boolean;

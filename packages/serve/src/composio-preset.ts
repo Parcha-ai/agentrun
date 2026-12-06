@@ -88,7 +88,11 @@ const MAX_PAGES = 10;
 /** The connected accounts a lookup asks for a page. Composio documents `limit` on GET /api/v3/connected_accounts with no
  *  default or maximum; 50 is the page it documents for auth configs, the one such list it bounds. */
 const ACCOUNT_PAGE = 50;
-const MAX_TOOLS = 500;
+/** The most actions one save grants: every action of a toolkit as large as Composio's GitHub (1,332), which Composio
+ *  makes one MCP server of and lists in one page. No more than a saved server's snapshot holds (mcp-probe.ts
+ *  MCP_MAX_TOOLS, which imports this file, so the bound is a test's). */
+export const COMPOSIO_MAX_TOOLS = 2000;
+const MAX_TOOLS = COMPOSIO_MAX_TOOLS;
 /** The longest action slug a save takes: Composio's are far shorter. */
 const MAX_SLUG = 128;
 const WAIT_MS = 20_000;
