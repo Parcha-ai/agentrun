@@ -6,7 +6,7 @@
 // words, and the runner and its other runs go on. A run can take its score back down to the runner's, never below it.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -24,15 +24,6 @@ const scoreOf = (pid) => {
     return Number(readFileSync(`/proc/${pid}/oom_score_adj`, "utf8"));
   } catch {
     return undefined;
-  }
-};
-
-/** Process `pid`'s children, from every thread's children list. */
-const childrenOf = (pid) => {
-  try {
-    return readdirSync(`/proc/${pid}/task`).flatMap((task) => readFileSync(`/proc/${pid}/task/${task}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number));
-  } catch {
-    return [];
   }
 };
 
@@ -71,30 +62,31 @@ const mayTake = (score) => spawnSync("/bin/sh", ["-c", `echo ${score} > /proc/se
 test("a run's process and every process it starts score above the runner for the OOM kill, and none takes its score below the runner's", { skip: !LINUX && "oom_score_adj is Linux's", timeout: 30_000 }, async (t) => {
   const runner = scoreOf("self");
   if (runner === 1000) return t.skip("this process already scores the most there is: no run can score above it");
-  // The run's process starts a tool (a process of its own), which tries to take its score one under the runner's and
-  // says how that went, then holds.
-  const tool = `const fs = require("node:fs"); let lowered; try { fs.writeFileSync("/proc/self/oom_score_adj", "${runner - 1}"); lowered = "lowered"; } catch (error) { lowered = error.code; } fs.writeFileSync(process.argv[1], lowered); setInterval(() => {}, 60000);`;
+  // The run's process starts a tool (a process of its own), which says the score it started with, tries to take its
+  // score one under the runner's and says how that went, then holds.
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-score-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const said = join(dir, "lowered");
-  const run = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(tool)}, ${JSON.stringify(said)}], { stdio: "ignore", detached: true }); setInterval(() => {}, 60000);`;
+  const said = join(dir, "tool.json");
+  const tool = `const fs = require("node:fs"); const inherited = Number(fs.readFileSync("/proc/self/oom_score_adj", "utf8")); let lowered; try { fs.writeFileSync("/proc/self/oom_score_adj", "${runner - 1}"); lowered = "lowered"; } catch (error) { lowered = error.code; } fs.writeFileSync(${JSON.stringify(said)}, JSON.stringify({ inherited, lowered })); setInterval(() => {}, 60000);`;
+  const run = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(tool)}], { stdio: "ignore", detached: true }); setInterval(() => {}, 60000);`;
   const { loop } = await childLoopOn(t, [process.execPath, "-e", run]);
   const root = (await until(() => loop.processes()))?.root;
   assert.ok(root, "the run's process is up");
-  const toolPid = await until(() => childrenOf(root)[0]);
-  assert.ok(toolPid, "the tool it started is up");
-  const lowered = await until(() => {
+  const told = await until(() => {
     try {
-      return readFileSync(said, "utf8");
+      return JSON.parse(readFileSync(said, "utf8"));
     } catch {
       return undefined;
     }
   });
-  const scores = { runner, run: scoreOf(root), tool: scoreOf(toolPid) };
+  assert.ok(told, "the tool it started said its score");
+  const scores = { runner, run: scoreOf(root), tool: told.inherited };
   assert.ok(scores.run > runner, `the run's process scores above the runner: ${JSON.stringify(scores)}`);
   assert.equal(scores.tool, scores.run, `a process the run starts inherits its score: ${JSON.stringify(scores)}`);
   // Below the runner's own score is below the floor its processes started from (oom_score_adj_min), which only
-  // CAP_SYS_RESOURCE crosses: unless this process could go below its own score itself, no run can.
+  // CAP_SYS_RESOURCE crosses: unless this process could go below its own score itself (a runner raised above its floor),
+  // no run can.
+  const lowered = told.lowered;
   if (!mayTake(runner - 1)) assert.equal(lowered, "EACCES", "the tool could not take its score below the runner's");
 });
 
