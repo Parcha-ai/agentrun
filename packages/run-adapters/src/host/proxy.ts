@@ -1754,6 +1754,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // A body over the bound, fitted by the policy (fit.ts): what it left out is said, never what it was. One it can't fit,
     // or a policy with no fit, is refused as before.
     if (policy.fit && size > MAX_BODY) {
+      // Fitting reads every item of a body up to MAX_READ_FITTED: only for the session's own process, once the peer check
+      // has said so, never for another process that read the key.
+      if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
       let fitted: ReturnType<NonNullable<ProviderPolicy["fit"]>>;
       try {
         fitted = policy.fit(body, MAX_BODY);

@@ -82,17 +82,38 @@ export function fitResponsesBody(body: Record<string, unknown>, max: number): { 
   const input = body.input;
   if (!Array.isArray(input)) return undefined;
   const most = input.length - Math.ceil(input.length / 8);
+  if (most <= 0) return undefined;
   // Whole blocks, then (when the last block would reach into the newest eighth) all but the newest eighth.
   const ends: number[] = [];
   for (let end = FIT_BLOCK; end < most; end += FIT_BLOCK) ends.push(end);
-  if (most > 0) ends.push(most);
-  for (const end of ends) {
-    const counts = { reasoning: 0, images: 0, files: 0 };
-    const head = input.slice(0, end).map((item) => itemLeftOut(item, counts)).filter((item) => item !== DROPPED);
-    if (counts.reasoning + counts.images + counts.files === 0) continue;
-    const fitted = { ...body, input: [...head, ...input.slice(end)] };
-    const after = bytesOf(fitted);
-    if (after <= max) return { body: fitted, report: { ...counts, items: end, before, after } };
+  ends.push(most);
+  // One pass over the part that may be left out: each item read once, with what leaving it out saves (its bytes and its
+  // comma for a dropped item; the difference for one whose data became a line). The body's bytes with the first `end`
+  // items left out are `before` less what they save, so the boundary is found with no prefix built or measured again,
+  // and only each boundary's figures are kept, however many items the input holds.
+  const lighter: unknown[] = [];
+  const running = { reasoning: 0, images: 0, files: 0 };
+  let total = 0;
+  let next = 0;
+  let end: number | undefined;
+  let counts = running;
+  for (let i = 0; i < most && end === undefined; i++) {
+    const item = input[i];
+    const light = itemLeftOut(item, running);
+    lighter.push(light);
+    if (light !== item) total += light === DROPPED ? bytesOf(item) + 1 : bytesOf(item) - bytesOf(light);
+    if (i + 1 === ends[next]) {
+      next++;
+      if (total > 0 && before - total <= max) {
+        end = i + 1;
+        counts = { ...running };
+      }
+    }
   }
-  return undefined;
+  if (end === undefined) return undefined;
+  const fitted = { ...body, input: [...lighter.filter((item) => item !== DROPPED), ...input.slice(end)] };
+  const after = bytesOf(fitted);
+  // The running figure is exact (JSON.stringify writes an array as its items and commas); measured once all the same.
+  if (after > max) return undefined;
+  return { body: fitted, report: { ...counts, items: end, before, after } };
 }

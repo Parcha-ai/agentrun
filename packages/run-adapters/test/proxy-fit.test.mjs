@@ -104,6 +104,23 @@ test('a body that cannot fit with all but its newest eighth left out, or whose b
   assert.equal(fitResponsesBody({ model: 'gpt-test', input: 'x'.repeat(33 * MIB) }, 32 * MIB), undefined, 'an input that is not a list');
 });
 
+test('fitting reads each item once: seven million items over the bound are answered in seconds, not refitted per block', () => {
+  // Every block boundary used to rebuild and measure the whole prefix again: quadratic in the items, so a body of tiny
+  // items could hold the host's event loop for hours.
+  const body = { model: 'gpt-test', input: new Array(7_000_000).fill(null) };
+  assert.ok(bytes(body) > 32 * MIB);
+  const started = performance.now();
+  assert.equal(fitResponsesBody(body, 32 * MIB), undefined, 'nothing to leave out');
+  const ms = performance.now() - started;
+  assert.ok(ms < 10_000, `${Math.round(ms)} ms`);
+  // The same many items with reasoning to drop among them: fitted, in one pass.
+  const mixed = { model: 'gpt-test', input: Array.from({ length: 400_000 }, (_, i) => (i % 4 === 0 ? reasoning(i, 400) : null)) };
+  const start2 = performance.now();
+  const fitted = fitResponsesBody(mixed, 32 * MIB);
+  assert.ok(fitted.report && fitted.report.reasoning > 0 && bytes(fitted.body) <= 32 * MIB);
+  assert.ok(performance.now() - start2 < 10_000);
+});
+
 // Through the proxy -------------------------------------------------------------------------------------------------
 
 const KEY = 'session-key-for-tests';
