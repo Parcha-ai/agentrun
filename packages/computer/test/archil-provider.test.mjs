@@ -656,7 +656,7 @@ test("on the fake, the module's own cases, the provider group's Core cases and t
 });
 
 test("create with an agent's workspace on a workspace disk (view): the helper mounts it, the package's view script mounts the whole disk at /ws as root (the token on its stdin alone), and attach reads both back; a held folder is taken over through the create's own takeover with this provider's listing, never forced", async () => {
-	const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true };
+	const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
 	let mounts = 0;
 	const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (mounts++ === 0 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
 	const asked = [];
@@ -671,7 +671,9 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	const verbs = vendor.fake.rootRuns.filter(({ machine }) => machine === vendor.machineOf(computer.id).id).map(({ verb }) => verb);
 	assert.deepEqual(verbs, ["preflight", "mount", "mount", "view", "serve"], "held, taken over, mounted again; never a revoke");
 	const view = vendor.fake.rootRuns.find(({ verb }) => verb === "view");
-	assert.equal(view.stdin.trim(), TOKEN, "the token on the view's stdin");
+	assert.equal(view.stdin.trim(), PANE.viewToken, "the view's own read-only token on its stdin, never the folder's");
+	assert.ok(!view.stdin.includes(TOKEN));
+	assert.ok(!JSON.stringify(view.argv).includes(PANE.viewToken), "never in its argv");
 	noToken(view.argv, "the view's argv");
 	assert.deepEqual(view.argv.slice(3), ["sh", DISK, REGION, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
 	const attached = made(await provider.attach({ id: computer.id }));
@@ -683,7 +685,7 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	// false while it is listed, whatever its label says of /ws.
 	let tries = 0;
 	const { provider: p3 } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
-	const { view: _view, ...bare } = PANE;
+	const { view: _view, viewToken: _viewToken, ...bare } = PANE;
 	const older = made(await p3.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
 	const seen = [];
 	made(await p3.create(spec, { requestId: `req-${++requests}`, archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), { ok: true, value: undefined }) }).then(async (one) => (one.ok ? (await p3.release(one.value, "delete"), one) : one)));

@@ -22,7 +22,7 @@ export const WORKSPACE = "/workspace";
  * and keeps a working copy there, pushed at claim and pulled back after every call that may change it, so the computer
  * holds no disk, region or token.
  */
-export type MountSpec = { kind: "bind"; path: string } | { kind: "archil"; disk: string; region: string; folder: string; token: string; view?: boolean } | { kind: "sync" };
+export type MountSpec = { kind: "bind"; path: string } | { kind: "archil"; disk: string; region: string; folder: string; token: string; view?: boolean; viewToken?: string } | { kind: "sync" };
 export type MountKind = MountSpec["kind"];
 export const MOUNT_KINDS: readonly MountKind[] = ["bind", "archil", "sync"];
 
@@ -40,7 +40,7 @@ export type MountReadBack =
 	| { other: string };
 
 const SHAPE = 'mount is { kind: "bind", path }, { kind: "archil", disk, region, folder, token } or { kind: "sync" }';
-const FIELDS: Record<MountKind, readonly string[]> = { bind: ["kind", "path"], archil: ["kind", "disk", "region", "folder", "token", "view"], sync: ["kind"] };
+const FIELDS: Record<MountKind, readonly string[]> = { bind: ["kind", "path"], archil: ["kind", "disk", "region", "folder", "token", "view", "viewToken"], sync: ["kind"] };
 const NAMES: Record<MountKind, string> = { bind: "a bind", archil: "an archil", sync: "a sync" };
 const NUL = "a NUL byte cannot be passed to a mount";
 const filled = (value: unknown): value is string => typeof value === "string" && value !== "";
@@ -98,7 +98,7 @@ function bindRefusals(path: unknown): string[] {
 }
 
 /** An Archil mount's refusals, by field: no value is ever in them, since the token may be in any field by mistake. */
-function archilRefusals({ disk, region, folder, token, view }: Record<string, unknown>): string[] {
+function archilRefusals({ disk, region, folder, token, view, viewToken }: Record<string, unknown>): string[] {
 	const found: string[] = [];
 	if (view !== undefined && typeof view !== "boolean") found.push("mount.view is true or false: whether the whole disk is mounted read-only at /ws too");
 	if (!filled(disk)) found.push("mount.disk is required: the Archil disk's name");
@@ -111,6 +111,12 @@ function archilRefusals({ disk, region, folder, token, view }: Record<string, un
 	else if (folder.split("/").includes("..")) found.push('mount.folder must stay inside the disk: no ".." part');
 	if (!filled(token)) found.push("mount.token is required: the disk's token, a non-empty string");
 	else if (token.includes("\0")) found.push(`mount.token: ${NUL}`);
+	// The view (the whole disk at /ws) mounts with a read-only disk user of its own, never the folder's token.
+	if (view === true) {
+		if (!filled(viewToken)) found.push("mount.viewToken is required with mount.view: the token of a read-only disk user of its own, never mount.token");
+		else if (viewToken.includes("\0")) found.push(`mount.viewToken: ${NUL}`);
+		else if (viewToken === token) found.push("mount.viewToken is mount.token: the view mounts with a read-only disk user of its own");
+	} else if (viewToken !== undefined) found.push("mount.viewToken goes only with mount.view");
 	return found;
 }
 

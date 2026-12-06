@@ -37,7 +37,12 @@ const SPEC = { image: "snap", lifetimeMs: 60_000, network: "none", labels: LABEL
 const HELPER_SHA = createHash("sha256").update(readFileSync(new URL("../box/agentrun-archil", import.meta.url))).digest("hex");
 const ok = (value) => ({ ok: true, value });
 const fail = (code, message) => ({ ok: false, error: { code, message } });
-const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
+/** The workspace view's own token: a read-only disk user's, never TOKEN. */
+const VIEW_TOKEN = "tok-archil-view-ro-fedcba9876543210";
+const noToken = (value, what) => {
+	assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
+	assert.ok(!JSON.stringify(value ?? null).includes(VIEW_TOKEN), `${what} holds the view's token`);
+};
 
 /** What a computer's preflight prints when it is as the image makes it. */
 const GOOD_PREFLIGHT = ["uid 0", `helper ${HELPER_SHA} -rwxr-xr-x 0 0`, "archil Archil Client: v0.10.1-1793222256, 1001, proto=Version2", "tool 2510:2510", "sudo none", "fuse present"].join("\n");
@@ -640,7 +645,7 @@ test("helperSha256 is the shipped helper's", () => {
 });
 
 // EXPERIMENTAL: an agent's workspace on its workspace's disk, with the whole disk read-only at /ws (`view`).
-const PANE_MOUNT = { ...MOUNT, folder: "agents/a1/workspace", view: true };
+const PANE_MOUNT = { ...MOUNT, folder: "agents/a1/workspace", view: true, viewToken: VIEW_TOKEN };
 const HELD_PANE = { exitCode: 1, output: `mount failed: ${MOUNT.disk}:/${PANE_MOUNT.folder} has an outstanding delegation` };
 const isView = (call) => call.argv[0] === "sh" && call.argv[2] === computer.ARCHIL_VIEW;
 /** fakeRoot's verbs, with the view script named "view". */
@@ -662,10 +667,26 @@ const paneRoot = (answers = {}) => {
 
 test("archilRefusals: an agent's workspace takes view; a run's folder never does; view is true or false", () => {
 	assert.deepEqual(archilRefusals({ ...SPEC, mount: PANE_MOUNT }), []);
-	assert.deepEqual(archilRefusals({ ...SPEC, mount: { ...PANE_MOUNT, view: false } }), []);
-	assert.ok(archilRefusals({ ...SPEC, mount: { ...MOUNT, view: true } }).some(({ message }) => /mount\.view .*agents\/<agent>\/workspace/.test(message)), "a run folder takes no view");
+	const { viewToken: _viewToken, ...noView } = PANE_MOUNT;
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: { ...noView, view: false } }), []);
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...MOUNT, view: true, viewToken: VIEW_TOKEN } }).some(({ message }) => /mount\.view .*agents\/<agent>\/workspace/.test(message)), "a run folder takes no view");
 	assert.deepEqual(computer.checkMount(PANE_MOUNT, ["archil"]), [], "the generic rule takes view");
 	assert.ok(computer.checkMount({ ...PANE_MOUNT, view: "yes" }, ["archil"]).some(({ message }) => /mount\.view is true or false/.test(message)));
+});
+
+test("the workspace view mounts with a read-only disk user of its own: a view with no viewToken, with the folder's token as its viewToken, or a viewToken with no view, is refused before anything runs", async () => {
+	const { viewToken: _viewToken, ...bare } = PANE_MOUNT;
+	for (const [mount, words] of [
+		[bare, /mount\.viewToken is required with mount\.view/],
+		[{ ...PANE_MOUNT, viewToken: TOKEN }, /mount\.viewToken is mount\.token/],
+		[{ ...bare, view: false, viewToken: VIEW_TOKEN }, /mount\.viewToken goes only with mount\.view/],
+	]) {
+		const found = computer.checkMount(mount, ["archil"]);
+		assert.ok(found.some(({ message }) => words.test(message)), JSON.stringify(found));
+		noToken(found, "a refusal");
+	}
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...PANE_MOUNT, viewToken: "short" } }).some(({ message }) => /mount\.viewToken is not a disk token/.test(message)));
+	noToken(archilLabels(PANE_MOUNT), "the pane's label");
 });
 
 test("archilLabels and recordedMount round-trip an agent's workspace with its view; the table reads /ws back only as a read-only archil mount of the same disk", () => {
@@ -674,7 +695,7 @@ test("archilLabels and recordedMount round-trip an agent's workspace with its vi
 	noToken(labels, "the pane's label");
 	const recorded = recordedMount({ ...LABELS, ...labels });
 	assert.deepEqual(recorded, { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: PANE_MOUNT.folder, view: true });
-	assert.equal(archilLabels({ ...PANE_MOUNT, view: false })[MOUNT_LABEL], archilLabels(WORKSPACE_MOUNT)[MOUNT_LABEL], "no view: the label as before");
+	assert.equal(archilLabels({ ...PANE_MOUNT, view: false, viewToken: undefined })[MOUNT_LABEL], archilLabels(WORKSPACE_MOUNT)[MOUNT_LABEL], "no view: the label as before");
 	for (const view of [false, "true", 1, null]) assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "workspace", view }) }), undefined, `view ${JSON.stringify(view)} is never written`);
 	assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", view: true }) }), undefined, "a view goes with an agent's workspace alone");
 
@@ -694,7 +715,8 @@ test("archilMount with view: the helper's mount, then the package's view script 
 	assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released([{ id: "old", name: "old" }]), timeoutMs: 1000 }), ok(undefined));
 	assert.deepEqual(verbsOf(root), ["preflight", "mount", "view", "serve"]);
 	assert.deepEqual(root.calls[2].argv, ["sh", "-c", computer.ARCHIL_VIEW, "sh", MOUNT.disk, MOUNT.region, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
-	assert.equal(root.calls[2].stdin, `${TOKEN}\n`);
+	assert.equal(root.calls[2].stdin, `${VIEW_TOKEN}\n`, "the view's own read-only token, never the folder's");
+	assert.equal(root.calls[1].stdin, `${TOKEN}\n`, "the helper's mount: the folder's token");
 	for (const call of root.calls) noToken(call.argv, "an argv");
 	assert.ok(!computer.ARCHIL_VIEW.includes(TOKEN));
 	// The script hands the token to the client in its exec's environment alone, mounts --read-only, and binds /ws read-only.
@@ -706,7 +728,7 @@ test("archilMount with view: the helper's mount, then the package's view script 
 	await archilMount({ root: plain, mount: WORKSPACE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released(), timeoutMs: 1000 });
 	assert.deepEqual(verbsOf(plain), ["preflight", "mount", "serve"]);
 	// A view that fails fails the create in words with no token, even one the computer printed, and serve never runs.
-	const refused = paneRoot({ view: { exitCode: 4, output: `agentrun-archil view: the disk is mounted, but it could not be bound read-only at /ws (${TOKEN})` } });
+	const refused = paneRoot({ view: { exitCode: 4, output: `agentrun-archil view: the disk is mounted, but it could not be bound read-only at /ws (${TOKEN} ${VIEW_TOKEN})` } });
 	const failed = await archilMount({ root: refused, mount: PANE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released(), timeoutMs: 1000 });
 	assert.equal(failed.ok, false);
 	assert.match(failed.error.message, /^archil view in the computer failed \(exit 4\): .*read-only at \/ws/);
