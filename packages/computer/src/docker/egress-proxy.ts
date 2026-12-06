@@ -16,6 +16,9 @@
 //  - with a list (`allow`), a host off it and any port but 80 and 443 are refused before any lookup, so a name off the
 //    list never leaves the host (no DNS channel out); an IP literal is reached only inside a CIDR on the list, of its
 //    own family, and a CIDR never admits a name. A listed name or address then meets the address rule as any other does.
+//  - with no list (open), every public host is reached on every port but 25 (MAIL_PORT), refused before any lookup as
+//    `port-25`: mail between mail servers, which no program here needs, while 465 and 587 (mail submitted with the
+//    sender's own account) and every other port stay open.
 // It holds no key. `close()` ends every connection and removes the socket. It imports only node: modules and the table:
 // the proxy container runs it in a bare Node image.
 import { randomBytes } from "node:crypto";
@@ -58,7 +61,7 @@ export interface EgressProxyOptions {
 	alsoLocal?: () => readonly string[];
 	/** The only hosts reached, as parseAllow takes them: exact names, `*.suffix` for the names below one, and CIDRs. Set,
 	 *  every other host, any IP literal outside a listed CIDR, and any port but 80 and 443 are refused 403 (SOCKS reply 2,
-	 *  class `not-listed`) before any lookup. Absent, every public host is reached. */
+	 *  class `not-listed`) before any lookup. Absent, every public host is reached, on every port but MAIL_PORT. */
 	allow?: string | readonly string[];
 	/** What a refusal for a host off the list says to do, after its words (the caller's, which knows its settings):
 	 *  printable ASCII, since it goes into the status line; anything else refuses the start. */
@@ -105,6 +108,11 @@ const listedHost = (names: readonly string[], host: string): boolean => {
 
 /** The ports a list opens: plain HTTP and HTTPS. */
 export const LISTED_PORTS: readonly number[] = [80, 443];
+
+/** The one port open refuses: SMTP between mail servers, a program's direct delivery to a recipient's mail server, the
+ *  way out spam takes. A program that sends mail submits it to its mail provider on 465 or 587, with that account's own
+ *  credentials, or through the provider's HTTPS API; those stay open. */
+export const MAIL_PORT = 25;
 
 /** Connections open at once through one computer's proxy when its operator sets no cap (`maxTunnels`). */
 export const DEFAULT_MAX_TUNNELS = 64;
@@ -161,11 +169,16 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 	// included), and a control character would end the line.
 	if (options.allowHint !== undefined && !/^[\x20-\x7e]*$/.test(options.allowHint)) throw new Error("the egress proxy's allowHint holds a character a status line cannot carry: printable ASCII only");
 	const hinted = (words: string) => (options.allowHint ? `${words}: ${options.allowHint}` : words);
-	/** The refusal of a target off the list, or undefined: checked before any lookup. */
+	/** The refusal of a target the network does not take, or undefined: off the list, or with no list MAIL_PORT. Checked
+	 *  before any lookup. */
 	const offList = (host: string, port: number): Refusal | undefined => {
-		if (allow === undefined) return undefined;
 		// A phrase holds only a plain host: anything else is named as such.
 		const shown = /^[A-Za-z0-9._:-]+$/.test(host) ? host : "the host";
+		if (allow === undefined) {
+			return port === MAIL_PORT
+				? { status: 403, reason: "port-25", socks: 2, words: `${shown}:${port} is closed on this box's network: port 25 carries mail between mail servers; send mail through a mail provider on port 465 or 587, or its HTTPS API` }
+				: undefined;
+		}
 		const literal = addressBytes(host);
 		const words =
 			literal !== undefined && cidrs.length === 0

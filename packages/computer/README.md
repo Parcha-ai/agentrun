@@ -126,7 +126,8 @@ extension](#the-protocol-extension-kind-daemon-modes-screen-input-apps-lifetime)
   root and in the machine's own network, first starts the egress proxy (`daemon/internal/egress`): as nobody, on a
   Unix socket root's and the tool user's group's alone (`/opt/agentrun/egress/egress.sock`), to the public internet
   only (Docker's egress table, plus the machine's own addresses), and with a list to its hosts alone, refused before
-  any lookup. Init relays its loopback port 3128 to that socket and gives its programs the proxy env; their namespace
+  any lookup. Under `open` it refuses port 25 before any lookup (`port-25`: mail between mail servers), as Docker's
+  proxy does; 465 and 587, mail submitted with the sender's own account, stay open. Init relays its loopback port 3128 to that socket and gives its programs the proxy env; their namespace
   stays their loopback alone. With `--network` it also takes `--public-egress <IPv4>:<port>` (the adapter's
   `publicEgress`): the proxy then opens each tunnel to port 443 (HTTP CONNECT or SOCKS5 CONNECT) that passed every
   check to that address instead of the checked one, carrying the program's bytes unchanged, so a gate there admits by
@@ -921,8 +922,11 @@ const made = await docker.create({ image: "debian:bookworm-slim", lifetimeMs: 60
 
 A computer whose network is `open` or an allowlist stays `--network none`: its own loopback, no route, no resolver.
 Its one way out is its own egress proxy, in a second container the provider makes, reads back and removes with it.
-Under `open` the proxy runs with `--open public` and no list: every public host, and the same refusals of private,
-loopback, link-local, metadata and this host's own addresses as under a list. A Docker computer is never on Docker's
+Under `open` the proxy runs with `--open public` and no list: every public host on every port but 25, and the same
+refusals of private, loopback, link-local, metadata and this host's own addresses as under a list. Port 25 is mail
+between mail servers, a program's direct delivery to a recipient's mail server: it is refused before any lookup, 403
+with the class `port-25` (SOCKS reply 2), in words that point to a mail provider's 465 or 587, or its HTTPS API, which
+stay open. A Docker computer is never on Docker's
 bridge itself. The proxy is
 serve's (`src/docker/egress-proxy.ts`, with its address table in `src/docker/egress-table.ts`), moved here; it holds no
 key.
