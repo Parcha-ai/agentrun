@@ -57,6 +57,7 @@ import { MAX_KEY as MAX_RUN_KEY } from "./run-keys.js";
 import { MCP_AUTH_TYPES, MCP_MAX_SNAPSHOT_BYTES, MCP_MAX_TOOLS } from "./mcp-probe.js";
 import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME, MONID_WEB } from "./tool-names.js";
 import { MAX_PRIVATE_HOSTS } from "./mcp-private-hosts.js";
+import { MAX_GRANTS } from "./onepassword/grants.js";
 import { COMPOSIO_KEY_ENVS, COMPOSIO_ORIGIN } from "./composio-made.js";
 import { COMPOSIO_AUTH_CONFIG_ID, COMPOSIO_MAX_TOOLS, COMPOSIO_USER_ID } from "./composio-preset.js";
 // The predicate of MCP's fields this document marks x-agentrun-secret, registered with the one gate as it loads.
@@ -823,6 +824,12 @@ const MCP_SIGN_IN_CLIENT = closed({
   registration: { type: "boolean", description: "Whether its sign-in can start with no Client ID entered: its authorization server's metadata names a registration endpoint (or takes a client metadata document this server publishes). False when it publishes no metadata or offers neither: a sign-in then needs a Client ID and Secret, and POST .../oauth/start without `client_id` is 422 on `client_id`, reason `registration_unavailable`." },
   callback: { type: "string", format: "uri", description: "Where this server's sign-in sends the browser back (AGENTRUN_PUBLIC_URL's address when set, never the address a request came to): the callback URL an OAuth app made by hand must name." },
 });
+/** secretgrants/1: the owner's grants of 1Password values to agents' panes (onepassword/grants.ts). */
+const SECRET_GRANTS = closed({ grants: { type: "array", maxItems: MAX_GRANTS, items: closed({
+  agent: { type: "string", minLength: 1, maxLength: 128, description: "An agent's id, or `*` for every agent: an agent's own grant of a name wins over one to every agent." },
+  name: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", description: "The environment variable a pane's command gets the value in." },
+  reference: { type: "string", minLength: 1, maxLength: 512, description: "Where the value is read: a 1Password reference, `op://vault/item[/section]/field` or `op-env://<environment-id>/<VARIABLE>`. Never a value." },
+}), description: "Each grant; none by default, so a pane gets no key until its owner grants one." } });
 /** The private-network hosts an MCP server's authorization server may be on (mcp-private-hosts.ts). */
 const PRIVATE_HOSTS = closed({ hosts: { type: "array", maxItems: MAX_PRIVATE_HOSTS, items: { type: "string", minLength: 1, maxLength: 253 }, description: "Host names or IP addresses, as kept: lowercase, every final dot dropped, an IPv6 address in brackets." } });
 const PRIVATE_HOSTS_RULE = "A listed host may resolve to private-network addresses (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7), and still only over https; every address it resolves to is checked, and the request goes to an address checked. Loopback, link-local (cloud metadata among them), unspecified, multicast and broadcast addresses, this machine's and this server's own are refused whatever the list says. The server's sign-in and a runner's token refresh read the list at each use.";
@@ -2674,7 +2681,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and each result is resultType complete with this server's serverInfo in its _meta. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Ten tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond and runs_cancel. A server started with AGENTRUN_MCP_COMPUTERS=1 (off by default) has five computer tools beside them: computers_providers, computers_start, computers_call, computers_list and computers_release. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Ten tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond and runs_cancel. A server started with AGENTRUN_MCP_COMPUTERS=1 (off by default) has five computer tools beside them: computers_providers, computers_start, computers_call, computers_list and computers_release. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -3848,6 +3855,22 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "mcpservers/1",
     },
   },
+  "/settings/secret-grants": {
+    get: {
+      operationId: "getSecretGrants", tags: ["local"], summary: "The keys granted to agents' panes from 1Password: names and references, never a value",
+      description: "A pane's command asks for a granted name with `agentrun-secret exec --keys NAME -- cmd`: the server reads its value with the connected 1Password service account (Settings → API Keys → 1Password) and hands it to that command's process in the sandbox alone, never to the CLI's environment. Each grant or refusal shows on the run's timeline by name.",
+      responses: { "200": json(SECRET_GRANTS, "The grants."), ...errors(401, 429, 500) },
+      "x-agentrun-serve": "secretgrants/1",
+    },
+    put: {
+      operationId: "putSecretGrants", tags: ["local"], summary: "Replace the keys granted to agents' panes from 1Password",
+      description: `Replaces the list whole; an empty list grants nothing. Each grant is {agent, name, reference}: at most ${MAX_GRANTS}, each name once per agent. 422 names every grant that is not one; a reference is checked for its form here and read only when a pane asks for it. A grant reads the operator's vault, so only the owner, signed in with their password, changes it: the route takes the console's password session alone and answers 403 \`forbidden\` to every token.`,
+      security: [{ ownerSession: [] }],
+      requestBody: { required: true, content: { "application/json": { schema: SECRET_GRANTS } } },
+      responses: { "200": json(SECRET_GRANTS, "The grants, as kept."), ...errors(400, 401, 403, 415, 422, 429, 500, 503) },
+      "x-agentrun-serve": "secretgrants/1",
+    },
+  },
   "/settings/tools": {
     get: {
       operationId: "getToolSettings", tags: ["capabilities"], summary: "The server's tool settings",
@@ -4547,6 +4570,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
   },
   MessageCreate: {
+    // messagequestion/1: a message that is the answer to one question, or nothing.
+    question_asked_at: { type: "string", minLength: 1, description: "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.", "x-agentrun-serve": "messagequestion/1" },
     // messagesaid/1: the person's own words beside a host's text, for learning.
     said: { type: "string", minLength: 1, maxLength: SAID_MAX, pattern: "\\S", description: `The person's own words, when \`content\` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of \`content\`. The model gets \`content\` only, never \`said\`; \`said\` need not appear inside it. Absent, learning keeps \`content\`, as before, or nothing with \`learn: false\`. 422 \`input_invalid\` at \`said\`, nothing written: reason \`wrong_type\` when it is not a string, \`empty\` when it is empty after trimming, \`too_long\` past ${SAID_MAX} characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. 503 \`unavailable\`, retryable, with \`retry_after_ms\`, nothing written, while a runner that does not know \`said\` is there (a deploy that rolls the server before its runners): any runner but a release of ${SAID_FLOOR} or later or a canary of this server's own build. That runner could apply the message and end its run, and would keep the whole \`content\` in the run's learning. Send it again once every runner runs such a build. Offered where \`features.messages.said\` is true.`, "x-agentrun-serve": "messagesaid/1" },
     // messagelearn/1: a message the run's learning keeps nothing of, for a host that cannot send said.
@@ -5734,6 +5759,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\n`;
   stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1" };
   changed.push("POST /runs/{run_id}/stop");
+  // messagequestion/1: a message sent as the answer to one question (MessageCreate.question_asked_at) is 412 once that
+  // question is not the one the run waits on.
+  const sendMessage = (doc.paths["/runs/{run_id}/messages"] as Json).post as Json & { responses: Record<string, Json> };
+  sendMessage.responses = { ...sendMessage.responses, ...errors(412) };
+  sendMessage["x-agentrun-serve-changed"] = { responses: "messagequestion/1" };
+  changed.push("POST /runs/{run_id}/messages");
   // A run create's key is kept with its run in the agent store (its origin), so it replays that run past the key's day.
   const createRun = (doc.paths["/agents/{agent_id}/runs"] as Json).post as Json;
   createRun.description = `${String(createRun.description).trimEnd()}\nHere a create's \`Idempotency-Key\` is also kept with the run it started, written in the agent store with the run itself: the same key and body replays that run, as it reads now, for as long as the run exists (after any restart, and past \`limits.idempotency_ttl_s\`, which bounds the other creates' keys); another body under the key is \`409 idempotency_mismatch\`.\n`;
