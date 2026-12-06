@@ -19,7 +19,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
 const { claudeBinOf } = await import("../dist/runner/claude-attach.js");
-const { startAgyAttach, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
+const { startAgyAttach, agyCapWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
@@ -646,4 +646,69 @@ test("what agy is told: its working directory is the workspace, its tools the sa
   assert.match(told, /describes the machine that runs agy, not the agent's sandbox/, "the runner's system is not where its commands run");
   assert.match(told, /`uname -a`/);
   assert.match(told, /\n\nBe brief\.$/);
+});
+
+const CAP_WORDS = "spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap, and the next step needs at least $0.63. Raise the cap to at least $1.07 to continue.";
+
+test("an agy pane's prompt the run's cap refuses is answered in the cap's words, its code left out, and the command that raises the cap to the figure that sends it", () => {
+  assert.equal(
+    agyCapWords("run-agy-cap", { message: CAP_WORDS, figures: { spentUsd: 0.44, needsUsd: 0.63, leastCapUsd: 1.07 } }),
+    "agentrun: Not sent: this run has spent $0.44 of its $1 cap, and the next step needs at least $0.63. Raise the cap to at least $1.07 to continue.\n\nTo raise it, run `agentrun runs raise-cap run-agy-cap --max-cost-usd 1.07`, then send your prompt again.",
+  );
+  // One no raise sends (its figures absent): its words alone.
+  assert.equal(
+    agyCapWords("run-agy-cap", { message: "spend_cap_reached: The run's budget for model requests ($1) has $0 left, less than one more request on gemini-4-neon needs, and raising the run's cap does not add to it." }),
+    "agentrun: The run's budget for model requests ($1) has $0 left, less than one more request on gemini-4-neon needs, and raising the run's cap does not add to it.",
+  );
+});
+
+test("the pinned agy shows a prompt the run's cap refuses in plain words, never inside its error frame, and the next prompt is asked again", { skip, timeout: 300_000 }, async (t) => {
+  const root = scratch(t, "agy-cap-box");
+  const base = scratch(t, "agy-cap");
+  const model = await fakeGemini(t);
+  const handed = [];
+  const lines = [];
+  // The turn's requests are refused for the cap until the test raises it; side calls (its rater) are admitted.
+  let capped = true;
+  const refused = () => Object.assign(new Error(CAP_WORDS), { code: "spend_cap_reached", figures: { spentUsd: 0.44, heldUsd: 0, needsUsd: 0.63, leastCapUsd: 1.07 } });
+  const session = await startAgyAttach({
+    runId: "run-agy-cap",
+    makeBox: async () => ({ client: realProcesses(fakeComputer(root), root).client, release: async () => undefined }),
+    home: join(base, "agy-home"),
+    cwd: join(base, "pane-agy", "run-agy-cap"),
+    dir: join(base, "private"),
+    route: { provider: { origin: model.url, credential: () => "provider-key", auth: "bearer" }, model: MODEL },
+    hooks: { beforeRequest: async (request) => { if (capped && !request.side && !request.unanswered) throw refused(); return {}; }, afterRequest: async () => undefined },
+    hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
+    binary,
+    path: process.env.PATH,
+    log: (line) => lines.push(line),
+  });
+  t.after(() => session.stop());
+  let input;
+  const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
+  const attached = runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
+  const plain = () => term.written.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?<>=]*[ -/]*[@-~]/g, "").replace(/\x1b[@-_]/g, "").replace(/\s+/g, " ");
+  const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(plain().slice(-3000))}\nlog: ${lines.slice(-30).join("\n")}`);
+  const prompt = async (text) => {
+    for (const ch of text) input(Buffer.from(ch));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    input(Buffer.from("\r"));
+  };
+  await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
+  await new Promise((resolve) => setTimeout(resolve, 3000));
+  await prompt("Say just the word alive.");
+  await until(() => plain().includes("then send your prompt again."), "the cap's words on the screen", 60_000).catch((error) => { throw fail(error); });
+  const screen = plain();
+  assert.match(screen, /Not sent: this run has spent \$0\.44 of its \$1 cap, and the next step needs at least \$0\.63\. Raise the cap to at least \$1\.07 to continue\./);
+  assert.match(screen, /agentrun runs raise-cap run-agy-cap --max-cost-usd 1\.07/);
+  assert.doesNotMatch(screen, /Error \d+, Message|Details: \[\]|spend_cap_reached|agent executor error/, "never agy's error frame, nor the code");
+  assert.equal(model.requests.filter((r) => r.tools.length).length, 0, "the refused prompt never reached the model");
+  // Raised: the next prompt is sent.
+  capped = false;
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  await prompt("SAY hi again");
+  await until(() => model.requests.some((r) => r.tools.length), "the next prompt sent once the cap is raised", 60_000).catch((error) => { throw fail(error); });
+  input(Buffer.from([0x1d]));
+  await attached;
 });

@@ -232,7 +232,30 @@ export interface ProviderPolicy {
    *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. `request.answering`:
    *  whether the request is the turn's answer request (`answers`) or a side call beside it. */
   finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined;
+  /** The turn's own request (`answers`) the runner refused for the run's spend cap, answered to its client as this, at
+   *  200, in place of the refusal at `refusedStatus`: for a client that shows a provider's error only inside its own frame
+   *  (agy: "Error 400, Message: …, Status: …, Details: []") and an answer's text as it is. `refusal`: the cap's words, and
+   *  its figures when a raise sends the request; `request.path`: the path its client called. Nothing is sent or booked.
+   *  Undefined: refused at `refusedStatus`, as any refusal. */
+  capRefusalAnswer?(refusal: CapRefusalSaid, request: { path: string }): { contentType: string; body: string } | undefined;
 }
+
+/** A cap's refusal as the proxy read it from the admission's error (ProviderPolicy.capRefusalAnswer). */
+export interface CapRefusalSaid {
+  /** The cap's words, its code first ("spend_cap_reached (out of budget): Not sent: …"). */
+  readonly message: string;
+  /** What the run had spent, what the request needs at the least, and the least cap that sends it: present only when all
+   *  three are figures, as on a refusal a raise sends. */
+  readonly figures?: { readonly spentUsd: number; readonly needsUsd: number; readonly leastCapUsd: number };
+}
+
+/** The figures of a cap's refusal, read from its error's `figures` (CapRefused's, or the runner's Refusal's): only when
+ *  each is a finite figure. */
+const capFiguresOf = (error: unknown): CapRefusalSaid["figures"] => {
+  const figures = (error as { figures?: unknown } | undefined)?.figures as { spentUsd?: unknown; needsUsd?: unknown; leastCapUsd?: unknown } | undefined;
+  const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+  return figures && figure(figures.spentUsd) && figure(figures.needsUsd) && figure(figures.leastCapUsd) ? { spentUsd: figures.spentUsd, needsUsd: figures.needsUsd, leastCapUsd: figures.leastCapUsd } : undefined;
+};
 
 export interface ModelUsageReport extends ProxyUsage {
   /** The provider's (or its gateway's) own figure when the response gave one (`reportedCostOf`); else the price table's,
@@ -1654,7 +1677,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The client's user-agent names who called: the session's own harness, or another local process that found the port.
     const agent = req?.headers["user-agent"];
     say(`model proxy (${policy.id}): refused`, {
-      status, method: String(req?.method ?? "").slice(0, 16), path: String(req?.url ?? "").slice(0, 200), reason: message.slice(0, 200),
+      status, method: String(req?.method ?? "").slice(0, 16), path: String(req?.url ?? "").slice(0, 200), ...(code ? { code } : {}), reason: message.slice(0, 200),
       ...(typeof agent === "string" && agent ? { userAgent: agent.slice(0, 120) } : {}),
     });
     res.writeHead(status, { "content-type": "application/json", connection: "close" });
@@ -2028,8 +2051,25 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(options.route === undefined ? {} : { route: options.route }),
       });
     } catch (error) {
+      const words = String((error as Error)?.message ?? error).slice(0, 300);
+      // The turn's own request refused for the cap, on a policy that answers that in its client's words: answered so.
+      if (answering && host === undefined && capRefusal(error) && policy.capRefusalAnswer) {
+        let answer: { contentType: string; body: string } | undefined;
+        try {
+          const figures = capFiguresOf(error);
+          answer = policy.capRefusalAnswer({ message: words, ...(figures ? { figures } : {}) }, { path: route.path });
+        } catch (failed) {
+          say(`model proxy (${policy.id}): the cap's refusal could not be put in the client's words; it is refused as it is`, { error: String((failed as Error)?.message ?? failed).slice(0, 200) });
+        }
+        if (answer) {
+          say(`model proxy (${policy.id}): refused, answered in the client's words`, { status: 200, method: String(req.method ?? "").slice(0, 16), path: String(req.url ?? "").slice(0, 200), code: SPEND_CAP_REACHED, reason: words.slice(0, 200) });
+          res.writeHead(200, { "content-type": answer.contentType, connection: "close" });
+          res.end(answer.body);
+          return;
+        }
+      }
       // Not 429: clients retry that, and the runner already refused this request (a turn cap, the host's budget).
-      return refuse(res, refusedStatus, `refused before it was sent: ${String((error as Error)?.message ?? error).slice(0, 300)}`, req, capRefusal(error) ? SPEND_CAP_REACHED : undefined);
+      return refuse(res, refusedStatus, `refused before it was sent: ${words}`, req, capRefusal(error) ? SPEND_CAP_REACHED : undefined);
     } finally {
       res.off("close", onLeft);
     }
