@@ -869,11 +869,12 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
-  // gave it is seen where it runs.
+  // gave it is seen where it runs, and whether its container's OOM kill takes every process in it at once
+  // (memory.oom.group 1, as Kubernetes sets on cgroup v2 since 1.28): then only the 92% end keeps the runner.
   try {
     const outdated = await runUntilSignalled(started, RUNNER_SIGNALS, () => {
       console.log(`Runner ${started.runner.name} ready: store ${started.store.kind} schema v${started.store.schema}, ${holds.loops} loops`);
-      console.log(`Runner ${started.runner.name} memory: ${started.memoryMib} MiB for runs, each weighed by its harness`);
+      console.log(`Runner ${started.runner.name} memory: ${started.memoryMib} MiB for runs, each weighed by its harness; memory.oom.group ${group === undefined ? "unknown" : group ? 1 : 0}`);
     }, (why) => console.error(`agentrun-serve runner: Runner ${started.runner.name} stops claiming and hands its runs back: ${why}. Run a runner of the server's release.`), undefined, sayStop);
     // Past the floor: non-zero, so its platform starts a runner of the new release in its place.
     return outdated === undefined ? 0 : 3;

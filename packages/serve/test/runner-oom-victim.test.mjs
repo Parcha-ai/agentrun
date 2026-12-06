@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
+import { client, follow, printed } from "./support.mjs";
 
 const LINUX = process.platform === "linux";
 const FIXTURE = new URL("./fixtures/oom-runner.mjs", import.meta.url).pathname;
@@ -155,4 +156,62 @@ test("the score a run takes: its runner's raised by 500, at most 1000; a run rai
   assert.equal(writes.length, 1, "never lowered");
   assert.equal(raiseOomScore(600, 42, { read: () => "100", write: () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); } }), false);
   assert.equal(raiseOomScore(600, 42, { read: () => { throw new Error("ENOENT"); } }), false, "gone");
+});
+
+// Where the container's OOM kill takes every process in it at once (memory.oom.group 1: Kubernetes' default on cgroup v2
+// since 1.28; here the scope's OOMPolicy=kill, which sets it), no score keeps the runner: its own end at 92% has to come
+// first. A run that grows at 50 MiB a second (a harness's CLI at its start) is ended by its runner in words, the kernel
+// never kills a process, and the runner and its other runs go on.
+const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
+const HOG = new URL("./fixtures/faux-hog.mjs", import.meta.url).pathname;
+
+test("with the container's OOM kill a group kill, a run growing 50 MiB a second is ended by its runner at 92%, before the kernel kills anything: the runner and its other runs go on", { skip: !scopes && "needs systemd-run --user scopes with a memory limit", timeout: 180_000 }, async (t) => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-group-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const data = join(root, "data");
+  const token = `ar_test_${"o".repeat(40)}`;
+  const env = { PATH: `${join(process.execPath, "..")}:/usr/bin:/bin`, HOME: root, XDG_CONFIG_HOME: join(root, "config"), TMPDIR: process.env.TMPDIR ?? root, AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: token, AGENTRUN_SEAL_KEY: Buffer.alloc(32, 5).toString("base64"), AGENTRUN_RUN_USER: "same", AGENTRUN_TELEMETRY: "0" };
+  const server = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", HOG, "--no-runner"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const serverExited = new Promise((resolve) => server.once("exit", resolve));
+  t.after(async () => {
+    if (server.exitCode === null && server.signalCode === null) server.kill("SIGTERM");
+    await serverExited;
+  });
+  const port = Number(/^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(await printed(server, /^Open /m))[1]);
+  const api = client(`http://127.0.0.1:${port}/v2`, token);
+  assert.equal((await api("POST", "/agents", { definition: { id: "grower", name: "grower", instructions: "Answer.", tools: [], place: { mode: "runner" } } })).status, 201);
+  // The runner in 1200 MiB whose OOM kill takes every process in it: three runs fit (its claim reserve holds them to 85%
+  // as they start), and one grows on until 92%.
+  const unit = `agentrun-oom-group-${process.pid}-${Date.now()}`;
+  const bus = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid()}`, ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}) };
+  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=1200M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "--", process.execPath, CLI, "runner", "--data", data, "--faux", HOG, "--loops", "3", "--name", "runner-group"], { env: { ...env, ...bus }, stdio: ["ignore", "pipe", "pipe"] });
+  const runnerExited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve({ code, signal })));
+  t.after(async () => {
+    if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGTERM");
+    await runnerExited;
+    spawnSync("systemctl", ["--user", "stop", `${unit}.scope`], { stdio: "ignore", timeout: 20_000 });
+    spawnSync("systemctl", ["--user", "reset-failed", `${unit}.scope`], { stdio: "ignore", timeout: 20_000 });
+  });
+  const out = [];
+  let err = "";
+  createInterface({ input: runner.stdout }).on("line", (line) => out.push(line));
+  runner.stderr.on("data", (chunk) => void (err += chunk));
+  const ready = await until(() => out.find((line) => /^Runner runner-group memory: /.test(line)) ?? (runner.exitCode !== null ? "exited" : undefined));
+  assert.match(ready ?? "", /memory\.oom\.group 1$/, `the runner says its OOM kill is a group kill: ${out.join("\n")}\n${err}`);
+  const events = `/sys/fs/cgroup${readFileSync(`/proc/${runner.pid}/cgroup`, "utf8").trim().split("::")[1]}/memory.events`;
+  const start = async (content) => (await api("POST", "/agents/grower/runs", { input: { content } })).body.run_id;
+  const hog = await start("Hog");
+  const workers = [await start("Work 20000"), await start("Work 20000")];
+  const { last } = await follow(api, hog, ["completed", "failed", "cancelled"], { deadlineMs: 120_000 });
+  const told = () => `runner ${JSON.stringify({ exit: runner.exitCode, signal: runner.signalCode })}, memory.events ${(() => { try { return readFileSync(events, "utf8").replace(/\n/g, " "); } catch { return "gone"; } })()}\n${out.join("\n")}\n${err.slice(-1500)}`;
+  assert.equal(last.status, "failed", told());
+  const view = (await api("GET", `/runs/${hog}`)).body;
+  assert.match(JSON.stringify(view), /ended by the platform: this run's machine reached 9\d% of its memory limit/, `${JSON.stringify(view).slice(0, 600)}\n${told()}`);
+  for (const worker of workers) {
+    const { last: done } = await follow(api, worker, ["completed", "failed", "cancelled"], { deadlineMs: 120_000 });
+    assert.equal(done.status, "completed", `${worker}: ${JSON.stringify((await api("GET", `/runs/${worker}`)).body).slice(0, 600)}\n${told()}`);
+  }
+  assert.equal(runner.exitCode, null, `the runner is still up: ${told()}`);
+  assert.match(readFileSync(events, "utf8"), /^oom_kill 0$/m, `the kernel killed nothing: ${told()}`);
+  assert.ok(out.some((line) => /runner_memory_end .*as=failed/.test(line)), `its runner_memory_end line: ${told()}`);
 });
