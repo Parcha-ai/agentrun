@@ -3346,6 +3346,32 @@ missing names to where its key is saved. `agentrun-serve import` opens the saved
 cuts each out of what it writes, as it cuts a key-shaped variable of its environment; one that does not open there is
 not known, so not cut, and the import says so.
 
+### 1Password
+
+A server connects one 1Password service account, so its owner keeps secrets in 1Password and grants them to runs by
+reference, never by copying a value. The connection is the `onepassword` row (`kind: "vault"`, under Vaults in
+Settings → API Keys), whose one field is `OP_SERVICE_ACCOUNT_TOKEN`, 1Password's own name for it. It is set any of
+three ways: saved on the page (`PUT /v2/settings/tool-keys/onepassword`, the owner's session, as every key); set where
+the server starts (the launcher holds it apart like every secret, and it wins); or on the server's host, the token on
+stdin and never an argument:
+
+```sh
+agentrun secrets connect 1password < token-file          # runs the installed server's own command
+agentrun-serve secrets connect 1password --data DIR < token-file
+agentrun-serve secrets disconnect 1password --data DIR
+```
+
+The host command opens the store as the server does, so it refuses one a running server holds: with the server up,
+save the token on the page. Either way the token is checked by signing in with it (a read of the vaults it sees, given
+15 s), kept only when 1Password accepts it, and sealed like any saved key. A refusal says 1Password's words, never the
+token. No run is ever handed the token: it is the server's own secret, beside the seal key.
+
+The server reads 1Password through its official SDK, `@1password/sdk` 0.6.0 (MIT, 146 KB) and its core
+`@1password/sdk-core` (MIT, 15 MB of WebAssembly, no native binary). It imports the SDK only when a token is checked or
+read, so a server with no 1Password never loads it. `AGENTRUN_1PASSWORD_FAKE=<fixture.json>` answers from a fake with
+the SDK's own shapes and error classes instead (`src/onepassword/fake.ts` documents the fixture): for tests and for
+trying it with no vault. Swapping the fake for 1Password is unsetting that variable and saving a real token.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of
