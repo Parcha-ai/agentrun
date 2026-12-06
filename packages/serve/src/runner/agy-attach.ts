@@ -37,6 +37,7 @@ import { basename, dirname, join } from "node:path";
 import type { CapRefusalSaid, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { AGY_CLI } from "../attach-clis.js";
+import { cutByCap } from "./loop-contract.js";
 import { claudeBinOf, linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
 import { BOX_CWD } from "./codex-attach.js";
 import { installOf, portOf } from "./pane-jail.js";
@@ -150,6 +151,14 @@ export function agyCapWords(runId: string, refusal: CapRefusalSaid): string {
   const words = refusal.message.startsWith(CAP_REFUSAL_CODE) ? refusal.message.slice(CAP_REFUSAL_CODE.length) : refusal.message.startsWith(`${SPEND_CAP_REACHED}: `) ? refusal.message.slice(SPEND_CAP_REACHED.length + 2) : refusal.message;
   const raise = refusal.figures ? `\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${refusal.figures.leastCapUsd.toFixed(2)}\`, then send your prompt again.` : "";
   return `agentrun: ${words}${raise}`;
+}
+
+/** What an agy pane's person reads at the end of an answer the run's spend cap cut (the output it was sent with, all the
+ *  cap left, ran out): the cap's cut in a headless run's words (cutByCap) and the command that raises the cap to the
+ *  figure that lets it finish. agy itself would discard the answer, ask again four times, and show "Output retries
+ *  exhausted". */
+export function agyCapCutWords(runId: string, cut: { capUsd: number; raiseToUsd: number }, outputTokens: number | undefined): string {
+  return `agentrun: ${cutByCap(cut, outputTokens)}.\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${cut.raiseToUsd.toFixed(2)}\`, then ask again.`;
 }
 
 /** The tools agy's Gemini policy lets the model be offered, by server: the session's file server's, the pane's and each
@@ -273,6 +282,8 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         replies,
         // A prompt the run's cap refuses is answered in plain words on the person's screen, never in agy's error frame.
         capWords: (refusal) => agyCapWords(opts.runId, refusal),
+        // An answer the cap cut ends clean in the cap's words: agy would discard it and ask again, four times, each paid.
+        capCutWords: (cut, outputTokens) => agyCapCutWords(opts.runId, cut, outputTokens),
         ...(opts.route.provider.auth === "x-api-key" ? { auth: "x-goog-api-key" as const } : {}),
       }),
     configure: async ({ bridge, sandbox, proxy }) => {
