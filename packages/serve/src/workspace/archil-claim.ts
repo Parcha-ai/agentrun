@@ -93,6 +93,10 @@ export interface ArchilClaim {
   readonly image: ArchilImage;
   /** The run's mount credential's token, minted the first time a mount asks (once per claim), held in memory only. */
   token(): Promise<string>;
+  /** EXPERIMENTAL. The workspace view's credential (a pane's /ws, the whole disk read-only): a read-only token user of
+   *  its own (agentrun:<run>:<epoch>:view), minted the first time a view asks (once per claim), with the same ttl as the
+   *  run's, held in memory only, and removed with the run's at every revoke. Never the run's own token. */
+  viewToken(): Promise<string>;
   /** EXPERIMENTAL. A pane's folder on this disk (wt/<pane>) handed over from a dead box (folder-takeover.ts): FolderHeld
    *  when its holder is live or its box is not confirmed gone, and nothing is revoked. Optional: a claim of another
    *  making has none. */
@@ -201,6 +205,9 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   let inherited = false;
   /** The identifier and token of the credential minted, until it is removed. */
   let live: MountCredential | undefined;
+  /** The view's read-only credential: its mint, and the credential until it is removed. */
+  let mintedView: Promise<MountCredential> | undefined;
+  let liveView: MountCredential | undefined;
   /** The last revoke failed: a credential of this claim may stand at Archil, its remove owed. */
   let owed = false;
   /** The remove left for the janitor, once written (or being written): at most one per claim. A write that failed is
@@ -244,6 +251,13 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     }
   };
   const removeOwn = async (): Promise<void> => {
+    const view = liveView ?? (await mintedView?.catch(() => undefined));
+    if (view !== undefined) {
+      await removeMountToken(credentialOptions, view.identifier, { token: view.token });
+      if (liveView === view) liveView = undefined;
+      mintedView = undefined;
+      held.delete(view.token);
+    }
     const credential = live ?? (await minted?.catch(() => undefined));
     if (credential !== undefined) {
       await removeMountToken(credentialOptions, credential.identifier, { token: credential.token });
@@ -315,6 +329,26 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       // A refused mint is not kept: the next mount asks again.
       minted.catch(() => { minted = undefined; });
       const credential = await minted;
+      if (released) throw new Error(RELEASED);
+      return credential.token;
+    },
+    viewToken: async () => {
+      if (released) throw new Error(RELEASED);
+      const mount = options.mount;
+      if (mount === undefined) throw new ArchilClaimRefused("This run's Archil claim was made without a mount credential to mint (its run's label and lifetime), so no computer can mount the workspace view.");
+      asked = true;
+      mintedView ??= mintMountToken(credentialOptions, { nickname: nicknameOf(mount.runId, mount.epoch, true), ttlMs: mount.ttlMs, readOnly: true, signal: options.signal }).then(
+        (credential) => {
+          held.add(credential.token);
+          liveView = credential;
+          return credential;
+        },
+        (error: unknown) => {
+          throw new ArchilClaimRefused(`This run's workspace view can't be mounted in its computer: ${(error as Error).message}`, { cause: error });
+        },
+      );
+      mintedView.catch(() => { mintedView = undefined; });
+      const credential = await mintedView;
       if (released) throw new Error(RELEASED);
       return credential.token;
     },
