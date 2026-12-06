@@ -953,6 +953,7 @@ test("a sign-in whose models OpenAI doesn't list keeps the fallback list, still 
   assert.equal(openai.modelLists, 1);
   const row = await openRow(store, sealKey);
   assert.equal(row.unlisted, true, "OpenAI's list was never read");
+  assert.deepEqual(row.models, ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"], "the fallback list, GPT-6.2 first");
   assert.deepEqual(plan.view().models, row.models);
   // The next start lists them.
   openai.modelsStatus = 0;
@@ -961,6 +962,14 @@ test("a sign-in whose models OpenAI doesn't list keeps the fallback list, still 
   const listed = await openRow(store, sealKey);
   assert.equal(listed.unlisted, undefined);
   assert.deepEqual(listed.models, ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
+});
+
+test("the fallback list is every OpenAI model a person may pick, so a sign-in whose list can't be read still offers GPT-6.2 Sol and Astra", async () => {
+  const { PLAN_FALLBACK_MODELS } = await import("../dist/chatgpt-plan.js");
+  const { PICKABLE } = await import("../dist/model-form.js");
+  const openai = PICKABLE.find((pickable) => pickable.vendor === "openai").ids;
+  assert.deepEqual([...PLAN_FALLBACK_MODELS].sort(), [...openai].sort());
+  assert.ok(PLAN_FALLBACK_MODELS.includes("gpt-6.2-sol") && PLAN_FALLBACK_MODELS.includes("gpt-6.2-astra"));
 });
 
 test("a start's settle leaves a row under a live renewal lease alone: the renewal's write-back lands, and the pair the row carries stays for the next settle", { timeout: 30_000 }, async (t) => {
