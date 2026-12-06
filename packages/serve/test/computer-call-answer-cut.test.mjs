@@ -21,17 +21,22 @@ const AT = [1000, 2001, 3002];
 
 const BYTES = { shot: Buffer.concat([PNG, randomBytes(150_000 - PNG.length)]), file: randomBytes(64 * 1024), stdout: randomBytes(64 * 1024) };
 
-/** `bytes` as `variant` has them: plain; the held value written at AT ("held"); its base64 written at AT[0] ("encoded"). */
+/** A second held value of the shortest length a redactor holds (8 characters, 12 of base64): a test's, random. */
+const SHORT = `ns${randomBytes(3).toString("hex")}`;
+
+/** `bytes` as `variant` has them: plain; the held value written at AT ("held"); its base64 written at AT[0] ("encoded");
+ *  SHORT's base64 between two unprintable bytes at AT[0] ("short"). */
 function as(variant, bytes) {
   if (variant === "plain") return bytes;
   const out = Buffer.from(bytes);
   if (variant === "held") for (const at of AT) Buffer.from(HELD).copy(out, at);
+  else if (variant === "short") Buffer.from(`\0${Buffer.from(SHORT).toString("base64")}\0`).copy(out, AT[0]);
   else Buffer.from(Buffer.from(HELD).toString("base64")).copy(out, AT[0]);
   return out;
 }
 
 /** Each variant's ask of screen.shot (by its region), files.read (by its path) and exec.run (by its argv). */
-const REGION = { plain: undefined, held: [0, 0, 1280, 800], encoded: [0, 0, 640, 400] };
+const REGION = { plain: undefined, held: [0, 0, 1280, 800], encoded: [0, 0, 640, 400], short: [0, 0, 320, 200] };
 const variantOf = (region) => Object.keys(REGION).find((name) => JSON.stringify(REGION[name]) === JSON.stringify(region));
 const CALLS = (variant) => [
   ["screen.shot", REGION[variant] ? { region: REGION[variant] } : {}, "data", "shot"],
@@ -64,7 +69,7 @@ async function computerForClaim() {
 /** A held run on a server whose runner runs each run in a process of its own, its computer up and waiting: its call
  *  (each answered 200 and ok) and its release. */
 async function heldRun(t) {
-  withEnv(t, { PARALLEL_API_KEY: HELD });
+  withEnv(t, { PARALLEL_API_KEY: HELD, TAVILY_API_KEY: SHORT });
   const server = await serve(t, { childRuns: {}, computerForClaim });
   const made = await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "faux-desktop" } }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
@@ -130,6 +135,17 @@ test("a computer call's bytes that hold a held value's base64 (a form found only
   for (const [method, params, field] of CALLS("encoded")) {
     const value = await call(method, params);
     holdsNone(value, field, method);
+    assert.equal(value[field], "[redacted]", `${method}: the ${field} is withheld whole`);
+  }
+  await release();
+});
+
+test("a computer call's bytes that hold the base64 of a held value of the shortest length (8 characters) between unprintable bytes are withheld whole", { timeout: 180_000 }, async (t) => {
+  // MUTATION: decoded binary read only for printable runs of 16 bytes or more answers each of these whole, and the 12
+  // characters of base64 in it give the value back.
+  const { call, release } = await heldRun(t);
+  for (const [method, params, field] of CALLS("short")) {
+    const value = await call(method, params);
     assert.equal(value[field], "[redacted]", `${method}: the ${field} is withheld whole`);
   }
   await release();
