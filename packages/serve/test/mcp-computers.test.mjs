@@ -314,6 +314,20 @@ test("computers_call: a screen shot bigger than its first answer is read whole w
   assert.deepEqual(big.reads, [], "nothing more is read of one too big");
 });
 
+test("computers_call: a screen shot whose data is not the PNG it says it is (a redaction's words, or short) is refused in words, never an image the client would throw away", async () => {
+  const answer = (value) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify({ ok: true, value })), tooBig: false });
+  const context = (value) => ({ call: async () => answer(value), origin: "http://serve.test", version: "0", requestId: "req_test" });
+  for (const value of [
+    { id: "shot-1", size: 155008, data: "[redacted]", eof: true, width: 1024, height: 768 },
+    { id: "shot-1", size: 12, data: Buffer.from("only 8 bytes").subarray(0, 8).toString("base64"), eof: true, width: 2, height: 1 },
+  ]) {
+    const result = await callTool().run({ id: "run-1", method: "screen.shot" }, context(value));
+    assert.equal(result.isError, true, JSON.stringify(result));
+    assert.ok(!result.content.some((one) => one.type === "image"), "no image block");
+    assert.equal(result.structuredContent.error.code, "screen_unreadable", JSON.stringify(result.structuredContent));
+  }
+});
+
 test("on a server with no model key: computers_start holds a Docker sandbox (the inline held run needs no model), and computers_release lets it go", { timeout: 120_000 }, async (t) => {
   const KEYLESS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_API_KEY", "AGENT_MODEL_GATEWAY_IDS", "AGENTRUN_SERVE_DEFAULT_MODEL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "PARALLEL_API_KEY", "AGENTRUN_BOXES", ...MODEL_KEYS.map((row) => row.field)];
   const bin = join(await scratch(t), "bin");
