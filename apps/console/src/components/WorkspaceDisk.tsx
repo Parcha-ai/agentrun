@@ -2,6 +2,7 @@ import { FolderTree } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ListSkeleton } from "@/components/Skeleton";
 import { Button } from "@/components/ui/button";
+import { Tip } from "@/components/ui/tip";
 import { Textarea } from "@/components/ui/field";
 import { type Client, ClientError, problemOf } from "@/lib/client";
 import type { WorkspaceDisk } from "@/lib/v2";
@@ -9,11 +10,11 @@ import type { WorkspaceDisk } from "@/lib/v2";
 /** The section's one line: what the disk is and what its instruction files do. */
 export const DISK_COPY = "One disk every pane of this workspace mounts whole: each pane writes its own folder and reads the others' live. Every agent reads the workspace's instructions, then its own.";
 
-/** One instruction file people write on the disk: the workspace's, or an agent's. */
-type Row = { key: string; label: string; path: string };
+/** One instruction file people write on the disk: the workspace's, or an agent's (`agentId`, shown by its name). */
+type Row = { key: string; label: string; path: string; agentId?: string };
 /** A file open in place. `text` is null until a read succeeds (a 404 opens it empty: the file is new), and stays null
  *  after a failed read, so a file that could not be read is never saved over. */
-type Editing = { row: Row; text: string | null; problem: string | null; saving: boolean };
+type Editing = { row: Row; read: number; text: string | null; problem: string | null; saving: boolean };
 
 /** EXPERIMENTAL. Settings → Workspace → Workspace disk, over GET and POST /v2/workspace/disk and GET and PUT
  *  /v2/workspace/disk/files/{path}: the disk's id, or Set up when there is none; then the workspace's desk/AGENTS.md and
@@ -25,7 +26,11 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<Editing | null>(null);
+  /** Each agent's name by id, as GET /agents/{id} gives it: an agent whose read fails stays shown by its id. */
+  const [names, setNames] = useState<Record<string, string>>({});
   const reads = useRef(0);
+  /** Each open()'s own number: a read answers only the open that asked for it, never a later one of the same file. */
+  const fileReads = useRef(0);
 
   const load = useCallback(() => {
     const n = ++reads.current;
@@ -33,6 +38,17 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
     v2.workspaceDisk().then((v) => { if (n === reads.current) setView(v); }, (e) => { if (n === reads.current) setProblem(problemOf(e)); });
   }, [v2]);
   useEffect(load, [load]);
+  const agentIds = (view?.workspace_disk?.agents ?? []).map((agent) => agent.agent_id).join("\n");
+  useEffect(() => {
+    let live = true;
+    for (const id of agentIds ? agentIds.split("\n") : []) {
+      v2.getAgent(id).then(({ agent }) => {
+        const name = agent.definition?.name?.trim();
+        if (live && name) setNames((now) => (now[id] === name ? now : { ...now, [id]: name }));
+      }, () => { /* shown by its id */ });
+    }
+    return () => { live = false; };
+  }, [v2, agentIds]);
 
   const setUp = async () => {
     setBusy(true); setProblem(null);
@@ -41,13 +57,14 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
     finally { setBusy(false); }
   };
   const open = async (row: Row) => {
-    setEditing({ row, text: null, problem: null, saving: false });
-    try { const text = await v2.readWorkspaceDiskFile(row.path); setEditing((now) => (now?.row.key === row.key ? { ...now, text, problem: null } : now)); }
+    const read = ++fileReads.current;
+    setEditing({ row, read, text: null, problem: null, saving: false });
+    try { const text = await v2.readWorkspaceDiskFile(row.path); setEditing((now) => (now?.read === read ? { ...now, text, problem: null } : now)); }
     catch (err) {
       // Not there yet: the file is new, and opens empty. Any other failure keeps the editor closed, so an empty text can't
       // replace instructions that were only out of reach.
       const fresh = err instanceof ClientError && err.status === 404;
-      setEditing((now) => (now?.row.key === row.key ? { ...now, text: fresh ? "" : null, problem: fresh ? null : problemOf(err) } : now));
+      setEditing((now) => (now?.read === read ? { ...now, text: fresh ? "" : null, problem: fresh ? null : problemOf(err) } : now));
     }
   };
   const save = async () => {
@@ -63,7 +80,7 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
     : <ListSkeleton label="Loading the workspace disk" rows={2} />;
 
   const disk = view.workspace_disk;
-  const rows: Row[] = disk ? [{ key: "desk", label: "Workspace", path: disk.desk }, ...disk.agents.map((agent) => ({ key: agent.agent_id, label: agent.agent_id, path: agent.instructions }))] : [];
+  const rows: Row[] = disk ? [{ key: "desk", label: "Workspace", path: disk.desk }, ...disk.agents.map((agent) => ({ key: agent.agent_id, label: names[agent.agent_id] ?? agent.agent_id, path: agent.instructions, agentId: agent.agent_id }))] : [];
 
   return (
     <section aria-label="Workspace disk" className="border p-4">
@@ -82,7 +99,9 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
           {rows.map((row) => (
             <li key={row.key} data-instructions={row.path} className="p-3">
               <div className="flex flex-wrap items-center gap-3">
-                <span className="font-mono text-body font-semibold">{row.label}</span>
+                {row.agentId !== undefined && row.label !== row.agentId
+                  ? <Tip tip={row.agentId}><span tabIndex={0} data-agent-id={row.agentId} className="font-mono text-body font-semibold">{row.label}</span></Tip>
+                  : <span data-agent-id={row.agentId} className="font-mono text-body font-semibold">{row.label}</span>}
                 <span className="min-w-0 flex-1 truncate font-mono text-small text-muted-foreground">{row.path}</span>
                 {editing?.row.key !== row.key && <Button size="sm" onClick={() => void open(row)} disabled={editing !== null}>Edit</Button>}
               </div>
