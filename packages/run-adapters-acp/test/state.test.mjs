@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
-import { readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BUDGET, stateBudgetPassed, stateFiles, restoreState } from '../dist/state.js';
+import { foldSqlite, MAX_SQLITE_WAL, MAX_STATE_FILE, readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BUDGET, stateBudgetPassed, stateFiles, restoreState } from '../dist/state.js';
 import { fakeEvents, fakeRecipe, openSession, resolvedRecords, scratch, sessionBytes, streamRecords, transcript } from './helpers.mjs';
 
 /** The bytes records hold in the journal, as their JSON. */
@@ -192,6 +192,113 @@ test("a SQLite store in WAL mode comes back usable after SQLite rewrote its WAL 
   mirror.take(j);
   db.close();
   assert.deepEqual({ ...restored(j.records) }, { n: 36, last: 36 }, 'after a truncating checkpoint too');
+});
+
+test("a SQLite store that rewrites the same rows at each step (agy's conversation while a reply streams) costs the journal the store's changed pieces, never its WAL's page versions: a long run stays inside the budget and comes back whole", (t) => {
+  const home = join(scratch(), 'home');
+  const dir = join(home, '.agent');
+  mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(join(dir, 'store.db'));
+  t.after(() => db.close());
+  // The live store's shape: a WAL that no checkpoint trims while the agent holds it open, each streamed step one
+  // transaction that writes the reply so far again.
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE steps (turn INTEGER PRIMARY KEY, body BLOB)');
+  const put = db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?)');
+  const j = journal();
+  const said = [];
+  const logged = [];
+  const mirror = new StateMirror(home, ['.agent'], new Set(), [], (message) => logged.push(message), (words) => said.push(words));
+  let reply;
+  /** One turn between two takes: 300 steps, its reply growing to 24 KiB. */
+  const turn = (n) => {
+    for (let step = 1; step <= 300; step++) put.run(n, (reply = randomBytes(step * 80)));
+    mirror.take(j);
+  };
+  for (let n = 1; n <= 8; n++) turn(n);
+  const wal = fs.statSync(join(dir, 'store.db-wal')).size;
+  assert.ok(wal > MAX_STATE_FILE && wal <= MAX_SQLITE_WAL, `the agent's WAL alone (${wal} bytes) is past the budget, and past the most one recorded file may be`);
+  assert.deepEqual(said, [], 'the run is never told its state passed the budget');
+  assert.equal(j.records.some((r) => r.dropped), false, 'never dropped');
+  assert.ok(bytesOf(j.records) < STATE_BUDGET / 4, `the records hold ${bytesOf(j.records)} bytes for eight turns`);
+  assert.ok(![...stateFiles(j.records).keys()].some((path) => path.endsWith('-wal')), 'the store alone: its WAL folded in');
+  /** The store the records give back, opened as the next agent process opens it: its turns, and the last one's reply. */
+  const restored = () => {
+    const next = join(scratch(), 'home');
+    restoreState(next, j.records);
+    const again = new DatabaseSync(join(next, '.agent', 'store.db'));
+    try {
+      assert.equal(again.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      const { n } = again.prepare('SELECT count(*) AS n FROM steps').get();
+      const last = Buffer.from(again.prepare('SELECT body FROM steps WHERE turn = ?').get(n).body);
+      again.prepare('INSERT INTO steps VALUES (100, x\'00\')').run();
+      return { n, last };
+    } finally {
+      again.close();
+    }
+  };
+  const back = restored();
+  assert.equal(back.n, 8, 'every turn');
+  assert.ok(back.last.equals(reply), 'the last step of the last turn');
+
+  // A WAL past the most the mirror reads is never read: the store is left as last recorded, whole.
+  while (fs.statSync(join(dir, 'store.db-wal')).size <= MAX_SQLITE_WAL) put.run(9, randomBytes(24 * 1024));
+  mirror.take(j);
+  assert.equal(restored().n, 8, 'as last recorded');
+  assert.ok(logged.some((message) => /too large to read/.test(message)), logged.join('\n'));
+});
+
+test("a store folded with its WAL is the store SQLite's own reader sees: every committed page, never a torn or stale frame after the last valid commit", () => {
+  const dir = scratch();
+  const db = new DatabaseSync(join(dir, 'live.db'));
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)');
+  const put = db.prepare('INSERT OR REPLACE INTO t VALUES (?, ?)');
+  for (let n = 1; n <= 40; n++) put.run(n % 13, randomBytes(500 + n * 97));
+  db.prepare('DELETE FROM t WHERE k > 9').run();
+  db.exec('CREATE TABLE u (x)');
+  /** What SQLite reads from `store` with `wal` beside it, opened read-only on a copy: every row of t and u. */
+  const seen = (store, wal) => {
+    const at = join(scratch(), 's.db');
+    fs.writeFileSync(at, store);
+    if (wal) fs.writeFileSync(`${at}-wal`, wal);
+    const read = new DatabaseSync(at, { readOnly: true });
+    try {
+      assert.equal(read.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      const tables = read.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map((row) => row.name);
+      return JSON.stringify({ tables, t: tables.includes('t') ? read.prepare('SELECT k, hex(v) AS v FROM t ORDER BY k').all() : [] });
+    } finally {
+      read.close();
+    }
+  };
+  const store = fs.readFileSync(join(dir, 'live.db'));
+  const wal = fs.readFileSync(join(dir, 'live.db-wal'));
+  db.close();
+  assert.ok(wal.length > store.length, 'the WAL holds what the store does not');
+  assert.equal(seen(foldSqlite(store, wal)), seen(store, wal), 'every commit');
+  const frame = 24 + 4096;
+  const frames = (wal.length - 32) / frame;
+  // A torn last frame, the frames after a checksum that breaks, and a stale frame of an older WAL (its salts) after it.
+  const torn = wal.subarray(0, wal.length - 100);
+  assert.equal(seen(foldSqlite(store, torn)), seen(store, torn), 'a torn tail');
+  assert.notEqual(seen(store, torn), seen(store, wal), 'which loses the last commit');
+  const broken = Buffer.from(wal);
+  broken[32 + Math.floor(frames / 2) * frame + 24 + 7] ^= 0xff;
+  assert.equal(seen(foldSqlite(store, broken)), seen(store, broken), 'the frames after a broken checksum');
+  assert.notEqual(seen(store, broken), seen(store, torn), 'which loses more');
+  const stale = Buffer.concat([wal, Buffer.from(wal.subarray(32, 32 + frame)).fill(0xab, 8, 16)]);
+  assert.equal(seen(foldSqlite(store, stale)), seen(store, stale), 'a frame of an older WAL after the last');
+  assert.equal(foldSqlite(store, Buffer.alloc(0)), store, 'no WAL: the store');
+  assert.equal(foldSqlite(store, Buffer.alloc(64, 1)), store, 'a WAL with no valid header: the store');
+  // A commit that says the store is past the most one file may be (its checksums made to follow): no store is made.
+  assert.equal(wal.readUInt32BE(0), 0x377f0682, "this machine's SQLite writes little-endian checksums");
+  const huge = Buffer.from(wal.subarray(0, 32 + frame));
+  huge.writeUInt32BE(MAX_STATE_FILE / 4096 + 1, 32 + 4);
+  const sum = (bytes, s0, s1) => { for (let at = 0; at < bytes.length; at += 8) { s0 = (s0 + bytes.readUInt32LE(at) + s1) >>> 0; s1 = (s1 + bytes.readUInt32LE(at + 4) + s0) >>> 0; } return [s0, s1]; };
+  let [s0, s1] = sum(huge.subarray(0, 24), 0, 0);
+  [s0, s1] = sum(huge.subarray(32, 40), s0, s1);
+  [s0, s1] = sum(huge.subarray(32 + 24, 32 + frame), s0, s1);
+  huge.writeUInt32BE(s0, 32 + 16);
+  huge.writeUInt32BE(s1, 32 + 20);
+  assert.equal(foldSqlite(store, huge), undefined, 'a store too large to make');
 });
 
 test('a mirror that would pass its budget writes one record saying so, says it to the run once, and takes nothing more; its records restore nothing', () => {

@@ -13,6 +13,13 @@
 //    same after the store was read, so no WAL restart fell between the reads. A checkpoint in between writes the store
 //    only with pages the WAL read holds, so replaying it on open gives the store as of that WAL. A pair still moving
 //    after SQLITE_PAIR_TRIES reads is left as last recorded, said in the log, and taken again next time.
+//  - The pair is then folded into one store (foldSqlite: the WAL's committed pages written over the store's, as SQLite's
+//    reader sees them) and the store alone is recorded, as if its WAL were gone. A WAL holds every version of each page
+//    written since its last checkpoint: an agent that writes the same rows again at each step (agy, its conversation
+//    while a reply streams) grows it by megabytes a turn while the store barely changes, and recorded as it is, one
+//    turn passed the budget. Folded, a take
+//    costs the store's changed pieces (SQLITE_PIECE). A pair that does not fold is recorded as it was read. A WAL past
+//    MAX_SQLITE_WAL is never read: its store is left as last recorded.
 //  - A file whose name says it holds a credential (a token, a key, an auth or credentials file) is never mirrored, and the
 //    recipe's own files (written fresh at every start) and the credentials it names (whatever their names) are not either.
 //  - A session's mirror holds at most STATE_BUDGET bytes of records. A take that would pass it writes one record saying
@@ -20,7 +27,7 @@
 //    so far (the adapter's path for an agent that cannot load its session). The journal stays bounded whatever the turns.
 //  - The next process's HOME gets the newest record of each path back, before the agent starts.
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import type { NativeJournal } from "@parcha/agentrun-kernel/process";
 
@@ -41,9 +48,16 @@ interface DroppedRecord { dropped: true; bytes: number; limit: number }
 export const CREDENTIAL_FILE = /(^|[._-])(credentials?|tokens?|auth|secrets?|keyring|keychain|cookies?)([._-]|$)|\.(pem|key|p12)$/i;
 /** The most bytes one file may have to be mirrored; a larger one is skipped, said in the log. */
 export const MAX_STATE_FILE = 16 * 1024 * 1024;
+/** The most bytes a SQLite WAL beside its store may have to be read and folded (foldSqlite); past it the store is left
+ *  as last recorded, its WAL never read. */
+export const MAX_SQLITE_WAL = 64 * 1024 * 1024;
 /** The bytes of one piece of a mirrored file. Small enough that a take of a store that grows by appending costs little
  *  past what it wrote (its last piece again), large enough that a file's record stays short. */
 export const STATE_PIECE = 64 * 1024;
+/** The bytes of one piece of a SQLite store folded with its WAL (foldSqlite): four of its pages, at SQLite's default
+ *  page size. Its pages change in place, its first at every commit, so a smaller piece costs a take the pages it
+ *  changed rather than a STATE_PIECE around each. */
+export const SQLITE_PIECE = 16 * 1024;
 /** The most bytes a session's mirror records hold: a quarter of the run channel's frame (32 MiB), so a resume that reads
  *  them back always fits. */
 export const STATE_BUDGET = 8 * 1024 * 1024;
@@ -79,6 +93,78 @@ export function readSqlitePair(db: string, wal: string, tries = SQLITE_PAIR_TRIE
   return undefined;
 }
 
+/** A WAL's magic number (SQLite's WAL format): its low bit says its checksums read big-endian words. */
+const WAL_MAGIC = 0x377f0682;
+/** The bytes of a WAL frame's header, before its page. */
+const WAL_FRAME_HEADER = 24;
+
+/** SQLite's WAL checksum of `bytes` (a multiple of 8 long) from `s0`, `s1`: its words big- or little-endian. */
+function walChecksum(bytes: Buffer, bigEndian: boolean, s0: number, s1: number): [number, number] {
+  for (let at = 0; at + 8 <= bytes.length; at += 8) {
+    const x0 = bigEndian ? bytes.readUInt32BE(at) : bytes.readUInt32LE(at);
+    const x1 = bigEndian ? bytes.readUInt32BE(at + 4) : bytes.readUInt32LE(at + 4);
+    s0 = (s0 + x0 + s1) >>> 0;
+    s1 = (s1 + x1 + s0) >>> 0;
+  }
+  return [s0, s1];
+}
+
+/** A store and its WAL as read together (readSqlitePair) made one store, as SQLite's own reader sees it: each page of the
+ *  WAL's frames up to its last valid commit written over the store's, the store cut or grown to the size that commit
+ *  gives (SQLite's WAL format). A frame counts only while its salts are the header's and its checksum follows the
+ *  frame before it, so a torn or stale tail is left out, as SQLite leaves it out. The store as it was when the WAL holds
+ *  no commit (or no valid header); undefined when the two do not make a store (a page size the store does not have) or
+ *  it would be past MAX_STATE_FILE, and the caller then keeps the pair. Nothing is opened or written: no SQLite runs on the agent's files. */
+export function foldSqlite(db: Buffer, wal: Buffer): Buffer | undefined {
+  if (wal.length < WAL_HEADER) return db;
+  const magic = wal.readUInt32BE(0);
+  if ((magic & ~1) >>> 0 !== WAL_MAGIC) return db;
+  const bigEndian = (magic & 1) === 1;
+  const pageSize = wal.readUInt32BE(8);
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) return undefined;
+  if (db.length % pageSize !== 0) return undefined;
+  let [s0, s1] = walChecksum(wal.subarray(0, 24), bigEndian, 0, 0);
+  if (s0 !== wal.readUInt32BE(24) || s1 !== wal.readUInt32BE(28)) return db;
+  const salt1 = wal.readUInt32BE(16);
+  const salt2 = wal.readUInt32BE(20);
+  // Each page's newest frame up to the last commit, and the store's size in pages that commit gives.
+  const pages = new Map<number, number>();
+  let pending = new Map<number, number>();
+  let size: number | undefined;
+  for (let at = WAL_HEADER; at + WAL_FRAME_HEADER + pageSize <= wal.length; at += WAL_FRAME_HEADER + pageSize) {
+    if (wal.readUInt32BE(at + 8) !== salt1 || wal.readUInt32BE(at + 12) !== salt2) break;
+    [s0, s1] = walChecksum(wal.subarray(at, at + 8), bigEndian, s0, s1);
+    [s0, s1] = walChecksum(wal.subarray(at + WAL_FRAME_HEADER, at + WAL_FRAME_HEADER + pageSize), bigEndian, s0, s1);
+    if (s0 !== wal.readUInt32BE(at + 16) || s1 !== wal.readUInt32BE(at + 20)) break;
+    const page = wal.readUInt32BE(at);
+    if (page === 0) break;
+    pending.set(page, at + WAL_FRAME_HEADER);
+    const commit = wal.readUInt32BE(at + 4);
+    if (commit !== 0) {
+      for (const [n, from] of pending) pages.set(n, from);
+      pending = new Map();
+      size = commit;
+    }
+  }
+  if (size === undefined) return db;
+  // The size is the agent's file's word: a store past the most one file may be is never made.
+  if (size * pageSize > MAX_STATE_FILE) return undefined;
+  const out = Buffer.alloc(size * pageSize);
+  db.copy(out, 0, 0, Math.min(db.length, out.length));
+  for (const [page, from] of pages) if (page <= size) wal.copy(out, (page - 1) * pageSize, from, from + pageSize);
+  return out;
+}
+
+/** A file past MAX_SQLITE_WAL, refused before it is read (boundedRead). */
+class TooLarge extends Error {}
+
+/** A store's or WAL's bytes, read only when the file is within MAX_SQLITE_WAL: one past it is refused (TooLarge),
+ *  never read whole. */
+function boundedRead(path: string): Buffer {
+  if (statSync(path).size > MAX_SQLITE_WAL) throw new TooLarge(path);
+  return readFileSync(path);
+}
+
 /** A file or directory the agent removed (or replaced with a file) while the walk read it: gone, never an error. */
 const gone = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException)?.code ?? "");
 
@@ -98,7 +184,7 @@ const skipped = (path: string, skip: ReadonlySet<string>): boolean => skip.has(p
 /** Every file under `paths` in `home`, by its path in HOME (POSIX separators). A link is never followed: a state path
  *  whose directories in HOME include one (the agent made `.agent/store` a link out of HOME) is skipped whole, and a link
  *  inside the walk is neither a file nor a directory. */
-function filesUnder(home: string, paths: readonly string[], skip: ReadonlySet<string>, log: (message: string, fields?: Record<string, unknown>) => void): Map<string, Buffer> {
+function filesUnder(home: string, paths: readonly string[], skip: ReadonlySet<string>, log: (message: string, fields?: Record<string, unknown>) => void, over = new Set<string>()): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
   const visit = (absolute: string) => {
     const stat = unlessGone(() => lstatSync(absolute));
@@ -110,7 +196,14 @@ function filesUnder(home: string, paths: readonly string[], skip: ReadonlySet<st
     }
     const name = path.split("/").at(-1) ?? "";
     if (!stat.isFile() || skipped(path, skip) || CREDENTIAL_FILE.test(name) || SHARED_MEMORY.test(name)) return;
-    if (stat.size > MAX_STATE_FILE) {
+    // A WAL is measured once folded into its store (StateMirror.take), what is recorded being the store; read, it is
+    // bounded by MAX_SQLITE_WAL, and one past that is never read: `over` names it.
+    if (WAL.test(name) && stat.size > MAX_STATE_FILE) {
+      if (stat.size > MAX_SQLITE_WAL) {
+        over.add(path);
+        return;
+      }
+    } else if (stat.size > MAX_STATE_FILE) {
       log("acp: a state file too large to mirror was skipped", { path, bytes: stat.size });
       return;
     }
@@ -197,6 +290,9 @@ export class StateMirror {
   private spent = 0;
   /** The mirror passed its budget: it takes nothing more. */
   private dropped: boolean;
+  /** Each store's last fold (foldSqlite), by the sha256 of the pair it was made from: a pair unchanged since is not
+   *  folded again. */
+  private readonly folds = new Map<string, { from: string; store: Buffer }>();
 
   constructor(
     private readonly home: string,
@@ -218,20 +314,64 @@ export class StateMirror {
     for (const [path, record] of foldFiles(records)) this.known.set(path, record.sha256);
   }
 
+  /** The store `path` and its WAL as one store (foldSqlite), or undefined when they do not fold. */
+  private fold(path: string, pair: { db: Buffer; wal: Buffer }): Buffer | undefined {
+    const from = createHash("sha256").update(pair.db).update(pair.wal).digest("hex");
+    const last = this.folds.get(path);
+    if (last?.from === from) return last.store;
+    const store = foldSqlite(pair.db, pair.wal);
+    if (!store) this.log("acp: a SQLite store and its WAL do not make one store; the pair is mirrored as read", { path });
+    if (store) this.folds.set(path, { from, store });
+    else this.folds.delete(path);
+    return store;
+  }
+
   /** Append what changed to `journal` (the caller flushes): a run's NativeJournal, or anything that takes records in
    *  order (a pane's loop, which appends them to its run's journal itself). Returns how many records it appended. */
   take(journal: Pick<NativeJournal, "append">, stream = STATE_STREAM): number {
     if (this.paths.length === 0 || this.dropped) return 0;
-    const now = filesUnder(this.home, this.paths, this.skip, this.log);
+    const over = new Set<string>();
+    const now = filesUnder(this.home, this.paths, this.skip, this.log, over);
     // Each store with its WAL, read again as one pair; one that kept moving is left as last recorded (`held`).
     const held = new Set<string>();
+    const folded = new Set<string>();
+    // A store whose WAL is past MAX_SQLITE_WAL: left as last recorded, never a store without the WAL it needs.
+    for (const walPath of over) {
+      const dbPath = walPath.replace(WAL, "");
+      if (now.has(dbPath)) held.add(dbPath).add(walPath);
+      this.log("acp: a SQLite WAL too large to read was skipped; its store is left as last recorded", { path: walPath });
+    }
     for (const walPath of [...now.keys()].filter((path) => WAL.test(path))) {
       const dbPath = walPath.replace(WAL, "");
-      if (!now.has(dbPath)) continue;
-      const pair = readSqlitePair(join(this.home, ...dbPath.split("/")), join(this.home, ...walPath.split("/")));
-      if (pair) {
+      if (!now.has(dbPath)) {
+        // A WAL without its store is a file like any other, under the same bound.
+        if ((now.get(walPath)?.length ?? 0) > MAX_STATE_FILE) {
+          this.log("acp: a state file too large to mirror was skipped", { path: walPath, bytes: now.get(walPath)?.length });
+          now.delete(walPath);
+        }
+        continue;
+      }
+      let pair: { db: Buffer; wal: Buffer } | undefined;
+      try {
+        pair = readSqlitePair(join(this.home, ...dbPath.split("/")), join(this.home, ...walPath.split("/")), SQLITE_PAIR_TRIES, boundedRead);
+      } catch (error) {
+        if (!(error instanceof TooLarge)) throw error;
+        held.add(dbPath).add(walPath);
+        this.log("acp: a SQLite WAL too large to read was skipped; its store is left as last recorded", { path: walPath });
+        continue;
+      }
+      const store = pair && this.fold(dbPath, pair);
+      if (pair && store && store.length <= MAX_STATE_FILE) {
+        now.set(dbPath, store);
+        now.delete(walPath);
+        folded.add(dbPath);
+      } else if (pair && !store && pair.wal.length <= MAX_STATE_FILE) {
         now.set(dbPath, pair.db);
         now.set(walPath, pair.wal);
+      } else if (pair) {
+        // Too large to mirror, folded or not: left as last recorded, never a store without the WAL it needs.
+        held.add(dbPath).add(walPath);
+        this.log("acp: a SQLite store too large to mirror is left as last recorded", { path: dbPath, bytes: (store ?? pair.wal).length });
       } else {
         held.add(dbPath).add(walPath);
         this.log("acp: a SQLite store kept changing while it was read; it is taken again next time", { path: dbPath });
@@ -246,8 +386,9 @@ export class StateMirror {
       const digest = sha(bytes);
       if (known.get(path) === digest) continue;
       const list: string[] = [];
-      for (let at = 0; at < bytes.length; at += STATE_PIECE) {
-        const part = bytes.subarray(at, at + STATE_PIECE);
+      const size = folded.has(path) ? SQLITE_PIECE : STATE_PIECE;
+      for (let at = 0; at < bytes.length; at += size) {
+        const part = bytes.subarray(at, at + size);
         const piece = sha(part);
         list.push(piece);
         if (this.pieces.has(piece) || pieces.has(piece)) continue;
