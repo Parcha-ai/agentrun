@@ -243,7 +243,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     serverFacts: () => runnerFacts(env),
     // The sections the server generates into every pane's instructions (pane-instructions.ts): two sources declaring one
     // section refuse the runner's start here.
-    instructionSections: paneSectionSources(),
+    instructionSections: paneSectionSources(store.settings),
   };
   // A list of the harnesses it offers that names none refuses the runner's start, as it refuses its server's.
   listedHarnesses(env);
