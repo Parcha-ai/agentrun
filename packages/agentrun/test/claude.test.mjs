@@ -163,6 +163,11 @@ test("--max-cost-usd on a run already started (--run, or the agent's live pane j
   assert.equal((await said({ cap: null }, ["--max-cost-usd", "5"])).said, "agentrun claude: --max-cost-usd 5 is not applied: run run-9 was started with no cap and keeps none.\n");
   // The run's read refused: still said, with where to read the cap.
   assert.equal((await said({ status: 404 }, ["--max-cost-usd", "5"])).said, "agentrun claude: --max-cost-usd 5 is not applied: run run-9 was started already and keeps its own cap (agentrun runs get run-9 shows it).\n");
+  // The run's read never answered: the attach waits a few seconds for it at most, then says the same.
+  const begun = Date.now();
+  const stalled = await Promise.race([said({ stall: true }, ["--max-cost-usd", "5"]), new Promise((resolve) => setTimeout(() => resolve({ said: "still waiting after 8 s" }), 8_000).unref())]);
+  assert.equal(stalled.said, "agentrun claude: --max-cost-usd 5 is not applied: run run-9 was started already and keeps its own cap (agentrun runs get run-9 shows it).\n");
+  assert.ok(Date.now() - begun < 8_000, `the attach went on after ${Date.now() - begun} ms`);
   // The cap asked for is the run's: nothing to say.
   assert.equal((await said({ cap: 2 }, ["--max-cost-usd", "2"])).said, "");
   // No --max-cost-usd: the run is not read.

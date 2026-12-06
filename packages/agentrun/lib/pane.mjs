@@ -21,6 +21,8 @@ export const WATCH_MS = 5_000;
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
 /** How long a pane's command, its TUI gone, leaves this process to end on its own before it exits with its code. */
 export const LEAVE_EXIT_MS = 1_000;
+/** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
+const CAP_READ_MS = 3_000;
 
 /** `code`, a pane's command's once its TUI is gone (a leave, the run's end), and with `io` the process's own an exit
  *  with it after `ms` unless the process ended first. Node's WebSocket waits for the server's answer to its close with
@@ -87,8 +89,9 @@ const parsed = (bytes) => {
   }
 };
 
-/** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message } }`. */
-export async function call(cli, target, io, method, path, value) {
+/** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message } }`; `{}` once `signal`, when
+ *  given, ended it first. */
+export async function call(cli, target, io, method, path, value, { signal } = {}) {
   let said;
   const client = {
     ...cli.clientOf(target, io),
@@ -98,7 +101,8 @@ export async function call(cli, target, io, method, path, value) {
       return 1;
     },
   };
-  const { bytes, code } = await cli.request(client, { method, path, headers: {}, ...(value === undefined ? {} : { body: Buffer.from(JSON.stringify(value)), type: "application/json" }) });
+  const { bytes, code, late } = await cli.request(client, { method, path, headers: {}, signal, ...(value === undefined ? {} : { body: Buffer.from(JSON.stringify(value)), type: "application/json" }) });
+  if (late) return {};
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
 
@@ -186,10 +190,11 @@ export function capKeptLine(say, runId, asked, kept) {
 }
 
 /** Says capKeptLine for `runId`, a run this command attaches to without starting it, when --max-cost-usd `cap` was given:
- *  the run read for its cap (`cost.cap_usd`, absent when it has none). No cap given: no read, nothing said. */
+ *  the run read for its cap (`cost.cap_usd`, absent when it has none), for CAP_READ_MS at most. No cap given: no read,
+ *  nothing said. */
 export async function sayCapKept({ cli, target, io, say, runId, cap }) {
   if (cap === undefined) return;
-  const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined);
+  const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(CAP_READ_MS) }).catch(() => undefined);
   const capUsd = read?.answer?.cost?.cap_usd;
   const kept = !read?.answer ? undefined : typeof capUsd === "number" ? capUsd : null;
   const line = capKeptLine(say, runId, cap, kept);
