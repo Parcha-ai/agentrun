@@ -358,7 +358,7 @@ test("computers_providers: with needs, only the providers that give them are pic
   assert.equal(offers.modal.gpu.max, 8);
   assert.ok(offers.modal.gpu.types.includes("A100-80GB") && offers.modal.gpu.types.includes("H100"), JSON.stringify(offers.modal));
   assert.equal(offers.modal.gpu.isolation, "gvisor", "a GPU computer's own isolation");
-  assert.deepEqual(offers.daytona.gpu, { types: ["H100"], max: 1 });
+  assert.deepEqual(offers.daytona.gpu, { types: ["H100"], max: 1, images: ["daytona-gpu", "default"] });
   assert.deepEqual([offers.daytona.isolation, offers.e2b.isolation, offers.e2b.gpu, offers.e2b.images], ["container", "microvm", null, []]);
 
   const h100 = (await server.tool("computers_providers").run({ kind: "sandbox", gpu: { type: "H100", count: 2 } }, server.context)).structuredContent;
