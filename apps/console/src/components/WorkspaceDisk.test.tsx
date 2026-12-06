@@ -18,11 +18,16 @@ const json = (status: number, body: unknown) => new Response(JSON.stringify(body
 
 /** A server holding the disk (`made`) and its files, refusing a write when `refuse` says so. */
 /** `failReads` answers that many file reads with a 503 first; `gate` holds each write until it settles. */
-function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agents/agent-a-0123456789abcdef/AGENTS.md": "You own billing.\n" } as Record<string, string>, refuse, failReads = 0, gate }: { made?: boolean; files?: Record<string, string>; refuse?: Response; failReads?: number; gate?: Promise<void> } = {}) {
+/** `agents`: each agent GET /agents/{id} answers, by id, with its name; any other id is a 404. */
+function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agents/agent-a-0123456789abcdef/AGENTS.md": "You own billing.\n" } as Record<string, string>, refuse, failReads = 0, gate, agents = {} }: { made?: boolean; files?: Record<string, string>; refuse?: Response; failReads?: number; gate?: Promise<void>; agents?: Record<string, string> } = {}) {
   const calls: Call[] = [];
   let disk = made;
   const fetch = (async (url: string, init?: RequestInit) => {
     const call = { method: init?.method ?? "GET", path: String(url), type: new Headers(init?.headers).get("content-type"), body: init?.body ? JSON.parse(String(init.body)) : undefined };
+    if (call.path.startsWith("/v2/agents/")) {
+      const id = decodeURIComponent(call.path.slice("/v2/agents/".length));
+      return id in agents ? json(200, { id, kind: "agent", revision: "r1", definition: { name: agents[id] } }) : json(404, { error: { code: "not_found", message: "no such agent" } });
+    }
     calls.push(call);
     if (call.path === "/v2/workspace/disk") {
       if (call.method === "POST") { disk = true; return json(200, { ...madeView, made: true, created: ["desk/AGENTS.md"] }); }
@@ -136,5 +141,21 @@ describe("Workspace disk", () => {
     expect(s.files["desk/AGENTS.md"]).toBe("Use bun.\n");
     expect(desk.querySelector("textarea")).toBeNull();
     expect((page.button(/^Edit$/, page.row("agents/agent-a-0123456789abcdef/AGENTS.md")) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("shows each agent by its name, with its id on hover; an agent whose read fails stays shown by its id", async () => {
+    const twoAgents = { ...madeView, workspace_disk: { ...madeView.workspace_disk, agents: [...madeView.workspace_disk.agents, { agent_id: "agent-gone", folder: "agents/agent-gone-0123456789abcdef/", instructions: "agents/agent-gone-0123456789abcdef/AGENTS.md" }] } };
+    const { v2 } = server({ agents: { "agent-a": "Billing bot" } });
+    const base = v2.workspaceDisk.bind(v2);
+    v2.workspaceDisk = async () => { await base(); return twoAgents as Awaited<ReturnType<typeof base>>; };
+    const { host } = await open(v2);
+    const named = host.querySelector('[data-agent-id="agent-a"]') as HTMLElement;
+    expect(named.textContent).toBe("Billing bot");
+    const tip = document.getElementById(named.getAttribute("aria-describedby") ?? "");
+    expect(tip?.getAttribute("role")).toBe("tooltip");
+    expect(tip?.textContent).toBe("agent-a");
+    const gone = host.querySelector('[data-agent-id="agent-gone"]') as HTMLElement;
+    expect(gone.textContent).toBe("agent-gone");
+    expect(gone.getAttribute("aria-describedby")).toBeNull();
   });
 });
