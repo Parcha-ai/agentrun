@@ -1,0 +1,79 @@
+// What a pane is shown, cut of the values its commands were granted (src/onepassword/screen-mask.ts): a command's
+// output as the tool bridge streams it to the CLI, the bytes a terminal pane draws for its viewers and its kept screen,
+// and pi's RPC lines. Each value is put as `*`s of its own length, a value split across chunks too.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { byteMask, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
+
+const made = () => `tok_${randomBytes(12).toString("hex")}`;
+const stars = (text) => "*".repeat(text.length);
+
+test("a value is put as *s of its length wherever it comes: whole, split across chunks at any point, more than once", () => {
+  const value = made();
+  for (let cut = 0; cut <= value.length; cut++) {
+    const mask = streamMask(() => [value]);
+    const shown = mask(`before ${value.slice(0, cut)}`) + mask(`${value.slice(cut)} after`);
+    // A head shorter than MIN_SECRET (8) that ends a chunk is shown; every other character of it is masked.
+    const head = cut < 8 ? value.slice(0, cut) : stars(value.slice(0, cut));
+    assert.equal(shown, `before ${head}${stars(value.slice(cut))} after`, `cut at ${cut}`);
+  }
+  // Split in three, the middle all value.
+  const three = streamMask(() => [value]);
+  assert.equal(three(`a ${value.slice(0, 9)}`) + three(value.slice(9, 20)) + three(`${value.slice(20)} b`), `a ${stars(value)} b`);
+  assert.equal(streamMask(() => [value])(`${value}\n${value}`), `${stars(value)}\n${stars(value)}`);
+});
+
+test("a head shorter than MIN_SECRET at a chunk's end is shown, as the journal's cut leaves one, and the rest is masked; a head that goes on with other text is shown whole", () => {
+  const value = made();
+  const mask = streamMask(() => [value]);
+  assert.equal(mask(`x ${value.slice(0, 4)}`), `x ${value.slice(0, 4)}`);
+  assert.equal(mask(`${value.slice(4)} y`), `${stars(value.slice(4))} y`);
+  const other = streamMask(() => [value]);
+  assert.equal(other(`x ${value.slice(0, 10)}`), `x ${stars(value.slice(0, 10))}`, "ten characters of it are masked already");
+  assert.equal(other(" and other text"), " and other text", "what follows is not the rest of it");
+});
+
+test("a value a terminal UI colours, wraps or indents is still found: escapes, line breaks and a line's leading spaces pass through unmasked", () => {
+  const value = made();
+  const coloured = `\x1b[1m${value.slice(0, 9)}\x1b[22m\x1b[38;5;2m${value.slice(9)}\x1b[0m`;
+  assert.equal(streamMask(() => [value])(coloured), `\x1b[1m${stars(value.slice(0, 9))}\x1b[22m\x1b[38;5;2m${stars(value.slice(9))}\x1b[0m`);
+  const wrapped = `  ⎿  ${value.slice(0, 15)}\r\n     ${value.slice(15)}\r\n`;
+  assert.equal(streamMask(() => [value])(wrapped), `  ⎿  ${stars(value.slice(0, 15))}\r\n     ${stars(value.slice(15))}\r\n`);
+  // An escape split across chunks, inside the value.
+  const mask = streamMask(() => [value]);
+  assert.equal(mask(`${value.slice(0, 12)}\x1b[3`) + mask(`8;5;2m${value.slice(12)}`), `${stars(value.slice(0, 12))}\x1b[38;5;2m${stars(value.slice(12))}`);
+  // A title (OSC) holding it is passed over, never read as text.
+  assert.equal(streamMask(() => [value])(`\x1b]0;title\x07ok`), `\x1b]0;title\x07ok`);
+});
+
+test("nothing granted, nothing changed; a value granted later is masked from then on; values shorter than MIN_SECRET are never granted and never masked", () => {
+  const value = made();
+  const granted = [];
+  const mask = streamMask(() => granted);
+  assert.equal(mask(`plain ${value}`), `plain ${value}`);
+  granted.push(value);
+  assert.equal(mask(`now ${value}`), `now ${stars(value)}`);
+  assert.equal(streamMask(() => ["short"])("a short word"), "a short word");
+});
+
+test("a command's output as bytes: a value's UTF-8 bytes put as *s, other bytes (binary, multibyte text) untouched, split across chunks too", () => {
+  const value = `clé-${made()}`;
+  const mask = byteMask(() => [value]);
+  const bytes = Buffer.from(`été ${value} \u{1F600}`, "utf8");
+  const at = bytes.indexOf(Buffer.from(value, "utf8"));
+  const shown = Buffer.concat([mask(bytes.subarray(0, at + 12)), mask(bytes.subarray(at + 12))]);
+  assert.equal(shown.length, bytes.length, "the same bytes' length");
+  assert.equal(shown.toString("utf8"), `été ${"*".repeat(Buffer.byteLength(value))} \u{1F600}`);
+  const binary = Buffer.from([0, 255, 128, 10, 27, 91]);
+  assert.equal(byteMask(() => [value])(binary), binary, "the same buffer, when nothing is cut");
+});
+
+test("pi's RPC lines: a value as is and inside a JSON string, each masked", () => {
+  const value = `${made()}"\\q`;
+  const line = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: `out ${value}\n` }] } });
+  const shown = lineMask(() => [value])(line);
+  assert.equal(shown.includes(JSON.stringify(value).slice(1, -1)), false);
+  assert.doesNotThrow(() => JSON.parse(shown), "still a JSON line");
+  assert.equal(lineMask(() => [])(line), line);
+});

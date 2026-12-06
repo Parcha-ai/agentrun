@@ -166,6 +166,7 @@ test("the pinned agy's bash asks for 1Password keys as its model wrote the comma
     `echo "agentrun-secret exec --keys OPS_KEY -- x" > quoted.txt`,
     `agentrun-secret exec --keys GH_TOKEN -- true && agentrun-secret exec --keys LINEAR_API_KEY -- sh -c '${names} > union.txt; printenv GH_TOKEN | tr -d "\\n" | wc -c > length.txt'`,
     `${names} > after.txt; true`,
+    "agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN",
   ]);
   const computer = realProcesses(fakeComputer(root), root);
   const handed = [];
@@ -200,18 +201,24 @@ test("the pinned agy's bash asks for 1Password keys as its model wrote the comma
   await until(() => term.written.includes("KEYS-DONE"), "the answer on the screen", 120_000).catch((error) => { throw fail(error); });
 
   const last = model.requests.filter((r) => r.tools.length).at(-1);
-  assert.equal(last.responses.length, 3, JSON.stringify(last.responses));
+  assert.equal(last.responses.length, 4, JSON.stringify(last.responses));
   assert.match(JSON.stringify(last.responses[0]), /agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password/, "the quoted use went through the grant check");
   assert.equal(existsSync(join(root, "quoted.txt")), false, "and the refused command ran nothing");
   assert.equal(readFileSync(join(root, "union.txt"), "utf8"), "GH_TOKEN LINEAR_API_KEY ", "the union of the names asked, granted names only");
   assert.equal(readFileSync(join(root, "length.txt"), "utf8").trim(), String(fx.values.github.length));
   assert.equal(readFileSync(join(root, "after.txt"), "utf8"), "", "the next command has none of them");
+  const stars = "*".repeat(fx.values.github.length);
+  assert.match(JSON.stringify(last.responses[3]), new RegExp(`\\*{${fx.values.github.length}}`), "a printed value reaches agy and its model as *s");
 
   // A person's ! line: agy runs it with $SHELL -c, the pane's sandbox shell, which sends it to the bridge as typed.
   await type(`!agentrun-secret exec --keys GH_TOKEN -- sh -c 'printenv GH_TOKEN | tr -d "\\n" | wc -c > bang.txt'`);
   await until(() => existsSync(join(root, "bang.txt")) && readFileSync(join(root, "bang.txt"), "utf8").trim(), "the ! line run in the sandbox", 60_000).catch((error) => { throw fail(error); });
   assert.equal(readFileSync(join(root, "bang.txt"), "utf8").trim(), String(fx.values.github.length));
   assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear].sort(), "each value carried into the run's redactor");
+  // A person's ! line that prints it: the terminal shows *s, and nothing the terminal drew holds the value.
+  await type("!agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN");
+  await until(() => term.written.split(stars).length > 1, "the printed value as *s on the screen", 60_000).catch((error) => { throw fail(error); });
+  for (const value of [fx.values.github, fx.values.envLinear]) assert.equal(term.written.includes(value), false, "no value on the screen");
   input(Buffer.from("\x1d", "utf8"));
   await attached;
 });

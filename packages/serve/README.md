@@ -3426,6 +3426,13 @@ run's journal and timeline before the command starts, and each grant or refusal 
 `agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
 and are not covered yet.
 
+What the pane shows holds no value either. Once a command of the pane was given a value, the bridge puts it as `*`s of
+its own length in everything it sends the CLI: a command's output (this one's, or a later one's that reads it back), a
+file read, a file's first bytes. So neither the CLI nor its model gets it. A terminal pane's screen (Claude Code, agy)
+and pi's lines to a person's pi are cut the same way before any viewer, or the screen kept for the next viewer, gets
+them. That cut also finds a value the CLI colours, wraps or indents. The value stays as it is in the sandbox: a file a
+command writes holds it, and the next command that asks for the key gets it again.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of

@@ -101,8 +101,8 @@ const GRANTS = [
 test("a pane's command gets its granted keys in its own process's environment, bare or in Claude Code's invocation, pipes included; ls lists the names", async (t) => {
   const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
   const { sh } = await bridged(t, secrets);
-  const bare = await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN");
-  assert.deepEqual(bare, { code: 0, out: `${fx.values.github}\n` });
+  const bare = await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN | tr -d '\\n' | wc -c");
+  assert.deepEqual(bare, { code: 0, out: `${fx.values.github.length}\n` });
   const piped = await sh(claudeWrapped("agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- printenv LINEAR_API_KEY | tr -d '\\n' | wc -c"));
   assert.deepEqual(piped, { code: 0, out: `${fx.values.envLinear.length}\n` });
   const listed = await sh("agentrun-secret ls");
@@ -160,6 +160,21 @@ test("a command's values go into the run's redactor before the sandbox is asked 
   events.length = 0;
   assert.equal((await sh("agentrun-secret exec --keys OPS_KEY -- true")).code, 2);
   assert.deepEqual(events, [], "nothing carried, nothing started");
+});
+
+test("what the CLI is sent of the sandbox is cut of every value the pane was given: a command that prints one, a later one that reads it back from a file, split across the output's chunks, each *s of its length", async (t) => {
+  const { fx, secrets } = await paneKeys(t, GRANTS);
+  const { sh, root } = await bridged(t, secrets);
+  const value = fx.values.github;
+  const stars = "*".repeat(value.length);
+  assert.deepEqual(await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN"), { code: 0, out: `${stars}\n` });
+  assert.deepEqual(await sh("agentrun-secret exec --keys GH_TOKEN -- sh -c 'printenv GH_TOKEN > held.txt'"), { code: 0, out: "" });
+  assert.equal(readFileSync(join(root, "held.txt"), "utf8"), `${value}\n`, "the sandbox's file holds the value: only what the CLI is sent is cut");
+  assert.deepEqual(await sh("cat held.txt"), { code: 0, out: `${stars}\n` }, "a later command without keys is cut too");
+  // Written in two pieces, a pause between: two chunks of the stream.
+  const split = await sh(`head -c 12 held.txt; sleep 0.3; tail -c +13 held.txt`);
+  assert.deepEqual(split, { code: 0, out: `${stars}\n` });
+  assert.deepEqual(await sh("echo nothing secret"), { code: 0, out: "nothing secret\n" });
 });
 
 test("a key not granted, one 1Password refuses, a malformed use, or a pane with no keys: refused by name, and nothing runs in the sandbox", async (t) => {

@@ -13,6 +13,8 @@ export interface PaneSecrets {
   /** `names`' values for one command, in its environment; or, when any is not granted or has no value, why (every one
    *  named) and the fix, in one line, and nothing is run. */
   grant(names: readonly string[]): Promise<{ env: Record<string, string> } | { refused: string }>;
+  /** Every value a command of the pane was given so far: what the pane's views cut (screen-mask.ts). */
+  shown(): readonly string[];
 }
 
 export type PaneSecretsDeps = {
@@ -33,7 +35,9 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
   // Each name's last outcome on the timeline: a line when it changes (a first grant, a refusal, a grant again), never at
   // every command that asks for it again.
   const audited = new Map<string, string>();
+  const given = new Set<string>();
   return {
+    shown: () => [...given],
     async names() {
       return [...grantedTo(await readGrants(deps.settings), deps.agentId).keys()].sort();
     },
@@ -51,6 +55,8 @@ export function paneSecrets(deps: PaneSecretsDeps): PaneSecrets {
       if (changed.length) deps.audit(changed);
       const refused = Object.entries(got.refused);
       if (refused.length) return { refused: `1Password refused ${refused.map(([name, why]) => `${name} (${why})`).join(", ")}: its owner checks the connection and each grant's reference in ${GRANTS_PAGE}` };
+      // Each value is cut from what the pane is shown before the command that gets it runs.
+      for (const value of Object.values(got.values)) given.add(value);
       return { env: got.values };
     },
   };
