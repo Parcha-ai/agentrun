@@ -20,6 +20,7 @@
     "readWorkspaceDiskFile": "path",
     "writeWorkspaceDiskFile": "path"
   },
+  "rawBody": ["writeWorkspaceDiskFile"],
   "emit": ["customer", "owner"],
   "machineKept": ["cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun", "getCliLearningRun", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync", "importRemoteHistory", "importRemoteTarget", "pollRemoteConnector", "publishSourceSync", "receiveHook_composio", "registerRemoteConnector", "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun"],
   "omit": {

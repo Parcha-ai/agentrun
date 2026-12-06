@@ -33,9 +33,10 @@ export function diskWriteRefusal(rel: string): string | undefined {
 }
 
 /** A path on the workspace disk as its file routes take it (this module's header): refused in words when it is not one,
- *  or, for a write, when it is not under desk/ or an agent's folder. */
-export function diskFilePath(raw: string, write: boolean): string {
-  const rel = decodedPath(raw);
+ *  or, for a write, when it is not under desk/ or an agent's folder. `raw` is a URL path's, each segment percent-encoded;
+ *  `decoded`: it was decoded already (a query value), and is checked as it is, never decoded again. */
+export function diskFilePath(raw: string, write: boolean, { decoded = false }: { decoded?: boolean } = {}): string {
+  const rel = decoded ? raw : decodedPath(raw);
   if (!rel.split("/").every(plain)) throw new ApiError("invalid_file_path", "a path segment must be plain text (NFC, no invisible characters)");
   checkedPath(rel, "not served here: a dot-name on the workspace disk is its owner's");
   if (rel.length > 1024 || rel.split("/").some((part) => Buffer.byteLength(part) > 255)) throw new ApiError("invalid_file_path", "the path is over 1024 characters, or a segment of it over 255 bytes");

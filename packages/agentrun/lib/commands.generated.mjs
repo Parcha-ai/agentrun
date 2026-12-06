@@ -1805,6 +1805,7 @@ export const COMMANDS = [
       "application/octet-stream",
       "*/*"
     ],
+    "rawBody": true,
     "secretBody": false,
     "raw": false,
     "summary": "EXPERIMENTAL: write one file under desk/ or an agent's folder"

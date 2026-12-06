@@ -70,6 +70,11 @@ test("files of a workspace's disk: none before it is made; then people's files a
   await disk.putObject("wt/pane-a/src/app.ts", Buffer.from("export {};\n"));
   assert.equal((await env.raw("GET", "/workspace/disk/files/wt/pane-a/src/app.ts")).text, "export {};\n");
   assert.deepEqual((await env.api("GET", "/workspace/disk/files?under=wt/pane-a")).body.files.map((file) => file.path), ["wt/pane-a/src/app.ts"]);
+  // A query value is decoded once, by the URL: a folder whose name holds a % is listed as itself.
+  await disk.putObject("desk/100%/note.md", Buffer.from("n\n"));
+  await disk.putObject("desk/100/note.md", Buffer.from("m\n"));
+  assert.deepEqual((await env.api("GET", `/workspace/disk/files?under=${encodeURIComponent("desk/100%")}`)).body.files.map((file) => file.path), ["desk/100%/note.md"]);
+  assert.deepEqual((await env.api("GET", `/workspace/disk/files?under=${encodeURIComponent("desk/100%25")}`)).body.files, [], "a literal %25 names its own folder (none here), never desk/100%");
   assert.ok(!(await env.api("GET", "/workspace/disk/files")).body.files.some((file) => file.path.startsWith("wt/")), "the default list is people's files");
 });
 

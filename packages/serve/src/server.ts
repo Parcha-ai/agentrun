@@ -7165,7 +7165,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
         // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files.
         const under = url.searchParams.get("under");
-        const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false)];
+        const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
         const files: { path: string }[] = [];
         let deep = false;
         for (const root of roots) {
