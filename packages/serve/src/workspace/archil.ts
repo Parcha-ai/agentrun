@@ -134,6 +134,11 @@ export type ArchilWorkspaceOptions = {
   readonly region?: string;
   /** The disk token a computer's mount takes, asked for when a mount is made (the claim's, archil-claim.ts). */
   readonly mountToken?: () => string | Promise<string>;
+  /** EXPERIMENTAL. A pane's folder on its workspace disk: a computer's mount has the whole disk read-only at /ws too. */
+  readonly view?: boolean;
+  /** The view's own token, asked for when a mount with the view is made: a read-only disk user's (the claim's
+   *  viewToken, archil-claim.ts), never mountToken's. A view without it is refused. */
+  readonly viewToken?: () => string | Promise<string>;
   /** The run whose files these are and the runner's log: where Archil's own words go when a call fails, the caller
    *  answered in serve's (provider-error-words.ts). Default: the runner's stderr, under no run. */
   readonly tell?: ProviderTell;
@@ -244,6 +249,8 @@ class ArchilWorkspace implements Workspace {
   readonly #onCleanupFailed: (message: string) => void;
   readonly #region: string | undefined;
   readonly #mountToken: (() => string | Promise<string>) | undefined;
+  readonly #view: boolean;
+  readonly #viewToken: (() => string | Promise<string>) | undefined;
   readonly #tell: ProviderTell;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
@@ -268,6 +275,8 @@ class ArchilWorkspace implements Workspace {
     this.#onCleanupFailed = options.onCleanupFailed ?? ((message) => process.emitWarning(message, "ArchilWorkspaceCleanup"));
     this.#region = options.region;
     this.#mountToken = options.mountToken;
+    this.#view = options.view === true;
+    this.#viewToken = options.viewToken;
     this.#tell = options.tell ?? NO_TELL;
   }
 
@@ -916,22 +925,26 @@ class ArchilWorkspace implements Workspace {
   /** No computer: every background call is REFUSED, cause no-computer. */
   readonly process = noProcesses;
 
-  /** The Archil mount of the root with `token`: refused without a region and a token function. */
-  #mount(token: string): MountSpec {
+  /** The Archil mount of the root with `token` (and the view's `viewToken`): refused without a region and a token
+   *  function, and a view without its own token function. */
+  #mount(token: string, viewToken: string): MountSpec {
     if (this.#region === undefined || this.#mountToken === undefined) throw new WorkspaceError("REFUSED", NOT_IN_A_COMPUTER);
-    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token };
+    if (this.#view && this.#viewToken === undefined) throw new WorkspaceError("REFUSED", "the workspace view mounts with a read-only disk user of its own, and this workspace has none to mint");
+    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token, ...(this.#view ? { view: true, viewToken } : {}) };
   }
 
-  /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token. */
+  /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token; with
+   *  the view, the view's read-only token too. */
   async mountSpec(): Promise<MountSpec> {
-    this.#mount("");
-    return this.#mount(await this.#mountToken!());
+    this.#mount("", "");
+    const token = await this.#mountToken!();
+    return this.#mount(token, this.#view ? await this.#viewToken!() : "");
   }
 
   async attach(computer: AttachableComputer, check: MountCheck): Promise<Workspace> {
     // The computer module's read-back never holds the token, so the mount is compared without one. A synced folder
     // reads back with no source: the runner pushed this folder into it (synced-folder.ts).
-    await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount(""), check);
+    await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount("", ""), check);
     // The computer syncs the mount after each changing call (the attach contract), and a synced folder's client lands
     // the delta here before each answers: nothing more to make durable here.
     return attachedWorkspace(this, computer, { synced: async () => true });

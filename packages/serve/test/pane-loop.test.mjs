@@ -1409,6 +1409,49 @@ test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as ev
   assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
 });
 
+test("a Claude Code pane on its workspace's disk is told the workspace's and its agent's AGENTS.md, even when the disk's first reads are slow (a cold disk: a key minted, the gateway reached)", { timeout: 120_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const { agentFolderKey, workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  // Each read answers 6 s after it is asked, as a pane's first requests to a cold disk can.
+  class ColdDisk extends FakeArchilDisk {
+    async getRange(key, range) {
+      await new Promise((resolve) => setTimeout(resolve, 6_000));
+      return super.getRange(key, range);
+    }
+  }
+  const disk = new ColdDisk();
+  await disk.putObject("desk/AGENTS.md", Buffer.from("When asked for the workspace word, say MARK-BANANA."));
+  await disk.putObject(`${agentFolderKey("agent-1")}/AGENTS.md`, Buffer.from("Sign every reply MARK-CLAUDE-AGENT."));
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+    // The workspace's disk, made: the requests with no workspace share one.
+    await server.settings.put(workspaceDiskKey(null), { diskId: disk.id });
+  };
+  const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
+  const { server, logged } = await paneRun(t, {
+    setup,
+    ownProcesses: true,
+    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+    hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE }, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } },
+  });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  const [, told] = await until(() => /TOLD (\[[^\]]*\])/.exec(screen.written), `what Claude Code was told, on its screen: ${JSON.stringify(screen.written)} ${said()}`);
+  input(Buffer.from([0x1d]));
+  await done;
+  assert.deepEqual(JSON.parse(told), ["MARK-BANANA", "MARK-CLAUDE-AGENT"], `the workspace's AGENTS.md, then the agent's: ${said()}`);
+  assert.match(said(), /the instructions on the workspace disk at this pane's start: desk\/ \d+ bytes, agents\/[a-z0-9-]+\/ \d+ bytes/, "what was read is said in the log");
+  assert.match(said(), /Claude Code is told \d+ bytes of instructions: workspace disk layers in/, "what the CLI is told is said in the log");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 /** Each pane CLI's launch and its runner's stand-ins (a fake CLI where the pane would fetch or install one). */
 const PANE_KINDS = {
   codex: {},
