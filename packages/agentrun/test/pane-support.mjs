@@ -1,6 +1,7 @@
 // What the pane CLIs' tests (pi.test.mjs, claude.test.mjs) share: a stand-in server for a pane's start, a command that
 // runs a pane's choice as a command of this CLI's, and a git checkout whose origin names a repo.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -46,7 +47,7 @@ export async function paneOf(choose, token, base, argv, env, gitDir) {
   let pane;
   const command = {
     command: ["pane"], pathParams: [], help: [], summary: "", route: "", restArgs: true,
-    options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
+    options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean", short: "c" }, new: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
     run: async ({ values, args, env: given, io: out, cli: c }) => ((pane = await choose({ values, args, env: given, io: out, cli: c, target: c.targetOf(values, given) })), 0),
   };
   const code = await runLocal(command, ["pane", ...argv, "--base-url", base], { ...env, AGENTRUN_API_KEY: token, ...(gitDir ? { GIT_DIR: gitDir } : { GIT_DIR: "/nonexistent-git-dir" }) }, io);
@@ -60,4 +61,23 @@ export function checkout(dir, url) {
   execFileSync("git", ["init", "-q", repo], { stdio: "ignore" });
   execFileSync("git", ["-C", repo, "remote", "add", "origin", url], { stdio: "ignore" });
   return join(repo, ".git");
+}
+
+/** A WebSocket server that takes the handshake, then reads every frame and answers none: a leave's close is never
+ *  answered, as a deployed pane's front once left it for 20 s and more. `held` the sockets it took. */
+export async function silentServer(t) {
+  const held = [];
+  const server = createServer((_req, res) => res.writeHead(426).end());
+  server.on("upgrade", (req, socket) => {
+    held.push(socket);
+    socket.on("data", () => undefined).on("error", () => undefined);
+    const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of held) socket.destroy();
+    server.close();
+  });
+  return { url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi`, held };
 }

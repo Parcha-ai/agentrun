@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
 import { startModelProxy } from '@parcha/agentrun-kernel/host';
-import { agyToolName, GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST, geminiPolicy } from '@parcha/agentrun-harness-acp';
+import { agyToolName, GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST, geminiPolicy, interruptedReplies } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
 const KEY = 'session-key-for-tests';
@@ -68,4 +68,45 @@ test('an agy request stopped part way counts the content it streamed, not the by
   assert.equal(usage.stoppedAfterBytes, content, `what streamed is its content: ${JSON.stringify(usage)}`);
   const unshown = ended.streamedTokens - content;
   assert.ok(unshown >= GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST && unshown <= Math.ceil((GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST * openMs) / 1000), `the unshown thinking, at most a Gemini model's speed for the ${openMs} ms it was open, never its 65,535 budget: ${JSON.stringify(ended)}`);
+});
+
+// Both at once, on the proxy agy runs behind (its policy with the replies it keeps, its fetch the keeper's): a stopped
+// request counts the content it streamed, and the reply agy cut off goes back into its next request as the model's turn.
+test("an agy request stopped part way counts its streamed content, and the reply it cut off is the model's turn in agy's next request", { timeout: 30_000 }, async (t) => {
+  const pieces = Array.from({ length: 20 }, (_, i) => `line${String(i).padStart(2, '0')} `);
+  const stream = frame([{ text: 'Planning.', thought: true }]) + pieces.map((text) => frame([{ text }])).join('');
+  const sent = [];
+  const upstream = async (_url, init) => {
+    sent.push(JSON.parse(String(init.body)));
+    if (sent.length > 1) return new Response(frame([{ text: 'Done.' }]), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    return new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(stream)); init.signal.addEventListener('abort', () => c.error(new Error('aborted')), { once: true }); },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const replies = interruptedReplies();
+  const booked = [];
+  const p = await startModelProxy({ policy: geminiPolicy({ model: MODEL, tools: ['echo'], replies }), model: MODEL, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: () => 0.001, log: () => {}, hooks: { beforeRequest: async () => ({ turn: booked.length + 1 }), afterRequest: async (usage, _ticket, ended) => void booked.push({ usage, ended }) }, fetch: replies.fetch(upstream) }, KEY);
+  t.after(() => p.close());
+  const { hostname, port } = new URL(p.url);
+  const ask = (asked, stopAt) => new Promise((resolve) => {
+    const req = request({ host: hostname, port, method: 'POST', path: `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, headers: { 'content-type': 'application/json', 'x-goog-api-key': KEY } }, (res) => {
+      let read = 0;
+      res.on('data', (chunk) => { read += chunk.length; if (stopAt && read >= stopAt) setTimeout(() => { req.destroy(); resolve(); }, 300); });
+      res.on('end', resolve);
+      res.on('error', resolve);
+    });
+    req.on('error', resolve);
+    req.end(JSON.stringify(asked));
+  });
+  const first = body();
+  await ask(first, Buffer.byteLength(stream));
+  for (const end = Date.now() + 10_000; booked.length < 1; await new Promise((resolve) => setTimeout(resolve, 5))) if (Date.now() > end) throw new Error('the stop was not booked');
+  const content = Buffer.byteLength('Planning.') + pieces.reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+  assert.equal(booked[0].ended.end, 'stopped', JSON.stringify(booked[0].ended));
+  assert.equal(booked[0].usage.stoppedAfterBytes, content, `what streamed is its content, not its frames: ${JSON.stringify(booked[0].usage)}`);
+  // agy's next request leaves its cut reply out: the person's next words right after the words before.
+  await ask({ ...first, contents: [...first.contents, { role: 'user', parts: [{ text: 'Go on.' }] }] });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].contents.map((c) => c.role), ['user', 'model', 'user'], JSON.stringify(sent[1].contents));
+  assert.equal(sent[1].contents[1].parts[0].text, pieces.join(''), 'the text it streamed, never its thought');
 });

@@ -235,6 +235,9 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
         t.inputAt = undefined;
       }
       screen.write(data);
+      // What a CLI the stop ends writes as it goes (agy's "Resume with -c … agy --conversation=…", a command of the
+      // runner's, not the person's) is no screen of the session that goes on: its viewers are let go without it.
+      if (stopping) return;
       const bytes = Buffer.from(data, "utf8");
       counts.bytesOut += bytes.length * t.viewers.size;
       for (const viewer of t.viewers) send(viewer, bytes, t);

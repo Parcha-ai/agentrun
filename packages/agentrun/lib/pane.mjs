@@ -19,6 +19,17 @@ const READ_MS = 2_000;
 /** How often the run is read while a TUI is attached: its end ends the TUI, which would only try to reconnect. */
 export const WATCH_MS = 5_000;
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
+/** How long a pane's command, its TUI gone, leaves this process to end on its own before it exits with its code. */
+export const LEAVE_EXIT_MS = 1_000;
+
+/** `code`, a pane's command's once its TUI is gone (a leave, the run's end), and with `io` the process's own an exit
+ *  with it after `ms` unless the process ended first. Node's WebSocket waits for the server's answer to its close with
+ *  no bound, and its socket holds the process open meanwhile: on a deployed server `agentrun pi` said how to attach again
+ *  and then did not exit for 20 s and more. The timer holds nothing open; a test's io, which has no exit, is untouched. */
+export function leaveWith(io, code, ms = LEAVE_EXIT_MS) {
+  if (typeof io.exit === "function") setTimeout(() => io.exit(code), ms).unref();
+  return code;
+}
 /** A client's WebSocket close: final, masked (a zero mask), status 1000. */
 const CLOSE_FRAME = Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]);
 

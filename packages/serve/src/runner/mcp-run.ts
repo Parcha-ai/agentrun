@@ -20,6 +20,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
 import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
+import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
 import { fetchOptions } from "../web-run.js";
@@ -256,6 +257,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         return "refused" in at ? { refused: at.refused } : { send: dialAt(network, at.address, options.fetch ?? fetch) as typeof fetch };
       },
       beforeCall: step.beforeCall,
+      // Each call counted, as it leaves, on the per-host budget the run's web_fetch reads count on in this process
+      // (fetch-budget.ts): the claim's run, and its workspace's or fetch group's runs together, read from the store once.
+      admit: runnerWait(options.claim.runId, () => options.store.runs.fetchScope(options.claim.runId)),
       work: options.work,
       // fal's submission keys are scoped to the run (fal-price.ts falKeys): the same on every claim of it, so a retry after
       // a resume still dedupes.
