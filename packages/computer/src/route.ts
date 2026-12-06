@@ -34,7 +34,8 @@ export interface RouteRow {
 	readonly measuredFrom: string;
 	readonly measuredAt: string;
 	readonly bootMs: number;
-	readonly rttMs: number;
+	/** Absent where the bench measured the vendor alone, with no call into the computer (Fly's vendor-only row). */
+	readonly rttMs?: number;
 	readonly usdPerHour?: number;
 	readonly conformancePassedAt?: string;
 }
