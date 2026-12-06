@@ -1075,6 +1075,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  question_asked_at?: string;
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1550,6 +1551,7 @@ export type Features = {
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
+    composio_max_tools?: number;
     composio_per_run: boolean;
   };
   tool_permissions?: boolean;

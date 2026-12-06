@@ -183,4 +183,6 @@ export {
 	type TestConnectionOptions,
 } from "./kinds.js";
 export { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
+export { type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSkip } from "./route.js";
+export { ROUTE_TABLE } from "./route-table.js";
 export * from "./conformance/index.js";

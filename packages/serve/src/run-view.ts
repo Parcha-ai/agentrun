@@ -691,6 +691,9 @@ export interface RunMoment {
   /** The run waits on a person's answer to a question it asked (input_required and waiting on ask_person): a message
    *  answers it. */
   readonly awaitingAnswer: boolean;
+  /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
+   *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
+  readonly questionAskedAt?: string;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
    *  turn as a new one (follow_up), never a steer it cannot do. */
   readonly steers: boolean;
@@ -748,6 +751,10 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
   // run parked at its cap reads paused and raiseCap resumes it either way.
   const pausedWords = pausedAt(run) ?? run.pausedWords;
   const answered = run.meta.approvals;
+  // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
+  // before it (an approval, the cap, a hand-back) is what the run waits on.
+  const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
+  const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows) : null;
   return {
     id: run.id,
     agentId: run.agentId,
@@ -761,6 +768,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
     awaitingAnswer: status === "input_required" && state === "waiting",
+    ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
     // Whether its harness takes a message mid-turn (runs.ts steers): every workflow run, and an agentic run whose harness
     // steers (pi).
     steers: run.kind !== "agentic" || (builtinHarness(run.harness)?.steer ?? false),

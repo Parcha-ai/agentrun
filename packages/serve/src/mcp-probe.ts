@@ -70,9 +70,13 @@ const PREVIEW_MS = 30_000;
 const MAX_URL = 2048;
 const MAX_VALUE_BYTES = 8192;
 const MAX_HEADERS = 8;
-/** What one server's snapshot may hold: every list and get reads it back whole. */
-const MAX_TOOLS = 500;
-const MAX_SNAPSHOT_BYTES = 2 ** 20;
+/** What one server's snapshot may hold: every list and get reads it back whole. Sized for a whole Composio toolkit on one
+ *  server (GitHub lists 1,332 actions at its latest version, 2.03 MiB of names, descriptions and schemas, 12-06), so an
+ *  action the console offers is never one its server can't hold. */
+export const MCP_MAX_TOOLS = 2000;
+const MAX_TOOLS = MCP_MAX_TOOLS;
+export const MCP_MAX_SNAPSHOT_BYTES = 4 * 2 ** 20;
+const MAX_SNAPSHOT_BYTES = MCP_MAX_SNAPSHOT_BYTES;
 const MAX_PAGES = 64;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
