@@ -25,7 +25,7 @@ import { createServer } from "node:http";
 export const agentDiskStore = (agentId, diskId) => ({ settings: { get: async (key) => (key === `archil.agent.${agentId}` ? { diskId } : undefined) } });
 
 /** The fake's state and its answer to one request: { status, json }. */
-function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, existing = [], lagging = false, region = "aws-us-east-1", disks: seeded = [], limit, limitWords, strict = false, ignoreReadOnly = false } = {}) {
+function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, existing = [], lagging = false, region = "aws-us-east-1", disks: seeded = [], limit, limitWords, strict = false, ignoreReadOnly = false, loseReply } = {}) {
   const requests = [];
   /** Every token user by identifier, each with its `disk` (none: every disk's): `existing` ones first. */
   const users = new Map(existing.map((user) => [user.identifier, { ...user }]));
@@ -91,6 +91,8 @@ function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, exist
       const user = { token: tokenOf(minted), identifier: `tok-${minted}`, nickname: body?.nickname, ttl: body?.ttl, ...(body?.readOnly === true && !ignoreReadOnly ? { readOnly: true } : {}), disk: diskId };
       users.set(user.identifier, user);
       if (lag > 0) unlisted.set(user.identifier, lag);
+      // A mint whose reply is lost on the way back: Archil made the user, the caller never hears of it.
+      if (loseReply?.(body)) return { status: 502, json: { error: "the reply was lost" } };
       const { disk: _disk, ...shown } = user;
       return { status: 201, json: { success: true, data: shown } };
     }
