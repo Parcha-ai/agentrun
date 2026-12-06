@@ -67,7 +67,7 @@ import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
 import { isComputerCommand, type JournalHold, journalHold } from "./computer-journal.js";
-import { type HeldSpec, isHeldCommand, type JournalHeld, journalHeld } from "./held-run.js";
+import { type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
 import { HELD_KIND, heldWords } from "../computer-held.js";
 import { CALL_KIND, COMPUTER_CALL, callBudgetMs } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
@@ -1693,6 +1693,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       let done: Awaited<ReturnType<typeof runChannelCall>>;
       try {
         done = await projectCall(() => runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal));
+        // A process the owner started in the background keeps a held computer while it runs (runner/held-run.ts).
+        const started = done.answer.ok && call.method === "process.start" ? (done.answer.value as { id?: unknown } | undefined)?.id : undefined;
+        if (typeof started === "string") theHeld?.ownerStarted(started);
       } finally {
         liveCalls -= 1;
         theHeld?.callEnded(now());
@@ -3454,7 +3457,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [journalOf, rootOf] = [harness, root];
           heldNow = journalHeld(spec.held, (entries) => journalOf.commit(async (tx) => {
             for (const entry of entries) await tx.appendEntry(rootOf.id, { kind: entry.kind, data: entry.data as unknown as JsonValue });
-          }, context), now);
+          }, context), now, spec.computer ? runningOn(spec.computer.client) : undefined);
           const up = await heldNow.up(await entriesOf(gate.journal, root.id, context));
           if (up === "lost") return await writeEnd(harness, root, gate, { state: "failed", summary: heldWords.lost }, []);
           heldBeforeStart = up === "held";
