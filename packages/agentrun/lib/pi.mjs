@@ -22,13 +22,14 @@ const DEFAULT_AGENT = "pi";
 
 /** The run `agentrun pi` attaches to, and what its TUI opens at its first attach: "new" (a new session, as `pi` opens
  *  one), "resume" (pi's pick of an earlier one), or undefined (the session as it was left: --run). Starts the agent's
- *  pane, or joins the one live. Flags are checked by the caller. */
+ *  pane, or joins the one live. `capLine`: a --max-cost-usd not applied (sayCapKept), to say again once the TUI is gone.
+ *  Flags are checked by the caller. */
 export async function piPane({ values, args, env, io, cli, target }) {
   const resume = args[0] === "resume" ? "resume" : undefined;
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   if (values.run !== undefined) {
-    await sayCapKept({ cli, target, io, say: "agentrun pi", runId: values.run, cap });
-    return { runId: values.run, open: resume };
+    const capLine = await sayCapKept({ cli, target, io, say: "agentrun pi", runId: values.run, cap });
+    return { runId: values.run, open: resume, ...(capLine ? { capLine } : {}) };
   }
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default pi agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
@@ -42,8 +43,8 @@ export async function piPane({ values, args, env, io, cli, target }) {
   // The agent's pane already live (one pane per agent): this TUI joins its pi in the session it is in, which every TUI
   // attached shows; a new one would leave the others drawing the session their prompts no longer go to.
   io.stderr.write(existing ? `agentrun pi: joining run ${runId}, the agent's live pi\n` : `agentrun pi: run ${runId}\n`);
-  if (existing) await sayCapKept({ cli, target, io, say: "agentrun pi", runId, cap });
-  return { runId, open: resume ?? (existing ? undefined : "new") };
+  const capLine = existing ? await sayCapKept({ cli, target, io, say: "agentrun pi", runId, cap }) : undefined;
+  return { runId, open: resume ?? (existing ? undefined : "new"), ...(capLine ? { capLine } : {}) };
 }
 
 export const PI = {
@@ -76,7 +77,7 @@ export const PI = {
     const tui = this.loadTui();
     tui.catch(() => undefined);
     const target = cli.targetOf(values, env);
-    const { runId, open } = await piPane({ values, args, env, io, cli, target });
+    const { runId, open, capLine } = await piPane({ values, args, env, io, cli, target });
     const path = attachPath(target, runId, "pi");
     const up = { cli, target, io, runId, path, name: "pi", label: "pi session" };
     await paneUp(up);
@@ -103,6 +104,8 @@ export const PI = {
       ended,
     });
     clearInterval(watch);
+    // Said before the TUI drew, which cleared the screen: said again, now it is gone.
+    if (capLine) io.stderr.write(`${capLine}\n`);
     if (result.ended) {
       io.stderr.write(`agentrun pi: run ${runId} ended (${result.ended}): its pi session with it\n`);
       return leaveWith(io, 0);

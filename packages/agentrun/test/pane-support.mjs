@@ -71,10 +71,15 @@ export function checkout(dir, url) {
 }
 
 /** A WebSocket server that takes the handshake, then reads every frame and answers none: a leave's close is never
- *  answered, as a deployed pane's front once left it for 20 s and more. `held` the sockets it took. */
-export async function silentServer(t) {
+ *  answered, as a deployed pane's front once left it for 20 s and more. `held` the sockets it took. With `cap` (dollars,
+ *  null for none), a run's read (GET /v2/runs/{id}) answers a running run with that cap; every other request 426. */
+export async function silentServer(t, { cap } = {}) {
   const held = [];
-  const server = createServer((_req, res) => res.writeHead(426).end());
+  const server = createServer((req, res) => {
+    const read = /^\/v2\/runs\/([^/]+)$/.exec(req.url);
+    if (cap === undefined || req.method !== "GET" || !read) return res.writeHead(426).end();
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: decodeURIComponent(read[1]), status: "running", cost: cap === null ? { usd: 0.1 } : { usd: 0.1, cap_usd: cap } }));
+  });
   server.on("upgrade", (req, socket) => {
     held.push(socket);
     socket.on("data", () => undefined).on("error", () => undefined);
