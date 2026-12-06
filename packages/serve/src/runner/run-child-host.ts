@@ -675,7 +675,7 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap) {
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap) {
   let staged: unknown;
   /** The stage being cut (off the event loop, run-cut-pool.ts): a commit after it waits for it, so it lands in order. */
   let staging: Promise<void> = Promise.resolve();
@@ -701,11 +701,10 @@ function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact
         const answers = answersCutOf(cut);
         staging = staging.then(async () => {
           try {
-            const uses = [heldUse(cut), answersUse(cut, answers), ...(run ? [carriedUse(run)] : [])];
-            const out = await cutOffLoop(uses, ([held, answered, carriedCut]) => {
-              const once = stagedCut(given, held!, answered!);
-              return carriedCut ? cutCarriedWrites(once, carriedCut) : once;
-            });
+            // Two passes: the carried cut reads what the runner's cut made of the stage, which the first pass's walk
+            // (cutOffLoop) cannot know before that cut is made.
+            const once = await cutOffLoop([heldUse(cut), answersUse(cut, answers)], ([held, answered]) => stagedCut(given, held!, answered!));
+            const out = run ? await cutOffLoop([carriedUse(run)], ([carriedCut]) => cutCarriedWrites(once, carriedCut!)) : once;
             journal.stage(markCarriedCut(out) as never);
           } catch (error) {
             staged = error;

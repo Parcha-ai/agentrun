@@ -14,7 +14,8 @@ import { test } from "node:test";
 
 const { heldRedactorOf, headCut, leftOutNote, stagedCut, SHOWN_HEAD_CHARS, widestForm } = await import("../dist/runner/redact.js");
 const { answersUse, cutOffLoop, heldUse, INLINE_CUT_CHARS, runCuts, RunCutUnserved } = await import("../dist/runner/run-cut-pool.js");
-const { cutHeld, LIVE_ARGS_CHARS, LIVE_ID_CHARS, liveArgsNote } = await import("../dist/runner/live-ticker.js");
+const { cutHeld, LIVE_ARGS_CHARS, LIVE_ID_CHARS, liveArgsNote, withLiveTicker } = await import("../dist/runner/live-ticker.js");
+const { journalTarget } = await import("../dist/runner/run-child-host.js");
 const { scanned } = await import("../dist/redact/match.js");
 
 /** A value the runner holds as a secret, never in the clear in this file's source. */
@@ -114,4 +115,63 @@ test("fail closed: a stage the worker does not cut within its deadline is refuse
   await assert.rejects(cutStage(cut, stageOf(big), 1), (error) => error instanceof RunCutUnserved && !String(error.message).includes(SECRET));
   const next = await cutStage(cut, stageOf(`${filler(INLINE_CUT_CHARS * 2)} ${SECRET}`));
   assert.ok(!allText(next).includes(SECRET) && allText(next).includes("[redacted]"), "the stage after a refused one was not cut");
+});
+
+test("a large stage of a run that carried keys is cut by the runner's cut and then the carried one, both off the loop", async () => {
+  // The carried value is held too (HeldRedact.carry), so the runner's cut already changes the text the carried cut reads:
+  // each cut is its own pass in the worker, never one walk that guesses what the first cut makes.
+  const CARRIED = `carried-key-${"z".repeat(12)}-${"7".repeat(8)}`;
+  const cut = heldRedactorOf([SECRET], []);
+  cut.carry("run-1", [CARRIED]);
+  const written = [];
+  const journal = { stage: (staged) => void written.push(staged), commit: async () => ({}), mintId: () => "id-1" };
+  const target = journalTarget(journal, cut, () => cut.carried("run-1"));
+  const pooled = runCuts.pooled;
+  await target("stage", [stageOf(`${filler(2 * MB)} ${SECRET} ${filler(1_000)} ${CARRIED} ${filler(1_000)}`)]);
+  await target("commit", [{ take: [] }]);
+  assert.equal(written.length, 1, "the stage was refused");
+  assert.ok(!allText(written[0]).includes(SECRET) && !allText(written[0]).includes(CARRIED), "the stage holds a secret");
+  assert.equal(allText(written[0]).split("[redacted]").length - 1, 2, "each secret is cut, not dropped with its text");
+  assert.ok(runCuts.pooled >= pooled + 2, "both cuts were made in the worker");
+});
+
+test("a live row whose args are a wide array is cut, and a row whose cut fails stops no other run's live view", async (t) => {
+  // An array of hundreds of thousands of members: walked one member at a time, never spread into one call.
+  const wide = cutHeld({ tools: [{ callId: "c1", name: "write_file", args: { nums: Array.from({ length: 200_000 }, (_, i) => i) } }] }, [SECRET]);
+  assert.equal(wide.tools[0].args.nums.length, 200_000);
+  const words = Array.from({ length: 200_000 }, () => SECRET);
+  const over = cutHeld({ tools: [{ callId: "c1", name: "write_file", args: { words } }] }, [SECRET]);
+  assert.equal(over.tools[0].args, liveArgsNote(Buffer.byteLength(["words", ...words].join(""), "utf8")));
+
+  // One run's held args cannot be read for the cut: its row is written as nothing held, and the other run's row still
+  // goes out, cut, at the ticks after it.
+  const puts = [];
+  const store = { live: { put: async (rows) => void puts.push(...rows), drop: async () => {}, read: async () => [] } };
+  const unreadable = new Proxy({}, { ownKeys: () => { throw new Error("unreadable"); } });
+  const loopOf = (args, ms) => (deps) => ({
+    start: async () => {
+      deps.live?.(() => ({ tools: [{ callId: "c1", name: "bash", args }] }));
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return { state: "interrupted" };
+    },
+    command: async () => ({ refused: "no" }),
+    stop: async () => {},
+  });
+  const runs = new Map([["run-bad", loopOf(unreadable, 60)], ["run-ok", loopOf({ command: `echo ${SECRET}` }, 60)]]);
+  let next;
+  const ticker = withLiveTicker(store, (deps) => runs.get(next)(deps), { tickMs: 10 });
+  t.after(() => ticker.close());
+  const deps = () => ({ redact: heldRedactorOf([SECRET], []), journal: () => undefined, flush: async () => {}, signal: new AbortController().signal });
+  next = "run-bad";
+  const bad = ticker.createLoop(deps());
+  await bad.start({ runId: "run-bad", runner: "runner-a", epoch: 1, until: Date.now() + 60_000, from: "queued" });
+  next = "run-ok";
+  const ok = ticker.createLoop(deps());
+  await ok.start({ runId: "run-ok", runner: "runner-a", epoch: 1, until: Date.now() + 60_000, from: "queued" });
+  await ticker.close();
+  assert.ok(puts.some((row) => row.claim.runId === "run-bad" && row.state.tools.length === 0), "the unreadable row was not written as nothing held");
+  const shown = puts.filter((row) => row.claim.runId === "run-ok");
+  assert.ok(shown.length > 0, "the other run's live view stopped after one row's cut failed");
+  assert.equal(shown.at(-1).state.tools[0].args.command, "echo [redacted]");
+  assert.ok(!allText(puts).includes(SECRET), "a live row holds the secret");
 });

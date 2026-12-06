@@ -46,7 +46,8 @@ function eachText(value: unknown, visit: (text: string) => boolean): void {
     }
     if (one === null || typeof one !== "object" || seen.has(one)) continue;
     seen.add(one);
-    if (Array.isArray(one)) stack.push(...one);
+    // One at a time: a spread of an array of hundreds of thousands of members overflows the call's arguments.
+    if (Array.isArray(one)) for (const item of one) stack.push(item);
     else
       for (const [key, item] of Object.entries(one)) {
         stack.push(key, item);
@@ -111,13 +112,23 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
     }
   };
 
+  /** A run's held state as cutHeld shows it; nothing held when the cut fails, so a state that could not be cut is never
+   *  written, and one run's failed cut neither stops the tick's other rows nor every later write behind it. */
+  const cutOf = (state: HeldState, values: () => readonly string[]): HeldState => {
+    try {
+      return cutHeld(state, values());
+    } catch {
+      return { tools: [] };
+    }
+  };
+
   const tick = (): Promise<unknown> => {
     writing = writing.then(async () => {
       if (stopped) return;
-      const rows = [...changed.values()].map(({ claim, read, values }) => ({ claim, state: cutHeld(stateOf(read), values()) }));
+      const rows = [...changed.values()].map(({ claim, read, values }) => ({ claim, state: cutOf(stateOf(read), values) }));
       changed.clear();
       if (rows.length > 0) await store.live.put(rows).catch(() => undefined);
-    });
+    }).catch(() => undefined);
     return writing;
   };
   const timer = setInterval(() => void tick(), tickMs);
