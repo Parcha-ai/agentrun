@@ -251,6 +251,9 @@ function decoded(value: Json): Json {
   }
 }
 
+/** Canonical base64: whole groups of four, padding only at the end. */
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 /** A computer call's answer as a tool's result: a screen shot as an image, output as text where it is UTF-8, and the
  *  text cut at MAX_TEXT, saying so. */
 function callResult(method: string, body: Json): Json {
@@ -258,6 +261,12 @@ function callResult(method: string, body: Json): Json {
   const value = isObject(body.value) ? body.value : undefined;
   // A shot whose PNG is whole (eof): in its first answer, or made whole by wholeShot.
   if (!refused && value && method === "screen.shot" && typeof value.data === "string" && value.eof === true) {
+    // An image block whose data is not the PNG would make the client throw the whole result away: one that is not
+    // canonical base64 of size bytes (a redaction's words in its place, say) is refused in words instead.
+    const bytes = BASE64.test(value.data) ? Buffer.from(value.data, "base64") : undefined;
+    if (!bytes || (typeof value.size === "number" && bytes.length !== value.size)) {
+      return ownResult({ ok: false, error: { code: "screen_unreadable", message: `the screen shot's data is not the ${String(value.size)}-byte PNG it says it is (${value.data.length} characters${bytes ? `, ${bytes.length} bytes` : ", not base64"}): ask for a region (screen.shot {region: [x, y, w, h]})` } }, true);
+    }
     const shown = { ...body, value: { ...value, data: `(${value.data.length} base64 characters: the image above)` } };
     return { content: [{ type: "image", data: value.data, mimeType: "image/png" }, { type: "text", text: JSON.stringify(shown) }], structuredContent: shown };
   }
