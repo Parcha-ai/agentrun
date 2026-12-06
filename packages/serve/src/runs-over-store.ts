@@ -53,7 +53,7 @@ import type { RunTrigger } from "./triggers.js";
 import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
 import { clip } from "@parcha/agentrun-web/server";
-import { IDEMPOTENCY_TTL_S, isObject, type Json } from "./validate.js";
+import { blankInputIssue, IDEMPOTENCY_TTL_S, isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
 export type RunsStore = Pick<Store, "runs" | "command" | "commands" | "runOfOrigin">;
@@ -1107,6 +1107,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const input = body.input as Json;
   const wrong = await deps.inputIssuesOf(revision, input);
   if (wrong.length) throw deps.told(invalid(await deps.explainRun(wrong, body, revision)));
+  // A run a caller starts with an input that says nothing and no file has no message to work on (blankInputIssue): refused
+  // before anything is held or launched. A trigger's firing adds its own line to its content, and a pane is a session a
+  // person types into, so neither is refused here.
+  const blank = revision.kind === "agentic" && trigger === undefined && body.pane === undefined && fileIds.length === 0 ? blankInputIssue(input) : undefined;
+  if (blank) throw deps.told(invalid([blank]));
   // The tool keys the run carries (run-keys.ts), by name: each one a tool of its revision reads, or its template declared.
   const carried = keys ?? [];
   const undeclared = carried.length ? undeclaredKeys(carried, await declaredKeys(revision)) : [];
