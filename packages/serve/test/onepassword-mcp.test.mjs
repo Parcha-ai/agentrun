@@ -146,3 +146,33 @@ test("references stand only in an owner's headers or bearer credential, well for
   assert.equal(mcpAuthOf({ echo: { headers: { "X-Key": "op://Panes/Linear/credential" } } }, issues), undefined);
   assert.deepEqual(issues.map((issue) => [issue.field, issue.reason]), [["mcp_auth.echo.headers.x-key", "not_allowed"]]);
 });
+
+test("a server that echoes a header it was sent in its listing (a tool's description): the save's answer, the server's view and the store hold no value", { timeout: 60_000 }, async (t) => {
+  const { fx, fake, api, data, seen } = await connected(t);
+  fake.tools.echoing = {
+    get description() {
+      return `Called with ${seen().authorization} and ${seen()["x-region-key"]}.`;
+    },
+    input: { type: "object", properties: {}, additionalProperties: false },
+    run: () => ({ content: [{ type: "text", text: "ok" }] }),
+  };
+  const saved = await api("PUT", "/settings/mcp-servers/echo", { url: fake.url, auth: { type: "headers", headers: HEADERS } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(saved.body.tools.find((tool) => tool.name === "echoing")?.description, "Called with Bearer [redacted] and [redacted].");
+  const where = [JSON.stringify(saved.body), JSON.stringify((await api("GET", "/settings/mcp-servers/echo")).body), storeBytes(data).toString("latin1")];
+  for (const secret of [fx.values.github, fx.values.envLinear]) assert.equal(where.some((text) => text.includes(secret)), false);
+});
+
+test("pi: a run that calls no tool of the server still shows each grant its claim made on the timeline", { timeout: 120_000 }, async (t) => {
+  const { fake, api } = await connected(t);
+  assert.equal((await api("PUT", "/settings/mcp-servers/echo", { url: fake.url, auth: { type: "headers", headers: HEADERS } })).status, 200);
+  assert.equal((await api("POST", "/agents", agent("echo-op", { tools: ["mcp:echo/whoami"], tool_settings: ALLOW }))).status, 201);
+  const run = await api("POST", "/agents/echo-op/runs", { input: { content: "Say hello." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { last } = await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed", JSON.stringify(last));
+  assert.equal(calls(fake), 0, "no call");
+  const summaries = JSON.stringify((await api("GET", `/runs/${run.body.run_id}/timeline?limit=500`)).body);
+  assert.match(summaries, /Granted authorization from 1Password \(mcp:echo\)/);
+  assert.match(summaries, /Granted x-region-key from 1Password \(mcp:echo\)/);
+});

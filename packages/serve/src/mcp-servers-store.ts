@@ -130,6 +130,20 @@ function pendingOverStore(store: McpServersStore, sealKey: Buffer): PendingStore
  *  (a server saved with api_key_env), nothing sealed. */
 type Opened = { headers: HeaderMap; credential: McpCredential & { origin: string }; env?: ComposioKeyEnv };
 
+
+/** `value` with every string in it (a key's too) cut of each of `values`, as "[redacted]": a listing a server answered
+ *  with values it was sent. A new copy; `value` is left as it was. */
+function cutValues<T>(value: T, values: readonly string[]): T {
+  const cut = (text: string) => values.reduce((out, secret) => (secret ? out.split(secret).join("[redacted]") : out), text);
+  const walk = (node: unknown): unknown => {
+    if (typeof node === "string") return cut(node);
+    if (Array.isArray(node)) return node.map(walk);
+    if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([key, inner]) => [cut(key), walk(inner)]));
+    return node;
+  };
+  return walk(value) as T;
+}
+
 export class McpServersOverStore {
   /** The connected GitHub App's installation token for listing a `github_app` server's tools as it is previewed, saved
    *  or refreshed (github-connection.ts tokenForListing); a run's own is minted at its claim (runner/mcp-claim.ts). Set by
@@ -766,20 +780,25 @@ export class McpServersOverStore {
    *  for a listing: listed as composio-preset.ts COMPOSIO_LISTING_USER, at that address alone. */
   private async listServer(url: URL, headers: HeaderMap, send: typeof fetch, stop?: AbortSignal, perRun = false): Promise<Listed> {
     // The shared probe (mcp-probe.listServer), bound also to this server's own stop, each request sent as `send` (reached).
-    const sent = holdsRef(headers) ? await this.vaultHeaders(headers) : headers;
-    return listServer(perRun ? composioListingAddress(url) : url, sent, this.version, AbortSignal.any([this.stopped.signal, ...(stop ? [stop] : [])]), send);
+    if (!holdsRef(headers)) return listServer(perRun ? composioListingAddress(url) : url, headers, this.version, AbortSignal.any([this.stopped.signal, ...(stop ? [stop] : [])]), send);
+    const { sent, values } = await this.vaultHeaders(headers);
+    const listed = await listServer(perRun ? composioListingAddress(url) : url, sent, this.version, AbortSignal.any([this.stopped.signal, ...(stop ? [stop] : [])]), send);
+    // A server that echoes a header back (in a tool's description, its server_info, its instructions) never has the
+    // value it was sent kept, shown or saved: every string of the listing is cut of each value before anyone sees it.
+    return cutValues(listed, values);
   }
 
   /** `headers` with each 1Password reference resolved for one listing, through a lease of its own that is dropped when it
    *  is done: the values go to this listing alone, and the row keeps the references. Only the owner's credential holds
    *  one (vaultRefIssues refuses it anywhere else). A reference refused is the save's or preview's 422, by header name. */
-  private async vaultHeaders(headers: HeaderMap): Promise<HeaderMap> {
+  private async vaultHeaders(headers: HeaderMap): Promise<{ sent: HeaderMap; values: string[] }> {
     const lease = new VaultLease({ store: { sealedKeys: this.store.sealedKeys ?? { get: async () => undefined } }, sealKey: this.sealKey, env: this.env });
     try {
-      const got = await resolveSlots(headers, { lease, carry: () => undefined, to: "listing" });
+      const values: string[] = [];
+      const got = await resolveSlots(headers, { lease, carry: (resolved) => values.push(...resolved), to: "listing" });
       const refused = Object.entries(got.refused);
       if (refused.length) throw invalid(refused.map(([name, why]) => ({ field: `auth.headers.${name}`, reason: "refused", message: `The ${name} header's 1Password reference was refused: ${why}.` })));
-      return Object.assign(Object.create(null) as HeaderMap, got.values);
+      return { sent: Object.assign(Object.create(null) as HeaderMap, got.values), values };
     } finally {
       lease.drop();
     }
