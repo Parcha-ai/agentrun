@@ -34,7 +34,7 @@ test("the capabilities a grant may name are tools the table binds, the call-only
   assert.deepEqual([...CAPABILITIES], ["read", "write", "edit", "web_search", "web_fetch", "browser", "ask_person"]);
   for (const name of CAPABILITIES) assert.ok(BOUND_TOOLS.includes(name), name);
   for (const name of ["pdf_pages", "llm", "monid:faux/person/enrich"]) assert.ok(!CAPABILITIES.includes(name), name);
-  assert.deepEqual(PROVIDERS, { web_search: ["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"], web_fetch: ["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"], browser: ["auto", "browserbase", "kernel", "chrome"] });
+  assert.deepEqual(PROVIDERS, { web_search: ["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"], web_fetch: ["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"], browser: ["auto", "browserbase", "kernel", "openbase", "chrome"] });
 });
 
 test("the resolver: the agent's pick over the server's; auto is agentrun's own search on every harness, keyless Firecrawl (keyless Exa behind it), a harness's own search or pi's hosted one an explicit pick; native is native only; web_fetch keyless Firecrawl; Parallel only with its key, never in its place", () => {

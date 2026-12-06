@@ -1447,7 +1447,7 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `cloudflare` (through a relay Worker you deploy), `archil` (with Archil on, in an AWS region) |
 | `desktop` | The computer's tools (`computer_observe`, `computer_act`, `computer_screenshot`), the computer as `codemode`'s `computer`, and a shell where its provider mounts the run's folder | `docker` (with an image that has an X server), `e2b`, `orgo`, `boxd`, `groundbox`, or [a paired computer](#a-persons-own-computer) by its id |
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
-| `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
+| `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel`, `openbase` |
 
 A desktop's and a phone's tools are one set over the computer's groups. With the `ui` group, `computer_observe` returns
 the app window's elements as compact lines (`@e12 button "Save"`), and `computer_act` runs steps on them by ref (press,
@@ -2847,7 +2847,7 @@ default). An agent's `definition.tool_settings` has the same shape and is over t
 which no agent's setting reaches past. A provider is one offered
 for its capability (`auto`, `firecrawl`, `firecrawl-keyless`, `parallel`, `exa-keyless`, `native` or `off` for `web_search`;
 `auto`, `firecrawl`, `firecrawl-keyless`, `parallel` or `kernel` for `web_fetch`;
-`auto`, `browserbase`, `kernel` or `chrome` for `browser`, [below](#tools)); an
+`auto`, `browserbase`, `kernel`, `openbase` or `chrome` for `browser`, [below](#tools)); an
 unknown capability or provider is `422`. Any tool's settings also take a `permission`, `allow`, `ask` or `deny`, which the
 tool gate holds every call to (an ask parks the run for the owner's approval), and an MCP tool's a `pin`, the arguments
 its calls must carry ([MCP servers](#mcp-servers), `422` for one that is not one); a workflow's call node, which cannot wait
@@ -3020,11 +3020,12 @@ snippet of at most 3,000 characters and its date when Exa knows it, then a line 
 relies on. Keyless Exa answers behind keyless Firecrawl, the default for a harness with no native search when the server
 holds no Parallel key; `off` turns `web_search` off, both included.
 
-The `browser` tool runs hosted sessions, at Browserbase or at Kernel, never a Chrome on this machine. Which one is
+The `browser` tool runs hosted sessions, at Browserbase, at Kernel or on an OpenBase server the operator runs, never a Chrome on this machine. Which one is
 picked like `web_search`'s provider: the agent's own (`definition.tool_settings.browser.provider`) over the server's
-(`PUT /settings/tools`), one of `auto` (the default), `browserbase`, `kernel` and `chrome`. `auto` is Browserbase where
+(`PUT /settings/tools`), one of `auto` (the default), `browserbase`, `kernel`, `openbase` and `chrome`. `auto` is Browserbase where
 the server holds its keys (`BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`), else Kernel where it holds
-`KERNEL_API_KEY`, else unavailable, saying which keys would do. A vendor picked is that vendor alone: without its key
+`KERNEL_API_KEY`, else OpenBase where it holds `OPENBASE_API_KEY` and `OPENBASE_BASE_URL` (saved in Settings → API
+Keys, or set where the server starts), else unavailable, saying which keys would do. A vendor picked is that vendor alone: without its key
 it is unavailable, never the other one. `chrome`, a Chrome on the server's own host, is in the list but not set up on
 any server yet: it reads unavailable (`a local Chrome is not set up on this server`), and a run that would get it is
 `409`. Capabilities' `tools[]` give the browser's providers, the server's pick and what it resolves to; a run keeps the

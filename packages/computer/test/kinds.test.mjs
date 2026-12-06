@@ -156,7 +156,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(declaring("hostEnv"), ["docker", "phone-harness", "browserbase", "kernel", "local-chrome"]);
 	assert.deepEqual(declaring("parked"), ["orgo"]);
 	// The browsers that keep profiles (a server's saved sign-ins), with the settle window each declares.
-	assert.deepEqual(PROVIDERS.filter((entry) => entry.profiles).map((entry) => [entry.id, entry.profiles.settleMs]), [["browserbase", 10_000], ["kernel", 0]]);
+	assert.deepEqual(PROVIDERS.filter((entry) => entry.profiles).map((entry) => [entry.id, entry.profiles.settleMs]), [["browserbase", 10_000], ["kernel", 0], ["openbase", 5_000]]);
 	// Kinds are derived by serves() (the test below); every kind but none has a provider that serves it.
 	for (const kind of SETTINGS.filter((kind) => kind !== "none")) {
 		assert.ok(PROVIDERS.some((entry) => entry.kinds.includes(kind)), `some provider serves ${kind}`);
@@ -165,7 +165,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	const mounts = Object.fromEntries(PROVIDERS.map((entry) => [entry.id, entry.mounts]));
 	assert.deepEqual(mounts.docker, ["bind"]);
 	for (const id of ["morph", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "freestyle"]) assert.deepEqual(mounts[id], ["sync"], id);
-	for (const id of ["orgo", "phone-harness", "browserbase", "kernel", "local-chrome", "smolcloud"]) assert.deepEqual(mounts[id], [], id);
+	for (const id of ["orgo", "phone-harness", "browserbase", "kernel", "openbase", "local-chrome", "smolcloud"]) assert.deepEqual(mounts[id], [], id);
 });
 
 test("PROVIDERS' default images: each kind is one of the entry's own, and each value is its descriptor's constant", async () => {

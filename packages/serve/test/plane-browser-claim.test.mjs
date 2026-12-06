@@ -111,7 +111,7 @@ test("a run's process is handed which vendors' keys its runner holds and open(),
 test("the plane opens a vendor by its own name alone, holds a vendor only with every key it needs, and never opens one on the claim's environment", { timeout: 60_000 }, async (t) => {
   const { asked } = fakeVendors(t);
   const half = planeBrowsersOn({ BROWSERBASE_API_KEY: RUNNER.BROWSERBASE_API_KEY }, {}, CLAIM);
-  assert.deepEqual(half.held, { browserbase: false, kernel: false }, "Browserbase's key without its project holds no Browserbase");
+  assert.deepEqual(half.held, { browserbase: false, kernel: false, openbase: false }, "Browserbase's key without its project holds no Browserbase");
   for (const vendor of ["constructor", "__proto__", "toString", "hasOwnProperty"]) await assert.rejects(half.open(vendor), /is not a browser vendor/, `${vendor} is no vendor`);
   const bare = planeBrowsersOn({}, { BROWSERBASE_API_KEY: RUNNER.BROWSERBASE_API_KEY, BROWSERBASE_PROJECT_ID: RUNNER.BROWSERBASE_PROJECT_ID }, CLAIM);
   await assert.rejects(bare.open("browserbase"), /does not run here/, "keys in the claim's environment open no browser");

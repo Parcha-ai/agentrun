@@ -19,12 +19,19 @@ export const TOOL_KEY_ROWS = [
   { id: "browserbase", kind: "tool", label: "Browserbase", fields: ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"], unlocks: ["browser"] },
   // The browser's other vendor (tool-plane.ts BROWSER_KEYS): a run's browser is the one its plane picks.
   { id: "kernel", kind: "tool", label: "Kernel", fields: ["KERNEL_API_KEY"], unlocks: ["browser"] },
+  // A self-hosted browser vendor: its server's URL rides with its key (no secret, kept like BROWSERBASE_PROJECT_ID).
+  { id: "openbase", kind: "tool", label: "OpenBase", fields: ["OPENBASE_API_KEY", "OPENBASE_BASE_URL"], unlocks: ["browser"] },
   // Jev's decision provider (decisions.ts' `jev`), on TypeSafe's key: a workflow's judges, as Parallel's key unlocks its.
   { id: "typesafe", kind: "tool", label: "TypeSafe (Jev)", fields: ["TYPESAFE_API_KEY"], unlocks: ["decisions.jev"] },
   // The fal tool's own account, on a server that names no model gateway (fal-gateway.ts falRouteOf): one that names a
   // gateway runs fal on each run's model key and never reads this one.
   { id: "fal", kind: "tool", label: "fal", fields: ["FAL_KEY"], unlocks: ["fal"] },
 ] as const;
+
+/** A field that names where a key is sent, by that key: OpenBase's server URL for OpenBase's key. A run that carries the
+ *  place opens the vendor only on a key it carries too (runner/plane-browser.ts planeBrowserKeys): the server's key never
+ *  goes to a host the run named. */
+export const KEY_DESTINATIONS: Readonly<Record<string, string>> = Object.freeze({ OPENBASE_API_KEY: "OPENBASE_BASE_URL" });
 
 /** Every key Settings → API Keys saves, tool keys and model keys alike (a saved model key reaches every run): its label
  *  and fields. */

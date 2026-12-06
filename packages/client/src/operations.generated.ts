@@ -258,7 +258,7 @@ export type DefinitionInput = {
       permission?: "allow" | "ask" | "deny";
     };
     browser?: {
-      provider?: "auto" | "browserbase" | "kernel" | "chrome";
+      provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
       permission?: "allow" | "deny";
     };
     subagent?: {
@@ -1418,7 +1418,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "openbase" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -1507,7 +1507,7 @@ export type Features = {
     meters: Array<Meter>;
   };
   efforts: Array<Effort>;
-  browser: "browserbase" | "chrome" | "none" | "kernel";
+  browser: "browserbase" | "chrome" | "none" | "kernel" | "openbase";
   sign_ins: boolean;
   vault: boolean;
   query: boolean;
@@ -6760,7 +6760,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "openbase" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
     kind: "tool" | "model" | "vault";
     label: string;
     unlocks: Array<string>;
@@ -6814,7 +6814,7 @@ export type GetToolSettingsResponse = {
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
-    provider: "auto" | "browserbase" | "kernel" | "chrome";
+    provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
     permission?: "allow" | "ask" | "deny";
   };
   [key: string]: unknown;
@@ -6870,7 +6870,7 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   browser?: {
-    provider?: "auto" | "browserbase" | "kernel" | "chrome";
+    provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
     permission?: "allow" | "deny";
   };
   subagent?: {
@@ -6909,7 +6909,7 @@ export type PutToolSettingsResponse = {
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
-    provider: "auto" | "browserbase" | "kernel" | "chrome";
+    provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
     permission?: "allow" | "ask" | "deny";
   };
   [key: string]: unknown;

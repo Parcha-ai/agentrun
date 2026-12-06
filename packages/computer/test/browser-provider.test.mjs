@@ -7,7 +7,7 @@ import test from "node:test";
 import { coreGroups, GROUPS, KIND_SHAPES, kindRefusals } from "../dist/index.js";
 import { PROTOCOL_VERSION } from "../dist/protocol.js";
 import { providerFor, providerIds, providerModule } from "../dist/providers.js";
-import { BROWSERBASE_KEY, BROWSERBASE_URL, ECHO, fakeBrowserbase, fakeKernel, KERNEL_KEY, KERNEL_URL } from "./fake-browser.mjs";
+import { BROWSERBASE_KEY, BROWSERBASE_URL, ECHO, fakeBrowserbase, fakeKernel, fakeOpenBase, KERNEL_KEY, KERNEL_URL, OPENBASE_KEY, OPENBASE_URL } from "./fake-browser.mjs";
 
 /** A create's context with a request id of its own: each create here is a new request. */
 let requests = 0;
@@ -59,6 +59,42 @@ const VENDORS = {
 		/** The query a list by this label asks, as list() asks it. */
 		query: (key, value) => `user_metadata['${key.replaceAll(".", "_")}']:'${value}'`,
 		/** The create label's value a create wrote. */
+		createdBy: (call) => call.body.userMetadata.agentrun_create,
+		attemptOf: (call) => call.body.userMetadata.agentrun_attempt,
+	},
+	// OpenBase answers the Browserbase API on the operator's own host: the same provider in its dialect.
+	openbase: {
+		fake: fakeOpenBase,
+		async make(fake, extra = {}) {
+			const { OpenBaseProvider } = await import("../dist/openbase.js");
+			return new OpenBaseProvider({ apiKey: OPENBASE_KEY, apiUrl: OPENBASE_URL, fetch: fake.fetch, sleep: noSleep, ...extra });
+		},
+		capabilities: {
+			kind: "browser",
+			lifetime: "vendor",
+			network: ["open"],
+			isolation: "container",
+			os: "linux",
+			daemon: "none",
+			groups: ["cdp", "stream"],
+			maxLifetimeMs: 6 * HOUR,
+			release: ["delete"],
+			browser: { timeout: "wall-clock", stealth: true, profiles: { settleMs: 5_000 }, downloads: { path: "downloads" } },
+		},
+		held: (fake, id) => fake.sessions.get(id).userMetadata,
+		heldLabels: { agentrun_run: "run-1", job: "j-42" },
+		lifetime: (fake, id) => fake.sessions.get(id).expiresAt,
+		creates: (fake) => fake.only("POST", "/v1/sessions"),
+		/** The host of the server's own URL: its CDP URLs are pinned there. */
+		domain: "openbase.test",
+		answering: (url) => fakeOpenBase({ connectUrl: () => url }),
+		holds: (fake, id, url) => {
+			fake.sessions.get(id).connectUrl = url;
+		},
+		allReleased: (fake) => [...fake.sessions.values()].every((s) => s.status !== "RUNNING"),
+		running: (fake, id) => fake.sessions.get(id).status === "RUNNING",
+		asked: (fake) => fake.only("GET", "/v1/sessions").map((call) => call.query.q),
+		query: (key, value) => `user_metadata['${key.replaceAll(".", "_")}']:'${value}'`,
 		createdBy: (call) => call.body.userMetadata.agentrun_create,
 		attemptOf: (call) => call.body.userMetadata.agentrun_attempt,
 	},
@@ -518,7 +554,9 @@ test("a browser provider's descriptor declares its profiles exactly where its bu
 	const browsers = DESCRIPTORS.filter((descriptor) => descriptor.capabilities.some((one) => one.kind === "browser") && descriptor.keys.some((key) => key.required));
 	assert.ok(browsers.length > 0);
 	for (const descriptor of browsers) {
-		const provider = await providerFor(descriptor.id, { apiKey: "fake-test-key" });
+		// Each required option given, a server's URL (OpenBase's, which has no default) as an https: URL.
+		const options = Object.fromEntries(descriptor.keys.filter((key) => key.required).map((key) => [key.option, key.option === "apiUrl" ? OPENBASE_URL : "fake-test-key"]));
+		const provider = await providerFor(descriptor.id, options);
 		assert.equal(typeof provider.profiles?.create === "function", descriptor.profiles !== undefined, `${descriptor.id}: profiles kept where declared`);
 		assert.deepEqual(provider.capabilities().browser.profiles, descriptor.profiles, `${descriptor.id}: the settle window is the descriptor's`);
 	}

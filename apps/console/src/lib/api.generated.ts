@@ -274,7 +274,7 @@ export interface components {
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
       ask_needs?: "password";
-      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "openbase" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
     }[];
     workflows?: {
       nodes: string[];
@@ -504,7 +504,7 @@ export interface components {
         permission?: "allow" | "ask" | "deny";
       };
       browser?: {
-        provider?: "auto" | "browserbase" | "kernel" | "chrome";
+        provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "deny";
       };
       subagent?: {
@@ -563,7 +563,7 @@ export interface components {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
       } | {
-        provider?: "auto" | "browserbase" | "kernel" | "chrome";
+        provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "deny";
       } | undefined;
     };
@@ -661,7 +661,7 @@ export interface components {
       meters: components["Meter"][];
     };
     efforts: components["Effort"][];
-    browser: "browserbase" | "chrome" | "none" | "kernel";
+    browser: "browserbase" | "chrome" | "none" | "kernel" | "openbase";
     sign_ins: boolean;
     vault: boolean;
     query: boolean;
@@ -4454,7 +4454,7 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
-        provider: "auto" | "browserbase" | "kernel" | "chrome";
+        provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "ask" | "deny";
       };
       [key: string]: {
@@ -4471,7 +4471,7 @@ export interface operations {
         provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "auto" | "browserbase" | "kernel" | "chrome";
+        provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "ask" | "deny";
       };
     };
@@ -6094,7 +6094,7 @@ export interface operations {
     body: never;
     answer: {
       keys: {
-        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "openbase" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
         kind: "tool" | "model" | "vault";
         label: string;
         unlocks: string[];
@@ -6618,7 +6618,7 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       browser?: {
-        provider?: "auto" | "browserbase" | "kernel" | "chrome";
+        provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "deny";
       };
       subagent?: {
@@ -6663,7 +6663,7 @@ export interface operations {
         provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider?: "auto" | "browserbase" | "kernel" | "chrome";
+        provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "deny";
       } | undefined;
     };
@@ -6677,7 +6677,7 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
-        provider: "auto" | "browserbase" | "kernel" | "chrome";
+        provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "ask" | "deny";
       };
       [key: string]: {
@@ -6694,7 +6694,7 @@ export interface operations {
         provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "auto" | "browserbase" | "kernel" | "chrome";
+        provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
         permission?: "allow" | "ask" | "deny";
       };
     };
