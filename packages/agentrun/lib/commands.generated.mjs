@@ -2311,6 +2311,26 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-secret-grants"
+    ],
+    "operationId": "getSecretGrants",
+    "method": "GET",
+    "path": "/settings/secret-grants",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The keys granted to agents' panes from 1Password: names and references, never a value"
+  },
+  {
+    "command": [
+      "local",
       "get-suggestion"
     ],
     "operationId": "getSuggestion",
