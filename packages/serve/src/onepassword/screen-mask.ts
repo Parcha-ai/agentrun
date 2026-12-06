@@ -164,11 +164,34 @@ function masked(text: string, forms: readonly string[]): string {
   return put(text, marks);
 }
 
+/** A select's options as a person is shown them: each masked and, where the mask makes two alike (lines that differ
+ *  only in values of one length), each later twin given its count, " (2)", or a higher one where that text is offered
+ *  already, as pi-pane-extension's distinctOptions does for pi's own picks. pi answers a pick by its text, so each shown
+ *  option must name one offered option: dialogAnswer finds the pick by its place here. Options the mask leaves alone
+ *  are as offered. */
+function shownOptions(options: readonly string[], given: readonly string[]): string[] {
+  const shown = options.map((option) => masked(option, given));
+  if (shown.every((one, i) => one === options[i])) return shown;
+  const taken = new Set(shown);
+  const seen = new Map<string, number>();
+  return shown.map((line) => {
+    const count = (seen.get(line) ?? 0) + 1;
+    seen.set(line, count);
+    if (count === 1) return line;
+    let n = count;
+    while (taken.has(`${line} (${n})`)) n += 1;
+    const option = `${line} (${n})`;
+    taken.add(option);
+    return option;
+  });
+}
+
 /** A person's answer to a dialog of pi's (pi-attach.ts), with what the mask hid put back, so pi gets an answer it can
  *  match: the dialog went out masked (lineMask), and the person picked or edited what they were shown.
  *
  *  - `select`: a value pi offered as an option, picked by its masked text, goes back as pi offered it (pi finds the
- *    option it offered by its text).
+ *    option it offered by its text). Two options the mask made alike were shown apart (shownOptions), and each goes
+ *    back as its own.
  *  - `editor`: a run of `*`s as long as a value the prefill held goes back as that value, when no other value the
  *    prefill held is as long (which of two the person kept could not be told).
  *
@@ -185,10 +208,11 @@ export function dialogAnswer(request: string, answer: Record<string, unknown>, v
     return answer;
   }
   if (asked?.method === "select" && Array.isArray(asked.options)) {
-    const options = asked.options.filter((option): option is string => typeof option === "string");
-    if (options.includes(value)) return answer;
-    const offered = options.find((option) => masked(option, given) === value);
-    return offered === undefined ? answer : { ...answer, value: offered };
+    const options = asked.options;
+    if (!options.every((option): option is string => typeof option === "string")) return answer;
+    // By its place among the options as shown, not the first whose mask reads so: two may mask alike.
+    const at = shownOptions(options, given).indexOf(value);
+    return at < 0 || options[at] === value ? answer : { ...answer, value: options[at] };
   }
   if (asked?.method === "editor" && typeof asked.prefill === "string") {
     const prefill = asked.prefill;
@@ -252,6 +276,12 @@ export function lineMask(values: () => readonly string[]): (line: string) => str
       return node;
     };
     const out = walk(parsed);
+    // A select's options, masked, kept apart where the mask makes two alike (dialogAnswer maps a pick back by place).
+    const asked = parsed as { type?: unknown; method?: unknown; options?: unknown } | null;
+    if (changed && asked?.type === "extension_ui_request" && asked.method === "select" && Array.isArray(asked.options)) {
+      const options = asked.options;
+      if (options.every((option): option is string => typeof option === "string")) (out as { options: string[] }).options = shownOptions(options, given);
+    }
     return changed ? JSON.stringify(out) : line;
   };
 }
