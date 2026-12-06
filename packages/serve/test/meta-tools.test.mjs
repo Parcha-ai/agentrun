@@ -25,7 +25,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { fillerTools, MAX_RESTARTS, suiteTools } = await import("../dist/runner/conformance/harness.js");
 const { deniedText } = await import("../dist/refusal-words.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(async () => {
@@ -295,7 +295,7 @@ async function paidRun(t, script, harness = HARNESSES[0]) {
   await server.agents.create({ id: "agent-1", name: "Paid" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   let sent = 0;
-  const search = { name: "search", replaySafe: false, run: async () => `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, new Response("{}", { status: 200 })))).status})` };
+  const search = { name: "search", replaySafe: false, run: async () => `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, { billed: true }))).kind})` };
   const asked = [];
   const spec = harness.specOf({ script, tools: { search, ...fillerTools() }, hooks: quiet });
   const loop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), runCap: { capUsd: () => undefined, modelOf: () => undefined, judged: (request) => void asked.push(request.spentUsd) } }), { restartLimit: MAX_RESTARTS });
@@ -339,7 +339,7 @@ test("under a cap with room for one paid search, a script's second search is ref
       replaySafe: false,
       run: async () => {
         try {
-          const text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, new Response("{}", { status: 200 })))).status})`;
+          const text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (sent++, { billed: true }))).kind})`;
           said.push(text);
           return text;
         } catch (error) {
@@ -638,6 +638,27 @@ test("capabilities.tools lists tools_search, tools_call and codemode: each with 
   }
   const { BOUND_TOOLS } = await import("../dist/tools.js");
   assert.ok(![TOOLS_SEARCH, TOOLS_CALL, CODEMODE].some((name) => BOUND_TOOLS.includes(name)), "none is a tool an agent may name");
+});
+
+test("codemode's description on a run with no shell says a script is where the run computes, and names the file tools that reach the run's folder", () => {
+  const described = (names) => metaTools({ tools: () => names.map((name) => tool(name, `The ${name} tool.`)), granted: async () => true, codemode: true, discovery: { search: false, call: false } }).find((one) => one.name === CODEMODE).description;
+  const NO_SHELL = /This run has no shell, so this is where it runs code: reshape JSON and CSV, sum, count and group, work out dates and percentages, parse text, or call a tool once per item of a list and keep only what matters\./;
+  // No computer: the file tools and no bash.
+  const none = described(["read", "write", "edit", "web_search"]);
+  assert.match(none, NO_SHELL, none);
+  assert.match(none, /It reads and writes the run's folder through `tools\.read` and `tools\.write`, and has no timers or network of its own\./, none);
+  assert.doesNotMatch(none, /files of its own/, none);
+  // A shell among its tools: no word on running code here; the files the same.
+  const shell = described(["bash", "read", "write"]);
+  assert.doesNotMatch(shell, /no shell/, shell);
+  assert.match(shell, /reads and writes the run's folder through `tools\.read` and `tools\.write`/, shell);
+  // One file tool: only what it does.
+  assert.match(described(["read", "web_search"]), /It reads the run's folder through `tools\.read`, and has no timers or network of its own\./);
+  assert.match(described(["write"]), /It writes files in the run's folder through `tools\.write`, and has no timers or network of its own\./);
+  // No file tool: no files at all.
+  const bare = described(["web_search", "web_fetch"]);
+  assert.match(bare, NO_SHELL, bare);
+  assert.match(bare, /It has no timers, network or files of its own: only the tools\./, bare);
 });
 
 test("codemode's description names functions a script can call: the run's own tool names as `tools.<name>`, with the harness prefix said to be left off", async () => {

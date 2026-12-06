@@ -28,11 +28,13 @@ Of 31 rows (27 vendors; Google, Fly.io, Beam and boxes.dev have two rows each): 
 Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src/instabox.ts`), Northflank's
 (`src/northflank.ts`) and Freestyle's (`src/freestyle.ts`, a dial sandbox), hosted sandboxes whose unverified facts
 wait on their live runs. Maritime's row came after that count, built (`src/maritime.ts`, a dial sandbox whose
-unverified facts wait on its live run).
+unverified facts wait on its live run), and so did Archil's (`src/archil.ts`, a sandbox alone whose unverified facts
+wait on its live run).
 
 | Vendor | Rents | Fit | Size (estimate) | Shared pieces it would use |
 | --- | --- | --- | --- | --- |
 | [Alibaba Cloud AgentBay](https://www.alibabacloud.com/help/en/agentbay/developer-reference/core-concept) | sessions of a cloud desktop, browser or phone | blocked (`exec`: no two-way exec stream) | 800-1200 outside the adapter | none |
+| [Archil Sandboxes](https://www.npmjs.com/package/disk) | persistent microVMs that pause with their memory | built (`src/archil.ts`, a sandbox alone from the box image: exec over the SDK's process API, the argv passed as environment variables, stdout and stderr apart; the run's folder the shared Archil mount by the image's helper with the run's token (mount kind `archil`); a run's park pauses it and attach resumes it (`parks: "pause"`); live in aws-us-east-1 2026-12-03) | 441, built | [backstopAt][bs], [prepareImage][pi] |
 | [AWS Bedrock AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-how-it-works.html) | a microVM per runtime session, arm64 | needs a workaround (exec through a relay of ours in the image) | 500-700, plus a relay of about 150 | [packed labels][pl], [prepareImage][pi] |
 | [Azure Container Apps Sandboxes](https://learn.microsoft.com/en-us/azure/container-apps/sandboxes-overview) | microVMs in a regional sandbox group | blocked (`exec`: no two-way exec stream) | 250-350, plus a relay | [prepareImage][pi] |
 | [Baseten Sandboxes](https://docs.baseten.co/sandboxes/overview.md) | microVMs | needs a workaround (the desktop image needs Baseten's sandbox API server as its entrypoint, a layer of ours) | 260-280 | [framedExec][fe], [prepareImage][pi] |
@@ -84,6 +86,29 @@ provider spec.
   [exec shapes](PROVIDERS.md#exec-shapes-that-work), at about 800-1200 lines.
 - **Open:** ours, dial-out ([below](#what-would-change-a-row)). The vendor's: whether `linux_latest` runs commands as
   root (unverified), a streaming process tool.
+
+### Archil Sandboxes
+
+- **Rents:** persistent microVMs from an OCI image, 1 to 32 vCPU and 256 to 65536 MiB, in one of Archil's regions
+  (the `disk` SDK 1.15.1, `sandboxes.create`), which pause with their memory and resume with their processes. Archil's
+  GCP region has none.
+- **Exec:** `sandbox.run(command, { env, collectOutput: false })` starts a shell command with stdout and stderr as two
+  streams, stdin and its end, a kill and an exit code. The argv goes in as `AGENTRUN_ARGV_<n>` environment variables and
+  the command execs them, so no argument is ever quoted into the shell. Archil ends what an exec started when the exec
+  exits attached, so the host reads the exit off a mark and detaches first.
+- **Mount:** the run's folder is the shared `archil` mount kind, made by the box image's root helper with the run's own
+  token. Archil's native mount is not used: its client's token, readable by root in the box, reaches the disk's other
+  folders.
+- **Labels and lifetime:** 32 labels, values of 1 to 63 letters, digits and `._-`, so the adapter packs them; the
+  listing is read whole and filtered on the name prefix and the labels. `maxTtlSeconds` is the backstop (`onTimeout`
+  delete) and the idle TTL is 0 (off); the janitor ends a sandbox at its deadline by stop, then delete. A request with
+  no way out (network `none`, no Archil mount) adds Archil's egress deny under the computer's own fence.
+- **Parking:** a run's park pauses the sandbox (2.7 s live) and the resume's attach runs it again (0.3 s), its
+  processes as they were. A sandbox Archil stopped is gone to attach and replaced.
+- **Prices:** $0.055 a vCPU-hour and $0.020 a GiB-hour, list ([pricing](https://archil.com/pricing),
+  [billing](https://docs.archil.com/administration/billing)); serve uses them when no setting names a price.
+- **Built:** `src/archil.ts`, key `ARCHIL_API_KEY` and the `archilRegion` setting. Its tests run on a fake SDK slice;
+  its conformance module adds `archil.pause-resume` and `archil.leftovers` to the shared mount cases.
 
 ### AWS Bedrock AgentCore Runtime
 

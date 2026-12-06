@@ -14,6 +14,9 @@ export const NO_COST_WORDS_ENV = "AGENTRUN_NO_COST_WORDS";
 /** On an API-only server, a workspace's per_run MCP server saved at any public https origin, not only the operator's MCP
  *  origins (api-only.ts apiOnlyMcpSave; the serve README's API-only section). */
 export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS";
+/** The MCP endpoint's computer tools (mcp-computers.ts): off by default, since until each account has an egress tier of
+ *  its own they hand any token a computer on the operator's provider accounts. */
+export const MCP_COMPUTERS_ENV = "AGENTRUN_MCP_COMPUTERS";
 
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const MEANS = {
@@ -23,6 +26,7 @@ const MEANS = {
   [WEB_JEV_OFF_ENV]: ["the web tools run without Jev", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
+  [MCP_COMPUTERS_ENV]: ["the MCP endpoint's computer tools start computers on this server's providers for any caller with a token", "the MCP endpoint has no computer tools"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
 /** Whether `env` turns setting `name` on: `1` or `true` on; unset, empty, `0` or `false` off. Any other value is refused
@@ -34,6 +38,23 @@ export function switchFrom(name: keyof typeof MEANS, env: NodeJS.ProcessEnv = pr
   if (given === "" || given === "0" || given === "false") return false;
   const [on, off] = MEANS[name] as readonly [string, string?];
   throw new TypeError(`${name} is 1 (${on}) or 0${off === undefined ? "" : ` (${off})`}, not ${JSON.stringify(env[name])}`);
+}
+
+/** Where a server says it is reached at a public URL: AGENTRUN_PUBLIC_URL, else Render's RENDER_EXTERNAL_URL (cli.ts). */
+export const PUBLIC_URL_ENVS = ["AGENTRUN_PUBLIC_URL", "RENDER_EXTERNAL_URL"] as const;
+
+/** Why `env` says its server serves others, in words that name the variable: API-only (AGENTRUN_API_ONLY on), or
+ *  reached at a public URL (PUBLIC_URL_ENVS); undefined when it says neither. Read where the person's own machine is
+ *  reached as the server's user (a local native run at its claim, a local source's capture), to word the refusal the
+ *  shared rule decides (serves-others-refusal.ts). An API-only value that is neither on nor off reads as on. */
+export function servesOthersWhy(env: NodeJS.ProcessEnv): string | undefined {
+  try {
+    if (switchFrom(API_ONLY_ENV, env)) return `${API_ONLY_ENV} is on`;
+  } catch {
+    return `${API_ONLY_ENV} is set to a value that is neither on nor off`;
+  }
+  const named = PUBLIC_URL_ENVS.find((name) => (env[name]?.trim() ?? "") !== "");
+  return named ? `${named} is set` : undefined;
 }
 
 /** Whether Jev is off for the web tools under `env`: AGENTRUN_WEB_JEV_OFF on. The CLI refuses any other value at start;

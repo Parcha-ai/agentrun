@@ -8,7 +8,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { harnessModelKeys } from "../dist/adapters.js";
-import { chooseModel, harnessRuns, hostModel, MODEL_KEYS, providerModels } from "../dist/model.js";
+import { chooseModel, harnessRuns, hostModel, MODEL_KEYS, providerModels, runModels } from "../dist/model.js";
 import { readingOf } from "../dist/server.js";
 import { agent, client, FAUX, follow, launchFor, printed, responsesEndpoint, scratch, serve, withEnv } from "./support.mjs";
 import { fileURLToPath } from "node:url";
@@ -30,11 +30,11 @@ const keyed = (...ids) => Object.fromEntries(MODEL_KEYS.filter((row) => ids.incl
 test("with no AGENT_MODEL a provider's key gives the default: anthropic, then openai, then openrouter; a harness takes only a key it runs on; AGENT_MODEL wins", () => {
   assert.equal(hostModel({}), undefined);
   assert.equal(hostModel(keyed("anthropic", "openai", "openrouter")), "anthropic/claude-sonnet-5-5");
-  assert.equal(hostModel(keyed("openai", "openrouter")), "openai/gpt-6.1-sol");
-  assert.equal(hostModel(keyed("openrouter")), "openrouter/openai/gpt-6.1-sol", "pi's on OpenRouter: on its bearer route (model.ts)");
+  assert.equal(hostModel(keyed("openai", "openrouter")), "openai/gpt-6.1-terra");
+  assert.equal(hostModel(keyed("openrouter")), "openrouter/openai/gpt-6.1-terra", "pi's on OpenRouter: on its bearer route (model.ts)");
   assert.equal(hostModel({ ...keyed("anthropic"), AGENT_MODEL: "openai/gpt-6-luna" }), "openai/gpt-6-luna", "the host's own default wins");
   assert.equal(hostModel(keyed("anthropic"), "fast"), "anthropic/claude-sonnet-5-5", "a tier with no model of its own takes the default");
-  assert.equal(hostModel(keyed("anthropic", "openai"), "default", "codex"), "openai/gpt-6.1-sol", "codex runs OpenAI's models");
+  assert.equal(hostModel(keyed("anthropic", "openai"), "default", "codex"), "openai/gpt-6.1-terra", "codex runs OpenAI's models");
   assert.equal(hostModel(keyed("anthropic", "openai"), "default", "claude-agent"), "anthropic/claude-sonnet-5-5");
   assert.equal(hostModel(keyed("openai", "openrouter"), "default", "claude-agent"), "anthropic/claude-sonnet-5.5", "claude-agent runs Anthropic's, through OpenRouter on its key");
   assert.equal(hostModel(keyed("openai"), "default", "claude-agent"), undefined, "claude-agent runs Anthropic's only");
@@ -52,7 +52,7 @@ test("the host's model counts for a harness only when that harness runs it: clau
   // A provider's id runs on its own harness and on pi only.
   assert.equal(hostModel({ AGENT_MODEL: "openai/gpt-6-luna" }, "default", "claude-agent"), undefined);
   assert.equal(hostModel({ AGENT_MODEL: "openai/gpt-6-luna" }, "default", "codex"), "openai/gpt-6-luna");
-  assert.equal(hostModel({ AGENT_MODEL: "anthropic/claude-opus-5-5", ...keyed("openai") }, "default", "codex"), "openai/gpt-6.1-sol");
+  assert.equal(hostModel({ AGENT_MODEL: "anthropic/claude-opus-5-5", ...keyed("openai") }, "default", "codex"), "openai/gpt-6.1-terra");
   assert.equal(hostModel({ AGENT_MODEL: "anthropic/claude-opus-5-5", ...keyed("openai") }, "default", "claude-agent"), "anthropic/claude-opus-5-5");
   assert.equal(hostModel({ AGENT_MODEL: "anthropic/claude-opus-5-5", ...keyed("openai") }), "anthropic/claude-opus-5-5", "pi runs any");
   // A tier's own model the harness can't run is skipped, never an error: the default stands in.
@@ -74,12 +74,12 @@ test("behind a gateway, codex takes AGENT_MODEL as the gateway's own string, wha
 test("opencode runs the models codex runs, OpenAI's, OpenRouter's or the gateway's: an OpenAI key gives it its default, and another provider's model is skipped for it", () => {
   // OpenCode's model requests go where codex's do (provider.ts' providerFor): OpenAI with its key, OpenRouter with its
   // key, or the gateway.
-  assert.equal(hostModel(keyed("anthropic", "openai"), "default", "opencode"), "openai/gpt-6.1-sol", "an OpenAI key's default");
-  assert.equal(hostModel(keyed("anthropic", "openrouter"), "default", "opencode"), "openai/gpt-6.1-sol", "OpenRouter's key alone: codex's route");
+  assert.equal(hostModel(keyed("anthropic", "openai"), "default", "opencode"), "openai/gpt-6.1-terra", "an OpenAI key's default");
+  assert.equal(hostModel(keyed("anthropic", "openrouter"), "default", "opencode"), "openai/gpt-6.1-terra", "OpenRouter's key alone: codex's route");
   assert.equal(hostModel(keyed("anthropic"), "default", "opencode"), undefined, "no OpenAI or OpenRouter key: none");
   assert.equal(hostModel({ AGENT_MODEL: "gpt-6-luna", AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", ...keyed("anthropic") }, "default", "opencode"), "gpt-6-luna", "the gateway's own id");
   assert.equal(hostModel({ AGENT_MODEL: "openai/gpt-6-luna" }, "default", "opencode"), "openai/gpt-6-luna");
-  assert.equal(hostModel({ AGENT_MODEL: "anthropic/claude-opus-5-5", ...keyed("openai") }, "default", "opencode"), "openai/gpt-6.1-sol", "an Anthropic AGENT_MODEL is skipped for the OpenAI key's default");
+  assert.equal(hostModel({ AGENT_MODEL: "anthropic/claude-opus-5-5", ...keyed("openai") }, "default", "opencode"), "openai/gpt-6.1-terra", "an Anthropic AGENT_MODEL is skipped for the OpenAI key's default");
   assert.equal(hostModel({ AGENT_MODEL: "anthropic/claude-opus-5-5" }, "default", "opencode"), undefined, "an Anthropic AGENT_MODEL alone: none");
   assert.deepEqual(MODEL_KEYS.find((row) => row.id === "openai").harnesses, ["pi", "codex", "opencode"], "the OpenAI key runs pi, codex and opencode");
   // Guard (#1571): behind a gateway, opencode runs the gateway's model id as given, as codex does, a namespaced one and one
@@ -119,9 +119,19 @@ test("with no model here, the refusal says what a person does: a model key in Se
 test("on a gateway that takes bare ids, a key's default goes as the same model named does; AGENT_MODEL goes as configured", async () => {
   const gateway = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_GATEWAY_IDS: "bare", OPENAI_API_KEY: "not-a-secret" };
   const keyed = await chooseModel(gateway, undefined);
-  assert.deepEqual(keyed, await chooseModel(gateway, "openai/gpt-6.1-sol"));
-  assert.deepEqual(keyed, { model: { provider: "agent-model", modelId: "gpt-6.1-sol" }, namedProvider: "openai" });
+  assert.deepEqual(keyed, await chooseModel(gateway, "openai/gpt-6.1-terra"));
+  assert.deepEqual(keyed, { model: { provider: "agent-model", modelId: "gpt-6.1-terra" }, namedProvider: "openai" });
   assert.deepEqual((await chooseModel({ ...gateway, AGENT_MODEL: "openai/gpt-6.1-sol" }, undefined)).model.modelId, "openai/gpt-6.1-sol", "an operator's AGENT_MODEL goes as configured");
+});
+
+// A model named on the gateway's own provider (`agent-model/<id>`, the id capabilities' models.default gives) names no
+// vendor: the provider before the id is serve's routing prefix, never a model's maker. Its wire and price are read from the
+// id itself, as AGENT_MODEL's are, so a Claude model goes on Messages (gatewayWire), where the gateway reads its prompt cache.
+test("on a gateway, a model named on the gateway's own provider names no vendor: a Claude model goes on Messages", async () => {
+  const gateway = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_GATEWAY_IDS: "bare", AGENT_MODEL_API_KEY: "not-a-secret" };
+  assert.deepEqual(await chooseModel(gateway, "agent-model/claude-sonnet-5-5"), { model: { provider: "agent-model", modelId: "claude-sonnet-5-5" } });
+  const { models } = await runModels(gateway, "agent-model/claude-sonnet-5-5");
+  assert.equal(models.getModel("agent-model", "claude-sonnet-5-5")?.api, "anthropic-messages");
 });
 
 test("behind a gateway, a run that holds the gateway's key alone takes the model the server's keys give, as the server chooses it: pi's and codex's, at each tier, bare ids too; a tier the host names keeps its own", async () => {
@@ -130,7 +140,7 @@ test("behind a gateway, a run that holds the gateway's key alone takes the model
   // keys give, from the server (AGENTRUN_SERVE_DEFAULT_MODEL), never the key that gives it.
   for (const extra of [{}, { AGENT_MODEL_GATEWAY_IDS: "bare" }, { AGENT_MODEL_FAST: "fast-1" }]) {
     const served = { ...gateway, ...extra, OPENAI_API_KEY: fakeKey("openai") };
-    const run = { ...gateway, ...extra, AGENTRUN_SERVE_DEFAULT_MODEL: "openai/gpt-6.1-sol" };
+    const run = { ...gateway, ...extra, AGENTRUN_SERVE_DEFAULT_MODEL: "openai/gpt-6.1-terra" };
     for (const harness of ["pi", "codex"]) {
       for (const tier of ["default", "fast", "strong"]) {
         const chosen = await chooseModel(served, undefined, tier, harness);
@@ -225,7 +235,7 @@ test("a model key saved with no restart: a server with none says no model runs a
   const value = made();
   // OpenAI's key: a save does not check it with its provider (key-check.ts' NOT_CHECKED), so this reaches no network.
   assert.equal((await api("PUT", "/settings/tool-keys/openai", { values: { OPENAI_API_KEY: value } })).status, 204);
-  const model = "openai/gpt-6.1-sol";
+  const model = "openai/gpt-6.1-terra";
   assert.deepEqual(await models(), { source: "gateway", route_prefix: "agent-model", fast: `agent-model/${model}`, default: `agent-model/${model}`, strong: `agent-model/${model}`, ready: true, needs: null, priced: true }, "no restart");
   const offered = (await api("GET", "/capabilities")).body.harnesses.filter((harness) => harness.available).map((harness) => harness.id);
   const row = (await api("GET", "/settings/tool-keys")).body.keys.find((key) => key.id === "openai");

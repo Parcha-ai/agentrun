@@ -6,7 +6,7 @@ import { RunHeader } from "./RunHeader";
 import { RunsList } from "./RunsList";
 import { StatusBadge } from "./StatusBadge";
 import { failedWith, recorded, runFixture } from "@/fixtures";
-import { verdictOf, type RunGraph } from "@/lib/runGraph";
+import { verdictOf, type RunGraph } from "@/workflow-ui/lib/runGraph";
 import type { Run } from "@/lib/v2";
 import { NO_MESSAGES } from "@/lib/runState";
 import { NO_ANSWER } from "@/lib/viewing";
@@ -14,6 +14,14 @@ import { NO_ANSWER } from "@/lib/viewing";
 describe("StatusBadge", () => {
   it("reads a paused workflow run as Paused", () => {
     expect(renderToStaticMarkup(createElement(StatusBadge, { run: { status: "paused", state: "idle", kind: "workflow" } }))).toContain("Paused");
+  });
+  it("reads a run working with no live turn as Between turns, its icon still; a turn at work turns", () => {
+    const between = renderToStaticMarkup(createElement(StatusBadge, { run: { status: "working", state: "idle", kind: "agentic" } }));
+    expect(between).toContain("Between turns");
+    expect(between).not.toContain("animate-spin");
+    const working = renderToStaticMarkup(createElement(StatusBadge, { run: { status: "working", state: "working", kind: "agentic" } }));
+    expect(working).toContain("Working");
+    expect(working).toContain("animate-spin");
   });
   it("reads a recorded escalated run as Escalated, in the runs list and the run's header, never Failed", () => {
     const { run } = failedWith("escalated");

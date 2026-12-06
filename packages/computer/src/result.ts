@@ -18,6 +18,9 @@ export type ComputerErrorCode =
 	// testConnection's: a key the vendor refused, and a vendor not reached.
 	| "unauthorized"
 	| "unreachable"
+	// No daemon binary on this machine where the provider reads it (an unbuilt checkout, a broken install): never the
+	// vendor's doing, and no retry finds one.
+	| "no_daemon"
 	// The vendor answered with a failure of its own (its API, its CLI, its device): `vendor` names which.
 	| "vendor";
 

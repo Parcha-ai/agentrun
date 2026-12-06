@@ -13,13 +13,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
+const { KINDS, WORKFLOW_SESSION } = await import("../dist/runner/journal-kinds.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
 const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { createWorkflowExtension } = await import("../dist/workflow/task.js");
 
 const TIMING = { leaseMs: 1_000, renewEveryMs: 250, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
 /** Long enough for the runner to hand a command row to the loop (it polls every commandPollMs, 30 ms). */
@@ -46,6 +50,21 @@ const twoNodes = () => ({
   ] },
 });
 
+/** Two model nodes side by side in a `parallel`: `left` submits at once, `right` tries a tool, then submits. */
+const twoBranches = () => ({
+  v: 2, name: "branches",
+  schemas: {
+    In: { type: "object", required: ["question"], properties: { question: { type: "string" } } },
+    N: { type: "object", required: ["n"], properties: { n: { type: "number" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "N", path: "right" },
+  root: { node: "parallel", label: "both", branches: [
+    { node: "extract", label: "left", instructions: "LEFT-NODE: answer one.", out: "N", as: "left" },
+    { node: "extract", label: "right", instructions: "RIGHT-NODE: answer two.", out: "N", as: "right" },
+  ] },
+});
+
 const sse = (events) => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 const toolUse = (model, name, input) => sse([
   { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
@@ -56,24 +75,42 @@ const toolUse = (model, name, input) => sse([
   { type: "message_stop" },
 ]);
 
-/** The scripted origin: each request is counted under its step ("first.1", "first.2", "second.1"); `hold(step)` makes
- *  the next request of that step wait until `release(step)`, and `arrived(step)` resolves once one has. */
-function scriptedOrigin() {
-  const counts = { "first.1": 0, "first.2": 0, "second.1": 0 };
+/** twoNodes' requests: the first node's tool call and its submit, then the second node's submit. */
+const TWO_NODES = {
+  steps: ["first.1", "first.2", "second.1"],
+  stepOf: (text) => (text.includes("SECOND-NODE") ? "second.1" : text.includes("tool_result") ? "first.2" : "first.1"),
+  answer: (step, model) => (step === "first.1" ? toolUse(model, "look_around", {}) : toolUse(model, "submit", { n: step === "first.2" ? 1 : 2 })),
+};
+
+/** twoBranches' requests: the left node's submit, the right node's tool call and its submit. */
+const BRANCHES = {
+  steps: ["left.1", "right.1", "right.2"],
+  stepOf: (text) => (text.includes("LEFT-NODE") ? "left.1" : text.includes("tool_result") ? "right.2" : "right.1"),
+  answer: (step, model) => (step === "right.1" ? toolUse(model, "look_around", {}) : toolUse(model, "submit", { n: step === "left.1" ? 1 : 2 })),
+};
+
+/** The scripted origin: each request is counted under its step (TWO_NODES: "first.1", "first.2", "second.1"); `hold(step)`
+ *  makes the next request of that step wait until `release(step)` (or until its sender gives up on it), and
+ *  `arrived(step)` resolves once one has. */
+function scriptedOrigin(script = TWO_NODES) {
+  const counts = Object.fromEntries(script.steps.map((step) => [step, 0]));
   const held = new Map();
   const arrivals = new Map();
-  const stepOf = (text) => (text.includes("SECOND-NODE") ? "second.1" : text.includes("tool_result") ? "first.2" : "first.1");
   const fetch = async (_url, init = {}) => {
     const text = String(init.body ?? "{}");
     const body = JSON.parse(text);
-    const step = stepOf(text);
+    const step = script.stepOf(text);
     counts[step] += 1;
     arrivals.get(step)?.resolve();
-    // Held until release(step) resolves the gate (and lets it go); a request sent after that is not held.
+    // Held until release(step) resolves the gate (and lets it go); a request sent after that is not held. A request its
+    // sender aborts while held ends as an aborted fetch does.
     const gate = held.get(step);
-    if (gate) await gate.promise;
-    if (step === "first.1") return toolUse(body.model, "look_around", {});
-    return toolUse(body.model, "submit", { n: step === "first.2" ? 1 : 2 });
+    if (gate) {
+      const signal = init.signal;
+      await Promise.race([gate.promise, new Promise((resolve) => signal?.addEventListener("abort", resolve, { once: true }))]);
+      if (signal?.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
+    }
+    return script.answer(step, body.model);
   };
   const defer = () => {
     let resolve;
@@ -89,9 +126,17 @@ function scriptedOrigin() {
   };
 }
 
-/** run-1, a workflow run of twoNodes under a cap of $100 (room for every hold), on a runner whose model nodes go to
- *  `origin`. */
-async function worldWith(t, origin) {
+/** The one provider every tier of the runner's runs goes to: `origin`, priced at PRICED. */
+const providerTo = (origin) => () => ({
+  modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"p"}`,
+  policy: anthropicPolicy({ model: "faux-priced", tools: [] }),
+  price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6,
+  capModel: PRICED, fetch: origin.fetch,
+});
+
+/** run-1, a workflow run of `workflow` (twoNodes) under a cap of $100 (room for every hold), on a runner whose model nodes
+ *  go to `origin`, its loop made with `loopOptions`, each claim's spec passed through `specWith` (as it is, by default). */
+async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, specWith = (specOf) => specOf) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -103,16 +148,81 @@ async function worldWith(t, origin) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: twoNodes() } });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
-  const providerOf = () => ({
-    modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"p"}`,
-    policy: anthropicPolicy({ model: "faux-priced", tools: [] }),
-    price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6,
-    capModel: PRICED, fetch: origin.fetch,
-  });
-  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf })), name: "runner-a", ...TIMING });
+  const providerOf = providerTo(origin);
+  runner = startRunner({ store, createLoop: createWorkflowLoop(specWith(workflowSpecOf({ store, providerOf })), loopOptions), name: "runner-a", ...TIMING });
   return { server, store };
+}
+
+/** A gate on the commits of the run's model booking: armed, each commit it makes on the claim's Harness (a request's
+ *  runner.turn, as its afterRequest writes it) waits before it reaches the Harness until the gate opens, as a booking
+ *  still under way does. `reached()` resolves once one waits. The workflow's own commits never pass it. */
+function bookingGate() {
+  let gate;
+  let reached;
+  return {
+    arm() { gate = Promise.withResolvers(); reached = Promise.withResolvers(); },
+    reached: () => reached.promise,
+    open() { gate?.resolve(); gate = undefined; },
+    /** workflowSpecOf's specs, each handing the booking (harnessReady) a Harness whose commit passes the gate. */
+    specWith: (specOf) => async (claim, run) => {
+      const spec = await specOf(claim, run);
+      const pass = async () => {
+        if (!gate) return;
+        reached.resolve();
+        await gate.promise;
+      };
+      const gated = (harness) => new Proxy(harness, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target);
+          if (typeof value !== "function") return value;
+          if (property !== "commit") return value.bind(target);
+          return async (...args) => { await pass(); return value.apply(target, args); };
+        },
+      });
+      return { ...spec, harnessReady: (harness, context) => spec.harnessReady(gated(harness), context) };
+    },
+  };
+}
+
+/** The workflow extension (workflowsOf) telling, once, when its task's engine has taken a pause (`taken`: a stop's "pause"
+ *  first answers "paused") and when the loop first hands its task a person's stop (`cancelAsked`: its first "cancel"). */
+function pauseTakenSeen() {
+  const taken = Promise.withResolvers();
+  const cancelAsked = Promise.withResolvers();
+  const workflowsOf = (host) => {
+    const real = createWorkflowExtension(host);
+    return {
+      ...real,
+      stop: async (harness, key, action, context, source) => {
+        if (action === "cancel") cancelAsked.resolve();
+        const answer = await real.stop(harness, key, action, context, source);
+        if (action === "pause" && answer === "paused") taken.resolve();
+        return answer;
+      },
+    };
+  };
+  return { taken: taken.promise, cancelAsked: cancelAsked.promise, workflowsOf };
+}
+
+/** Every entry of the run's journal on `conversationId`, oldest first. */
+async function entriesOf(server, conversationId) {
+  const reads = server.readJournal("run-1");
+  const out = [];
+  for (let cursor; ; ) {
+    const page = await reads.scanEntries({ conversationId, order: "ascending" }, 500, cursor, BACKGROUND_CONTEXT);
+    out.push(...page.items);
+    if (page.next === undefined) return out;
+    cursor = page.next;
+  }
+}
+
+/** The turns the run's model session has booked (its runner.turn records), as its journal holds them now. */
+async function bookedTurns(server) {
+  const named = (await entriesOf(server, ROOT_CONVERSATION_ID)).find((entry) => entry.kind === KINDS.sessionKey && entry.data?.key === WORKFLOW_SESSION);
+  if (!named) return [];
+  return (await entriesOf(server, named.data.conversation)).filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data.turn);
 }
 
 /** The run's row once `done` holds, or a failure naming what it was. */
@@ -127,6 +237,18 @@ async function rowWhen(server, done, what, ms = 30_000) {
 }
 const pausedRow = (row) => row.state === "parked" && row.runner === null;
 const endedRow = (row) => ["ended", "failed", "stopped"].includes(row.state) && row.runner === null;
+/** The run's row once `done` holds, else as it is `ms` from now: for a test whose wait running out is part of what it
+ *  shows (a run claimed again and again). */
+async function rowWithin(server, done, ms) {
+  const from = Date.now();
+  for (;;) {
+    const row = await server.runs.get("run-1");
+    if (done(row) || Date.now() - from > ms) return row;
+    await sleep(20);
+  }
+}
+/** How many agentrun.pause entries the run's root holds. */
+const pauseEntries = async (server) => (await entriesOf(server, ROOT_CONVERSATION_ID)).filter((entry) => entry.kind === KINDS.pause).length;
 /** A pause or resume row, as the server writes it (runs-over-store.ts pauseOrResume). */
 const send = (server, kind) => server.command("run-1", { kind, body: {} });
 
@@ -191,6 +313,73 @@ test("a pause during a model node: the request in flight finishes and is booked 
   assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
 });
 
+// The request in flight at the pause answers, and its node goes on to its next request, where the pause lands; the engine
+// takes the pause while the answered request's booking (its afterRequest's runner.turn) is still under way. The claim
+// waits for that booking before it closes its Harness and parks, as the run's end does: the request is booked on the claim
+// that sent it, never left for the resume's claim to book from what this one handed on.
+test("a pause the engine takes while the request that answered before it is still being booked: the claim that parks books it, and the resume books nothing of it again", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.1");
+  const arrived = origin.arrived("first.1");
+  const gate = bookingGate();
+  const { taken, workflowsOf } = pauseTakenSeen();
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf }, gate.specWith);
+  t.after(() => gate.open());
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  gate.arm();
+  origin.release("first.1");
+  await gate.reached();
+  await taken;
+  // The engine has taken the pause with the booking held: the claim has its Harness to close and the run to park. The
+  // booking ends well inside the bound a claim waits for its bookings (CLOSE_MS, 2 s).
+  await sleep(300);
+  const booking = await server.runs.get("run-1");
+  assert.equal(booking.state, "running", `the claim waits for the booking before it parks: ${JSON.stringify({ state: booking.state, summary: booking.summary })}`);
+  gate.open();
+  await rowWhen(server, pausedRow, "the run parks, paused");
+  assert.deepEqual(await bookedTurns(server), [1], "the request that answered before the pause is booked by the claim that parked");
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 0, "second.1": 0 });
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(await bookedTurns(server), [1, 2, 3], "each request booked once");
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+// A person's stop that comes while the claim waits for its bookings, after the engine took the pause and before the claim
+// parks: the stop ends the run in that claim. Parked instead, the stop would wait for another claim to take it, and the
+// run would carry a pause entry it never stood at.
+test("a stop that comes while a pause's claim waits for its bookings: the run ends stopped in that claim, with no pause entry written", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.1");
+  const arrived = origin.arrived("first.1");
+  const gate = bookingGate();
+  const { taken, cancelAsked, workflowsOf } = pauseTakenSeen();
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf }, gate.specWith);
+  t.after(() => gate.open());
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  gate.arm();
+  origin.release("first.1");
+  await gate.reached();
+  await taken;
+  // The claim waits for the held booking (CLOSE_MS, 2 s, at most); the stop reaches it meanwhile (the loop hands it to
+  // the task as a cancel), then the booking ends.
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await cancelAsked;
+  gate.open();
+  const row = await rowWithin(server, endedRow, 100 * TIMING.pollMs);
+  // A claim that parks writes a pause entry: none means the claim that took the pause ended the run.
+  const entries = await pauseEntries(server);
+  assert.equal(entries, 0, `the claim did not park on the pause: ${entries} pause entries (${JSON.stringify({ state: row.state, runner: row.runner, epoch: row.epoch })})`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(await bookedTurns(server), [1], "the request that answered before the pause is booked once");
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 0, "second.1": 0 }, "nothing more was sent");
+});
+
 test("a pause sent before the run starts: it parks with no request sent, and a resume runs it whole", async (t) => {
   const origin = scriptedOrigin();
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-early-"));
@@ -203,11 +392,7 @@ test("a pause sent before the run starts: it parks with no request sent, and a r
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
   await send(server, "pause");
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  const providerOf = () => ({
-    modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"p"}`,
-    policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6, capModel: PRICED, fetch: origin.fetch,
-  });
-  const runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf })), name: "runner-a", ...TIMING });
+  const runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: providerTo(origin) })), name: "runner-a", ...TIMING });
   t.after(async () => {
     await runner.close();
     await store.close().catch(() => {});
@@ -244,4 +429,324 @@ test("paused stays paused: a raise that wakes it is taken, and the run parks aga
   const ended = await rowWhen(server, endedRow, "the resumed run ends");
   assert.equal(ended.state, "ended");
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+});
+
+// A person's stop (the row POST /runs/{id}/stop writes) wakes a paused run like any row. The claim that takes it ends the
+// run stopped and never parks it again: a claim that parked it would leave the stop untaken, and the run would be claimed
+// again at every poll, each claim writing one more pause entry, for as long as the runner runs. Read over 200 of the
+// runner's polls (20 ms here) after the stop is sent.
+test("a stop sent to a run a pause parked: the claim it wakes ends the run stopped, and the run keeps its one pause entry", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const { server } = await worldWith(t, origin);
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const parked = await rowWhen(server, pausedRow, "the run parks, paused");
+  assert.equal(await pauseEntries(server), 1, "the pause parked the run once");
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  const row = await rowWithin(server, endedRow, 100 * TIMING.pollMs);
+  const entries = await pauseEntries(server);
+  assert.equal(entries, 1, `no claim parked the run again: ${entries} pause entries, its epoch ${parked.epoch} -> ${row.epoch} (${JSON.stringify({ state: row.state, runner: row.runner })})`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  // A claim moves the run's epoch one, and its end (the run's release) one more: one claim took the stop (two at most, if
+  // the first is lost on the test's 1 s lease), never the claim after claim of a run parked again.
+  assert.ok(row.epoch - parked.epoch <= 4, `one claim took the stop: epoch ${parked.epoch} -> ${row.epoch}`);
+  await sleep(100 * TIMING.pollMs);
+  const later = await server.runs.get("run-1");
+  assert.deepEqual([await pauseEntries(server), later.epoch, later.state], [1, row.epoch, "stopped"], "no claim since: still one pause entry");
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "nothing more was sent");
+});
+
+/** Waits for each of `steps` to reach the origin; a run that ends first fails it. */
+async function arrivedAll(server, arrivals, what) {
+  let done = false;
+  const all = Promise.all(arrivals).then(() => void (done = true));
+  await Promise.race([all, rowWhen(server, () => done, what)]);
+  await all;
+}
+
+test("a pause while two model nodes run side by side: the request in flight finishes and is booked once, the other node's next request waits unsent until the resume, and each request is sent once", async (t) => {
+  const origin = scriptedOrigin(BRANCHES);
+  origin.hold("left.1");
+  origin.hold("right.1");
+  const arrivals = [origin.arrived("left.1"), origin.arrived("right.1")];
+  const { server } = await worldWith(t, origin, twoBranches());
+  await arrivedAll(server, arrivals, "both nodes' first requests reach the origin");
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  // The right node's answer lets it go on to its next request, where the pause lands; the left node's request is still
+  // in flight, so the run is not paused yet.
+  origin.release("right.1");
+  await sleep(DELIVERED_MS);
+  const draining = await server.runs.get("run-1");
+  assert.equal(draining.state, "running", `the left node's request is still in flight: ${JSON.stringify({ state: draining.state, summary: draining.summary })}`);
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 0 }, "the right node's next request waits unsent");
+  origin.release("left.1");
+  await rowWhen(server, pausedRow, "the run parks, paused, once the left node's request has finished");
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 0 }, "nothing more was sent while paused");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 1 }, "each request once: the one in flight at the pause was not sent again");
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a resume sent while the pause waits for a request in flight: the run parks once that request has finished, the resume wakes it, and it ends with each request sent once", async (t) => {
+  const origin = scriptedOrigin(BRANCHES);
+  origin.hold("left.1");
+  origin.hold("right.1");
+  const arrivals = [origin.arrived("left.1"), origin.arrived("right.1")];
+  const { server } = await worldWith(t, origin, twoBranches());
+  await arrivedAll(server, arrivals, "both nodes' first requests reach the origin");
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("right.1");
+  await sleep(DELIVERED_MS);
+  // The pause has landed at the right node's next request and waits for the left node's; the resume comes meanwhile.
+  await send(server, "resume");
+  await sleep(DELIVERED_MS);
+  origin.release("left.1");
+  const row = await rowWhen(server, endedRow, "the run ends: the resume is not lost to the pause it came after");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 1 });
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a run parked by a pause entry while its workflow's journal says it is running (as a pause parked it before the engine took pauses) resumes and ends, nothing done before sent again", async (t) => {
+  // Built without the engine's pause: the run's claim is cut mid-run (its runner closes while the second node's request
+  // is in flight), and the pause comes while no runner holds it, so the next claim takes it before the workflow runs:
+  // a pause entry, the row parked in a pause's words, and the workflow's task pending with its journal never paused.
+  const origin = scriptedOrigin();
+  origin.hold("second.1");
+  const arrived = origin.arrived("second.1");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-old-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const runners = [];
+  const stores = [];
+  t.after(async () => {
+    origin.releaseAll();
+    for (const runner of runners) await runner.close().catch(() => {});
+    for (const store of stores) await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: twoNodes() } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+  const start = async (name) => {
+    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+    stores.push(store);
+    const runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: providerTo(origin) })), name, ...TIMING });
+    runners.push(runner);
+    return runner;
+  };
+  const first = await start("runner-a");
+  await arrived;
+  await first.close();
+  // The cut request's hold is let go, so the one sent again answers.
+  origin.release("second.1");
+  await send(server, "pause");
+  await start("runner-b");
+  await rowWhen(server, pausedRow, "the next claim parks the run, paused, before the workflow runs");
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 }, "parked with nothing sent");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  // The second node's request cut with the claim is sent again (it was never answered); the first node's are not.
+  assert.deepEqual([origin.counts["first.1"], origin.counts["first.2"]], [1, 1], `the first node was not run again: ${JSON.stringify(origin.counts)}`);
+  assert.ok(origin.counts["second.1"] >= 2, `the cut request was sent again: ${JSON.stringify(origin.counts)}`);
+});
+
+/** The workflow extension with its task's stop answering `actions` (a pause, by default) "not-live", as a task not yet
+ *  live in this process does, for `ms` from the claim's first such ask; each ask's action and time since the first is
+ *  kept in `asks` (a pause's time alone, for the pause tests). */
+const notLiveFor = (ms, asks, actions = ["pause"]) => (host) => {
+  const real = createWorkflowExtension(host);
+  let first;
+  return {
+    ...real,
+    stop: async (harness, key, action, context, source) => {
+      if (actions.includes(action)) {
+        first ??= Date.now();
+        asks.push(actions.length === 1 ? Date.now() - first : [action, Date.now() - first]);
+        if (Date.now() - first < ms) return "not-live";
+      }
+      return real.stop(harness, key, action, context, source);
+    },
+  };
+};
+
+test("a pause whose workflow task is not live here for longer than two seconds still lands: the run parks once the task takes it, nothing more is sent, and a resume finishes it", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(2_500, asks) });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  await rowWhen(server, pausedRow, "the run parks, paused, once its task takes the pause");
+  assert.ok(asks.length > 1 && asks.at(-1) >= 2_500, `the pause was asked again past the task's first 2.5 s: ${JSON.stringify(asks)}`);
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "the second node's request was never sent");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a pause its workflow task never takes here still parks the run, past the hand-over's bound, in a pause's words; a resume finishes it", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(Infinity, asks), stopHandOverMs: 1_500 });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const paused = await rowWhen(server, pausedRow, "the run parks, paused, once the hand-over gives up on the task");
+  assert.match(paused.summary ?? "", /paus/i, `in a pause's words: ${paused.summary}`);
+  assert.ok(asks.at(-1) >= 1_500, `asked until the bound: ${JSON.stringify(asks)}`);
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "the second node's request was never sent");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+// A pause, then a person's stop, while the workflow's task is not live here to take either for three seconds (a slow
+// claim). The engine takes the pause once its task is live, but a stop is on record, so the claim does not park: it
+// waits for the stop's outcome. The stop is asked again until the task takes it, so the run ends stopped instead of
+// waiting on a close nobody makes, and the second node's request, held at the pause, is never sent.
+test("a pause, then a stop, whose workflow task is not live here for longer than two seconds: the stop still lands, the run ends stopped, and nothing more is sent", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(3_000, asks, ["pause", "cancel"]) });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const row = await rowWhen(server, endedRow, "the stopped run ends", 15_000);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  const cancels = asks.filter(([action]) => action === "cancel").map(([, at]) => at);
+  assert.ok(cancels.at(-1) >= 3_000, `the stop was asked again past the task's first 3 s: ${JSON.stringify(cancels)}`);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "the second node's request was never sent");
+});
+
+/** The workflow extension with its task's stop answering a cancel "not-live" until the engine has taken a pause (its stop,
+ *  "pause", answered "paused") and for `afterMs` more, as a task not live here to take the cancel yet would; every answer
+ *  the task itself gave is kept in `answers`, in order, as [action, answer]. */
+const cancelAfterPause = (answers, afterMs) => {
+  let pausedAt;
+  return (host) => {
+    const real = createWorkflowExtension(host);
+    return {
+      ...real,
+      stop: async (harness, key, action, context, source) => {
+        if (action === "cancel" && (pausedAt === undefined || Date.now() - pausedAt < afterMs)) return "not-live";
+        const answer = await real.stop(harness, key, action, context, source);
+        answers.push([action, answer]);
+        if (action === "pause" && answer === "paused") pausedAt ??= Date.now();
+        return answer;
+      },
+    };
+  };
+};
+
+// A pause, then a person's stop, and the engine takes the pause before the stop lands (its cancel not taken here yet). The
+// stop on record ends the run, so the claim does not park on the pause: it waits for the stop's outcome, and the run ends
+// stopped in that one claim, with no pause entry written.
+test("a stop on record when the engine takes a pause: the claim does not park on the pause, and the run ends stopped with no pause entry written", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const answers = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: cancelAfterPause(answers, 500) });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const row = await rowWhen(server, endedRow, "the stopped run ends", 15_000);
+  assert.deepEqual(answers[0], ["pause", "paused"], `the engine took the pause before the stop landed: ${JSON.stringify(answers)}`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  const kinds = (await entriesOf(server, ROOT_CONVERSATION_ID)).map((entry) => entry.kind);
+  assert.ok(!kinds.includes(KINDS.pause), `no pause entry: the claim waited for the stop instead of parking: ${JSON.stringify(kinds)}`);
+  assert.equal(origin.counts["second.1"], 0, `the second node's request was never sent: ${JSON.stringify(origin.counts)}`);
+});
+
+/** The workflow extension with its task's stop answering a cancel "not-live" in the first claim that asks one, as a task
+ *  that claim never made would (a claim lost before the stop, on the tests' short lease, asks none); each of that
+ *  claim's asks' time since its first is kept in `asks`. */
+const cancelNotLiveInOneClaim = (asks) => {
+  let claims = 0;
+  let notLiveIn;
+  return (host) => {
+    const real = createWorkflowExtension(host);
+    const claim = ++claims;
+    let first;
+    return {
+      ...real,
+      stop: async (harness, key, action, context, source) => {
+        if (action === "cancel" && (notLiveIn ??= claim) === claim) {
+          first ??= Date.now();
+          asks.push(Date.now() - first);
+          return "not-live";
+        }
+        return real.stop(harness, key, action, context, source);
+      },
+    };
+  };
+};
+
+test("a stop whose workflow task is not made here within the hand-over's bound: the claim lets the run go, the next claim takes the stop, and the run ends stopped with nothing more sent", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: cancelNotLiveInOneClaim(asks), stopHandOverMs: 1_500 });
+  await arrived;
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  const row = await rowWhen(server, endedRow, "the stopped run ends", 20_000);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok(asks.at(-1) >= 1_500, `the claim asked until the bound: ${JSON.stringify(asks)}`);
+  // The first node's held request may be sent again by the next claim before the stop lands there; it is never answered.
+  assert.equal(origin.counts["second.1"], 0, `the second node's request was never sent: ${JSON.stringify(origin.counts)}`);
+});
+
+// A pause the engine took, then a person's stop whose cancel this claim's task never takes within the hand-over's bound:
+// the claim lets the run go as a lost claim does, never parked on the pause, and the next claim takes the stop. Parked,
+// the run would carry a pause entry for a pause the stop ends.
+test("a stop on record, a pause the engine took, and a cancel not taken here within the hand-over's bound: the next claim ends the run stopped, and no pause entry is written", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: cancelNotLiveInOneClaim(asks), stopHandOverMs: 1_500 });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const row = await rowWithin(server, endedRow, 15_000);
+  const entries = await pauseEntries(server);
+  assert.equal(entries, 0, `no claim parked the run on the pause: ${entries} pause entries (${JSON.stringify({ state: row.state, runner: row.runner, epoch: row.epoch })})`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok(asks.at(-1) >= 1_500, `the first claim asked until the bound: ${JSON.stringify(asks)}`);
+  assert.equal(origin.counts["second.1"], 0, `the second node's request was never sent: ${JSON.stringify(origin.counts)}`);
 });

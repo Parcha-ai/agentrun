@@ -4,15 +4,18 @@
 // the command's log stream and its stdin sent as the command's input. With connect dial, create starts agentrun-dial
 // itself in a toolbox session (README, Daytona on dial). The rest of the computer is the shared machine-host adapter's
 // (./hosted/provider.ts). Every Daytona fact used here is cited in the README's Daytona section.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { daytonaBake } from "./daytona-bake.js";
 import { connectOf, kindRefusal, mountsOf } from "./descriptor.js";
 import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuSnapshot } from "./descriptors/daytona.js";
 import { COMPUTER_LABEL } from "./drift.js";
-import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, timeoutsOf } from "./hosted/provider.js";
 import { boundOf, orThrow, seconds, pause as sleep, words } from "./hosted/process.js";
 import { allPages, httpsBase, jsonOf, type Rest, rest } from "./hosted/rest.js";
+import { MAX_DOWNLOAD_BYTES } from "./hosted/download.js";
+import type { ProviderNote } from "./mount-archil.js";
 import { dialLaunch, shellLine } from "./hosted/scripts.js";
 import { dateOf, isWhole, sizeRefusals } from "./hosted/values.js";
 import { MAX_LINE_BYTES } from "./protocol.js";
@@ -70,12 +73,22 @@ export interface DaytonaProviderOptions extends Omit<HostedOptions, "desktop" | 
 	 */
 	publicEgress?: string;
 	/**
-	 * How long create waits for Daytona's label listing to show a new sandbox, in ms (timeouts.listedMs; serve's
-	 * DAYTONA_LISTED_MS): a whole number above 0, as a number or its digits. Daytona's `GET /sandbox` is eventually
-	 * consistent (an index, not the database), so a sandbox still unlisted then is read by its id and kept when it reads
-	 * started. Unset, the adapter's 15 s; timeouts.listedMs, when given, wins.
+	 * How long the check after a create looks for a new sandbox in Daytona's label listing, in ms (timeouts.listedMs;
+	 * serve's DAYTONA_LISTED_MS): a whole number above 0, as a number or its digits. Create never waits for it. Daytona's
+	 * `GET /sandbox` is eventually consistent (an index, not the database), so a sandbox still unlisted then is read by
+	 * its id and kept when it reads started. Unset, the adapter's 15 s; timeouts.listedMs, when given, wins.
 	 */
 	listedMs?: number | string;
+	/**
+	 * The warm pool kept on the current baked image (serve's DAYTONA_WARM_POOL): that many sandboxes of the bake's
+	 * snapshot Daytona keeps started in the target, so a create of it is handed one at once (POST /sandbox 62-118 ms on
+	 * our account, 12-03, against about 1 s cold). A whole number, 0 or more, as a number or its digits; 0 or unset
+	 * (default) is no pool and no pool call. Above 0 it needs the target: Daytona serves only a create that names the
+	 * pool's target. Only ever a pool on the bake's own snapshot, made once the bake is active and deleted before it
+	 * (./daytona-bake.ts); a pool left when the option goes back to 0 is the operator's to delete. Each pooled sandbox
+	 * is billed as a running one.
+	 */
+	warmPool?: number | string;
 	/**
 	 * The snapshot GPU computers are made from: one of ours, box/Dockerfile built with a GPU (box/build-daytona.py --gpu
 	 * H100 prints its name, agentrun-archil-gpu-h100-<hash>), whose user is root; its GPU is the one its name says.
@@ -104,7 +117,10 @@ export interface DaytonaProviderOptions extends Omit<HostedOptions, "desktop" | 
 	fetch?: typeof fetch;
 	/** For tests: every log stream opens through it. Default Node's global WebSocket. */
 	webSocket?: WebSocketFactory;
-	/** For tests: the pause before a request is tried again, given its ms and the call's signal. Default a timer. */
+	/**
+	 * For tests: the pause before a request is tried again, given its ms and the call's signal, and between two reads of a
+	 * command's exit code. Default a timer.
+	 */
 	pause?: (ms: number, signal?: AbortSignal) => Promise<void>;
 	timeouts?: Partial<DaytonaTimeouts>;
 }
@@ -135,6 +151,15 @@ function listedMsOf(value: unknown): number | undefined {
 	const ms = typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
 	if (!isWhole(ms) || ms <= 0) throw new Error(`listedMs (DAYTONA_LISTED_MS) is a whole number of ms above 0, not ${JSON.stringify(value)}`);
 	return ms;
+}
+
+/** options.warmPool as a whole number, 0 or more (a number, or its digits as DAYTONA_WARM_POOL gives them); unset or "" is 0. */
+function warmPoolOf(value: unknown, target: string | undefined): number {
+	if (value === undefined || value === "") return 0;
+	const size = typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+	if (!isWhole(size) || size < 0) throw new Error(`warmPool (DAYTONA_WARM_POOL) is a whole number, 0 or more, not ${JSON.stringify(value)}`);
+	if (size > 0 && (target === undefined || target === "")) throw new Error(`warmPool (DAYTONA_WARM_POOL) needs a target (DAYTONA_TARGET): Daytona hands a pool's sandbox only to a create that names the pool's target`);
+	return size;
 }
 
 /** A positive finite figure of Daytona's answer, else undefined (absent, zero or not a number: never guessed). */
@@ -173,6 +198,8 @@ const RETRY_ATTEMPTS = 3;
 const DELETE_ATTEMPTS = 4;
 /** How long a command's log stream may trail its exit code before the host stops reading it. */
 const LOG_GRACE_MS = 5_000;
+/** The first pause before an exit code the session's listing did not show yet is read again; each next one doubles. */
+const EXIT_POLL_MS = 20;
 const MAX_PAGES = 1000;
 const MAX_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 /** The toolbox's port, on every interface of the sandbox (daytonaio/daytona@b5a5d9e7 apps/daemon/pkg/toolbox/config/config.go:6). */
@@ -255,10 +282,14 @@ class DaytonaHost implements MachineHost {
 	readonly exec?: MachineHost["exec"];
 	readonly upload?: MachineHost["upload"];
 	readonly download?: MachineHost["download"];
+	/** connect exec alone: a whole command with no input, one process/execute (#run). */
+	readonly run?: MachineHost["run"];
 	/** connect dial alone: agentrun-dial's session command's log, its exit, and its second start. */
 	readonly dialLog?: MachineHost["dialLog"];
 	readonly dialExit?: MachineHost["dialExit"];
 	readonly redial?: MachineHost["redial"];
+	/** connect exec alone: Daytona builds the image a computer starts from, the daemon in it, and keeps its warm pool. */
+	readonly bake?: MachineBake;
 	/**
 	 * The session and command that run agentrun-dial, by sandbox id, from its create or its second start, and the attach
 	 * URL its line sets: what dialLog and dialExit read, and redial starts again. Let go of at its delete.
@@ -274,10 +305,19 @@ class DaytonaHost implements MachineHost {
 	readonly #autoStop: number;
 	readonly #autoDelete: number;
 	readonly #pollMs: number;
+	/** The pause between two reads of a command's exit code (DaytonaProviderOptions.pause). */
+	readonly #pause: (ms: number) => Promise<void>;
 	/** Each sandbox's toolbox URL, by id, once read: let go of at its delete. */
 	readonly #toolboxes = new Map<string, string>();
+	/**
+	 * Each sandbox's session removals still out, by id: a command that exited answers before its session's DELETE does,
+	 * and the sandbox's own delete waits for them, so the two never race.
+	 */
+	readonly #removing = new Map<string, Set<Promise<void>>>();
+	/** Told a session's removal that failed (HostedOptions.onNote): no failure of the command, never dropped. */
+	readonly #onNote: ProviderNote | undefined;
 
-	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; connect: "exec" | "dial" }) {
+	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; pause: (ms: number) => Promise<void>; connect: "exec" | "dial"; onNote: ProviderNote | undefined; warmPool: number; scope: string; fetch: typeof globalThis.fetch }) {
 		this.descriptor = options.descriptor;
 		this.#rest = options.rest;
 		this.#headers = options.headers;
@@ -287,6 +327,8 @@ class DaytonaHost implements MachineHost {
 		this.#autoStop = options.autoStop;
 		this.#autoDelete = options.autoDelete;
 		this.#pollMs = options.pollMs;
+		this.#pause = options.pause;
+		this.#onNote = options.onNote;
 		// daemon child: Daytona's toolbox daemon is the sandbox's first process, and init a command started through it.
 		// maxLifetimeMs is the 30 days check() has always given; Daytona's TTL is in whole minutes and documents no cap of
 		// its own. The toolbox listens on 2280 on every interface and runs commands for whoever reaches it, so init starts
@@ -304,12 +346,21 @@ class DaytonaHost implements MachineHost {
 			// computerd starts it as root makes its network namespace: the tool user can make none here (Sysbox, with
 			// kernel.apparmor_restrict_unprivileged_userns=1, measured 11-19).
 			windowManager: true,
-			...(options.connect === "dial" ? { connect: options.connect } : {}),
+			// A sandbox name Daytona holds is refused 409 (create's named call: exists), so on exec no create lists first and
+			// the convergence reads run beside the start. A dial machine's token and socket go by the name: it lists first.
+			...(options.connect === "dial" ? { connect: options.connect } : { uniqueNames: true as const }),
+			// A session command is a session, a command and a log stream: ready runs in the bridge's own, so a built image's
+			// start is one command (ready && stdio), not a process/execute and then the bridge.
+			...(options.connect === "exec" ? { readyInBridge: true as const } : {}),
 		};
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
 			this.upload = (id, path, bytes, ctx) => this.#upload(id, path, bytes, ctx);
-			this.download = (id, path, ctx) => this.#download(id, path, ctx);
+			this.download = (id, path, ctx, maxBytes) => this.#download(id, path, ctx, maxBytes);
+			this.run = (id, argv, ctx) => this.#run(id, argv, ctx);
+			// An image Daytona builds with the daemon in it (./daytona-bake.ts), and the warm pool on it: exec alone, as a dial
+			// machine's start is agentrun-dial's session command.
+			this.bake = daytonaBake({ rest: this.#rest, fetch: options.fetch, scope: options.scope, ...(options.target === undefined ? {} : { target: options.target }), pause: options.pause, warmPool: options.warmPool, onNote: options.onNote });
 		} else {
 			this.dialLog = (id, ctx) => this.#dialLog(id, ctx);
 			this.dialExit = (id, ctx) => this.#dialExit(id, ctx);
@@ -365,16 +416,18 @@ class DaytonaHost implements MachineHost {
 	 * machine's boot env but AGENTRUN_ATTACH_URL is the sandbox's env, which every session command inherits, and create
 	 * then starts agentrun-dial within ctx.timeoutMs (#startDial; README, Daytona on dial).
 	 */
-	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
+	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string; machine: Machine }> {
 		const until = Date.now() + ctx.timeoutMs;
 		const gpu = req.gpu !== undefined;
-		const { AGENTRUN_ATTACH_URL: attach, ...env } = req.boot?.env ?? {};
+		const { AGENTRUN_ATTACH_URL: attach, ...boot } = req.boot?.env ?? {};
 		const body = {
 			name: req.name,
 			// "default" sends no snapshot, and Daytona makes the sandbox from its default snapshot.
 			...(gpu ? { snapshot: this.#gpu.snapshot } : req.image === DAYTONA_DEFAULT_SNAPSHOT ? {} : { snapshot: req.image }),
 			labels: { ...req.labels },
-			env,
+			// A dial machine's agentrun-dial reads its boot env; on exec it is empty, so a warm pool may serve the create
+			// (Daytona hands a pool's sandbox only to a create with no env).
+			env: { ...boot },
 			public: false,
 			// A GPU sandbox runs in region earth alone, whatever the provider's target.
 			...(gpu ? { target: DAYTONA_GPU_REGION } : this.#target === undefined ? {} : { target: this.#target }),
@@ -392,8 +445,12 @@ class DaytonaHost implements MachineHost {
 		const sb = orThrow(posted) as Sandbox | null;
 		const id = sb?.id;
 		if (typeof id !== "string" || id === "") throw new Error("POST /sandbox: no sandbox id in the answer");
+		// The answer is the sandbox whole: its toolbox's URL is kept, so the first command reads no sandbox first.
+		// One that is not https is left for #toolbox to refuse, on the first command.
+		const proxy = (sb as Sandbox).toolboxProxyUrl;
+		if (typeof proxy === "string" && proxy.startsWith("https://")) this.#toolboxes.set(id, `${httpsBase(proxy, `the toolbox URL Daytona gave for ${id}`)}/${encodeURIComponent(id)}`);
 		if (req.boot !== undefined) await this.#startDial(sb as Sandbox, attach ?? "", until, ctx.timeoutMs);
-		return { id };
+		return { id, machine: this.#machineOf(sb as Sandbox) };
 	}
 
 	/**
@@ -419,7 +476,7 @@ class DaytonaHost implements MachineHost {
 		}
 		try {
 			const toolbox = await this.#toolbox(id);
-			const { commandId } = await this.#runAsync(toolbox, DIAL_SESSION, dialLaunch({ rootOnly: this.facts.rootOnly, attach }), Math.max(1, until - Date.now()));
+			const { commandId } = await this.#runAsync(toolbox, id, DIAL_SESSION, dialLaunch({ rootOnly: this.facts.rootOnly, attach }), Math.max(1, until - Date.now()));
 			this.#dials.set(id, { session: DIAL_SESSION, command: commandId, attach, starts: 1 });
 		} catch (error) {
 			throw new HostError("vendor", `starting agentrun-dial in ${id} failed: ${words(error)}`);
@@ -461,7 +518,7 @@ class DaytonaHost implements MachineHost {
 		const dial = this.#dials.get(id);
 		if (dial === undefined) throw new HostError("not_found", `no agentrun-dial was started in the sandbox ${id}, so it is not started again`);
 		const session = `${DIAL_SESSION}-${dial.starts + 1}`;
-		const { commandId } = await this.#runAsync(await this.#toolbox(id, ctx.signal), session, dialLaunch({ rootOnly: this.facts.rootOnly, attach: dial.attach }), ctx.timeoutMs, ctx.signal);
+		const { commandId } = await this.#runAsync(await this.#toolbox(id, ctx.signal), id, session, dialLaunch({ rootOnly: this.facts.rootOnly, attach: dial.attach }), ctx.timeoutMs, ctx.signal);
 		this.#dials.set(id, { ...dial, session, command: commandId, starts: dial.starts + 1 });
 	}
 
@@ -504,11 +561,12 @@ class DaytonaHost implements MachineHost {
 	/**
 	 * Deletes a sandbox and makes sure it is going: a DELETE that fails counts as done only when the sandbox is gone or
 	 * being destroyed; a forced stop comes before the last attempt. Never signalled: a delete that cleans up after an abort
-	 * must outlive it.
+	 * must outlive it. It goes once the sandbox's session removals still out have answered (each bounded by its call's).
 	 */
 	async delete(id: string, ctx: HostCall): Promise<void> {
 		this.#toolboxes.delete(id);
 		this.#dials.delete(id);
+		await Promise.all(this.#removing.get(id) ?? []);
 		let failure: ComputerError | undefined;
 		for (let attempt = 1; attempt <= DELETE_ATTEMPTS; attempt++) {
 			const removed = await this.#rest.call("DELETE", sandboxUrl(this.#rest, id), { retry: true, timeoutMs: ctx.timeoutMs });
@@ -562,11 +620,13 @@ class DaytonaHost implements MachineHost {
 	/**
 	 * The bytes of the file at `path` in the sandbox, whole: the toolbox's GET files/download (the open daemon's routes,
 	 * daytonaio/daytona@b5a5d9e7 apps/daemon/pkg/toolbox/server.go), as root. Far faster than exec's stdout, which is a
-	 * session command's log read over a WebSocket (about 0.3 MB/s, the sandbox bench, 11-25). Connect exec alone.
+	 * session command's log read over a WebSocket (about 0.3 MB/s, the sandbox bench, 11-25). Connect exec alone. The body
+	 * is held to maxBytes as it comes (MAX_DOWNLOAD_BYTES where none is given): one past it is cut off there and throws
+	 * limit, so a file that grew never fills the process that reads it.
 	 */
-	async #download(id: string, path: string, ctx: HostCall): Promise<Uint8Array> {
+	async #download(id: string, path: string, ctx: HostCall, maxBytes: number = MAX_DOWNLOAD_BYTES): Promise<Uint8Array> {
 		const toolbox = await this.#toolbox(id, ctx.signal);
-		const got = orThrow(await this.#rest.call("GET", `${toolbox}/files/download?${new URLSearchParams({ path })}`, { retry: true, timeoutMs: ctx.timeoutMs }, ctx.signal));
+		const got = orThrow(await this.#rest.call("GET", `${toolbox}/files/download?${new URLSearchParams({ path })}`, { retry: true, timeoutMs: ctx.timeoutMs, maxBytes }, ctx.signal));
 		return got.bytes;
 	}
 
@@ -575,7 +635,24 @@ class DaytonaHost implements MachineHost {
 	 * the toolbox's user (root, or one with passwordless sudo, which the adapter's scripts use). Connect exec alone.
 	 */
 	async #exec(id: string, argv: readonly string[], ctx: HostCall): Promise<MachineProcess> {
-		return framedExec(this.#commands(await this.#toolbox(id, ctx.signal)), argv, ctx);
+		return framedExec(this.#commands(await this.#toolbox(id, ctx.signal), id), argv, ctx);
+	}
+
+	/**
+	 * argv run to its end in one request (MachineHost.run): the toolbox's POST process/execute, which pipes the command
+	 * into the shell's stdin as the toolbox's user (root on our snapshots), kills its process group at timeout seconds
+	 * (408), and answers its exit code and its output whole, stdout and stderr in one (daytonaio/daytona@b5a5d9e7
+	 * apps/daemon/pkg/toolbox/process/execute.go). The line's own input is none (</dev/null), so a child that reads stdin
+	 * never reads the rest of the line. Never retried: a command may start init, and a second start is not the first's.
+	 * Connect exec alone.
+	 */
+	async #run(id: string, argv: readonly string[], ctx: HostCall): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+		const toolbox = await this.#toolbox(id, ctx.signal);
+		const json = { command: `${shellLine(argv)} </dev/null`, timeout: Math.max(1, Math.ceil(ctx.timeoutMs / 1000)) };
+		const answer = orThrow(await this.#rest.json("POST", `${toolbox}/process/execute`, { json, timeoutMs: ctx.timeoutMs }, ctx.signal)) as { exitCode?: unknown; result?: unknown } | null;
+		const exitCode = answer?.exitCode;
+		if (!isWhole(exitCode)) throw new HostError("vendor", `process/execute in ${id} answered no exit code`);
+		return { exitCode, stdout: typeof answer?.result === "string" ? answer.result : "", stderr: "" };
 	}
 
 	/**
@@ -584,13 +661,14 @@ class DaytonaHost implements MachineHost {
 	 * line with 02 02 02; an echo of a request the client wrote is dropped. The stream ends once the command's exit code
 	 * is written (the toolbox reads the log until its exit code file holds one, daytonaio/daytona@b5a5d9e7
 	 * apps/daemon/internal/util/log_reader.go), so the events read the exit code from the session then, never while it
-	 * runs, within a grace for a read that lags; then the session is removed. write sends whole lines, since Daytona's
+	 * runs, read again after short doubling pauses within a grace for a read that lags; then the session is removed, a
+	 * command that exited not waiting for it (#remove). write sends whole lines, since Daytona's
 	 * input call ends what it is given with a newline (apps/daemon/pkg/session/input.go): the rest of a line waits for its
 	 * end, or end(). kill closes the stream and removes the session, which ends the command.
 	 */
-	#commands(toolbox: string): ExecPieces<Command> {
+	#commands(toolbox: string, sandbox: string): ExecPieces<Command> {
 		return {
-			start: (argv, ctx) => this.#startCommand(toolbox, argv, ctx),
+			start: (argv, ctx) => this.#startCommand(toolbox, sandbox, argv, ctx),
 			events: (command) => this.#events(command),
 			write: async (command, text) => {
 				command.held += text;
@@ -616,28 +694,28 @@ class DaytonaHost implements MachineHost {
 	 * A session of its own (sessionId) in the toolbox, with one command run in it async, no input echo: its session's URL
 	 * and the command's id. A command Daytona does not take removes the session again.
 	 */
-	async #runAsync(toolbox: string, sessionId: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<{ session: string; commandId: string }> {
+	async #runAsync(toolbox: string, sandbox: string, sessionId: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<{ session: string; commandId: string }> {
 		const session = `${toolbox}/process/session/${sessionId}`;
 		orThrow(await this.#rest.call("POST", `${toolbox}/process/session`, { json: { sessionId }, timeoutMs }, signal));
 		const ran = await this.#rest.json("POST", `${session}/exec`, { json: { command, runAsync: true, suppressInputEcho: true }, timeoutMs }, signal);
 		const commandId = ran.ok ? (ran.value as { cmdId?: unknown } | null)?.cmdId : undefined;
 		if (!ran.ok || typeof commandId !== "string") {
-			await this.#rest.call("DELETE", session, {});
+			await this.#remove(sandbox, session, "a command Daytona did not take");
 			throw ran.ok ? new Error("POST exec: no command id in the answer") : new HostError(ran.error.code, ran.error.message);
 		}
 		return { session, commandId };
 	}
 
-	async #startCommand(toolbox: string, argv: readonly string[], ctx: HostCall): Promise<Command> {
-		const { session, commandId } = await this.#runAsync(toolbox, `agentrun-${randomBytes(8).toString("hex")}`, shellLine(argv), ctx.timeoutMs, ctx.signal);
+	async #startCommand(toolbox: string, sandbox: string, argv: readonly string[], ctx: HostCall): Promise<Command> {
+		const { session, commandId } = await this.#runAsync(toolbox, sandbox, `agentrun-${randomBytes(8).toString("hex")}`, shellLine(argv), ctx.timeoutMs, ctx.signal);
 		let socket: WebSocketLike;
 		try {
 			socket = this.#webSocket(`${session.replace(/^https:/, "wss:")}/command/${encodeURIComponent(commandId)}/logs?follow=true`, { headers: this.#headers, protocols: [] });
 		} catch (error) {
-			await this.#rest.call("DELETE", session, {});
+			await this.#remove(sandbox, session, "a command whose log stream did not open");
 			throw new Error(`opening the log stream: ${(error as Error).message}`);
 		}
-		const command: Command = { session, commandId, socket, output: [], ended: false, wake: () => {}, held: "", killed: false };
+		const command: Command = { sandbox, session, commandId, socket, output: [], ended: false, wake: () => {}, held: "", killed: false };
 		const ended = (failure?: Error) => {
 			command.failure ??= failure;
 			command.ended = true;
@@ -681,22 +759,29 @@ class DaytonaHost implements MachineHost {
 			lines(Buffer.alloc(0), true);
 			ended();
 		});
-		// The stream opens within the call's bound, or the command is let go of: its output would be lost.
+		// The command is the caller's once it runs, its stream asked for: what it writes before the stream opens is not
+		// lost, since the stream reads the command's log, a file, from its start (session/execute.go:51 creates it before
+		// the command runs, session/log.go:43 opens it on each upgrade, internal/util/log_reader.go:15-26 reads it from
+		// offset 0; daytonaio/daytona@b5a5d9e7). So a write goes out at once (a bridge's hello), and the stream opens
+		// within the call's bound beside it, or the command ends in that failure and is let go of.
 		const bound = boundOf(ctx.timeoutMs, ctx.signal, "opening the log stream");
-		try {
-			const failed = await Promise.race([open, bound.promise]);
-			if (failed !== undefined) throw new Error(failed);
-		} catch (error) {
-			await this.#letGo(command);
-			throw error;
-		} finally {
-			bound.clear();
-		}
+		void Promise.race([open, bound.promise])
+			.then(
+				(failed) => (failed === undefined ? undefined : new Error(failed)),
+				(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+			)
+			.then(async (failure) => {
+				bound.clear();
+				if (failure === undefined) return;
+				ended(failure);
+				await this.#letGo(command);
+			});
 		return command;
 	}
 
 	/** The command's output as its log stream gives it, then its exit code; the session is removed once they end. */
 	async *#events(command: Command): AsyncGenerator<FramedEvent> {
+		let exited = false;
 		try {
 			for (;;) {
 				const next = command.output.shift();
@@ -707,20 +792,29 @@ class DaytonaHost implements MachineHost {
 			if (command.failure) throw command.failure;
 			if (command.killed) return;
 			const until = Date.now() + LOG_GRACE_MS;
-			for (;;) {
+			// The session's listing may trail the stream's end by a moment: read again soon, each pause twice the one before,
+			// up to pollMs, never a fixed pollMs; the pauses and the clock both held to the grace.
+			let waited = 0;
+			for (let delay = Math.min(EXIT_POLL_MS, this.#pollMs); ; delay = Math.min(delay * 2, this.#pollMs)) {
 				const read = await this.#rest.json("GET", command.session, { retry: true });
 				if (!read.ok) throw new Error(`reading the command's exit code failed (${read.error.code}): ${read.error.message}`);
 				const found = ((read.value as { commands?: Array<{ id?: unknown; exitCode?: unknown }> } | null)?.commands ?? []).find((one) => one.id === command.commandId);
 				if (typeof found?.exitCode === "number") {
+					exited = true;
 					yield { exit: found.exitCode };
 					return;
 				}
 				// A stream that closed with the command still running (none written within the grace) is an exit never read.
-				if (Date.now() >= until) return;
-				await sleep(this.#pollMs);
+				const step = Math.min(delay, LOG_GRACE_MS - waited);
+				if (step <= 0 || Date.now() >= until) return;
+				await this.#pause(step);
+				waited += step;
 			}
 		} finally {
-			await this.#letGo(command);
+			// A command that exited has ended: its session's removal holds up nothing. One killed, or whose stream broke or
+			// closed with no exit read, is held until its session is gone, which ends it.
+			const removing = this.#letGo(command);
+			if (!exited) await removing;
 		}
 	}
 
@@ -737,12 +831,37 @@ class DaytonaHost implements MachineHost {
 	/** Closes the command's log stream and removes its session, once. */
 	#letGo(command: Command): Promise<void> {
 		command.socket.close(1000);
-		return (command.removed ??= this.#rest.call("DELETE", command.session, {}).then(() => {}));
+		return (command.removed ??= this.#remove(command.sandbox, command.session, "a command that ended"));
+	}
+
+	/**
+	 * Removes a session (DELETE), always: one that fails is said through onNote, never the caller's failure, and the
+	 * promise never rejects. Held in #removing until it answers, so the sandbox's delete waits for it.
+	 */
+	#remove(sandbox: string, session: string, of: string): Promise<void> {
+		const out = this.#removing.get(sandbox) ?? new Set<Promise<void>>();
+		this.#removing.set(sandbox, out);
+		const removing: Promise<void> = this.#rest
+			.call("DELETE", session, {})
+			.then((removed) => {
+				if (removed.ok || removed.error.code === "not_found") return;
+				const name = session.slice(session.lastIndexOf("/") + 1);
+				this.#onNote?.({ computer: sandbox, note: `the session ${name} of ${of} was not removed: ${removed.error.message}; Daytona removes it with the sandbox` });
+			})
+			// An onNote that throws is no failure of the command's.
+			.catch(() => {})
+			.finally(() => {
+				out.delete(removing);
+				if (out.size === 0 && this.#removing.get(sandbox) === out) this.#removing.delete(sandbox);
+			});
+		out.add(removing);
+		return removing;
 	}
 }
 
-/** One session command (DaytonaHost.#commands): its session, its log stream, and what the stream has given. */
+/** One session command (DaytonaHost.#commands): its sandbox and session, its log stream, and what the stream has given. */
 interface Command {
+	sandbox: string;
 	session: string;
 	commandId: string;
 	socket: WebSocketLike;
@@ -781,6 +900,7 @@ export class DaytonaProvider extends HostedProvider {
 			pause,
 			timeouts = {},
 			listedMs,
+			warmPool,
 			...hosted
 		} = options ?? ({} as DaytonaProviderOptions);
 		const via = connectOf(DAYTONA, { connect });
@@ -796,6 +916,7 @@ export class DaytonaProvider extends HostedProvider {
 		minutes("autoStopMinutes", autoStopMinutes);
 		if (autoDeleteMinutes !== undefined) minutes("autoDeleteMinutes", autoDeleteMinutes);
 		const listed = listedMsOf(listedMs);
+		const pool = warmPoolOf(warmPool, target);
 		const { retryMs = DEFAULT_RETRY_MS, ...asked } = timeouts;
 		const hostedTimeouts = { ...(listed === undefined ? {} : { listedMs: listed }), ...asked };
 		if (!isWhole(retryMs) || retryMs <= 0) throw new Error(`timeouts.retryMs must be a whole number of ms above 0, not ${retryMs}`);
@@ -820,7 +941,14 @@ export class DaytonaProvider extends HostedProvider {
 			autoStop: autoStopMinutes,
 			autoDelete: autoDeleteMinutes ?? NO_AUTO_DELETE,
 			pollMs,
+			pause: pause ?? ((ms) => sleep(ms)),
 			connect: via,
+			onNote: hosted.onNote,
+			warmPool: pool,
+			// The account its baked images are of: the API, the target and the key, hashed (MachineBake.scope).
+			scope: createHash("sha256").update(`daytona\n${base}\n${target ?? ""}\n${apiKey}`).digest("hex"),
+			// The storage put of a build's context goes through it bare: none of Daytona's headers reach the storage.
+			fetch: fetcher ?? fetch,
 		});
 		super(host, { ...hosted, timeouts: hostedTimeouts });
 	}

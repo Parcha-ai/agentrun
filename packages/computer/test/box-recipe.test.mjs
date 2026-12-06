@@ -376,7 +376,7 @@ test("the release publishes the box image beside agentrun-server, amd64, by the 
   const workflow = parse(readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"));
   const { box: job, image, publish } = workflow.jobs;
   assert.equal(workflow.jobs["box-e2b"], undefined, "one job: a second job under the approval would ask for it again");
-  assert.equal(job.needs, "gate", "after the gate alone, so it asks for the npm-release approval with the publish job");
+  assert.deepEqual([job.needs].flat().sort(), ["gate", "verify"], "after the gate and the verify job, as the publish job, so it asks for the npm-release approval with the publish job");
   assert.equal(job.if, publish.if);
   assert.equal(job.environment, "npm-release", "under the release's own approval, whose E2B_API_KEY it reads");
   assert.deepEqual(job.permissions, image.permissions, "the image job's: read, and write packages");
@@ -458,10 +458,10 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is 91bc4d1eed97: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is b9cd4d21a445: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "91bc4d1eed97");
+  assert.equal(recipeHash(), "b9cd4d21a445");
 });

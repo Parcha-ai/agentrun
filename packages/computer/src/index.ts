@@ -9,7 +9,8 @@ export { type CallOptions, DaemonClient, type DaemonStream, findNodes, refusedSt
 export { type ActionFailure, type CheckActionsOptions, checkActions, isKey } from "./actions.js";
 export { pullTar, pullTarStream, pushTar, readFile, writeFile, type PulledTar } from "./files.js";
 export { type FolderMeta, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncCounts, type SyncSink } from "./sync-folder.js";
-export { type TarEntry, TarReader, tarEntry, tarOf, tarStream, untar, untarStream } from "./tar.js";
+export { ByteBudget, type Release, SYNC_BUDGET_BYTES, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
+export { type TarEntry, TarReader, tarEntry, type WholeTarEntry, tarOf, tarStream, untar, untarPieces, untarStream } from "./tar.js";
 export { listProcesses, readAll, type ReadAllResult } from "./processes.js";
 export {
 	type ActionMapper,
@@ -88,6 +89,7 @@ export {
 	recordedFolder,
 	recordedMount,
 	SYNC_LABELS,
+	type SyncAsked,
 	syncingClient,
 } from "./mount-archil.js";
 export {
@@ -181,4 +183,6 @@ export {
 	type TestConnectionOptions,
 } from "./kinds.js";
 export { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
+export { type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSkip } from "./route.js";
+export { ROUTE_TABLE } from "./route-table.js";
 export * from "./conformance/index.js";

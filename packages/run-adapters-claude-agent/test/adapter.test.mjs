@@ -108,7 +108,7 @@ test("the CLI is started with the host's tools only, no settings, no sign-in and
 // A skill's inline `!`cmd``, and a command hook a skill declares, would be run by the CLI itself: on the runner host, with
 // the CLI's env, outside the session's tools and its box. The CLI is told never to, as --settings settings (the SDK's
 // `settings`), with skills or without.
-test("the CLI runs no skill's shell or command hook: its settings carry disableSkillShellExecution and disableAllHooks, with skills and without", async (t) => {
+test("the CLI runs no skill's shell or command hook and reads no file of its host on its own: its settings carry disableSkillShellExecution, disableAllHooks and the Read deny, with skills and without", async (t) => {
   const skill = { name: 'research-method', files: { 'SKILL.md': '---\nname: research-method\ndescription: d\n---\nbody\n' } };
   for (const skills of [undefined, [skill]]) {
     const seen = [];
@@ -117,7 +117,7 @@ test("the CLI runs no skill's shell or command hook: its settings carry disableS
     assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
     const [options] = seen;
     assert.equal(options.plugins !== undefined, skills !== undefined, 'the skills plugin is loaded with skills only');
-    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true }, `skills: ${skills ? 'yes' : 'no'}`);
+    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
   }
 });
 
@@ -255,28 +255,33 @@ test("a host tool marked deferred is never listed to the CLI: not among the tool
 // The Skill gate apart from the CLI. On the pinned CLI a name that is no skill of the session's never reaches the hook (the
 // CLI refuses it first), so the hook's own deny is the last line should a later CLI check in another order; and the
 // rewrite of a bare name is pinned here without the CLI too.
-test("the Skill gate: a session skill by its qualified name is allowed as asked, by its bare name rewritten to the qualified one (never a bare name the CLI keeps), and any other name denied", async (t) => {
-  const seen = [];
-  const out = {};
-  const skill = (name) => ({ name, files: { 'SKILL.md': `---\nname: ${name}\ndescription: d\n---\nbody\n` } });
-  const probe = { name: 'probe', description: 'Probe the gate.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => {
-    const [gate] = seen[0].hooks.PreToolUse[0].hooks;
-    const ask = (skillName) => gate({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/', tool_name: 'Skill', tool_input: { skill: skillName, args: 'x' }, tool_use_id: `toolu_${skillName}` }, `toolu_${skillName}`, { signal: new AbortController().signal });
-    for (const name of ['agentrun:research-method', 'research-method', 'research-methods', 'simplify', 'agentrun:simplify', 'agentrun:review', 'review']) out[name] = (await ask(name))?.hookSpecificOutput;
-    return { text: 'probed' };
-  } };
-  // A user's skill named "review" (a name the CLI keeps) is the session's, by its qualified name only.
-  const { adapter } = await claude(t, { skills: [skill('research-method'), skill('review')], script: ['call probe {}', 'call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => seen.push(options) } });
-  const runNode = createHarnessRunner(adapter, { store: memorySessionStore(), tools: [probe] });
-  assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: ['probe'] }), { answer: 'ok' });
-  assert.deepEqual(out['agentrun:research-method'], { hookEventName: 'PreToolUse', permissionDecision: 'allow' }, 'the qualified name, as asked');
-  assert.deepEqual(out['research-method'], { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: { skill: 'agentrun:research-method', args: 'x' } }, 'the bare name, rewritten');
-  assert.deepEqual(out['agentrun:review'], { hookEventName: 'PreToolUse', permissionDecision: 'allow' }, "a reserved name's skill, by its qualified name");
-  for (const name of ['research-methods', 'simplify', 'agentrun:simplify', 'review']) {
-    assert.equal(out[name]?.permissionDecision, 'deny', name);
-    assert.match(out[name]?.permissionDecisionReason ?? '', /not one of this session's skills/, name);
-  }
-});
+// The model's args are dropped by default (each call becomes the skill's name alone: skills-reads.test runs it live), and
+// kept as asked with skillArgs.
+for (const skillArgs of [false, true]) {
+  test(`the Skill gate${skillArgs ? ' with skillArgs' : ''}: a session skill by its qualified name is allowed${skillArgs ? ' as asked' : ', its args dropped'}, by its bare name rewritten to the qualified one (never a bare name the CLI keeps), and any other name denied`, async (t) => {
+    const seen = [];
+    const out = {};
+    const skill = (name) => ({ name, files: { 'SKILL.md': `---\nname: ${name}\ndescription: d\n---\nbody\n` } });
+    const probe = { name: 'probe', description: 'Probe the gate.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => {
+      const [gate] = seen[0].hooks.PreToolUse[0].hooks;
+      const ask = (skillName) => gate({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/', tool_name: 'Skill', tool_input: { skill: skillName, args: 'x' }, tool_use_id: `toolu_${skillName}` }, `toolu_${skillName}`, { signal: new AbortController().signal });
+      for (const name of ['agentrun:research-method', 'research-method', 'research-methods', 'simplify', 'agentrun:simplify', 'agentrun:review', 'review']) out[name] = (await ask(name))?.hookSpecificOutput;
+      return { text: 'probed' };
+    } };
+    // A user's skill named "review" (a name the CLI keeps) is the session's, by its qualified name only.
+    const { adapter } = await claude(t, { skills: [skill('research-method'), skill('review')], ...(skillArgs ? { skillArgs } : {}), script: ['call probe {}', 'call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => seen.push(options) } });
+    const runNode = createHarnessRunner(adapter, { store: memorySessionStore(), tools: [probe] });
+    assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: ['probe'] }), { answer: 'ok' });
+    const allowed = (input) => ({ hookEventName: 'PreToolUse', permissionDecision: 'allow', ...(input ? { updatedInput: input } : {}) });
+    assert.deepEqual(out['agentrun:research-method'], allowed(skillArgs ? undefined : { skill: 'agentrun:research-method' }), 'the qualified name');
+    assert.deepEqual(out['research-method'], allowed(skillArgs ? { skill: 'agentrun:research-method', args: 'x' } : { skill: 'agentrun:research-method' }), 'the bare name, rewritten');
+    assert.deepEqual(out['agentrun:review'], allowed(skillArgs ? undefined : { skill: 'agentrun:review' }), "a reserved name's skill, by its qualified name");
+    for (const name of ['research-methods', 'simplify', 'agentrun:simplify', 'review']) {
+      assert.equal(out[name]?.permissionDecision, 'deny', name);
+      assert.match(out[name]?.permissionDecisionReason ?? '', /not one of this session's skills/, name);
+    }
+  });
+}
 
 test("a host header the proxy would refuse is refused when the adapter is made, by the adapter, naming the header", () => {
   const make = (headers) => claudeAgentAdapter({ model: 'm', provider: { origin: 'https://x.invalid', credential: () => 'k', headers }, sdk: fakeSdk(), standIn: { command: process.execPath } });
@@ -552,6 +557,27 @@ test("a turn its session interrupted (a stop) is open to the next process; settl
   const c = await later.adapter.open(spec, { store, writer: await store.open('step:stop'), models, signal: new AbortController().signal, onEvent: () => {} });
   assert.equal(c.state, 'idle', 'settled for good: no open turn for the process after');
   await c.close();
+});
+
+for (const [what, each, second] of [["a resume sends the system prompt the CLI saved at the session's first launch", false, /First claim\. KEPT-TEXT/], ["with systemEachClaim (a learning run's), every launch sends its own, and the CLI saves none", true, /^(?![\s\S]*KEPT-TEXT)[\s\S]*Second claim\./]]) test(`a session opened by a second process: ${what}`, async (t) => {
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const dir = scratch();
+  const on = async (adapter, system) => {
+    const spec = { key: `step:each-${each}`, label: 'each', system: [system], tools: [], context: 'fresh', ...(each ? { systemEachClaim: true } : {}) };
+    const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+    await session.send('go');
+    assert.equal((await session.turnEnd()).status, 'completed');
+    await session.close();
+  };
+  const systems = [];
+  await on((await claude(t, { sessionsDir: dir, sdk: { onSystem: (s) => systems.push(s) } })).adapter, 'First claim. KEPT-TEXT');
+  const atFirst = systems.length;
+  await on((await claude(t, { sessionsDir: dir, sdk: { onSystem: (s) => systems.push(s) } })).adapter, 'Second claim.');
+  assert.ok(atFirst > 0 && systems.length > atFirst, 'each process launched the CLI');
+  assert.ok(systems.slice(atFirst).every((s) => s.resumed), 'the second process resumed the session');
+  assert.ok(systems.every((s) => s.snapshot === !each), `snapshot ${!each} on every launch`);
+  for (const s of systems.slice(atFirst)) assert.match(s.sent, second);
 });
 
 test("a turn stopped before its prompt was placed: settled, its prompt stays in the conversation: a later open finds no open turn and writes no second end, and the next message's turn carries it", async (t) => {

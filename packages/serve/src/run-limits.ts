@@ -1,17 +1,24 @@
 // A run's budgets: how its cap (`max_cost_usd`) is split between computer and browser time (`time_usd`), everything else
 // (`other_usd`), and what each provider's own allowance pays (`allowances`, one per provider). A run body, a trigger's
 // target and a raise (PATCH /runs/{run_id}) carry them as `limits`; the run's launch keeps them beside its cap
-// (run-launch.ts), and its reads show them as given. This server keeps and reports them, and enforces only the cap they
-// add up to (capabilities `budgets.limits` false says so).
+// (run-launch.ts), and its reads show them as given. This server enforces the cap and each allowance: a charge draws the
+// allowance of the provider that charges it first, then the run's pool (the cap minus every allowance, `time_usd` plus
+// `other_usd`), and one provider's allowance never pays another's. The pool's split between time and other is kept and
+// shown, never enforced (capabilities `budgets.allowances` true, `budgets.limits` false). A run's start may give `rates`,
+// the host's multiplier for each provider's charges (capabilities `budgets.rates`): its cap and allowances are then the
+// host's dollars, and each charge draws them at its provider's rate (rateOfLimits). They are fixed at the start: a raise
+// keeps them and never changes them.
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";
+import { servedProviderOfHost } from "./model-charger.js";
 
 /** One provider's allowance: the dollars only that provider's charges draw. */
 export type Allowance = { readonly provider: string; readonly usd: number };
 
-/** A run's budgets in memory. `allowances` is empty when none was given; a provider is in it at most once. */
-export type RunLimits = { readonly timeUsd: number; readonly otherUsd: number; readonly allowances: readonly Allowance[] };
+/** A run's budgets in memory. `allowances` is empty when none was given; a provider is in it at most once. `rates`: the
+ *  host's dollars one of each provider's dollars counts at against them (`limits.rates`), absent when none was given. */
+export type RunLimits = { readonly timeUsd: number; readonly otherUsd: number; readonly allowances: readonly Allowance[]; readonly rates?: Readonly<Record<string, number>> };
 
 /** The providers an allowance may name: those whose charges this server prices, each as its charges name it (a step's
  *  `chargedBy`), so that an allowance pays the steps it names (prices.ts budgetProviders). Read only when an allowance
@@ -19,14 +26,25 @@ export type RunLimits = { readonly timeUsd: number; readonly otherUsd: number; r
 export type KnownProviders = () => ReadonlySet<string>;
 
 /** The keys `limits` takes, and those of one allowance. */
-const LIMITS_KEYS = ["time_usd", "other_usd", "allowances"] as const;
+const LIMITS_KEYS = ["time_usd", "other_usd", "allowances", "rates"] as const;
 const ALLOWANCE_KEYS = ["provider", "usd"] as const;
 
 /** The dollars `limits` add up to: the cap they split. */
 export const limitsSumUsd = (limits: RunLimits): number => limits.allowances.reduce((sum, one) => sum + one.usd, limits.timeUsd + limits.otherUsd);
 
-/** `limits` as the API answers them and a launch keeps them: snake_case, `allowances` always a list. */
-export const limitsBody = (limits: RunLimits): Json => ({ time_usd: limits.timeUsd, other_usd: limits.otherUsd, allowances: limits.allowances.map((one) => ({ provider: one.provider, usd: one.usd })) });
+/** `limits` as the API answers them and a launch keeps them: snake_case, `allowances` always a list, `rates` only when
+ *  given. */
+export const limitsBody = (limits: RunLimits): Json => ({ time_usd: limits.timeUsd, other_usd: limits.otherUsd, allowances: limits.allowances.map((one) => ({ provider: one.provider, usd: one.usd })), ...(limits.rates ? { rates: { ...limits.rates } } : {}) });
+
+/** What one of a charge's provider's dollars counts at against a run's cap and allowances under `limits` (the kernel
+ *  cap's rateOf): its provider's rate, and the highest rate given for a provider the rates leave out or a charge naming
+ *  none, so the cap is never counted short. Undefined for budgets without rates: every charge at its provider's dollars. */
+export function rateOfLimits(limits: RunLimits | undefined): ((provider: string | undefined) => number) | undefined {
+  const rates = limits?.rates;
+  if (!rates) return undefined;
+  const highest = Math.max(...Object.values(rates));
+  return (provider) => (provider !== undefined && Object.hasOwn(rates, provider) ? rates[provider]! : highest);
+}
 
 /** Budgets read back from a body `limitsIssues` passed, or from a launch or raise that kept them (limitsBody); undefined
  *  for anything else, so a kept value that is not one reads as none. */
@@ -40,7 +58,11 @@ export function runLimitsOf(value: unknown): RunLimits | undefined {
     allowances.push({ provider: one.provider, usd: one.usd as number });
   }
   if (new Set(allowances.map((one) => one.provider)).size !== allowances.length) return undefined;
-  return { timeUsd: value.time_usd as number, otherUsd: value.other_usd as number, allowances };
+  if (value.rates === undefined) return { timeUsd: value.time_usd as number, otherUsd: value.other_usd as number, allowances };
+  if (!isObject(value.rates)) return undefined;
+  const rates = Object.entries(value.rates);
+  if (rates.length === 0 || rates.some(([provider, rate]) => provider === "" || !figure(rate, false))) return undefined;
+  return { timeUsd: value.time_usd as number, otherUsd: value.other_usd as number, allowances, rates: Object.fromEntries(rates) as Record<string, number> };
 }
 
 /** A budget figure: a finite number, at least 0 where `zero` allows it, else above 0. */
@@ -55,7 +77,7 @@ function providerIssue(provider: string, field: string, known: KnownProviders): 
   return {
     field,
     reason: "not_an_option",
-    message: `${provider} is not a provider this server prices: an allowance names one as its charges name it, one of ${[...names].sort().join(", ")}`,
+    message: `${provider} is not a provider this server prices: an allowance or a rate names one as its charges name it, one of ${[...names].sort().join(", ")}`,
     fix: meant ? `Send "${meant}": a provider is named letter for letter.` : "Name a provider GET /v2/settings/prices lists, or a model provider whose key this server takes.",
   };
 }
@@ -63,8 +85,9 @@ function providerIssue(provider: string, field: string, known: KnownProviders): 
 /** Each issue of `value`'s figures, at `at` (`limits`, `target.limits`). `partial`: a raise's, whose figures may each be
  *  left out (kept as they stand). `known`: the providers an allowance may name. */
 function shapeIssues(value: unknown, at: string, partial: boolean, known: KnownProviders): InputIssue[] {
-  if (!isObject(value)) return [{ field: at, reason: "wrong_type", message: `${at} is an object: { time_usd, other_usd, allowances?: [{ provider, usd }] }` }];
-  const issues: InputIssue[] = Object.keys(value).filter((key) => !(LIMITS_KEYS as readonly string[]).includes(key)).map((key) => ({ field: `${at}.${key}`, reason: "not_allowed", message: `${at} keeps no field ${key}: it takes time_usd, other_usd and allowances.` }));
+  if (!isObject(value)) return [{ field: at, reason: "wrong_type", message: `${at} is an object: { time_usd, other_usd, allowances?: [{ provider, usd }]${partial ? "" : ", rates?: { <provider>: <rate> }"} }` }];
+  const issues: InputIssue[] = Object.keys(value).filter((key) => !(LIMITS_KEYS as readonly string[]).includes(key)).map((key) => ({ field: `${at}.${key}`, reason: "not_allowed", message: `${at} keeps no field ${key}: it takes ${partial ? "time_usd, other_usd and allowances" : "time_usd, other_usd, allowances and rates"}.` }));
+  if (value.rates !== undefined) issues.push(...(partial ? [{ field: `${at}.rates`, reason: "not_allowed" as const, message: "A run's rates are fixed at its start: a raise keeps them and never changes them.", fix: `Leave ${at}.rates out.` }] : ratesIssues(value.rates, `${at}.rates`, known)));
   for (const key of ["time_usd", "other_usd"] as const) {
     const given = value[key];
     if (given === undefined) {
@@ -95,6 +118,23 @@ function shapeIssues(value: unknown, at: string, partial: boolean, known: KnownP
   return issues;
 }
 
+/** Each issue of a start's `rates` (at `at`): an object naming at least one provider this server prices (`known`, letter
+ *  for letter, as an allowance names one), each at a finite multiplier above 0. */
+function ratesIssues(rates: unknown, at: string, known: KnownProviders): InputIssue[] {
+  if (!isObject(rates)) return [{ field: at, reason: "wrong_type", message: `${at} is an object: { <provider>: <rate> }, the host's dollars one of that provider's dollars counts at` }];
+  const entries = Object.entries(rates);
+  if (entries.length === 0) return [{ field: at, reason: "invalid", message: `${at} names no provider: give one rate or more, or leave ${at} out for none` }];
+  const issues: InputIssue[] = [];
+  for (const [provider, rate] of entries) {
+    const here = `${at}.${provider}`;
+    const unknown = provider === "" ? { field: here, reason: "invalid" as const, message: `${at} names a provider by its name, not empty` } : providerIssue(provider, here, known);
+    if (unknown) issues.push(unknown);
+    if (typeof rate !== "number") issues.push({ field: here, reason: "wrong_type", message: `${here} is a number above 0: the host's dollars one of ${provider}'s dollars counts at` });
+    else if (!figure(rate, false)) issues.push({ field: here, reason: "invalid", message: `${here} is a finite number above 0: the host's dollars one of ${provider}'s dollars counts at` });
+  }
+  return issues;
+}
+
 /** Each issue of a run body's `limits` (a run create's, or a trigger target's, at `at`): its shape, each allowance's
  *  provider against `known`, and its sum against the body's `max_cost_usd` when it names one (within CAP_TOLERANCE).
  *  None when the body has no `limits`. */
@@ -111,6 +151,18 @@ export function limitsIssues(body: { readonly limits?: unknown; readonly max_cos
   if (typeof cap === "number" && cap > 0 && Number.isFinite(cap) && Math.abs(cap - sum) > CAP_TOLERANCE) {
     return [{ field: at, reason: "invalid", message: `${at} adds up to ${money(sum)} (time_usd + other_usd + each allowance), and max_cost_usd is ${money(cap)}: the budgets split the cap, so the two are equal`, fix: `Send max_cost_usd ${sum}, or leave it out: the cap is then what ${at} adds up to.` }];
   }
+  return [];
+}
+
+/** Each issue of a body's `ceiling_usd` (a run create's, or a raise's, PATCH /runs/{run_id}), against `capUsd`, the cap
+ *  the body leaves the run at (a start's max_cost_usd or what its limits add up to; a raise's raised cap): a number above
+ *  0, beside a cap, and at or above it (within CAP_TOLERANCE). None when the body has none. */
+export function ceilingIssues(body: { readonly ceiling_usd?: unknown }, capUsd: number | undefined): InputIssue[] {
+  const ceiling = body.ceiling_usd;
+  if (ceiling === undefined) return [];
+  if (!(typeof ceiling === "number" && Number.isFinite(ceiling) && ceiling > 0)) return [{ field: "ceiling_usd", reason: "wrong_type", message: "ceiling_usd is a number above 0: how far the run's host may raise its cap" }];
+  if (capUsd === undefined) return [{ field: "ceiling_usd", reason: "not_allowed", message: "ceiling_usd is how far a run's cap may be raised: it is named beside a cap (max_cost_usd or limits).", fix: "Send max_cost_usd too, or remove ceiling_usd." }];
+  if (ceiling < capUsd - CAP_TOLERANCE) return [{ field: "ceiling_usd", reason: "invalid", message: `ceiling_usd is how far the run's cap may be raised, so it is at or above the cap: ${money(ceiling)} is below ${money(capUsd)}.`, fix: `Send ${capUsd} or more, or leave ceiling_usd out.` }];
   return [];
 }
 
@@ -149,7 +201,8 @@ export function raisedLimits(from: RunLimits, body: { readonly limits?: unknown;
     kept.usd = one.usd;
   });
   if (issues.length) return { issues };
-  const limits: RunLimits = { timeUsd, otherUsd, allowances };
+  // Its rates are its start's: a raise keeps them (shapeIssues refuses a raise's own).
+  const limits: RunLimits = { timeUsd, otherUsd, allowances, ...(from.rates ? { rates: from.rates } : {}) };
   const capUsd = limitsSumUsd(limits);
   if (!Number.isFinite(capUsd)) return { issues: [beyondIssue("limits")] };
   const cap = body.max_cost_usd;
@@ -172,6 +225,42 @@ export function limitsNowOf(launched: RunLimits | undefined, commands: readonly 
 export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly RaiseRow[]): RunLimits {
   return newestRaised(launched, commands, false)!;
 }
+
+/** A launch's allowances as the run's cap reads them (the kernel runCap's `allowances`), spread into its config: none for
+ *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
+ *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
+ *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number | undefined; offModelKey?: (provider: string) => boolean; keyOf?: (limits: RunLimits) => number; rateOf?: (provider: string | undefined) => number } => {
+  const allowances = launch.limits?.allowances;
+  // Its launch's rates (rateOfLimits), which a raise never changes: the cap, its allowances and its model key (all from
+  // these limits) are the host's dollars, and each charge counts at its provider's rate.
+  const rateOf = rateOfLimits(launch.limits);
+  const keyUsd = offKey && holdsOwnKey && launch.limits ? modelKeyUsdOf(launch.limits, offKey) : undefined;
+  // The key's budget leaves out the allowances of providers billed off it, so its spend leaves out their charges too.
+  // `keyOf`: what the key holds under raised budgets, by the same rule, for a raise whose host grew the key with it (one
+  // that names a ceiling, adapter-loop.ts raisedKeyUsd).
+  return { servedBy: servedProviderOfHost, ...(rateOf ? { rateOf } : {}), ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined), offModelKey: (provider: string) => offKey!.has(provider), keyOf: (limits: RunLimits) => modelKeyUsdOf(limits, offKey!) }) };
+};
+
+/** What a run launched with `limits` may spend on model requests: everything but its time budget and the allowances of
+ *  the providers whose charges never reach its model key (`offKey`, prices.ts offKeyProviders: computer and browser time,
+ *  and monid, whose calls go out on the server's monid key). A gateway that
+ *  hands a run its own key (model_key) budgets that key so (other_usd and the model allowances), so a run on its own key
+ *  has its cap judge every model request against this too (the kernel's modelKeyUsd), and size a shared one to it. The
+ *  key is minted once, at launch, and a raise moves the cap, never the key, so the launch's figure holds for the run;
+ *  except where a raise names a ceiling (ceiling/1), which says its host raised the key with it, and the key then holds
+ *  what the raised budgets give it by this rule (launchAllowancesOf keyOf, adapter-loop.ts raisedKeyUsd).
+ *  A run on the server's own keys has no such budget: launchAllowancesOf reads `holdsOwnKey` at each request (whether
+ *  the run still holds the key of its launch, claim-secrets.ts onClaimKey), so a run on the server's keys, or on a key a
+ *  message handed it later (that turn's, budgeted apart, none of the earlier spend on it), is judged on the cap alone. */
+export const modelKeyUsdOf = (limits: RunLimits, offKey: ReadonlySet<string>): number => limits.allowances.reduce((sum, one) => (offKey.has(one.provider) ? sum : sum + one.usd), limits.otherUsd);
+
+/** The allowances a raise row's body carries (its `limits`, limitsBody), when it names any: what a raise entry keeps
+ *  (RaiseData.allowances), so the run's cap draws them at their new figures. */
+export const raisedAllowancesOf = (body: unknown): readonly Allowance[] | undefined => {
+  const allowances = runLimitsOf((body as { limits?: unknown } | null)?.limits)?.allowances;
+  return allowances?.length ? allowances.map((one) => ({ provider: one.provider, usd: one.usd })) : undefined;
+};
 
 /** A command row as the raise reads read it. */
 type RaiseRow = { readonly kind: string; readonly body: unknown; readonly takenAt: number | null; readonly refused?: string | null };

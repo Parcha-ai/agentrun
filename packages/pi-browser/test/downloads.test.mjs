@@ -112,6 +112,7 @@ test("a deleted file is fetched again; a name taken by different bytes keeps bot
     assert.equal(existsSync(path.join(workspace, "..", "escape.txt")), false);
     assert.equal(safeDownloadName("../x/.hidden"), "hidden");
     assert.equal(safeDownloadName("manifest.json"), "download");
+    for (const name of [" .agents", ". .agents", "\t..agents "]) assert.equal(safeDownloadName(name), "agents", `${JSON.stringify(name)} is not hidden`);
   } finally { await rm(workspace, { recursive: true, force: true }); }
 });
 

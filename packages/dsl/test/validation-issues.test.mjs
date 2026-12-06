@@ -100,6 +100,19 @@ test('the message of every issue is the error text unchanged, in the same order'
   assert.deepEqual(validateWorkflow(flow([agent('a')])), { ok: true }, 'an accepted workflow carries no issues field');
 });
 
+test('a node with no out says its out schema is required, never that "undefined" is not in workflow.schemas', () => {
+  const { out: _agentOut, ...noOut } = agent('a');
+  const document = flow([noOut, { node: 'judge', label: 'j', state: { x: '{a}' }, as: 'j' }, { node: 'workflow', label: 'w', as: 'w', input: {}, workflow: flow([agent('c')]) }]);
+  const result = validateWorkflow(document);
+  const unknown = result.issues.filter((issue) => issue.code === 'SCHEMA_UNKNOWN');
+  assert.deepEqual(unknown.map(({ path, message }) => [path, message]), [
+    ['/root/steps/0', 'root.steps[0] (a): out schema required (one of workflow.schemas)'],
+    ['/root/steps/1', 'root.steps[1] (j): out schema required (one of workflow.schemas)'],
+    ['/root/steps/2', 'root.steps[2] (w): out schema required (one of workflow.schemas)'],
+  ]);
+  assert.ok(result.errors.every((error) => !error.includes('undefined')), JSON.stringify(result.errors));
+});
+
 test('a node issue points where inspectWorkflow puts that node, through route names and child workflows', () => {
   const child = { v: 2, name: 'child', schemas, input: { schemaId: 'A' }, output: { schemaId: 'A' }, root: { node: 'chain', steps: [agent('c', { out: 'Gone' })] } };
   const document = flow([

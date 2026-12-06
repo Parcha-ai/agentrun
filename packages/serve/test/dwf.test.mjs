@@ -3,9 +3,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parsePointerWarning } from "@parcha/agentrun-dsl";
 import { completer } from "../dist/llm.js";
 import { MAX_PAGE_PX, pagesStem, pdfPages } from "../dist/pdf-pages.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -110,12 +111,10 @@ const docsFlow = () => ({
 /** The smoke's faux decision providers: each call waits AGENTRUN_SMOKE_DECISION_MS and is filed in AGENTRUN_SMOKE_DECISION_CALLS. */
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
 
-// SKIP (#3550): waits on a pause mid-map that holds on the runner. Run alone it passes some of the time; it has also failed at
-// "the judges in flight finish within a minute" (after the pause, the graph's decisions never matched the requests the
-// faux decisions filed: a request sent with no receipt, or a receipt never read), and in CI, after the resume, its items
-// ended escalated, needs_review and not_run. The pause is applied at the run's next decision (workflow-loop.ts, the
-// PAUSED_WORDS throw in workflow-spec.ts decisionJudging): what it does to the judges in flight is what this waits on.
-test.skip("a run's graph reads while it goes and while it is paused mid-map at maxConcurrency 4, live and never waiting on a busy store", async (t) => {
+// A pause mid-map at maxConcurrency 4 lands at an item's next step while the other items' calls and decisions are in
+// flight: those finish and keep their receipts, nothing new starts while paused, and the resume completes the map. The
+// graph answers live throughout.
+test("a run's graph reads while it goes and while it is paused mid-map at maxConcurrency 4, live and never waiting on a busy store", async (t) => {
   const dir = await scratch(t);
   const docs = join(dir, "docs");
   await mkdir(docs);
@@ -124,7 +123,7 @@ test.skip("a run's graph reads while it goes and while it is paused mid-map at m
   // the text pins every judge to a confident yes, so each item ends done wherever it runs.
   for (const name of names) pdf(join(docs, `${name}.pdf`), `Document ${name} FAUX_YES`);
   withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_MS: "300", AGENTRUN_SMOKE_DECISION_CALLS: join(dir, "calls.jsonl") }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
-  const { api } = await serve(t, { documents: docs, allowCodeNodes: true, fauxJev: FAUX_DECISIONS });
+  const { api } = await serve(t, { documents: docs, fauxJev: FAUX_DECISIONS });
   const flow = {
     v: 2, name: "judged",
     schemas: {
@@ -173,12 +172,13 @@ test.skip("a run's graph reads while it goes and while it is paused mid-map at m
   }
   assert.deepEqual(graph.nodes["/root/steps/0"].items.map((i) => i.label), names.map((n) => `${n}.pdf`));
   assert.equal((await api("POST", `/runs/${id}/pause`)).body.paused, true);
-  // The pause is a command the runner records at once and applies at the run's next decision or model request
-  // (workflow-loop.ts), so the graph says paused once that has come: within a decision's 300 ms, bounded here by 30 s.
-  for (const end = Date.now() + 30_000; ; ) {
+  // The pause is a command the runner records at once and hands to the engine at the run's next step (workflow-loop.ts),
+  // so the graph says paused once the calls and decisions in flight have ended (a page drawn, a decision's 300 ms),
+  // bounded here by 60 s.
+  for (const end = Date.now() + 60_000; ; ) {
     graph = await read();
     if (graph.run.status === "paused") break;
-    assert.ok(Date.now() < end, `the run is paused within 30 s: ${graph.run.status}`);
+    assert.ok(Date.now() < end, `the run is paused within 60 s: ${graph.run.status}`);
     await sleep(100);
   }
   // The judges in flight finish: every request sent has its receipt, and no call is working. Nothing new starts; every
@@ -206,6 +206,210 @@ test.skip("a run's graph reads while it goes and while it is paused mid-map at m
   assert.ok(graph.decisions.every((d) => typeof d.id === "string" && d.id.length > 0 && d.images.length === 1 && d.state !== null), JSON.stringify(graph.decisions[0]));
 });
 
+/** A map of one decision per item, `maxConcurrency` at once, each judging its item's text. */
+const heldFlow = (maxConcurrency) => ({
+  v: 2, name: "held",
+  schemas: {
+    In: { type: "object", required: ["items"], properties: { items: { type: "array", items: { type: "string" } } } },
+    Verdict: { type: "object", additionalProperties: false, required: ["valid"], properties: { valid: { type: "boolean", description: "Does `text` name a document?" } } },
+    Out: { type: "object", required: ["count"], properties: { count: { type: "integer" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Out", path: "result" },
+  root: {
+    node: "chain",
+    steps: [
+      { node: "map", label: "each", itemsPath: "items", as: "verdicts", resultPath: "verdict", maxConcurrency, body: { node: "judge", label: "check", state: { text: "{item}" }, out: "Verdict", as: "verdict" } },
+      { node: "code", label: "result", code: "(s) => ({ result: { count: s.verdicts.length } })" },
+    ],
+  },
+});
+
+// A pause that lands at one map item's next step while the map's other decisions are still in flight. The faux decisions
+// hold every call whose state says FAUX_HOLD while the hold file exists, so the four items' decisions are asked and held
+// before the pause is taken; letting them go, the faux answers each after its own latency, drawn from its text: item 0
+// about 3 s, items 1 to 3 about 6 s. Item 0's step is then over and its branch goes on to item 4, where the pause lands
+// with the other three decisions still out. Those were asked and are paid for: they finish, their answers are kept, and
+// the resume asks only item 4's.
+test("a pause that lands while a map's other decisions are in flight keeps their answers: the resume asks each decision once and the run completes", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  const calls = join(dir, "calls.jsonl");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold, AGENTRUN_SMOKE_DECISION_CALLS: calls, AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "3000" }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const flow = heldFlow(4);
+  // Items 0 to 3 are held; their texts set the faux's latency once let go (item 0 the shortest). Item 4 is never held.
+  const items = ["FAUX_HOLD FAUX_YES doc 135", "FAUX_HOLD FAUX_YES doc 363", "FAUX_HOLD FAUX_YES doc 130", "FAUX_HOLD FAUX_YES doc 127", "FAUX_YES doc last"];
+  assert.equal((await api("POST", "/agents", flowAgent("held", flow))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items } })).body.run_id;
+  const graphOf = async () => {
+    const answer = await api("GET", `/runs/${id}/graph`);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+  /** The decisions the faux answered or is answering: one line each, written when its hold lets it go. */
+  const asked = async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  // The map's four branches each hold a decision in flight: the run's timeline lists each request sent and not answered.
+  for (const end = Date.now() + 60_000; ; ) {
+    const page = (await api("GET", `/runs/${id}/timeline`)).body;
+    if (page.in_flight?.length === 4) break;
+    assert.ok(Date.now() < end, `the four decisions are in flight within a minute: ${JSON.stringify(page.in_flight)}`);
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  // The pause waits for the four decisions, held in flight: until they end the run reads working, in it and its graph.
+  await sleep(500);
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "working", "the run reads working while the pause waits");
+  assert.equal((await graphOf()).run.status, "working", "the graph reads working while the pause waits");
+  await rm(hold);
+  let graph;
+  for (const end = Date.now() + 120_000; ; ) {
+    graph = await graphOf();
+    if (["paused", "completed", "failed", "stopped", "escalated"].includes(graph.run.status)) break;
+    assert.ok(Date.now() < end, `the run is paused within two minutes: ${graph.run.status}`);
+    await sleep(100);
+  }
+  assert.equal(graph.run.status, "paused");
+  assert.equal(await asked(), 4, "the four decisions in flight were asked, and item 4's was not");
+  // Paused: item 4, never asked, reads pending; the four whose decisions were answered read done, never working: nothing
+  // of them is in flight, and the resume asks none of them again.
+  const paused = graph.nodes["/root/steps/0"].items.map((item) => item.status);
+  assert.deepEqual(paused, ["done", "done", "done", "done", "pending"], JSON.stringify({ paused, decisions: graph.decisions.map((d) => [d.item, d.status]) }));
+  assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+  await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  const run = (await api("GET", `/runs/${id}`)).body;
+  graph = await graphOf();
+  assert.equal(run.status, "completed", JSON.stringify({ status: run.status, summary: run.summary ?? null, error: run.error ?? null, items: graph.nodes["/root/steps/0"].items.map((item) => item.status), decisions: graph.decisions.map((d) => [d.item, d.status, d.error]) }));
+  assert.deepEqual(graph.nodes["/root/steps/0"].items.map((item) => item.status), items.map(() => "done"));
+  assert.deepEqual(graph.decisions.map((d) => d.status), items.map(() => "answered"), "every decision ends answered, none cancelled");
+  assert.equal(await asked(), items.length, "each decision is asked once");
+});
+
+// The same pause over a map whose body is a route: a route's answered decision only picks a branch, which has not run
+// yet, so an item whose route answered as the pause landed is not done. While paused, an item reads done only once its
+// branch's decision is answered too.
+test("a pause that lands while a map's routes are in flight reads an item done only once the branch it took has answered", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold, AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "3000" }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "AGENTRUN_SMOKE_DECISION_CALLS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const flow = heldFlow(4);
+  const judge = (label) => ({ node: "judge", label, state: { text: "branch for {item}" }, out: "Verdict", as: "verdict" });
+  flow.root.steps[0].body = { node: "route", label: "sort", state: { text: "{item}" }, instructions: "Which kind of document is this?", branches: { letter: { criteria: "a letter", body: judge("letter") }, form: { criteria: "a form", body: judge("form") } } };
+  const items = ["FAUX_HOLD doc 135", "FAUX_HOLD doc 363", "FAUX_HOLD doc 130", "FAUX_HOLD doc 127", "doc last"];
+  assert.equal((await api("POST", "/agents", flowAgent("held", flow))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items } })).body.run_id;
+  for (const end = Date.now() + 60_000; ; ) {
+    if ((await api("GET", `/runs/${id}/timeline`)).body.in_flight?.length === 4) break;
+    assert.ok(Date.now() < end, "the four routes are in flight within a minute");
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  await rm(hold);
+  let graph;
+  for (const end = Date.now() + 120_000; ; ) {
+    graph = (await api("GET", `/runs/${id}/graph`)).body;
+    if (["paused", "completed", "failed", "stopped", "escalated"].includes(graph.run.status)) break;
+    assert.ok(Date.now() < end, `the run is paused within two minutes: ${graph.run.status}`);
+    await sleep(100);
+  }
+  assert.equal(graph.run.status, "paused");
+  const items_ = graph.nodes["/root/steps/0"].items;
+  const branchAnswered = (index) => graph.decisions.some((d) => d.status === "answered" && String(d.executionPath).startsWith(`/root/steps/0/items/${index}/body/branches/`));
+  for (const item of items_) if (item.status === "done") assert.ok(branchAnswered(item.index), JSON.stringify({ item, decisions: graph.decisions.map((d) => [d.executionPath, d.status]) }));
+  assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+  await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "completed");
+});
+
+// The same map one item at a time: a pause while item 0's decision is in flight lets it finish, item 1's decision is
+// never asked while paused, and the resume asks the rest once each.
+test("a pause while a map that runs one item at a time has a decision in flight: that decision finishes, the next item's is not asked until the resume, and each is asked once", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  const calls = join(dir, "calls.jsonl");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold, AGENTRUN_SMOKE_DECISION_CALLS: calls }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const items = ["FAUX_HOLD FAUX_YES doc first", "FAUX_YES doc second", "FAUX_YES doc third"];
+  assert.equal((await api("POST", "/agents", flowAgent("held", heldFlow(1)))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items } })).body.run_id;
+  const graphOf = async () => {
+    const answer = await api("GET", `/runs/${id}/graph`);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+  const asked = async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  for (const end = Date.now() + 60_000; ; ) {
+    const page = (await api("GET", `/runs/${id}/timeline`)).body;
+    if (page.in_flight?.length === 1) break;
+    assert.ok(Date.now() < end, `item 0's decision is in flight within a minute: ${JSON.stringify(page.in_flight)}`);
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  // The pause waits for item 0's decision, held in flight, so the run still reads working; the graph says paused at once,
+  // as the pause answered, so a page that reads it right after the answer never shows the run going on.
+  const waiting = await graphOf();
+  assert.deepEqual({ status: waiting.run.status, paused: waiting.run.paused }, { status: "working", paused: true });
+  await rm(hold);
+  let graph;
+  for (const end = Date.now() + 120_000; ; ) {
+    graph = await graphOf();
+    if (["paused", "completed", "failed", "stopped", "escalated"].includes(graph.run.status)) break;
+    assert.ok(Date.now() < end, `the run is paused within two minutes: ${graph.run.status}`);
+    await sleep(100);
+  }
+  assert.equal(graph.run.status, "paused");
+  assert.equal(await asked(), 1, "item 0's decision was asked, and item 1's was not");
+  assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+  // Right after the resume answered, before the runner takes the run again, the graph no longer says paused.
+  assert.equal((await graphOf()).run.paused, false, "the graph says resumed as the resume answered");
+  await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  const run = (await api("GET", `/runs/${id}`)).body;
+  graph = await graphOf();
+  assert.equal(run.status, "completed", JSON.stringify({ status: run.status, summary: run.summary ?? null, items: graph.nodes["/root/steps/0"].items.map((item) => item.status), decisions: graph.decisions.map((d) => [d.item, d.status, d.error]) }));
+  assert.deepEqual(graph.decisions.map((d) => d.status), items.map(() => "answered"));
+  assert.equal(await asked(), items.length, "each decision is asked once");
+});
+
+// A pause asked while the run's last step is in flight, and a pause the run refuses once it ended: neither leaves a
+// finished run's graph saying paused. The first is taken (its command written) and the run ends anyway, its last step's
+// answer committing with no step left to pause at; the second is refused (409) and writes nothing.
+test("a finished run's graph never says paused: not after a pause that raced its end, nor after a refused one", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS", "AGENTRUN_SMOKE_DECISION_CALLS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const flow = heldFlow(1);
+  flow.root.steps = [flow.root.steps[0]];
+  flow.output = { schemaId: "Any", path: "verdicts" };
+  flow.schemas.Any = {};
+  assert.equal((await api("POST", "/agents", flowAgent("held", flow))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items: ["FAUX_HOLD FAUX_YES doc only"] } })).body.run_id;
+  for (const end = Date.now() + 60_000; ; ) {
+    if ((await api("GET", `/runs/${id}/timeline`)).body.in_flight?.length === 1) break;
+    assert.ok(Date.now() < end, "the one decision is in flight within a minute");
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  await rm(hold);
+  const { last } = await follow(api, id, ["paused", "completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  if (last.status === "paused") {
+    // The runner paused at the map's end instead: resume, and pause the finished run below.
+    assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+    await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  }
+  const ended = (await api("GET", `/runs/${id}/graph`)).body;
+  assert.equal(ended.run.status, "completed", JSON.stringify(ended.run));
+  assert.equal(ended.run.paused, false, "a finished run whose last command was a pause");
+  const refused = await api("POST", `/runs/${id}/pause`);
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal((await api("GET", `/runs/${id}/graph`)).body.run.paused, false, "a refused pause sets nothing");
+});
+
 test("a tool that fails in a map item fails that item only when the map collects: the others run, the run completes", async (t) => {
   const dir = await scratch(t);
   const docs = join(dir, "docs");
@@ -213,7 +417,7 @@ test("a tool that fails in a map item fails that item only when the map collects
   pdf(join(docs, "a.pdf"), "Document a");
   pdf(join(docs, "c.pdf"), "Document c");
   await writeFile(join(docs, "broken.pdf"), "not a PDF at all\n");
-  const { api } = await serve(t, { documents: docs, allowCodeNodes: true });
+  const { api } = await serve(t, { documents: docs });
   const flow = docsFlow();
   Object.assign(flow.root.steps[0], { onItemFailure: "collect", failedAs: "unreadable", maxConcurrency: 3 });
   flow.root.steps[1].code = "(s) => ({ tally: { count: s.drawn.filter(Boolean).length, prompt: 'Summarize ' + s.unreadable.length + ' unreadable' } })";
@@ -239,9 +443,10 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
   const { api } = await serve(t);
   const good = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages", "llm"] });
   assert.deepEqual([good.status, good.body.ok, good.body.issues], [200, true, []]);
+  // A call node's tool its tools leave out is a warning, never an issue: its run binds it anyway (tools.ts grantedTools).
   const unlisted = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages"] });
-  assert.equal(unlisted.body.ok, false);
-  assert.deepEqual(unlisted.body.issues.map((i) => [i.path, i.code]), [["/root/steps/2", "TOOL_NOT_LISTED"]]);
+  assert.deepEqual([unlisted.body.ok, unlisted.body.issues], [true, []], JSON.stringify(unlisted.body));
+  assert.deepEqual(unlisted.body.warnings.filter((w) => w.startsWith("TOOL_NOT_LISTED")), ['TOOL_NOT_LISTED at /root/steps/2/tool: call node "summary" uses the tool llm, which the revision\'s tools do not list; its run binds it anyway']);
   const bad = docsFlow();
   bad.root.steps[0].itemsPath = "";
   const wrong = await api("POST", "/workflows/validate", { workflow: bad });
@@ -255,13 +460,42 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
   assert.ok(field, JSON.stringify(saved.body.error.fields));
   assert.equal(field.code, "NODE_FIELD_INVALID");
   assert.match(field.message, /itemsPath/);
-  // A call node's tool its tools leave out is validate's TOOL_NOT_LISTED above, but the run binds it anyway (tools.ts
-  // grantedTools): the save takes it.
-  assert.equal((await api("POST", "/agents", flowAgent("unlisted", docsFlow(), { tools: ["pdf_pages"] }))).status, 201);
+});
+
+test("validate answers what a save refuses, no more: a call node's tool its tools leave out is the same warning from both, at its tool, and saves; an unknown schema is refused by both at one path", async (t) => {
+  const { api } = await serve(t);
+  // The run binds a call node's tool whether the revision's tools list it or not (tools.ts grantedTools): validate and the
+  // save of the same body both warn, at the node's `tool`, and the save takes it.
+  const unlisted = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages"] });
+  assert.deepEqual([unlisted.status, unlisted.body.ok, unlisted.body.issues], [200, true, []], JSON.stringify(unlisted.body));
+  const warned = unlisted.body.warnings.map(parsePointerWarning).filter(Boolean);
+  assert.deepEqual(warned.map(({ code, pointer }) => [code, pointer]), [["TOOL_NOT_LISTED", "/root/steps/2/tool"]], JSON.stringify(unlisted.body.warnings));
+  const made = await api("POST", "/agents", flowAgent("unlisted", docsFlow(), { tools: ["pdf_pages"] }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(made.body.warnings.filter((w) => w.code), warned.map(({ code, pointer, message }) => ({ field: `definition.workflow${pointer}`, reason: "invalid", code, message })), JSON.stringify(made.body.warnings));
+  // A definition that names no tools lists every tool, as validate with no `tools` does: neither warns of one.
+  assert.ok(!(await api("POST", "/workflows/validate", { workflow: docsFlow() })).body.warnings.some((w) => parsePointerWarning(w)?.code === "TOOL_NOT_LISTED"));
+  const unnamed = await api("POST", "/agents", flowAgent("unnamed", docsFlow()));
+  assert.deepEqual([unnamed.status, unnamed.body.warnings.filter((w) => w.code)], [201, []], JSON.stringify(unnamed.body));
+  // An edit (PUT .../definition, the editor's save of an agent it has) answers as a create does.
+  const edited = await api("PUT", "/agents/unlisted/definition", flowAgent("unlisted", { ...docsFlow(), name: "edited" }, { tools: ["pdf_pages"] }));
+  assert.deepEqual([edited.status, edited.body.warnings.filter((w) => w.code)], [200, made.body.warnings.filter((w) => w.code)], JSON.stringify(edited.body));
+  const editedUnnamed = await api("PUT", "/agents/unnamed/definition", flowAgent("unnamed", { ...docsFlow(), name: "edited" }));
+  assert.deepEqual([editedUnnamed.status, editedUnnamed.body.warnings.filter((w) => w.code)], [200, []], JSON.stringify(editedUnnamed.body));
+  // A schema the workflow does not define: validate's issues are the save's 422 fields, code for code, path for path.
+  const unknown = docsFlow();
+  unknown.root.steps[2].out = "Missing";
+  const checked = await api("POST", "/workflows/validate", { workflow: unknown, tools: ["pdf_pages"] });
+  assert.equal(checked.body.ok, false, JSON.stringify(checked.body));
+  const saved = await api("POST", "/agents", flowAgent("unknown", unknown, { tools: ["pdf_pages"] }));
+  assert.equal(saved.status, 422, JSON.stringify(saved.body));
+  const refused = saved.body.error.fields.filter((f) => f.field.startsWith("definition.workflow")).map((f) => [f.field.slice("definition.workflow".length), f.code]);
+  assert.deepEqual(refused, [["/root/steps/2", "SCHEMA_UNKNOWN"]], JSON.stringify(saved.body.error.fields));
+  assert.deepEqual(checked.body.issues.map((i) => [i.path, i.code]), refused);
 });
 
 test("a map's items name the branch each route in its body took for them", async (t) => {
-  const { api } = await serve(t, { allowCodeNodes: true });
+  const { api } = await serve(t);
   const flow = {
     v: 2, name: "sorted",
     schemas: { In: { type: "object", required: ["kinds"], properties: { kinds: { type: "array", items: { type: "string" } } } }, Out: { type: "object", required: ["n"], properties: { n: { type: "integer" } } } },
@@ -296,33 +530,43 @@ test("an agentic run has no graph and does not pause", async (t) => {
   assert.equal(refused.status, 422);
 });
 
-test("code nodes are off by default: a workflow with one saves with a warning and its run is 409; a shell call is refused either way", async (t) => {
+test("code nodes run on every server, each in an engine of its own: a workflow with one saves with no warning of them and its run is not refused for them; a shell call is refused", async (t) => {
+  // The old switch is no longer read: set or not, a save says the same.
+  for (const env of [{}, { AGENTRUN_SERVE_CODE_NODES: "1" }]) {
+    withEnv(t, env, ["AGENTRUN_SERVE_CODE_NODES", "AGENTRUN_CODE_NODES_SANDBOX"]);
+    const { api } = await serve(t);
+    const saved = await api("POST", "/agents", flowAgent("docs", docsFlow(), { tools: ["pdf_pages", "llm"] }));
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    assert.deepEqual(saved.body.warnings, [], JSON.stringify(env));
+    const run = await api("POST", "/agents/docs/runs", { input: { documents: ["a.pdf"] } });
+    assert.notEqual(run.status, 409, JSON.stringify(run.body));
+  }
   const { api } = await serve(t);
-  const saved = await api("POST", "/agents", flowAgent("docs", docsFlow(), { tools: ["pdf_pages", "llm"] }));
-  assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const warning = saved.body.warnings.find((w) => /code nodes/.test(w.message));
-  assert.deepEqual([warning?.field, warning?.reason], ["definition.workflow", "not_set_up_here"], JSON.stringify(saved.body.warnings));
-  assert.match(warning.message, /--allow-code-nodes/);
-  const refused = await api("POST", "/agents/docs/runs", { input: { documents: ["a.pdf"] } });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.equal(refused.body.error.code, "agent_not_runnable");
-  assert.equal(refused.body.error.details.code, true);
   const shell = docsFlow();
   shell.root.steps[1] = { node: "call", label: "tally", via: "shell", command: "true", as: "tally", deadline_s: 10 };
-  for (const allowCodeNodes of [false, true]) {
-    const on = allowCodeNodes ? (await serve(t, { allowCodeNodes })).api : api;
-    const made = await on("POST", "/agents", flowAgent(`shell-${allowCodeNodes}`, shell, { tools: ["pdf_pages", "llm"] }));
-    assert.equal(made.status, 422, `${allowCodeNodes}: ${JSON.stringify(made.body)}`);
-    assert.ok(made.body.error.fields.some((f) => /calls a shell or the executor/.test(f.message)), JSON.stringify(made.body.error.fields));
-  }
+  const made = await api("POST", "/agents", flowAgent("shell", shell, { tools: ["pdf_pages", "llm"] }));
+  assert.equal(made.status, 422, JSON.stringify(made.body));
+  assert.ok(made.body.error.fields.some((f) => /calls a shell or the executor/.test(f.message)), JSON.stringify(made.body.error.fields));
 });
 
-test("AGENTRUN_SERVE_CODE_NODES=1 allows code nodes as --allow-code-nodes does", async (t) => {
-  withEnv(t, { AGENTRUN_SERVE_CODE_NODES: "1" }, ["AGENTRUN_SERVE_CODE_NODES"]);
+test("a hosted (Mode 2) server runs workflows' code nodes too, with nothing to set: a save warns nothing of them", async (t) => {
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key" }, ["AGENTRUN_SERVE_CODE_NODES", "AGENTRUN_CODE_NODES_SANDBOX", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const { api } = await serve(t);
   const saved = await api("POST", "/agents", flowAgent("docs", docsFlow(), { tools: ["pdf_pages", "llm"] }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  assert.deepEqual(saved.body.warnings, []);
+  assert.ok(!saved.body.warnings.some((w) => /code node/i.test(w.message)), JSON.stringify(saved.body.warnings));
+});
+
+test("a save never evaluates a code node's source in the server's process: its checks only parse it", async (t) => {
+  delete Math.__agentrunSaveProbe;
+  t.after(() => { delete Math.__agentrunSaveProbe; });
+  const { api } = await serve(t);
+  const flow = docsFlow();
+  // An expression that marks this process when evaluated, then gives the node's function.
+  flow.root.steps[1] = { ...flow.root.steps[1], code: "(() => { Math.__agentrunSaveProbe = 1; return (s) => ({ tally: { count: s.drawn.length, prompt: 'p' } }); })()" };
+  const saved = await api("POST", "/agents", flowAgent("probe", flow, { tools: ["pdf_pages", "llm"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  assert.equal(Math.__agentrunSaveProbe, undefined, "the save evaluated the code node's source");
 });
 
 test("OpenRouter's decision models run on the OpenRouter key Jev's route reads, handed on either Jev route; capabilities say which", async () => {

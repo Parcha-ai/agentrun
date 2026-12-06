@@ -17,6 +17,9 @@ import { storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, answerFlow, serve, startRun } from "./support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 /** `write` over agent `agentId`'s learning in the server's store, as a run's merge writes it: its save's id. */
 async function learned(store, agentId, write) {
   const done = await write(learningOf(store, agentId));
@@ -57,7 +60,7 @@ async function endedRuns(api, store, agentId, runIds, make = true) {
   if (make) assert.equal((await api("POST", "/agents", agent(agentId, { learning: true }))).status, 201);
   const revisionId = (await store.agents.get(agentId)).currentRevision;
   for (const runId of runIds) {
-    await store.runs.create({ id: runId, agentId, revisionId }, { body: launchBody({ input: { content: "Q" }, title: "t", place: { mode: "runner" } }) });
+    await store.runs.create({ id: runId, agentId, revisionId }, { body: launchBody({ input: { content: "Q" }, title: "t", place: { mode: "runner" }, caller: CALLER }) });
     await store.runs.update(await store.claim(runId, "runner-a", { leaseMs: 60_000 }), { state: "ended", costUsd: 0.1 });
   }
 }
@@ -200,7 +203,7 @@ test("a purge leaves the version another run wrote before the purged run's held 
   /** The compile ask run Q builds at its end, the one `replayed` builds again for its round, and the champion the
    *  promotions read names for `answer`. */
   const asked = async () => {
-    const askOf = (runId, round) => compileAskOf({ store, data }, { runId, agentId: "holder", outcome: "completed", refuse: [], input: { content: "What is four?", question: "What is four?" }, seedWorkflows: 1, ...(round ? { round } : {}) });
+    const askOf = (runId, round) => compileAskOf({ store, data }, { caller: CALLER, runId, agentId: "holder", outcome: "completed", refuse: [], input: { content: "What is four?", question: "What is four?" }, seedWorkflows: 1, ...(round ? { round } : {}) });
     const ask = await askOf(q);
     const replay = await askOf(replayed, 3);
     const promotions = (await api("GET", "/agents/holder/learning/promotions")).body;
@@ -289,7 +292,7 @@ test("a purge of the champion's run leaves the version before it, and the earlie
   const reads = async (question) => {
     const view = (await api("GET", "/agents/crowned/learning")).body;
     const files = await Promise.all(Object.keys(v1).map((one) => api("GET", `/agents/crowned/learning/files/${encodeURIComponent(one)}`)));
-    const ask = await compileAskOf({ store, data }, { runId: q, agentId: "crowned", outcome: "completed", refuse: [], input: { content: question, question }, seedWorkflows: 1 });
+    const ask = await compileAskOf({ store, data }, { caller: CALLER, runId: q, agentId: "crowned", outcome: "completed", refuse: [], input: { content: question, question }, seedWorkflows: 1 });
     const now = await servedNow(api, store, "crowned", question);
     return { holds: [view, files.map(({ body }) => body), ask ?? null].some((one) => JSON.stringify(one).includes(mark)), ...now };
   };
@@ -416,7 +419,7 @@ test("a hold a check decides after its revision's run is purged writes nothing a
   await decideCheck(deps, "answer", digestOf(v2[path]), bar, { rows, cost: 0, outcomes: { answered: 5, handed_back: 0, failed: 0, skipped_write: 0 }, unstarted: 0 }, () => true, replay);
   assert.equal(promotionOf(await promotionsOf(store.learning, "rehold"), "answer", digestOf(v2[path])), undefined, "the late check's hold for v2 writes nothing");
 
-  const ask = await compileAskOf({ store, data }, { runId: "rehold-next", agentId: "rehold", outcome: "completed", refuse: [], input: { content: "What is six?", question: "What is six?" }, seedWorkflows: 1 });
+  const ask = await compileAskOf({ store, data }, { caller: CALLER, runId: "rehold-next", agentId: "rehold", outcome: "completed", refuse: [], input: { content: "What is six?", question: "What is six?" }, seedWorkflows: 1 });
   assert.equal(ask?.held?.digest ?? null, null, "the next compile ask holds no revision of the purged v2");
 });
 

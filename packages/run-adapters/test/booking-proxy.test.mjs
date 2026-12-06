@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
-import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { modelPortFor, RUNNER_RECORDS, sessionSpendOf } from '@parcha/agentrun-kernel';
 import { startModelProxy } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
@@ -132,6 +132,8 @@ const HIDDEN = 2_000;
 const summarized = {
   ...policy,
   reasoningHidden: () => HIDDEN,
+  // A speed no model reaches: its stop comes at its first bytes, and the budget its summary left counts whole.
+  outputTokensPerSecondMost: () => 1e12,
   reasoningBytesOf: (event) => Buffer.byteLength(dataOf(event).summary ?? ''),
   contentBytesOf: (event) => { const data = dataOf(event); return Buffer.byteLength(data.summary ?? '') + Buffer.byteLength(data.text ?? ''); },
 };
@@ -205,6 +207,46 @@ test("a route's stream that ends cleanly on the proxy's abort, once its client h
   assert.equal(await later(store), HOLD, 'read again at the hold');
 });
 
+test("a request in flight when its client hangs up (a CLI harness stopped by a person's cancel) costs what it was booked at: the session's cost is that figure, never unknown; at the hold, an upper bound", async (t) => {
+  // A cancel kills the harness, whose request the proxy was streaming: the provider bills what it streamed and reports no
+  // usage for it, so a cost unknown would bill it $0 to a host that bills by the run's cost.
+  const aborted = 'event: error\ndata: {"type":"error","error":{"type":"aborted","message":"Request was aborted"}}\n\n';
+  const { spent, store } = await hungUpOnRoute(t, 'data: {"delta":"hi"}\n\n', aborted);
+  assert.equal(spent, HOLD, 'no price for what streamed: counted at its hold');
+  const records = await store.read('chat:b');
+  assert.deepEqual(sessionSpendOf(records).cost, { usd: HOLD, soFarUsd: HOLD, unpriced: 0, atMost: 1 }, 'its cost is its hold, the most it can have cost: known, an upper bound');
+});
+
+test("a request in flight when its client hangs up, priced by what streamed, costs that figure: the session's cost is known, an estimate below its hold", async (t) => {
+  const stream = Buffer.from(`event: text\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 1, text: 'Half an answer' })}\n\n`);
+  const stoppedUsd = (tokens) => (tokens + 1_024) * 10 / 1e6;
+  const store = memorySessionStore();
+  const booking = await modelPortFor(await store.open('chat:b'), { key: 'chat:b', beforeRequest: () => ({ holdUsd: HOLD, stoppedUsd }) });
+  const { hooks, settled } = watched(booking.models);
+  const p = await startModelProxy({ policy: summarized, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch: async (_url, init) => new Response(new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array(stream)); init.signal.addEventListener('abort', () => c.error(new Error('aborted')), { once: true }); },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } }) }, KEY);
+  t.after(() => p.close());
+  const { hostname, port } = new URL(p.url);
+  await new Promise((resolve) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => {
+      let read = 0;
+      res.on('data', (chunk) => { read += chunk.length; if (read >= stream.length) { req.destroy(); resolve(); } });
+      res.on('error', resolve);
+      res.on('close', resolve);
+    });
+    req.on('error', resolve);
+    req.end('{}');
+  });
+  await settled;
+  const spent = booking.spentUsd();
+  assert.ok(spent > 0 && spent < HOLD, `an estimate below the hold: ${spent}`);
+  const records = await store.read('chat:b');
+  const turn = records.find((r) => r.kind === RUNNER_RECORDS.turn)?.data;
+  assert.equal(turn?.rule, 'stopped', JSON.stringify(turn));
+  assert.deepEqual(sessionSpendOf(records).cost, { usd: spent, soFarUsd: spent, unpriced: 0 }, 'its cost is the stop figure, known');
+});
+
 test("an error event the provider's stream ends in, raced by its client hanging up before any content, is the stop's, never a refusal: not booked at $0", async (t) => {
   // A rate limit in the stream's last event with nothing before it reads as the provider's refusal (booked at nothing),
   // but its client had left and the proxy had aborted: what ended it is unknown, so it is booked as the stop it is.
@@ -263,4 +305,36 @@ test("the two-line refusal split across both its lines and three network chunks 
   const second = event.indexOf('rate_limit');
   assert.ok(first > 0 && second > event.indexOf('\ndata: "error"') && event.indexOf('\n\n') > second, 'each chunk boundary sits inside its line');
   await refusedOnce(t, [event.slice(0, first + 4), event.slice(first + 4, second), event.slice(second)], 'three chunks');
+});
+
+test("a booked request's record keeps the host its gateway says served it, so a reader can say whose money it drew; one that names none keeps none", async (t) => {
+  const answered = (headers) => async () => new Response('data: {"done":true,"usage":{"in":7,"out":2}}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream', ...headers } });
+  for (const [headers, served] of [[{ 'x-litellm-model-api-base': 'https://acme-east.openai.azure.com/openai' }, 'acme-east.openai.azure.com'], [{ 'x-litellm-model-api-base': 'https://api.openai.com/v1' }, 'api.openai.com'], [{}, undefined]]) {
+    const { store } = await booked(t, answered(headers));
+    const turns = (await store.read('chat:b')).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].servedHost, served, String(served));
+    assert.equal('servedHost' in turns[0], served !== undefined, 'none named: no key');
+  }
+});
+
+test("a price that is not a number (NaN, a usage it could not sum) books the request at an unknown cost, and says so, never NaN", async (t) => {
+  const reports = [];
+  const said = [];
+  let done;
+  const settled = new Promise((resolve) => (done = resolve));
+  const hooks = { beforeRequest: async () => ({}), afterRequest: async (usage) => { reports.push(usage); done(); } };
+  const answer = async () => new Response('{"usage":{"in":7,"out":2}}', { status: 200, headers: { 'content-type': 'application/json' } });
+  const p = await startModelProxy({ policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => Number.NaN, log: (message) => said.push(message), fetch: answer }, KEY);
+  t.after(() => p.close());
+  const { hostname, port } = new URL(p.url);
+  await new Promise((resolve) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => { res.resume(); res.on('end', resolve); });
+    req.end('{}');
+  });
+  await settled;
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].usd, null, `booked at an unknown cost: ${JSON.stringify(reports[0])}`);
+  assert.deepEqual([reports[0].input, reports[0].output], [7, 2], 'its usage kept');
+  assert.ok(said.some((line) => /the price is not a number; the request is booked at an unknown cost/.test(line)), said.join('\n'));
 });

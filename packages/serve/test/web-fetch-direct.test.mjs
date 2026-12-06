@@ -2,12 +2,15 @@
 // hostile target must be refused before it is dialled, in an agentic run's process and in a workflow's call node, and the
 // public page must answer. The fetch itself is packages/web/test/web-fetch-direct.test.mjs.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { answerFlow, client, follow, journalOf, scratch, serve } from "./support.mjs";
 
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
+/** The User-Agent serve's fetches of a run's URLs send: `AgentRun/<serve's version> (+<the public repository>)`. */
+const AGENTRUN_UA = `AgentRun/${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version} (+https://github.com/Parcha-ai/agentrun)`;
 
 /** Every target that must be refused, and whether a first hop is dialled before the refusal (a redirect's). */
 const HOSTILE = [
@@ -119,4 +122,19 @@ test("a workflow's call node runs web_fetch: the Page is its output, a refusal i
     assert.deepEqual([refused.status, refused.body.error.fields.map((f) => f.field)], [422, ["definition.workflow"]], tool);
     assert.match(refused.body.error.fields[0].message, new RegExp(`call nodes run the tools web_fetch, web_search, pdf_pages, llm here; this workflow also calls ${tool}\\.`));
   }
+});
+
+test("the direct fetch sends AgentRun's User-Agent on every hop, a redirect's too", async () => {
+  const { GUARD } = await import("../dist/web-run.js");
+  const sent = [];
+  const answers = {
+    "https://public.example/go": () => new Response(null, { status: 302, headers: { location: "https://public.example/page" } }),
+    "https://public.example/page": () => new Response("<html><title>Page</title><p>Hello.</p></html>", { status: 200, headers: { "content-type": "text/html" } }),
+  };
+  const fetchImpl = async (url, init) => (sent.push([url.href, init.headers["user-agent"]]), answers[url.href]());
+
+  const answer = await GUARD.fetch("https://public.example/go", { lookup: async () => ["93.184.216.34"], fetchImpl });
+
+  assert.equal(answer.status, 200);
+  assert.deepEqual(sent, [["https://public.example/go", AGENTRUN_UA], ["https://public.example/page", AGENTRUN_UA]]);
 });

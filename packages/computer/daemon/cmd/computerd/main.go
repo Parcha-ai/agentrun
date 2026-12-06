@@ -59,7 +59,11 @@
 //	                    directly; a malformed one exits 2
 //	computerd probe [--sockets] [--connect <host:port>[/udp]]...
 //	                    print one JSON line: this process's uid and gid, the kernel's release, the network interfaces
-//	                    it sees (interfaces, live; quiet; raised), with --sockets the unix sockets it can connect to
+//	                    it sees (interfaces, live; quiet; raised), its network namespace's IPv4 and IPv6 routes read over
+//	                    rtnetlink (routes, each family, dst, type, table and iface; null with routesError when the dump
+//	                    could not be read whole), /etc/resolv.conf's nameservers (nameservers) and the TCP and UDP
+//	                    sockets that listen on port 53 there (dns: listeners and incomplete), with --sockets the unix
+//	                    sockets it can connect to
 //	                    (sockets, by real path or abstract name: a walk of /run, /tmp and the like, and /proc/net/unix's
 //	                    paths and abstract names) and the TCP and UDP sockets that listen in its own network namespace (listeners: TCP in
 //	                    LISTEN and UDP bound with no peer, from /proc/net/tcp, tcp6, udp and udp6, each with the process
@@ -202,9 +206,17 @@ func main() {
 		if !ok {
 			os.Exit(2)
 		}
+		// The socket search runs beside the connect probes, so its walk's budget and theirs (a target that hangs rather
+		// than refuses) don't add up within the caller's patience.
+		searched := make(chan probe.SocketSearch, 1)
+		if sockets {
+			go func() {
+				searched <- probe.ConnectableSockets(probe.SocketRoots, "/proc/net/unix", "/proc/self/mountinfo", probe.DefaultSocketBounds, 2*time.Second)
+			}()
+		}
 		result := probe.Run(targets, probe.ConnectBounds)
 		if sockets {
-			search := probe.ConnectableSockets(probe.SocketRoots, "/proc/net/unix", "/proc/self/mountinfo", probe.DefaultSocketBounds, 2*time.Second)
+			search := <-searched
 			result.Sockets = &search
 			listeners := probe.Listeners("/proc")
 			result.Listeners = &listeners

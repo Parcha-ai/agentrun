@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-kernel, @parcha/agentrun-harness-claude, @parcha/agentrun-serve
+kind: fix
+---
+A stopped model request on any model (a person's Esc, a stop), or a streamed answer that says no usage, now counts of its unseen reasoning budget at most what a model can stream in the time it was open. Before, only a Claude model's did: a stopped Codex, OpenCode or pi request that reasons counted its whole budget, which on a capped run is booked at the request's whole hold. Where a policy states no speed for its model, the model proxy uses `OUTPUT_TOKENS_PER_SECOND_MOST`, 3,000 tokens a second. That is above the fastest any model is published at: Artificial Analysis's highest is 2,522 a second (Llama 4 Maverick on Cerebras), and the frontier models stream well under 1,000. A Claude model keeps its stated 1,000. An Esc 1.5 s in now counts 4,500 tokens of reasoning at most, never a 128,000-token budget. A stop is priced by that figure, never above its hold, and is no longer booked "at most" its hold.

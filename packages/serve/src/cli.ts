@@ -9,17 +9,19 @@ import "./quiet-sqlite-warning.js";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
 import { openerEnv } from "./helper-env.js";
-import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./server-fs.js";
 import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
-import { errLine, outLine } from "./line-out.js";
+import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
+import { flushTraces } from "./otel/tracer.js";
+import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "./sentry.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, MCP_COMPUTERS_ENV, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -37,12 +39,16 @@ surviveClosedPipes();
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
 
-const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--allow-code-nodes] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
+const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
+       agentrun-serve secrets connect 1password [--data DIR]   (the service account token on stdin)
+       agentrun-serve secrets disconnect 1password [--data DIR]
        agentrun-serve validate-template DIR
-       agentrun-serve install-harness goose|cursor|antigravity [--data DIR]
+       agentrun-serve install-harness HARNESS [--data DIR]
+       agentrun-serve install-harness --list
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
+       agentrun-serve sentry-check [--data DIR] [--message TEXT]
        agentrun-serve check-harness --recipe FILE [--model PROVIDER/MODEL] [--data DIR] [--report FILE] [--cap USD]
        agentrun-serve eval-template DIR [--case NAME ...] [--runs N] [--server URL | --on-data DIR] [--grader-model PROVIDER/MODEL] [--report FILE] [--faux MODULE]
        agentrun-serve import [--data DIR] [--from claude-code,codex,pi,opencode,copilot,cursor] [--dry-run] [--include-deleted] [--all] [--verbose] [--port N]
@@ -54,6 +60,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
        agentrun-serve scrub RUN [--data DIR] [--json]
+       agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
        agentrun-serve native discover|connect --project PATH [--runtime claude-code|codex] [--agent NAME|--profile NAME] [--url URL] [--data DIR] [--no-sync]
 
@@ -67,6 +74,9 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
   --faux-browser MODULE
                     with --faux only: the browser tool's provider and driver from MODULE's default export (a fake
                     browser, no vendor, no key), for the console's real-browser tests
+  --faux-jev MODULE with --faux only: the fetch Jev sends through, from MODULE's default export (a fake TypeSafe API),
+                    for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none
+                    reaches the network. The nodes still need TYPESAFE_API_KEY set; it goes to the fake alone
   --faux-github     with --faux only: a fake GitHub App, connected at the start and answered in this process, so
                     GitHub triggers run with nothing sent to GitHub; its webhook secret is in DIR/faux-github.json.
                     On a scratch data directory: refused where another GitHub App is connected
@@ -76,8 +86,6 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
                     max_concurrent_runs says the same
   --documents DIR   a read-only directory of documents a workflow's pdf_pages calls read by file name (default
                     AGENTRUN_SERVE_DOCUMENTS)
-  --allow-code-nodes run workflows' code nodes, in the run's process with no sandbox (default off, or
-                    AGENTRUN_SERVE_CODE_NODES=1); off, a workflow with one saves with a warning and its runs are refused
   --drain-timeout D how long the runner beside the server lets each busy run finish its turn when the server stops
                     (default 30s; the image's is 6s, inside Docker's 10 s grace); a run still busy then is stopped and
                     resumes at the next start
@@ -115,8 +123,8 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
                     serves others (API-only, a public URL, or a listener past loopback)
 
 Without --faux, a revision's model ("provider/model-id", or AGENT_MODEL when it names none; a workflow node's tier maps
-to AGENT_MODEL_FAST or AGENT_MODEL_STRONG, each falling back to AGENT_MODEL; a codex agent's to AGENT_MODEL_CODEX, when
-set) is served by pi-ai's providers with their
+to AGENT_MODEL_FAST or AGENT_MODEL_STRONG, each falling back to AGENT_MODEL; a codex agent's to AGENT_MODEL_CODEX and a pi
+agent's to AGENT_MODEL_PI, when set) is served by pi-ai's providers with their
 keys from the environment, or, with AGENT_MODEL_BASE_URL, by that one OpenAI Responses gateway (AGENT_MODEL_API_KEY when
 it needs a key). AGENTRUN_TOKEN, when set, is the token in place of DIR/.token's (a DIR/.token from an earlier start is removed), and is never printed; DIR/.token's is
 printed only by the start that made it. AGENTRUN_TOKENS, when set, holds more tokens as id:secret entries separated by
@@ -181,6 +189,17 @@ nothing (no lock, no migration). The store is the server's: AGENTRUN_STORE_URL's
 once read, 1 when the store could not be read, 2 for bad arguments. --build reads no store and prints only the versions
 this build knows. A running server says the same in GET /v2/capabilities (store_schema).
 
+\`agentrun-serve recensus RUN\` counts the files of run RUN again when its end wrote "unscanned" (its census came too late
+or failed, and the runner's one retry did too), so its files read again with ?cut=run, in a share and in an export. Its end
+erased what the run was handed, so hand it again as JSON on stdin or in --values FILE, by the run's start's and messages'
+names: {"model_key": ..., "keys": {...}, "mcp_auth": {...}, "values": [...]} (values: any other value it was handed),
+never on the command line. They are used in this process alone, never written, and a count is made only when they hold
+every value the end recorded (by keyed MAC, never the value). A run that ended "unscanned" before this build kept no
+such record and can't be counted again. The server may be running; the census is written only while the run's launch
+still holds the marker it counted over and no sealed secrets. Prints one line (event=recensus run ms files bytes capped).
+Exit 0 once written, 1 when refused (in words) or the count failed (default --timeout-ms 60000), 2 for bad arguments or
+a run the store does not hold.
+
 \`agentrun-serve scrub RUN\` counts what a share of run RUN would cut, read from the data directory's store: an imported
 session or a run this server ran, the server stopped or running. It reads the text a share would carry (the run's title,
 result, error and review, its Timeline as served, a workflow's graph, its agent's name), each cut as the server serves it,
@@ -195,7 +214,7 @@ refused and kept as it is. It writes nothing without --apply, and prints what it
 (AGENTRUN_STORE_URL's Postgres, else SQLite in --data), the server running or not; on SQLite it adds the workspace
 columns first when no server of this build has opened the store yet. Exit 0 when every agent is set or already there, 1
 when any is refused or missing, 2 for bad arguments, a file that is not that JSON, or a store behind this build (on
-Postgres, below migration 0036), which it never migrates: start a server of this build once.
+Postgres, below migration 0037), which it never migrates: start a server of this build once.
 
 \`agentrun-serve eval-template DIR\` runs a template package's eval cases (all, or each --case) as real runs of its agent
 and grades each run with the case's graders (templates/README.md, "Running the evals"). By default on a server of its
@@ -244,6 +263,13 @@ if (process.argv[2] === "native") {
   process.exit(await nativeMain(process.argv.slice(3), commandUsage));
 }
 
+// The operator connects a secret store on the server's host (onepassword/connect-command.ts): the token on stdin, saved
+// as the console saves it. 0 done, 1 refused, 2 a wrong command line.
+if (process.argv[2] === "secrets") {
+  const { secretsMain } = await import("./onepassword/connect-command.js");
+  process.exit(await secretsMain(process.argv.slice(3), defaultData, { stdin: process.stdin, out: (line) => console.log(line), err: (line) => console.error(line), env: process.env }));
+}
+
 if (process.argv[2] === "reset-password") {
   let dir: string | undefined;
   try {
@@ -266,15 +292,25 @@ if (process.argv[2] === "install-harness") {
   const usage = (message: string): never => (console.error(`agentrun-serve install-harness: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" } }, allowPositionals: true });
+      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" }, list: { type: "boolean" } }, allowPositionals: true });
     } catch (error) {
       return usage((error as Error).message);
     }
   };
   const { values, positionals } = read();
   if (values.recipe !== undefined && positionals.length) usage("it takes a harness's name or --recipe FILE, not both.");
-  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const { acpPackage: shipping } = await import("./acp-package.js");
+  // The harnesses it installs by name, and the one list of them: the owner-installed harnesses (harness-owned.ts), each
+  // one's id, label, install and what its install checks, then the recipes the ACP package ships. `--list` prints their
+  // names, one a line, so the agentrun command names what its own server installs and keeps no list of its own.
+  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
+  const installable = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])];
+  if (values.list) {
+    if (values.recipe !== undefined || positionals.length) usage("--list takes nothing else.");
+    console.log(installable.join("\n"));
+    process.exit(0);
+  }
+  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const shipped = positionals.length === 1 ? shipping()?.bundledRecipePath?.(positionals[0]!) : undefined;
   // A recipe's harness (harness-recipe.ts): the recipe loaded under its five rules first, so a refused one downloads
   // nothing; then its release for this platform, as the Goose install does it. Which recipe resolved is said first.
@@ -298,9 +334,7 @@ if (process.argv[2] === "install-harness") {
       process.exit(1);
     }
   }
-  // The owner-installed harnesses (harness-owned.ts), each one's id, label, install and what its install checks.
-  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR)]);
-  const names = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])].join(" or ");
+  const names = installable.join(" or ");
   if (positionals.length !== 1) usage(`it takes one harness: ${names}.`);
   const chosen = installers.find((each) => each.id === positionals[0]);
   if (!chosen) usage(`it installs ${names}, not ${positionals[0]}: claude-agent and codex install on first use, and pi and opencode come with AgentRun.`);
@@ -354,6 +388,26 @@ if (process.argv[2] === "sign-in-harness") {
 // (resume, tool_gate, billing) printed. 0 when every stage passed, 1 when the recipe was refused, its binary is not the
 // installed and pinned one, or a stage failed, 2 for usage. It spends: four short turns on --model, under --cap.
 // `agentrun harness-check` runs it; its own word is check-harness, as install-harness is `agentrun harness install`'s.
+// SENTRY_DSN checked the way a fault goes (sentry.ts sentryCheck): one test issue, where=check, from this environment.
+// 0 once Sentry took it, 1 when Sentry refused it or did not answer within 2 s, 2 when SENTRY_DSN names no DSN.
+if (process.argv[2] === "sentry-check") {
+  const usage = (message: string): never => (console.error(`agentrun-serve sentry-check: ${message}\n\n${USAGE}`), process.exit(2));
+  const read = () => {
+    try {
+      // --data, which the agentrun bin passes every server command (its lib/start.mjs), is taken and read by nothing:
+      // the check reads the environment alone.
+      return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" }, data: { type: "string" } } });
+    } catch (error) {
+      return usage((error as Error).message);
+    }
+  };
+  const { values } = read();
+  const { code, line } = await sentryCheck(values.message ?? "agentrun-serve sentry-check: a test issue, sent on purpose");
+  if (code === 0) console.log(line);
+  else console.error(line);
+  process.exit(code);
+}
+
 if (process.argv[2] === "check-harness") {
   const usage = (message: string): never => (console.error(`agentrun-serve check-harness: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
@@ -380,15 +434,16 @@ if (process.argv[2] === "check-harness") {
 // A template package folder checked by the one validator the server runs on the packages it ships (templates.ts): what
 // it holds as one JSON line and 0, or each problem and 1. Nothing in the package runs.
 if (process.argv[2] === "validate-template") {
-  const { PackageError, readPackage } = await import("./templates.js");
+  const { checkWorkflowPackage, PackageError, readPackage } = await import("./templates.js");
   const { positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
   if (positionals.length !== 1) {
     console.error(`agentrun-serve validate-template takes one folder.\n\n${USAGE}`);
     process.exit(2);
   }
   try {
-    const { name, version, skills, evals } = readPackage(resolve(positionals[0]!));
-    console.log(JSON.stringify({ valid: true, name, version, skills: Object.keys(skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.split("/")[0]), evals }));
+    const dir = resolve(positionals[0]!);
+    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir), dir);
+    console.log(JSON.stringify({ valid: true, name, version, skills: Object.keys(skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.split("/")[0]), evals, ...(workflowFile ? { workflow: workflowFile } : {}) }));
     process.exit(0);
   } catch (error) {
     if (!(error instanceof PackageError)) throw error;
@@ -507,6 +562,11 @@ if (process.argv[2] === "eval-template") {
     process.exit(await workspaceBackfillMain(process.argv.slice(3), defaultData(), USAGE));
   }
 
+  if (process.argv[2] === "recensus") {
+    const { recensusMain } = await import("./recensus-command.js");
+    process.exit(await recensusMain(process.argv.slice(3), commandUsage));
+  }
+
   if (process.argv[2] === "scrub") {
     const { scrubMain } = await import("./scrub-command.js");
     process.exit(await scrubMain(process.argv.slice(3), commandUsage));
@@ -529,11 +589,14 @@ if (process.argv[2] === "eval-template") {
         open: { type: "boolean", default: false },
         faux: { type: "string" },
         "faux-browser": { type: "string" },
+        "faux-jev": { type: "string" },
         "faux-github": { type: "boolean", default: false },
         "allow-host": { type: "string", multiple: true, default: [] },
         "max-runs": { type: "string" },
         "drain-timeout": { type: "string" },
         documents: { type: "string" },
+        // Accepted and ignored: code nodes run in a WebAssembly engine on every server now (runner/code-wasm.ts), so an
+        // older start line that names it still starts.
         "allow-code-nodes": { type: "boolean", default: false },
         learning: { type: "string" },
         "no-runner": { type: "boolean", default: false },
@@ -573,10 +636,15 @@ if (process.argv[2] === "eval-template") {
     console.error(`--faux-browser goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
+  if (values["faux-jev"] && !values.faux) {
+    console.error(`--faux-jev goes with --faux\n\n${USAGE}`);
+    process.exit(2);
+  }
   if (values["faux-github"] && !values.faux) {
     console.error(`--faux-github goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
+  if (values["allow-code-nodes"] || process.env.AGENTRUN_SERVE_CODE_NODES === "1") process.stderr.write("agentrun-serve: --allow-code-nodes (AGENTRUN_SERVE_CODE_NODES) is no longer read: every server runs code nodes, each in a WebAssembly engine of its own.\n");
   const data = values.data ?? defaultData();
   const given = secret("AGENTRUN_TOKEN") || undefined;
   // More tokens, each with an id (api-token.ts), for a rotation with no caller refused; never printed. A list that cannot
@@ -617,9 +685,12 @@ if (process.argv[2] === "eval-template") {
   // AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1: a workspace's per_run MCP server at any public https origin, read with
   // AGENTRUN_API_ONLY alone.
   let workspaceMcpPublicHttps: boolean;
+  // AGENTRUN_MCP_COMPUTERS=1: the MCP endpoint's computer tools (mcp-computers.ts), off unless the operator turns them on.
+  let mcpComputers: boolean;
   // AGENTRUN_WORKSPACE_TOKENS: the tokens whose every request names its workspace (workspace-scope.ts); the start checks them.
   const workspaceTokens = workspaceTokenIds(process.env[WORKSPACE_TOKENS_ENV]);
   try {
+    mcpComputers = switchFrom(MCP_COMPUTERS_ENV);
     apiOnly = switchFrom(API_ONLY_ENV);
     runKeys = switchFrom(RUN_KEYS_ENV);
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
@@ -677,6 +748,13 @@ if (process.argv[2] === "eval-template") {
     process.exit(1);
   }
   if (early) console.log(`Starting ${publicUrl ?? urlOf(early, values.listen ?? DEFAULT_HOST)}/ (warming: health says so and the API answers 503 until the server is ready)`);
+  // With SENTRY_DSN set, an error nothing handled is a fatal Sentry issue before the exit (sentry.ts crashExit), as Node
+  // would exit on it anyway; with none, no handler is added and Node's own end stands.
+  if (sentryOn(process.env)) {
+    const crashed = crashExit((line) => void writeSync(2, line), (code) => process.exit(code));
+    process.on("uncaughtException", crashed);
+    process.on("unhandledRejection", crashed);
+  }
   const [{ fauxEnvOf, startServe }, { besideRunnerOptions, besideStopping, runnerBeside }, { earlierDataRefusal, startedWith }, { canOpen }] = await Promise.all([import("./server.js"), import("./runner/beside.js"), import("./adapters.js"), import("./host.js")]);
   // How it was started, for the hints that start it again (adapters.ts npxLine): itself and its runs read it.
   Object.assign(process.env, startedWith({ ...(values.port !== undefined ? { port: values.port } : {}), open: values.open === true }));
@@ -694,7 +772,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),
@@ -702,11 +780,11 @@ if (process.argv[2] === "eval-template") {
       ...(harnessRecipesOf(values["harness-recipe"], process.env).length ? { harnessRecipes: harnessRecipesOf(values["harness-recipe"], process.env) } : {}),
       // Their runs on the owner's own sign-in, only as the owner says it here (no setting names it) and the start proves.
       ...(values["harness-sign-in"] ? { harnessSignIn: true } : {}),
-      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values["allow-code-nodes"] ? { allowCodeNodes: true } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
+      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
-      ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
+      ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}), ...(mcpComputers ? { mcpComputers } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),
       // A local install only as its operator says, never inferred: an MCP server on loopback is refused without it.
@@ -789,7 +867,12 @@ if (process.argv[2] === "eval-template") {
       const busy = runnerProc?.runner.held().length ?? 0;
       if (busy > 0 && drainMs > 0) console.error(`agentrun-serve: stopping: waiting up to ${Math.ceil(drainMs / 1000)} s for ${busy} ${busy === 1 ? "run" : "runs"} to finish ${busy === 1 ? "its turn" : "their turns"}`);
       // The counts' last write (telemetry.ts) is waited for once the runner has said its last run's end.
-      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]).then(() => undefined);
+      // Then the log records still batched (line-out.ts), within the lines' own bound; with SENTRY_DSN, the issues of
+      // faults met just before the stop, within the same bound (sentry.ts flushFaults); and the request spans still
+      // batched (otel/request-spans.ts), within the traces' own bound (tracer.ts), which a server alone flushes here.
+      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()])
+        .then(() => Promise.all([flushLogRecords(LINES_FLUSH_MS), flushFaults(SENTRY_FLUSH_MS), flushTraces()]))
+        .then(() => undefined);
     },
     // The stop's deadline waits out the runner's whole close: its drain, then the stop of the loops left, so a run's end
     // and release are never cut short (besideStopping).

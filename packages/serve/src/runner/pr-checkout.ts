@@ -102,18 +102,24 @@ const REMOVAL_SCRIPT = `rm -rf -- "${PRIVATE_DIR}\${2:?}" || exit 1; [ "$(cat "\
  *  mode 0700, removed on every exit the script sees, and by the checkout's removal after a stop), never in the run's
  *  folder. Every call that reaches GitHub runs there, so the one config git reads beside the command line's is the one
  *  this script wrote: nothing another writer of the run's folder puts in a .git/config there (a URL's own proxy or
- *  sslVerify, which beat a generic -c, or an insteadOf) decides where the header goes. `land` moves the repository into
- *  the run's folder once the header is gone and the last fetch is done: every file of its .git (refs, objects, the
- *  shallow file), with no gitdir file or core.worktree that points back at $P. The owner file is written into the
- *  folder's .git before anything is moved: between two filesystems (/tmp and the run's mount) mv copies, then removes,
- *  and a copy cut short (a stop, the deadline, a full disk) leaves a folder the checkout's removal still knows as this
- *  claim's. */
-const GIT_PRELUDE = `export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+ *  sslVerify, which beat a generic -c, or an insteadOf) decides where the header goes. Once the header is gone and the
+ *  last fetch is done, `place` makes the run's checkout folder with the owner file in its .git, and the checkout and
+ *  every later git call run as `pg`: on $P's repository (--git-dir), its files written into the run's folder. No git
+ *  of the script reads the run's repo/.git, which another writer of the folder (a computer sharing it in Mode 2) can
+ *  change at any time: a filter driver, a fsmonitor or a hook it names there never runs here. `land` then moves every
+ *  file of $P's .git (refs, objects, the index, the shallow file) into it, with no gitdir file or core.worktree that
+ *  points back at $P, and no git runs after it. The owner file is written before anything is checked out or moved:
+ *  between two filesystems (/tmp and the run's mount) mv copies, then removes, and a copy cut short (a stop, the
+ *  deadline, a full disk) leaves a folder the checkout's removal still knows as this claim's. */
+/** GIT_PRELUDE's git calls, `g` and `net`, with git's environment pinned (described below): the agent's repository
+ *  (agent-repo.ts) calls git the same way. */
+export const GIT_CALLS = `export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
 g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never "$@"; }
 net() {
   if [ -n "\${auth:-}" ]; then GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$scope.extraheader" GIT_CONFIG_VALUE_0="$auth" git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= "$@"
   else g -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= "$@"; fi
-}
+}`;
+const GIT_PRELUDE = `${GIT_CALLS}
 here=$(pwd) || exit 10
 export GIT_CEILING_DIRECTORIES="$here"
 rm -rf "\${dir:?}" || exit 10
@@ -124,14 +130,16 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 g init -q --template= "$P" >/dev/null 2>&1 && cd "$P" && g remote add origin "$url" || exit 10
-land() { cd "$here" && rm -rf "\${dir:?}" && mkdir -p "$dir/.git" && printf '%s\\n' "$claim" > "$dir/.git/${OWNER_FILE}" && mv "$P/.git"/* "$dir/.git/" && cd "$dir"; }`;
+place() { cd "$here" && rm -rf "\${dir:?}" && mkdir -p "$dir/.git" && printf '%s\\n' "$claim" > "$dir/.git/${OWNER_FILE}" && cd "$dir"; }
+pg() { g --git-dir="$P/.git" "$@"; }
+land() { mv "$P/.git"/* .git/; }`;
 
 /** The checkouts' environment (each exec's, its removal's too): the run's shell's (shellEnv), its PATH with /usr/bin and
  *  /bin first, so sh, git and every program the scripts run are the system's own, never one a folder ahead of them on
  *  the run's PATH holds (/usr/local/bin, which an image or an agent with root can fill). A PATH and not absolute names:
  *  it covers every program the scripts run, not git alone, and a machine whose git is elsewhere (Homebrew's on a Mac)
  *  still finds it after them. The box's image and the vendors' Debian images have both in /usr/bin. */
-function checkoutEnv(): Readonly<Record<string, string>> {
+export function checkoutEnv(): Readonly<Record<string, string>> {
   const env = shellEnv();
   const rest = (env.PATH ?? "").split(":").filter((dir) => dir !== "" && dir !== "/usr/bin" && dir !== "/bin");
   return { ...env, PATH: ["/usr/bin", "/bin", ...rest].join(":") };
@@ -167,8 +175,9 @@ auth=
 g update-ref refs/pr/head "$head" || exit 12
 if [ -n "$base" ]; then g update-ref refs/pr/base "$base" || exit 12; fi
 if [ -n "$mb" ]; then g update-ref refs/pr/merge-base "$mb" || exit 12; fi
+place || exit 10
+pg --work-tree=. -c advice.detachedHead=false checkout -q --detach "$head" || exit 12
 land || exit 10
-g -c advice.detachedHead=false checkout -q --detach "$head" || exit 12
 printf '%s\\n' "$mb"
 `;
 
@@ -209,7 +218,7 @@ export interface PrCheckoutOptions {
 const noCheckout = (note: string): PrCheckout => ({ note, end: async () => {} });
 
 /** The words of a failed exec, with the secrets cut and its last lines kept. */
-const tail = (text: string, secrets: readonly string[]): string => {
+export const tail = (text: string, secrets: readonly string[]): string => {
   let cut = text;
   for (const secret of secrets) cut = cut.split(secret).join("[redacted]");
   const lines = cut.trim().split("\n").filter(Boolean);
@@ -223,7 +232,7 @@ const tail = (text: string, secrets: readonly string[]): string => {
  *
  *  Mode 1 (the run's folder on this machine, which a computer the claim did not start may share and change while the
  *  checkout runs: a sandbox kept through a wait is a normal resume): no command takes a path under the run's folder. The
- *  script runs whole (its fetches, its land and checkout) in a private folder of this machine's own (mkdtemp, mode 0700,
+ *  script runs whole (its fetches, its checkout and land) in a private folder of this machine's own (mkdtemp, mode 0700,
  *  the server's user's). Then `place` copies it into `repo/` through the run's Workspace, which follows no link
  *  (workspace/local.ts): the owner file first, then .git, then the tree, each file a regular one (executable where git
  *  made it so, a link of the tree as a file of its target's words, with core.symlinks false in the copied config so git
@@ -485,10 +494,13 @@ branch=$(net ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { su
 net -c maintenance.auto=false -c gc.auto=0 fetch -q --no-tags --no-recurse-submodules --depth=1 origin HEAD || exit 11
 auth=
 g update-ref refs/repo/head FETCH_HEAD || exit 12
+place || exit 10
+pg --work-tree=. -c advice.detachedHead=false checkout -q --detach refs/repo/head || exit 12
+pg ls-tree -r --name-only HEAD > "$P/.git/${FILE_LIST}" || exit 12
+commit=$(pg rev-parse HEAD) || exit 12
+files=$(wc -l < "$P/.git/${FILE_LIST}" | tr -d ' ')
 land || exit 10
-g -c advice.detachedHead=false checkout -q --detach refs/repo/head || exit 12
-g ls-tree -r --name-only HEAD > .git/${FILE_LIST} || exit 12
-printf '%s %s %s\\n' "$(g rev-parse HEAD)" "$(wc -l < .git/${FILE_LIST} | tr -d ' ')" "$branch"
+printf '%s %s %s\\n' "$commit" "$files" "$branch"
 `;
 
 /** What a repository's checkout reads of the run, beside a pull request's options: `repo`, the launch's (the start body's,

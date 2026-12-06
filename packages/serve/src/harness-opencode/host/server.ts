@@ -65,6 +65,8 @@ export interface OpenCodeServerOptions {
   startMs?: number;
   signal: AbortSignal;
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** Told the child's pid as soon as it is spawned, before it can have called anything (the model proxy's admitProcess). */
+  onSpawn?: (pid: number) => void;
 }
 
 export interface OpenCodeServer {
@@ -84,6 +86,7 @@ export interface OpenCodeServer {
 export async function startOpenCodeServer(options: OpenCodeServerOptions): Promise<OpenCodeServer> {
   const run = confined(parentWatched({ command: options.command, args: options.args }, options.parentWatch), options.confine);
   const child = spawn(run.command, run.args, { cwd: options.cwd, env: childEnv(options.from ?? process.env, options.env), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  if (child.pid !== undefined) options.onSpawn?.(child.pid);
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => void (stderr = (stderr + chunk).slice(-STDERR_TAIL)));

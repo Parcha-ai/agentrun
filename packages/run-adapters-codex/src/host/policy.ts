@@ -33,7 +33,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { lastObjectOf, NATIVE_SEARCH_USD, ProxyRefusal, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
+import { fitResponsesBody, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -202,20 +202,6 @@ function usageFrom(usage: unknown): ProxyUsage | undefined {
   return { input: Math.max(0, input - cacheRead - cacheWrite), output, cacheRead, cacheWrite, ...(reasoning === undefined ? {} : { reasoning }) };
 }
 
-/** The object starting at `text[start]` (a `{`), as JSON text, or undefined when it does not close in `text`. Strings are
- *  skipped whole, so a brace inside one is not counted. */
-function objectAt(text: string, start: number): string | undefined {
-  let depth = 0;
-  for (let i = start; i < text.length; i++) {
-    const c = text[i];
-    if (c === "\"") {
-      for (i++; i < text.length && text[i] !== "\""; i++) if (text[i] === "\\") i++;
-    } else if (c === "{") depth++;
-    else if (c === "}" && --depth === 0) return text.slice(start, i + 1);
-  }
-  return undefined;
-}
-
 const PAID_END = new Set(["response.completed", "response.incomplete"]);
 
 /**
@@ -267,109 +253,25 @@ function endValue(text: string, key: "usage" | "tool_usage"): unknown {
   return scope === undefined ? undefined : lastObjectOf(scope, key);
 }
 
-/**
- * Whether the provider stopped the answer on its content filter: the stream's terminal event (or a whole body) is an
- * `incomplete` response whose `incomplete_details.reason` is `content_filter`. Read by parsing each `data:` line on its
- * own, as endValue reads the usage, never by matching text; an answer cut at its output limit (`max_output_tokens`) is not one.
- *
- * The terminal event carries the whole response (its output, encrypted reasoning included), so its line can be longer
- * than the proxy keeps of an answer; then the proxy's start of that line is read. The response's fields come in a fixed
- * order, `id`, `object`, `created_at`, `status`, `background`, `error`, `incomplete_details`, then `instructions`, the
- * tools and the output (OpenAI's; a LiteLLM gateway's, `id`, `created_at`, `incomplete_details`, ..., `output`, keeps it
- * ahead of the output too), so `incomplete_details` is near the line's start. It is read only on a line that is the event's
- * own: one the SSE `event: response.incomplete` names (OpenAI's API), or whose data says `"type":"response.incomplete"`
- * before its `"response":{` (a gateway that sends each event as its data alone: LiteLLM), as the first
- * `"incomplete_details":{` after `"response":{` (one JSON object), whatever the JSON's spacing.
- */
-export function filtered(text: string, lineStarts: readonly string[] = []): boolean {
-  const end = answerEnd(text, lineStarts);
-  return isPlain(end) && end.status === "incomplete" && isPlain(end.incomplete_details) && end.incomplete_details.reason === "content_filter";
-}
+/** Whether the provider stopped the answer (its content filter, or a safety policy): the kernel's reading of a Responses
+ *  answer's end, shared with every harness that passes one (responsesFiltered). */
+export const filtered = responsesFiltered;
 
 /**
  * Whether the provider cut the answer at its output limit: its end is an `incomplete` response whose
  * `incomplete_details.reason` is `max_output_tokens`, with the output tokens its usage reports when the end was read whole.
- * Read as `filtered` reads its stop, but keyed only on the data's own `type` (`response.incomplete`), never on an `event:`
+ * Read as `filtered` (the kernel's responsesFiltered) reads its stop, but keyed only on the data's own `type` (`response.incomplete`), never on an `event:`
  * line: a gateway's Responses stream is data alone. Any other reason (`content_filter`) is no cut. Codex 0.164 takes a cut
  * answer as a stream error and asks for it again, each time paid; the harness ends the turn first.
  */
 export function cut(text: string, lineStarts: readonly string[] = []): { outputTokens?: number } | undefined {
-  const end = answerEnd(text, lineStarts, false);
+  const end = responsesEnd(text, lineStarts, false);
   if (!(isPlain(end) && end.status === "incomplete" && isPlain(end.incomplete_details) && end.incomplete_details.reason === "max_output_tokens")) return undefined;
   const output = isPlain(end.usage) ? end.usage.output_tokens : undefined;
   return typeof output === "number" && Number.isSafeInteger(output) && output >= 0 ? { outputTokens: output } : {};
 }
 
-/** The response an answer ends with: its stream's terminal event's, a whole body's, or a kept line start's (`filtered`).
- *  `byName`: a kept start an `event: response.incomplete` line names is the stop's too (else only its data's type). */
-function answerEnd(text: string, lineStarts: readonly string[], byName = true): unknown {
-  let end = terminalResponse(text.split("\n"), false, byName);
-  if (end === undefined) {
-    const whole = text.trimStart();
-    if (whole.startsWith("{")) {
-      try {
-        const body = JSON.parse(whole) as unknown;
-        if (isPlain(body) && body.object === "response") end = body;
-      } catch {}
-    }
-  }
-  return end ?? terminalResponse(lineStarts, true, byName);
-}
 
-/** The response of the last terminal event in `lines` (`filtered`), each `data:` line parsed on its own; with `starts`,
- *  the lines are kept starts, and one that is a `response.incomplete` event's (by its name when `byName`, or its data's
- *  type ahead of its response) is read from its start. */
-function terminalResponse(lines: readonly string[], starts: boolean, byName = true): unknown {
-  let end: unknown;
-  let named = false;
-  for (const line of lines) {
-    if (line.startsWith("event:")) {
-      named = byName && line.slice(6).trim() === "response.incomplete";
-      continue;
-    }
-    if (!line.startsWith("data:")) continue;
-    const data = line.slice(5).trim();
-    const incomplete = named || ownIncomplete(data);
-    named = false;
-    if (!data.startsWith("{")) continue;
-    try {
-      const event: unknown = JSON.parse(data);
-      if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) end = event.response;
-    } catch {
-      // A line the window cut (skipped), or a kept start the event's name says is the stop's.
-      if (starts && incomplete) end = startOfResponse(data) ?? end;
-    }
-  }
-  return end;
-}
-
-const RESPONSE_KEY = /"response"\s*:\s*\{/;
-const INCOMPLETE_TYPE = /"type"\s*:\s*"response\.incomplete"/;
-const DETAILS_KEY = /"incomplete_details"\s*:\s*\{/;
-
-/** Whether a kept start's data is a `response.incomplete` event's own: its `type` says so ahead of its `response` (a
- *  quote of it in an answer's text is escaped, so it never reads as one). */
-function ownIncomplete(data: string): boolean {
-  const type = data.search(INCOMPLETE_TYPE);
-  const response = data.search(RESPONSE_KEY);
-  return type >= 0 && (response < 0 || type < response);
-}
-
-/** The status and `incomplete_details` of the response a `response.incomplete` event's line starts with (`filtered`), or
- *  undefined when the line's kept start does not hold them. */
-function startOfResponse(data: string): Record<string, unknown> | undefined {
-  const response = data.search(RESPONSE_KEY);
-  if (response < 0) return undefined;
-  const found = DETAILS_KEY.exec(data.slice(response));
-  if (!found) return undefined;
-  const json = objectAt(data, response + found.index + found[0].length - 1);
-  if (json === undefined) return undefined;
-  try {
-    return { status: "incomplete", incomplete_details: JSON.parse(json) as unknown };
-  } catch {
-    return undefined;
-  }
-}
 
 /** The usage a Responses answer reports at its end (`endValue`), or undefined, an unknown cost, when it reports none. */
 export function usageOf(text: string): ProxyUsage | undefined {
@@ -641,6 +543,9 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     watch: options.announce ? () => watchResponse(options.announce!) : undefined,
     unwatched: options.announce ? () => options.announce!.failed() : undefined,
     modelOf: (body) => (typeof body.model === "string" ? body.model : undefined),
+    // Codex resends its whole conversation; a long run's earlier reasoning and images grow it past the proxy's bound
+    // without counting toward the context its compaction watches (fit.ts).
+    fit: fitResponsesBody,
     outputAsked: responsesOutputAsked,
     outputLeast: responsesOutputLeast,
     effortOf: responsesEffort,
@@ -652,8 +557,12 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     ...(plan ? {} : {
       limitOutput: limitResponsesOutput,
       countInputLocally: (body: Record<string, unknown>) => (search && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search") ? undefined : responsesLocalInputTokens(body)),
+      // The vocabulary that count reads, read while the session starts, for a model it counts.
+      ...(o200kModel(options.model) ? { prepare: o200kLoad } : {}),
       // A later request of the session, bounded by the earlier one its provider billed and the items it appends.
       inputAfter: responsesInputAfter,
+      // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
+      cachedAfter: responsesCachedAfter,
     }),
     // The content a web search feeds the model is billed as input, and neither it nor the searches one response runs has a
     // stated bound: a body that offers web search has no input bound (undefined), so its input is unmeasured (and never

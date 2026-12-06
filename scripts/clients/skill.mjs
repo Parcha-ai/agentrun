@@ -48,7 +48,7 @@ function capRecipe(commands) {
   const lines = [intro, ''];
   if (raise) {
     const field = (usd) => (raise.flags.find((f) => f.name === '--max-cost-usd') ? `--max-cost-usd ${usd}` : `--body '{"max_cost_usd": ${usd}}'`);
-    lines.push('A cap too small for the task stops the run before a request it cannot pay for. No request is sent that the cap cannot cover, a cache miss included:', '',
+    lines.push('When the person set a cap, one too small for the task stops the run before a request it cannot pay for. No request is sent that the cap cannot cover, a cache miss included. Here, a $0.05 cap the person asked for:', '',
       '```sh',
       `agentrun runs start notes --max-cost-usd 0.05 --body '{"input": {"content": "Write moon.md with everything known about the Moon."}}' --wait > out.json`,
       '# exit 8 once it pauses at its cap: out.json has pending.kind budget, with cap_usd, spent_usd and suggested_cap_usd; 0 if the cap was enough',
@@ -56,7 +56,7 @@ function capRecipe(commands) {
       'Only the person who set the cap raises it: ask them for the new cap (`pending.suggested_cap_usd` is one that lets it go on). Then the run goes on from where it stopped:', '',
       '```sh', `run=$(node -p 'require("./out.json").run_id')`, `${usage(raise).replace('RUN_ID', '"$run"')} ${field(1)}`, 'agentrun runs wait "$run" > out.json', '# exit 0 completed, as in recipe 2', '```', '');
   }
-  // answerApproval is left out of the table (resources.json's omit): the server takes that answer from no token.
+  // answerApproval has no command (the document marks it x-agentrun-browser-only): the server takes that answer from no token.
   if (!approve) lines.push('A tool call waiting for approval (`pending.kind` `approval`) is answered by the person in the console (the run\'s `console_url`): the server takes that answer only from their own session there, never from a token, so the CLI has no command for it. Tell them, then `agentrun runs wait "$run"` once they have.');
   if (approve) lines.push(`A tool call waiting for approval (\`pending.id\` names it) is answered by the person: \`${usage(approve)}${approve.flags.find((f) => f.name === '--decision') ? ' --decision allow' : ''}\` (${approve.summary.toLowerCase()}). The server may take that answer only from the person's own session; a \`403\` means they answer it in the console.`);
   return lines;
@@ -79,19 +79,21 @@ const RECIPES = (commands) => [
   '',
   'Ask the person before you create or change an agent. `agentrun server capabilities` lists the harnesses, models and tools this server has.',
   '',
-  '### 2. Start a run with a spend cap and wait for it',
+  '### 2. Start a run and wait for it',
   '',
   '```sh',
-  `agentrun runs start notes --max-cost-usd 5 --body '{"input": {"content": "Write notes.md with three facts about the Moon."}}' --wait > out.json`,
+  `agentrun runs start notes --body '{"input": {"content": "Write notes.md with three facts about the Moon."}}' --wait > out.json`,
   '# exit 0 completed (result.final_answer); 1 failed or cancelled (error says why); 8 it waits on a person (recipe 3)',
   '```',
+  '',
+  'Don\'t set `--max-cost-usd` (`max_cost_usd`) unless the person explicitly asks for a spending cap: a cap too small for the task pauses the run partway (recipe 5).',
   '',
   '`--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes.',
   '',
   '### 3. Answer a run that asks',
   '',
   '```sh',
-  `agentrun runs start notes --max-cost-usd 5 --body '{"input": {"content": "Ask me which region to cover, then write region.md about it."}}' --wait > out.json`,
+  `agentrun runs start notes --body '{"input": {"content": "Ask me which region to cover, then write region.md about it."}}' --wait > out.json`,
   '# exit 8: it waits on a person; out.json has pending.kind question and pending.question, what it asks',
   '```',
   '',
@@ -112,12 +114,12 @@ const RECIPES = (commands) => [
   'agentrun runs files "$run"',
   'agentrun runs read-file "$run" region.md',
   `agentrun runs get "$run" > out.json && node -p 'JSON.stringify(require("./out.json").cost)'`,
-  '# exit 0: files lists each path, read-file prints one file, cost.usd is what it spent and cap_usd its cap',
+  '# exit 0: files lists each path, read-file prints one file, cost.usd is what it spent and cap_usd its cap, null when it has none',
   '```',
   '',
   '`cost.usd` is null while the cost is unknown: never report it as $0. Tell the person the outcome and give them the run\'s `console_url`.',
   '',
-  '### 5. Raise a cap or approve a call',
+  '### 5. Raise a cap the person set, or approve a call',
   '',
   ...capRecipe(commands),
 ];
@@ -155,7 +157,7 @@ export function skillText(commands) {
     'agentrun login --base-url "$AGENTRUN_BASE_URL" < token.txt',
     '```',
     '',
-    'Never print, echo or log the token, and never pass it as an argument; the CLI never prints it. `agentrun logout` removes the config file. Keys and other secrets are set in the console, signed in: the token can\'t write one, so no command does (`agentrun tool-keys list` names the keys and fields, and whether each is set, never a value).',
+    'Never print, echo or log the token, and never pass it as an argument; the CLI never prints it. `agentrun logout` revokes the kept key on its server where the server offers that (`revoked` in its output says whether it did), then removes the config file. Keys and other secrets are set in the console, signed in: the token can\'t write one, so no command does (`agentrun tool-keys list` names the keys and fields, and whether each is set, never a value).',
     '',
     '## Connect agent',
     '',

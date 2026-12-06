@@ -137,7 +137,7 @@ test("the weights and the budget a runner claims by (memory-claim.ts): each run 
   const memory = runnerMemory(server, 2048 * MiB);
   assert.equal(memory.budgetMib, 2048 - 128, "a 2 GB host less the server's 128 MiB");
   const weights = await memory.weigh(["run-claude", "run-codex", "run-opencode", "run-pi", "run-default", "run-learning", "run-no-launch"]);
-  assert.deepEqual(Object.fromEntries(weights), { "run-claude": 288, "run-codex": 192, "run-opencode": 704, "run-pi": 128, "run-default": 128, "run-learning": 128, "run-no-launch": 128 });
+  assert.deepEqual(Object.fromEntries(weights), { "run-claude": 288, "run-codex": 256, "run-opencode": 704, "run-pi": 128, "run-default": 128, "run-learning": 128, "run-no-launch": 128 });
   assert.equal(claimMibOf("claude-agent"), 288);
   // A runner whose runs are each a process of their own weighs that process too (a learning run, which stays in the
   // runner's, aside): 96 MiB, a run's process at its first turn (224 MiB resident on the faux model) less pi's own 128.

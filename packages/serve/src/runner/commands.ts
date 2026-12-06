@@ -78,11 +78,14 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
       return body.params === undefined || objectText(body.params) ? undefined : "a computer call's params are a JSON object's text";
     case "computer_start":
     case "computer_release":
+      // A held run's start or release (POST /runs/{id}/start, /computer/release): the run's runner takes it; it carries
+      // nothing.
+      return Object.keys(body).length === 0 ? undefined : `a ${kind} carries nothing`;
     case "pause":
     case "resume":
-      // A held run's start or release (POST /runs/{id}/start, /computer/release), or a workflow run's pause or resume
-      // (POST /runs/{id}/pause, /resume): the run's runner takes it; it carries nothing.
-      return Object.keys(body).length === 0 ? undefined : `a ${kind} carries nothing`;
+      // A workflow run's pause or resume (POST /runs/{id}/pause, /resume): the run's runner takes it by its kind alone. It
+      // carries nothing but, sent under an Idempotency-Key, that key's origin (`key`), so a retry finds it in the store.
+      return Object.keys(body).every((field) => field === "key") && (body.key === undefined || text(body.key)) ? undefined : `a ${kind} carries nothing but its request's key`;
     default:
       return undefined;
   }

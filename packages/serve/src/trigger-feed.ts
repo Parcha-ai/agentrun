@@ -128,7 +128,7 @@ type Read =
 
 /** `url` read on `reach` from its state's validators: its items, a 304, or what went wrong, in words. */
 async function readOne(url: string, state: FeedState | undefined, source: FeedSource, reach: FeedReach): Promise<Read> {
-  const [{ readFeed, FeedRefused, FeedUnreachable }, { parseFeed, FeedUnreadable }] = await Promise.all([import("./feed/fetch.js"), import("./feed/parse.js")]);
+  const [{ readFeed, FeedRefused, FeedUnreachable }, { FeedUnreadable }, { parseOffLoop, FeedParseUnserved }] = await Promise.all([import("./feed/fetch.js"), import("./feed/parse.js"), import("./feed/parse-pool.js")]);
   // A feed with no seen set yet is read whole: its start is every item there now.
   const last = state?.seen ? { ...(state.etag ? { etag: state.etag } : {}), ...(state.modified ? { modified: state.modified } : {}) } : {};
   try {
@@ -136,10 +136,11 @@ async function readOne(url: string, state: FeedState | undefined, source: FeedSo
     if (read.status === 304) return { url, ok: true, changed: false };
     if (!("body" in read)) return { url, ok: false, status: read.status, problem: `Couldn't read ${url}: HTTP ${read.status}.` };
     try {
-      const feed = parseFeed(read.body, { ...(source.items !== undefined ? { items: source.items } : {}), ...(source.id !== undefined ? { id: source.id } : {}), ...(source.updated !== undefined ? { updated: source.updated } : {}) });
+      // Parsed off the event loop, under its deadline: a feed's body holds no request the server answers.
+      const feed = await parseOffLoop(read.body, { ...(source.items !== undefined ? { items: source.items } : {}), ...(source.id !== undefined ? { id: source.id } : {}), ...(source.updated !== undefined ? { updated: source.updated } : {}) });
       return { url, ok: true, changed: true, feed, validators: { ...(read.etag ? { etag: read.etag } : {}), ...(read.modified ? { modified: read.modified } : {}) } };
     } catch (error) {
-      if (!(error instanceof FeedUnreadable)) throw error;
+      if (!(error instanceof FeedUnreadable) && !(error instanceof FeedParseUnserved)) throw error;
       return { url, ok: false, status: 200, problem: `Couldn't read ${url}: ${error.message}.` };
     }
   } catch (error) {

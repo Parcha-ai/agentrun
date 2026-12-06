@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { defersCatalog, type GateAnswer, type GateCall } from '@parcha/agentrun-kernel';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall } from '@parcha/agentrun-kernel';
 import type { ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
@@ -195,6 +195,9 @@ export interface ClaudeCodeHarnessOptions {
   /** The host's verdict on whether the catalog tools are deferred (SessionSpec.deferCatalog), which turns the CLI's own
    *  tool search on or off; absent, the tools' names decide (claudeToolSearch). */
   deferCatalog?: boolean;
+  /** The cap's cut of the turn's last answer request (ModelTicket.capCut), when the run's cap limited its output: read at
+   *  a turn whose final answer is still cut, so its end says the cap cut it, never the model. */
+  capCut?: () => CapCut | undefined;
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
@@ -213,7 +216,22 @@ export interface ClaudeCodeHarnessOptions {
    * and `skills/<name>/SKILL.md`) and the plugin-qualified names enabled (`<plugin>:<name>`). Only those are listed to
    * the model and loadable; the CLI's bundled skills, and any in its home, are not. Default none: the Skill tool is off.
    */
-  skills?: { readonly plugin: string; readonly names: readonly string[] };
+  skills?: {
+    readonly plugin: string;
+    readonly names: readonly string[];
+    /** The `args` the model hands the Skill tool reach the skill (its `$ARGUMENTS`, or the "ARGUMENTS:" line the CLI adds
+     *  to a skill without one). Default off: each call is rewritten to the skill's name alone, since the CLI reads any
+     *  `@path` in those args from its own host's disk into the model's context. */
+    readonly args?: boolean;
+  };
+  /**
+   * The CLI reads no file of its host on its own: `CLAUDE_READS_OFF` is its settings' deny. It reads a skill's `@path`
+   * mentions (in the SKILL.md, or in the args the model hands the Skill tool) into the model's context between tool
+   * calls, whatever the session's tools allow, and only a Read permission rule stops that (a PreToolUse hook never sees
+   * those reads). The rule covers the CLI's Read tool too, so this is for a session whose model reads no file with the
+   * CLI's tools (`builtins: false`), as claudeAgentAdapter's never does. The skill itself still loads.
+   */
+  confineReads?: boolean;
   /**
    * A built-in's replay policy: what the recovery note says about a call a
    * crash interrupted ("safe to repeat", or "may have taken effect"), and
@@ -244,6 +262,11 @@ export interface ClaudeCodeHarnessOptions {
   streamIdleMs?: number;
   /** Appended to Claude Code's own system prompt (the `claude_code` preset). */
   instructions?: string;
+  /** Whether a resumed session sends the system prompt the CLI recorded at the session's start (`snapshot`). Default
+   *  true. False: every launch sends its own `instructions`, and the CLI records none. A host sets it to false when the
+   *  instructions may lose text between launches, and a recorded copy must not keep sending that text. A learning run is
+   *  one: the launch hook's host judges its learned text at each claim. */
+  systemSnapshot?: boolean;
   /** The provider credential, read per model request, in the Function. Default `gatewayCredential`. */
   credential?: () => Promise<string>;
   /** The Gateway's base URL. Default `gatewayUrl()`. */
@@ -388,6 +411,14 @@ export const CLAUDE_BUILTINS_OFF = [
 export const CLAUDE_BUILTINS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'WebFetch'] as const;
 
 /** Built-ins that only read: "safe to repeat" after a crash, and no flush before their outcome. Everything else: "may have taken effect". */
+/**
+ * The CLI's Read deny under `confineReads`: every absolute path (`//` is the filesystem root in the CLI's rule syntax).
+ * No allow beside it: on the pinned CLI a deny wins over any allow, so `Read(/<cwd>/**)` would let nothing back in (an
+ * `@./file` in the session's own folder is not read either), and a narrower deny (`Read(./**)`, the folder alone) leaves
+ * the rest of the host readable. test/skills-reads.test.mjs runs both on the pinned CLI.
+ */
+export const CLAUDE_READS_OFF: readonly string[] = Object.freeze(['Read(//**)']);
+
 export const CLAUDE_SAFE_BUILTINS = ['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'ToolSearch', 'Skill'];
 
 /**
@@ -694,6 +725,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                       const asked = input.skill;
                       const name = typeof asked === 'string' ? skills.names.find((n) => n === asked || (!CLAUDE_AGENT_CLI_SKILL_NAMES.has(asked) && n.slice(n.indexOf(':') + 1) === asked)) : undefined;
                       if (name === undefined) return deny(`Not run: ${JSON.stringify(String(asked).slice(0, 80))} is not one of this session's skills.`);
+                      // The model's args go only where the host lets them (skills.args): else the call is the skill's
+                      // name alone, so no `@path` in them is read from this host's disk (confineReads is the other layer).
+                      if (!skills.args) return allow({ skill: name });
                       return name === asked ? allow() : allow({ ...input, skill: name });
                     }
                     // WebSearch, when on, takes the built-ins' path below: its intent recorded before it runs. So does
@@ -873,7 +907,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // A skill's inline !`cmd`, and a command hook a skill or plugin declares, would run in the CLI's own process on the
           // host, outside the tools: the CLI puts a placeholder for the one and runs none of the other. The `hooks` above are
           // the SDK's callbacks, which these settings leave on.
-          settings: { disableSkillShellExecution: true, disableAllHooks: true },
+          // Under confineReads, the CLI's own reads of its host's files (a skill's `@path`) are denied (CLAUDE_READS_OFF).
+          settings: { disableSkillShellExecution: true, disableAllHooks: true, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
           persistSession: true,
           sessionStore: store,
           sessionStoreFlush: 'eager',
@@ -882,7 +917,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             type: 'preset',
             preset: 'claude_code',
             append: [builtinsOn ? DRIVE_NOTE : webSearch ? WEB_SEARCH_NOTE : bridge.tools.length ? TOOLS_NOTE : NO_TOOLS_NOTE, skills ? SKILLS_NOTE : undefined, options.instructions, recovered].filter(Boolean).join('\n\n'),
-            snapshot: !recovered,
+            snapshot: !recovered && options.systemSnapshot !== false,
           },
           ...(store.hasSession ? { resume: sessionId } : { sessionId }),
           ...(options.maxTurns ? { maxTurns: options.maxTurns } : {}),
@@ -1025,7 +1060,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const stopSteering = steering();
           try {
             for (;;) {
-              const end = await nextTurnEnd();
+              const ended = await nextTurnEnd();
+              const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
+              const end = capCut ? { ...ended, capCut } : ended;
               transcript.endTurn(end);
               // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
               if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });

@@ -193,7 +193,7 @@ test("archil: an exec with no stdin after a fresh mkdir(\"\") runs (both folders
   disk.dirs.delete(OUT);
   await assert.rejects(workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 }), (error) => {
     assert.equal(error.code, "UNAVAILABLE");
-    assert.equal(error.message, "Archil refused to mount the exec's folders: Archil answered with an error. The server log has the details.");
+    assert.equal(error.message, "Archil refused to mount the exec's folders: Archil answered with an error (HTTP 400). The server log has its answer.");
     return true;
   });
   assert.equal(lines.length, 1);

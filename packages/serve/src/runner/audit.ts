@@ -48,6 +48,7 @@ import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, 
 import { excerptShown } from "../learn/secrets.js";
 import type { Shown } from "../learning.js";
 import { auditRoomOf } from "./learning-end.js";
+import { rateOfLimits } from "../run-limits.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
 import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
 import { servedOf, type WorkflowFirst } from "./workflow-first.js";
@@ -179,7 +180,8 @@ async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readon
     if (!served?.digest) return;
     if ((await runPathOverStore(deps.store, runId, deps.launch.learning, deps.redact)).path !== "workflow") return;
     const capUsd = deps.launch.maxCostUsd;
-    await startAudit({ ...deps, runId, ...(capUsd !== undefined ? { room: () => auditRoomOf(deps.store, runId, capUsd, entries) } : {}) }, { name: served.workflow, digest: served.digest });
+    // On a run with rates, what its cap leaves, given in the shadow's dollars (auditRoomOf).
+    await startAudit({ ...deps, runId, ...(capUsd !== undefined ? { room: () => auditRoomOf(deps.store, runId, capUsd, entries, rateOfLimits(deps.launch.limits)) } : {}) }, { name: served.workflow, digest: served.digest });
   } catch (error) {
     deps.log(`workflow-first: the audit of this run did not start (${(error as Error)?.message ?? error})`);
   }
@@ -259,6 +261,9 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
       ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
       ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
+      // The served run's caller (run-caller.ts): its input is that caller's, so a check that reads the shadow as an
+      // input (runner/promotion.ts checkInputs) reads it as that caller's run.
+      ...(launch.caller !== undefined ? { caller: launch.caller } : {}),
       // The served run's own loop numbers, when it asked to learn with them: its grade compares on their agree_on
       // (runner/child-learning.ts), read from this launch, as its process reads no other run's.
       audit: { of: runId, workflow: serve.name, digest: serve.digest, deadlineAt: at + LEARNING_CHILD_MS, ...(launch.learning?.settings ? { settings: launch.learning.settings } : {}) },

@@ -125,7 +125,11 @@ test("a run on opencode goes through the adapter's proxy to serve's gateway, pri
   assert.ok(child, "OpenCode's process runs");
   assert.equal(field(child.status, "NoNewPrivs"), "1", "under setpriv --no-new-privs, as pi's commands are");
   assert.equal(field(child.status, "Uid")?.split(/\s+/)[0], String(process.getuid()), "as the run's own user");
-  assert.equal(await readlink(`/proc/${child.pid}/cwd`), realpathSync(scratchDir(data, run.body.run_id)), "in the run's scratch folder, the alias of its workspace that its file tools take (cli-run-spec.ts)");
+  // In a folder of the drive's own in the session's folder in the run's scratch (project-root.ts); the model is told the
+  // scratch folder, the alias of its workspace that its file tools take (cli-run-spec.ts).
+  const scratchFolder = scratchDir(data, run.body.run_id);
+  assert.match(await readlink(`/proc/${child.pid}/cwd`), new RegExp(`^${realpathSync(scratchFolder).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/harness/[0-9]+/opencode-cwd-[A-Za-z0-9]{6}$`), "in a folder of the drive's own under the run's scratch folder");
+  assert.ok(JSON.stringify(gw.seen[0].body.input).includes(`Working directory: ${scratchFolder}\\n`), "the model is told the run's scratch folder");
   gw.release();
   const { rows } = await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
   assert.equal(gw.seen.length, 1, "one model request");

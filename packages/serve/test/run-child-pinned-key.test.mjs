@@ -73,14 +73,13 @@ test("a run's process is handed its pinned model's key alone, never the key of t
   // Started with OpenAI's key alone saved, it pinned OpenAI's model; Anthropic's, saved since, is the host's default now
   // (the first of anthropic, openai, openrouter), and its revision names no model.
   const moved = await handed(t, { revision: { tools: ["monid:faux/person/enrich"] }, model: { provider: "openai", modelId: "gpt-6.1-sol" }, saved: { OPENAI_API_KEY: OPENAI_SAVED, ANTHROPIC_API_KEY: ANTHROPIC_SAVED, MONID_API_KEY: MONID_SAVED } });
-  assert.ok(moved.includes("MONID_API_KEY"), `its tool's key is on its pipe: ${moved}`);
+  assert.ok(!moved.includes("MONID_API_KEY"), `its monid key stays with its runner, which makes its monid calls: ${moved}`);
   assert.deepEqual(modelKeysOf(moved), ["OPENAI_API_KEY"], "its pinned model's key alone, never the host's default's now");
   // A --faux start on a runner in faux mode: pinned to the faux model, which sends no key, though its revision names
-  // Anthropic's model and every key is saved: its tool's key alone.
+  // Anthropic's model and every key is saved: no key at all (its monid key stays with its runner).
   const faux = await handed(t, { revision: { model: "anthropic/claude-sonnet-5-5", tools: ["monid:faux/person/enrich"] }, model: { provider: "faux", modelId: "faux-1" }, saved: { ANTHROPIC_API_KEY: ANTHROPIC_SAVED, OPENAI_API_KEY: OPENAI_SAVED, MONID_API_KEY: MONID_SAVED }, env: { [FAUX_ENV]: "1" } });
-  assert.ok(faux.includes("MONID_API_KEY"), `its tool's key is on its pipe: ${faux}`);
   assert.deepEqual(modelKeysOf(faux), [], "a --faux start's process holds a model key, which the faux model never sends");
-  assert.deepEqual(faux, ["MONID_API_KEY"], "a --faux start's process holds its tool's key alone");
+  assert.deepEqual(faux, [], "a --faux start's process holds no key: not its model's, not its monid tool's");
 });
 
 test("no run on a --faux runner, nor a faux-pinned launch on any runner, is handed a gateway key, set where the runner starts or saved in the console; a run pinned to a provider's model off faux is", { timeout: 60_000 }, async (t) => {

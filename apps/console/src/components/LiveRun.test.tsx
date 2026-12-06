@@ -434,6 +434,47 @@ describe("LiveRun, a take-over while the run is slow to read", () => {
   });
 });
 
+// A workflow's pause lands at its next step, after the calls in flight end: the run's status stays working until then,
+// while the graph says paused at once. A resume is the same the other way. The header says what the graph says.
+describe("LiveRun, a workflow's pause and resume", () => {
+  it("the header reads Paused as soon as the pause is answered, and Working as soon as the resume is, as the graph does", async () => {
+    let graphRun = { status: "working", paused: false };
+    const runStatus = { now: "working" as Run["status"] };
+    const v2 = {
+      getRun: async () => ({ ...at(runStatus.now, false), kind: "workflow" }) as Run,
+      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+      getTimeline: () => new Promise<TimelinePage>(() => {}),
+      getRunGraph: async () => ({ ...escalated.body, run: { ...escalated.body.run, ...graphRun, endedAt: null } }),
+      // The server's answers: the pause is taken while the run still works; the resume while it still reads paused.
+      pauseRun: async () => { graphRun = { status: "working", paused: true }; return { paused: true, status: "working" }; },
+      resumeRun: async () => { graphRun = { status: "paused", paused: false }; return { paused: false, status: "paused" }; },
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Review" })));
+    const settle = async () => { for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
+    const button = (label: string) => [...host.querySelectorAll("button")].find((b) => (b.textContent ?? "").trim() === label);
+    const header = () => host.querySelector("[data-title-block]")!.textContent ?? "";
+    await settle();
+    expect(header()).toContain("Working");
+    await act(async () => { button("Pause")!.click(); });
+    await settle();
+    // The run's own read still says working: the header follows the graph's pause.
+    expect(button("Resume"), "the graph's Resume").toBeTruthy();
+    expect(header()).toContain("Paused");
+    expect(header()).not.toContain("Working");
+    // The pause has landed; then the resume is answered while the run still reads paused.
+    runStatus.now = "paused";
+    graphRun = { status: "paused", paused: true };
+    await act(async () => { button("Resume")!.click(); });
+    await settle();
+    expect(button("Pause"), "the graph's Pause").toBeTruthy();
+    expect(header()).toContain("Working");
+    expect(header()).not.toContain("Paused");
+  });
+});
+
 // A recording starts with its computer's first frames, during a tool round, and is finished a few seconds after the run's
 // end: the page reads the run again on each tool result, and every few seconds while a recording is unfinished.
 describe("LiveRun, a run's screen recordings", () => {
@@ -447,6 +488,7 @@ describe("LiveRun, a run's screen recordings", () => {
       // Ended, its recording unfinished for the first three reads (its encoder still letting go), then finished.
       getRun: async () => ({ ...at("completed", false), recordings: [recording(++reads > 3)] }),
       listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      fileUrl: (id: string, path: string) => `/v2/runs/${id}/files/${path}`,
       getTimeline: async () => final("completed"),
       listRevisions: async () => ({ revisions: [], next_cursor: null }),
     };

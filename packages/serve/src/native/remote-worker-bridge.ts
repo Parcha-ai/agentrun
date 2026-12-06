@@ -13,7 +13,6 @@ import { snapshotNativeInstructions } from './instructions.js';
 import { exportSourceSnapshot, SourceSnapshotError } from './source-snapshot.js';
 import type { SourceSnapshot } from './source-snapshot-types.js';
 import { homedir } from 'node:os';
-import { exportRemoteHistory } from '../import.js';
 import { runnerSecrets, secretRedactor } from '../runner/redact.js';
 import { redactedOutput } from '../key-refusal.js';
 import type { NativeBinding, NativeRuntime, NativeSelector, NativeSession, NativeTarget } from './types.js';
@@ -122,6 +121,8 @@ export async function runRemoteWorkerBridge(options: {idleTimeoutMs?: number} = 
    if(payload.inventory!==undefined && (typeof payload.inventory!=='string' || !/^[a-f0-9]{64}$/.test(payload.inventory)))throw new Error('Invalid local history inventory.');
    if(payload.redact_values!==undefined && (!Array.isArray(payload.redact_values) || payload.redact_values.length>16))throw new Error('Invalid local history redaction values.');
    const own=Array.isArray(payload.redact_values)?payload.redact_values.map(value=>text(value,8192)):[];
+   // The importer brings the server's store with it: loaded here, on the first history request, not on every bridge start.
+   const { exportRemoteHistory } = await import('../import.js');
    return exportRemoteHistory(target,{env,own,preview:type==='history-preview',...(payload.inventory===undefined?{}:{inventory:String(payload.inventory)}),...(payload.cursor===undefined?{}:{cursor:Number(payload.cursor)})});
   }
   if (type === 'prepare') {

@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { SHARE_PAGE_CSP } from "../dist/page.js";
 import { builtConsole, call, cookieOf, serve } from "./support.mjs";
 
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
 /** A test password, no real one (built, so the source export's credential scan reads no literal). */
 const PASSWORD = ["not-a-secret", "share-owner"].join("-");
 const SHARE_INDEX = `<!doctype html>

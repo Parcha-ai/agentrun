@@ -131,7 +131,7 @@ export function unheldWords(swept: UnheldSessions): string {
 /** One run's browser bookings, for its one provider at `price` with pi-browser's idle window `idleS`. `release` lets go of
  *  a conversation's session (pi-browser's release, "close"). `log` takes the line that says a charge went uncounted
  *  (default: the server's stderr). */
-export function browserSpend(provider: string, price: { usdPerHour: number | null; minimumS: number }, idleS: number, release: (conversation: Pick<Conversation, "id" | "commit">, context: Context) => Promise<void>, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ledger: { paid?: PaidBooking; pause?: (refusal: LedgerRefusal) => Promise<void>; flush?: () => Promise<void> } = {}) {
+export function browserSpend(provider: string, price: { usdPerHour: number | null; minimumS: number }, idleS: number, release: (conversation: Pick<Conversation, "id" | "commit">, context: Context) => Promise<void>, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ledger: { paid?: PaidBooking; pause?: (refusal: LedgerRefusal) => Promise<void>; flush?: () => Promise<void>; raises?: "never" } = {}) {
   /** The runner's one ledger (the kernel cap's paidCalls); with none, every call and person's time is refused. Its holds
    *  are hold-only steps (`hold`:
    *  money reserved, never spent, given back when let go or when a claim is lost): each browser call's, held at the hold
@@ -249,7 +249,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
       if (answer.refusal && open?.reserve === reserve.hold) open.refused = true;
       log(logLine("browser_reserve_refused", { said: `the reserve of browser session ${tag} was not held on the run's ledger (${answer.refused.slice(0, 200)}): its next stretch is held nowhere` }));
       if (answer.refusal && ledger.pause) await ledger.pause(answer.refusal);
-    }).catch((error: unknown) => void log(logLine("browser_reserve_refused", { said: `the run could not be paused on the refused reserve of browser session ${tag} (${String((error as Error)?.message ?? error).slice(0, 200)})` })));
+    }).catch((error: unknown) => void log(logLine("browser_reserve_refused", { said: `the run could not be paused on the refused reserve of browser session ${tag} (${String((error as Error)?.message ?? error).slice(0, 200)})`, level: "error" })));
     pending.add(acted);
     void acted.finally(() => pending.delete(acted));
     call?.reserves.push(acted);
@@ -280,8 +280,8 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     // (the kernel's bookCut books an owed step at its hold). A charge of an unknown amount holds nothing.
     const owes = typeof data.usd === "number" && Number.isFinite(data.usd) && data.usd > 0 ? data.usd : 0;
     const step = paidStep(booking, data.call ?? undefined, { name: "this browser session's time", holdUsd: owes, basis: `${provider}'s session time, billed as it was charged`, by: data.charged_by, tool: BROWSER_TOOL, tag: data.tag, ...OWED.charge, ref: browserChargeRef(data) }, async () => undefined, () => data.usd).then(
-      (stepped) => void ("refused" in stepped && log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it` }))),
-      (error: unknown) => void log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it` })),
+      (stepped) => void ("refused" in stepped && log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it`, level: "warn" }))),
+      (error: unknown) => void log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it`, level: "warn" })),
     );
     pending.add(step);
     void step.finally(() => pending.delete(step));
@@ -464,7 +464,8 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
           // A provider whose time has no price is held at no figure: the cap's rule refuses it for good, as main does.
           // One refused for room pauses the run (ledger.pause, the run's own: a native tool task runs in no host tool
           // call's ledger), in the cap's words and figures, as an ask's person time does: its next request is refused
-          // and the run parks for a raise.
+          // and the run parks for a raise. On a run no raise will come to (`raises`), it answers the agent instead and pauses
+          // nothing (paid-calls.ts Ledger.raises).
           // paidStep returns once the call's hold is given back on the ledger (its settle): the reserves of the sessions
           // the call opened are asked then, and the call returns once they are held, so nothing the run does next is judged
           // while the session is held nowhere.
@@ -475,7 +476,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
               // Its hold is given back next, and its sessions' reserves asked after it: personTime waits for them.
               entry.returning = true;
             }
-          }, () => 0, ledger.pause).finally(async () => {
+          }, () => 0, ledger.pause, ledger.raises).finally(async () => {
             landed();
             await Promise.all(entry.reserves);
           });
@@ -682,7 +683,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
           try {
             await chargeUnheld(harness, session, context);
           } catch (error) {
-            log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error) }));
+            log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
           }
         },
       });
@@ -709,7 +710,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         }
         await chargeUnheld(harness, session, context, through);
       } catch (error) {
-        log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error) }));
+        log(logLine("browser_unheld_charge_owed", { session: session.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
       }
     }
   }

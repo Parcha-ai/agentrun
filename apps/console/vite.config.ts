@@ -31,6 +31,8 @@ const wanted = process.env.VITEST_MAX_WORKERS?.trim() ?? "";
 if (wanted !== "" && !/^[1-9][0-9]*$/.test(wanted)) throw new Error(`VITEST_MAX_WORKERS must be a whole number of workers, got "${wanted}"`);
 const workers = wanted === "" ? undefined : Number(wanted);
 const alias = {
+  // The workflow views, from @parcha/agentrun-workflow-ui's sources (before "@", which would take the path too).
+  "@/workflow-ui": fileURLToPath(new URL("../../packages/workflow-ui/src", import.meta.url)),
   "@dsl": fileURLToPath(new URL("../../packages/dsl/src", import.meta.url)),
   // The timeline library's tool names, pi-browser's tool list and serve's tool-name grammar, from their sources (each
   // imports nothing of Node; tool-names.ts imports nothing at all, as serve's test/tool-names.test.mjs holds it). The
@@ -44,7 +46,10 @@ const alias = {
 // Story tests run from this file through @storybook/addon-vitest: with VITEST_STORYBOOK=true (`npm run test-storybook`, or
 // Storybook's own process) the only project is .storybook/vitest.project.ts's. Every other run, `npm test` among them,
 // keeps the unit configuration below and no projects.
-const projects = process.env.VITEST_STORYBOOK === "true" ? [(await import("./.storybook/vitest.project")).storybookProject(alias)] : undefined;
+// The packages the workflow views import resolve from this folder's install, whichever folder their source is in: one
+// React, which a hook needs, and nothing looked up outside apps/console, which CI installs alone.
+const dedupe = ["react", "react-dom", "@headlessui/react", "class-variance-authority", "clsx", "lucide-react", "tailwind-merge"];
+const projects = process.env.VITEST_STORYBOOK === "true" ? [(await import("./.storybook/vitest.project")).storybookProject(alias, dedupe)] : undefined;
 
 export default defineConfig(({ command, mode }) => {
   // The proxy and its variables are a server's alone: `pnpm run dev`, a preview, and the one the proxy's own test starts.
@@ -87,7 +92,7 @@ export default defineConfig(({ command, mode }) => {
         },
       } : {}),
     },
-    resolve: { alias },
+    resolve: { alias, dedupe },
     // The server serves scripts, styles and fonts; its CSP also permits data images. Keep the small coding-agent and harness
     // icons in the bundle so their marks work with existing servers, without widening their asset allowlist.
     // Two pages: the console (index.html) and the share page (share.html: one run's share bundle, served at /share/<run>

@@ -7,6 +7,7 @@ import { HARNESSES } from "./harness.js";
 import type { KeyCheck } from "./key-check.js";
 import { MODEL_KEYS } from "./model.js";
 import { TOOL_KEY_ROWS } from "./key-words.js";
+import { TOKEN_ENV as ONEPASSWORD_TOKEN_ENV } from "./onepassword/vault.js";
 import { registerSecretPage, registerSecretWrite, type SecretMeta, secretMeta, secretName } from "./secret-writes.js";
 
 // Every value a person saves here is a secret (a tool's key, a model provider's key; BROWSERBASE_PROJECT_ID is kept the
@@ -28,6 +29,8 @@ export const TOOL_KEYS = [
   // A model provider's key (model.ts' MODEL_KEYS, which give each its default model): every run gets it, as the
   // launcher's model keys reach every run. Its harnesses are pi and those that talk to the provider's API (MODEL_KEYS).
   ...MODEL_KEYS.map(({ id, label, field, harnesses }) => ({ id, kind: "model" as const, label, fields: [field] as const, unlocks: [] as const, harnesses })),
+  // A vault the server reads other secrets from (onepassword/): its connection, never a key a run or a tool is handed.
+  { id: "onepassword", kind: "vault" as const, label: "1Password", fields: [ONEPASSWORD_TOKEN_ENV] as const, unlocks: [] as const },
 ] as const;
 /** The fields of the `tool` rows: keys a tool or a decision provider reads, and no harness (the harnesses read their
  *  packages, their pins and their models' keys). A row of another kind (a model's) is outside them. */
@@ -57,6 +60,8 @@ export function unlockedBy(candidates: readonly string[], tools: readonly { name
  *  has no offer before) is named, after them, where its own offer's `keys` name the row's. */
 export function rowUnlocks(row: { kind: string; unlocks: readonly string[]; harnesses?: readonly string[]; fields?: readonly string[] }, tools: Parameters<typeof unlockedBy>[1], providers: Parameters<typeof unlockedBy>[2], offers: readonly { id: string; available: boolean; keys?: readonly string[] }[]) {
   if (row.kind === "tool") return unlockedBy(row.unlocks, tools, providers);
+  // A vault's connection unlocks no tool and runs no harness: what it gives a run is each value granted to it.
+  if (row.kind === "vault") return { unlocks: [] as string[], harnesses: [] as string[] };
   const key = row.fields?.[0];
   // Where an offer knows which model keys run it (its `keys`), the row's key must be one of them, available now or not;
   // else (no key runs it: pi on any, or one unavailable for another reason) whether it runs here now.
@@ -85,7 +90,7 @@ export type StartCheck = KeyCheck | { state: "refused"; reason: string; at: stri
  *  "<kind>:<FIELD>" (tool:MONID_API_KEY, model:OPENROUTER_API_KEY); source env when the server is started with it, console
  *  when the owner saved it; `changedAt` the time that field's own value was saved (its own row in the store, its own entry
  *  in the file), null when not known. */
-export function rowSecrets(row: { kind: "tool" | "model" }, fields: readonly { name: string; set: boolean; source: "server" | "stored" | null }[], changedAt: (name: string) => string | null): SecretMeta[] {
+export function rowSecrets(row: { kind: "tool" | "model" | "vault" }, fields: readonly { name: string; set: boolean; source: "server" | "stored" | null }[], changedAt: (name: string) => string | null): SecretMeta[] {
   return fields.map((field) => secretMeta(secretName(row.kind, field.name), {
     set: field.set,
     ...(field.source === "server" ? { source: "env" as const } : field.source === "stored" ? { source: "console" as const, changedAt: changedAt(field.name) } : {}),

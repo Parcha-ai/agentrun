@@ -16,6 +16,8 @@ import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 
 /** The id the recipe AgentRun ships for Google Antigravity registers (run-adapters-acp recipes/bundled/antigravity.json). */
 const ANTIGRAVITY_ID = "antigravity";
+/** The id of the built-in agy (harness-agy.ts AGY_ID): a literal here, so this module imports no model code. */
+const AGY_ID = "agy";
 
 /** The setting: the harness ids this server offers, comma separated. */
 export const SERVE_HARNESSES_ENV = "AGENTRUN_SERVE_HARNESSES";
@@ -26,7 +28,7 @@ export const HARNESS_NOT_ALLOWED = "harness_not_allowed";
 /** The harnesses off on a server that serves others when AGENTRUN_SERVE_HARNESSES is unset: each runs plugins, hooks or
  *  MCP servers it finds in its folder, or installs a package at its start, on the runner's host. The ids their entries and
  *  recipes register. */
-export const OFF_WHEN_SERVING_OTHERS: readonly string[] = Object.freeze([openCodeFacts.id, GOOSE_ID, CURSOR_ID, ANTIGRAVITY_ID]);
+export const OFF_WHEN_SERVING_OTHERS: readonly string[] = Object.freeze([openCodeFacts.id, GOOSE_ID, CURSOR_ID, ANTIGRAVITY_ID, AGY_ID]);
 
 /** Which harnesses are offered: those `listed` (AGENTRUN_SERVE_HARNESSES), else every one but those `dropped`. */
 export type HarnessAllow = { readonly listed: ReadonlySet<string> } | { readonly dropped: ReadonlySet<string> };

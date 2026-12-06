@@ -16,6 +16,7 @@ import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { onComputerHold } from "../dist/runner/computer-journal.js";
 import { connect } from "./fixtures/ws-client.mjs";
 import { agent, call, clientOwnerSession, follow, scratch, serve, withEnv } from "./support.mjs";
+import { raw, sqliteOnly } from "./store-target.mjs";
 
 const FAUX = new URL("./fixtures/faux-desktop-look.mjs", import.meta.url).pathname;
 /** Until `check()` holds, bounded; each try after the next turn of the timers. */
@@ -233,6 +234,33 @@ test("a desktop run parked on its question: GET /computer is none and closed, th
 
 // #2170: a desktop or phone run whose screen is not open (no runner has it, or its viewer does not answer) has a computer
 // all the same: GET /computer reads none with its kind, never off with "this run's agent has no computer".
+// The run's row says parked before its runner has closed the desktop's viewer (the park writes the run's state, then lets
+// the view go). A parked run takes no take-over, so GET /computer never answers live in that gap: a client that read it
+// there was handed a viewer link to a screen it may not drive. The gap is held open here: the agent's look is held inside
+// its shot (its viewer's row stays up) while the run's row says parked, written under the live server as the park writes it.
+test("a parked desktop run whose viewer is still up (its park written, its view not yet let go): GET /computer is none and closed, never live", { timeout: 120_000, ...sqliteOnly("the run's row written under a live server") }, async (t) => {
+  withEnv(t, { E2B_API_KEY: "fake-test-key" }, ["E2B_API_KEY"]);
+  const desktop = fakeDesktopProvider({ holdShot: 2 });
+  t.after(() => desktop.letGo());
+  const server = await serve(t, { accounts: true, openSetup: true, faux: FAUX, computers: { load: desktop.load } });
+  const owner = await clientOwnerSession(server);
+  assert.equal((await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "e2b" } }))).status, 201);
+  const runId = (await server.api("POST", "/agents/desk/runs", { input: { content: "Look at the desktop." } })).body.run_id;
+  const get = async () => (await call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie: owner.cookie } })).json;
+  await until(async () => (await get())?.state === "live", "the run's desktop went live");
+  await desktop.inShot;
+  assert.equal((await server.store.liveViewers.of(runId)).length, 1, "the viewer's row is up");
+  const db = await raw(join(server.data, "store.sqlite"), { timeout: 15_000 });
+  t.after(() => db.close());
+  const { state } = await db.get("SELECT state FROM runs WHERE id = ?", runId);
+  await db.run("UPDATE runs SET state = 'parked' WHERE id = ?", runId);
+  assert.deepEqual(await get(), { state: "none", kind: "desktop", hold: "agent", session: "closed" });
+  await db.run("UPDATE runs SET state = ? WHERE id = ?", state, runId);
+  assert.equal((await get()).state, "live", `the same run back in ${state} is live again`);
+  desktop.letGo();
+  await follow(server.api, runId, ["completed"]);
+});
+
 test("a desktop or phone run whose screen is not open reads none with its kind; only an agent with no computer reads off (#2170)", { timeout: 120_000 }, async (t) => {
   withEnv(t, { E2B_API_KEY: "fake-test-key" }, ["E2B_API_KEY"]);
   // No runner: the runs stay queued, their computers never made, so no viewer answers.
