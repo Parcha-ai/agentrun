@@ -3,6 +3,7 @@ import { pasteFromClipboard } from "@/lib/paste";
 import { HardDrive } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { SecretRow } from "@/components/SecretRow";
+import { WorkspaceDiskSection } from "@/components/WorkspaceDisk";
 import { ListSkeleton } from "@/components/Skeleton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
@@ -179,6 +180,7 @@ export function WorkspacePage({ v2, writable, whyNot = "sign_in" }: {
           </form>
         </section>
         </SettingsSection>
+        {view.on && <SettingsSection title="Workspace disk"><WorkspaceDiskSection v2={v2} /></SettingsSection>}
         </div>
       </div>
     </div>
