@@ -78,9 +78,12 @@ export function paneSectionSources(): readonly SectionSource[] {
 const cut = (body: string, log: (line: string) => void, id: string): string => {
   const bytes = Buffer.from(body, "utf8");
   if (bytes.length <= SECTION_BYTES) return body;
-  log(`instruction section ${id}: ${bytes.length} bytes, cut to ${SECTION_BYTES}`);
-  // Cut on a character's boundary: a lone continuation byte at the end is dropped by the decoder's replacement, trimmed.
-  return bytes.subarray(0, SECTION_BYTES).toString("utf8").replace(/�+$/, "");
+  // Cut on a character's boundary: back off while the first byte left out continues a character (10xxxxxx), so the
+  // character it belongs to is left out whole and every character kept is kept whole, a real U+FFFD too.
+  let end = SECTION_BYTES;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  log(`instruction section ${id}: ${bytes.length} bytes, cut to ${end}`);
+  return bytes.subarray(0, end).toString("utf8");
 };
 
 /** Every source's sections for this claim, each source given SECTION_MS; what failed, took too long, or came back

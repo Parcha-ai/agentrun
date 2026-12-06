@@ -65,10 +65,21 @@ test("a source is told the claim it writes for, and no grants means no section",
 });
 
 test("a body past its bound is cut on a character's boundary and the cut said", async () => {
-  const said = [];
-  const long = "é".repeat(SECTION_BYTES);   // 2 bytes each: twice the bound
-  const [section] = await generatedSections([source(["keys"], [{ id: "keys", title: "Keys", body: long }])], context, (line) => said.push(line));
-  assert.ok(Buffer.byteLength(section.body, "utf8") <= SECTION_BYTES);
-  assert.ok(!section.body.includes("�"), "no half character at the cut");
-  assert.match(said.join("\n"), new RegExp(`keys: ${2 * SECTION_BYTES} bytes, cut to ${SECTION_BYTES}`));
+  const cutOf = async (body) => {
+    const said = [];
+    const [section] = await generatedSections([source(["keys"], [{ id: "keys", title: "Keys", body }])], context, (line) => said.push(line));
+    return { body: section.body, said: said.join("\n") };
+  };
+  // 2 bytes each, twice the bound: the bound falls between two characters.
+  const even = await cutOf("é".repeat(SECTION_BYTES));
+  assert.equal(even.body, "é".repeat(SECTION_BYTES / 2));
+  assert.match(even.said, new RegExp(`keys: ${2 * SECTION_BYTES} bytes, cut to ${SECTION_BYTES}`));
+  // 3 bytes each: the bound falls inside a character, which is left out whole.
+  const inside = await cutOf("€".repeat(SECTION_BYTES));
+  assert.equal(inside.body, "€".repeat(Math.floor(SECTION_BYTES / 3)));
+  assert.ok(!inside.body.includes("\uFFFD"), "no half character at the cut");
+  assert.match(inside.said, new RegExp(`cut to ${3 * Math.floor(SECTION_BYTES / 3)}`));
+  // A real U+FFFD (3 bytes) that ends exactly at the bound is kept.
+  const real = "a".repeat(SECTION_BYTES - 3) + "\uFFFD";
+  assert.equal((await cutOf(`${real}tail`)).body, real);
 });
