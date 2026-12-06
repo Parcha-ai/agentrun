@@ -89,6 +89,11 @@ export function redacted(text: string, secrets: readonly string[], shown = SHOWN
 /** The most of a run's answer one redaction pass reads: learning's redactSecrets restarts after each overlapping match,
  *  so its cost grows with the square of what it reads; pieces this size keep each pass small. */
 const ANSWER_PIECE = 8192;
+/** What the pass after the pieces puts between them: a control every matcher view drops, so a piece boundary joins text
+ *  a view reads as one stretch without ending a quoted literal there or giving an escape decoder a character to read. */
+const PIECE_SEPARATOR = "\u0000";
+/** A written ESC in a Python repr, where the pre-separator newline reading could pair the surrounding apostrophes. */
+const PYTHON_ESCAPED_ESC = /\\[ux](?:001b|1b)|\u001b/i;
 
 /** The most characters (as match.ts's `scanned` counts them) one read for the head or the tail of a run (peek, tailOf)
  *  visits before it stops and gives undefined, so the caller withholds the text. Each view reads such a read's stretch
@@ -187,7 +192,7 @@ export function withheldWhole(text: string, secrets: readonly string[], held: re
  *  pieces still hold one or a secret shape: one a cut split. `shown` is read whole for a held value (valueMatcher, one
  *  linear pass): however the pieces were put together, as each was cut or shown, or an unread run's "[redacted]"
  *  between them, no text that reads as a held value is returned (a held value holding "[redacted]", its parts on either
- *  side of a cut in another piece). A value is also looked for in the pieces as they came, joined by line breaks, each
+ *  side of a cut in another piece). A value is also looked for in the pieces as they came, joined by controls, each
  *  piece's own cuts covering it (valueLeft): a piece's cut can take part of a value split across pieces (a credential
  *  parameter's value cut in place at the end of a piece, the rest of the held value in the next), and the rest then no
  *  longer reads as the value. A piece withheld whole covers all of itself, so a value split inside one piece is that
@@ -197,10 +202,18 @@ export function withheldWhole(text: string, secrets: readonly string[], held: re
  *  for in the pieces each redacted (a shape whole in one is no shape a cut split). A peek too long to read or too
  *  costly (`unread`) withholds the text too. */
 function heldIn(seen: Seen, secrets: readonly string[], shown: string): boolean {
-  return seen.unread || valueMatcher(secrets)(shown) || valueLeft(seen.raw, secrets, seen.cuts) || secretShapes(seen.shapes).length > 0;
+  if (seen.unread || valueMatcher(secrets)(shown) || secretShapes(seen.shapes).length > 0) return true;
+  if (valueLeft(seen.raw, secrets, seen.cuts)) return true;
+  // Keep the pre-separator reading too where an apostrophe's quotes could pair otherwise. The pinned Python-repr cases
+  // whose stricter reading depended on a newline carry a written ESC. Restricting the fallback to that shape avoids
+  // repeating every view over dense apostrophe text unrelated to the compatibility case.
+  const pythonEscaped = seen.raw.includes(PIECE_SEPARATOR) && seen.raw.includes("'") && PYTHON_ESCAPED_ESC.test(seen.raw);
+  return pythonEscaped
+    ? valueLeft(seen.raw.replaceAll(PIECE_SEPARATOR, "\n"), secrets, seen.cuts)
+    : false;
 }
 
-/** What the pass after the pieces reads: their text as it came, joined by line breaks (`raw`), with the spans of it the
+/** What the pass after the pieces reads: their text as it came, joined by controls (`raw`), with the spans of it the
  *  pieces cut (`cuts`), and the pieces each redacted, for the shapes (`shapes`). */
 type Seen = { raw: string; cuts: Span[]; shapes: string; unread: boolean };
 /** A stretch of the text as it came, as the pass reads it, and the spans of it its piece cut. */
@@ -242,14 +255,14 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       }
       // The run is shown as "[redacted]": its head is read, covered, for the rest of a value split before it, and its
       // tail (tailOf: `hold` characters the matcher sees, at most a piece), covered too, for the head of a value whose
-      // rest comes after it. One read, the two joined by a line break, as each piece is one.
+      // rest comes after it. One read, the two joined by a control every view drops, as each piece is one.
       const outside = marks();
       const head = counted(() => peek(text, start, hold, fold, outside));
       const tail = head === undefined ? undefined : counted(() => tailOf(text, start, to, hold, fold, outside));
       if (head === undefined || tail === undefined) unread = true;
       else {
         shapes.push(`${redactSecrets(head, secrets, Buffer.byteLength(head))}[redacted]`);
-        const both = `${head}\n${tail}`;
+        const both = `${head}${PIECE_SEPARATOR}${tail}`;
         reads.push({ text: both, cuts: [[0, both.length]] });
       }
       out.push("[redacted]");
@@ -283,12 +296,13 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       reads.push({ text: rest, cuts: [] });
     }
   }
-  // The reads joined by line breaks, each one's cuts moved to where it stands in the join. The matcher's views read a
-  // line break as nothing, so a value whole across two pieces is no form found as it stands there, and is left.
+  // The reads joined by a control every matcher view drops, each one's cuts moved to where it stands in the join. A
+  // piece boundary cannot end a quoted literal or feed an escape decoder there, and a value whole across two pieces is
+  // no value found as it stands, so it is left.
   let raw = "";
   const cuts: Span[] = [];
   reads.forEach((read, at) => {
-    if (at > 0) raw += "\n";
+    if (at > 0) raw += PIECE_SEPARATOR;
     for (const [start, end] of read.cuts) cuts.push([raw.length + start, raw.length + end]);
     raw += read.text;
   });

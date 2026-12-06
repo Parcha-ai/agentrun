@@ -1114,7 +1114,8 @@ function unitAt(text: string, at: number, to: number, level: 0 | 1): { char: str
  *  u8'x', #13'...') opens a string all the same. At level 0, with `written`, the span of each value written in quotes is added
  *  to it (the again join reads it one level down). With `main`, the text is read as main read it (at 712b392): every
  *  apostrophe opens a string, closed by the next one only, and no operator `joins`. Returns how main's reading reads it
- *  otherwise (OPERATES, PAIRS; 0 with `main`). Each character is read at most three times (at level 0, at level 1, and
+ *  otherwise (OPERATES, PAIRS; 0 with `main`). A NUL is skipped: a caller can put one between pieces without changing
+ *  how the text parses, as every view drops it. Each character is read at most three times (at level 0, at level 1, and
  *  in the whitespace after a string looking for a ":"). */
 function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part[], kind: JoinKind = "nested", written?: Span[], main = false): number {
   let bare = -1;
@@ -1143,6 +1144,10 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
   };
   for (let at = from; at < to; ) {
     const { char, end } = unitAt(text, at, to, level);
+    if (char === "\u0000") {
+      at = end;
+      continue;
+    }
     const code = char.charCodeAt(0);
     let quote = char === '"';
     if (kind === "quoted" && char === "'" && main) quote = true;
@@ -1189,7 +1194,8 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
     let next = "";
     while (ahead < to) {
       const unit = unitAt(text, ahead, to, level);
-      if (!isSpace(unit.char.charCodeAt(0))) {
+      // A piece separator is no character to a view: skip it while looking for a property name's ":".
+      if (unit.char !== "\u0000" && !isSpace(unit.char.charCodeAt(0))) {
         next = unit.char;
         break;
       }
