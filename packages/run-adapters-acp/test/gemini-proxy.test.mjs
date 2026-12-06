@@ -8,7 +8,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
+import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
@@ -801,4 +801,19 @@ test("a reply agy cut off (Esc) is put back as the model's turn in its next requ
   const call = [user("Read it")];
   await turn(call, [sse([{ text: "Plan", thought: true }, { functionCall: { name: agyToolName("read"), args: { path: "a" } } }])], { hang: true, abort: true });
   assert.deepEqual(await turn([...call, user("Stop")], [sse([{ text: "Stopped." }])]), [...call, user("Stop")]);
+});
+
+test("a turn the run's cap refused is answered as the model's answer in the words the policy is given (a pane's agy): a stream on the streamed path, the JSON on the whole one; with no words, or none given, it is refused as before", () => {
+  const refusal = { message: 'spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap, and the next step needs at least $0.63. Raise the cap to at least $1.07 to continue.', figures: { spentUsd: 0.44, needsUsd: 0.63, leastCapUsd: 1.07 } };
+  const said = [];
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'], capWords: (r) => (said.push(r), r.figures ? `raise to ${r.figures.leastCapUsd}` : undefined) });
+  const answer = { candidates: [{ content: { role: 'model', parts: [{ text: 'raise to 1.07' }] }, finishReason: 'STOP', index: 0 }], usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } };
+  const streamed = policy.capRefusalAnswer(refusal, { path: `/v1beta/models/${MODEL}:streamGenerateContent` });
+  assert.deepEqual(streamed, { contentType: 'text/event-stream', body: `data: ${JSON.stringify(answer)}\r\n\r\n` });
+  assert.deepEqual(streamFailureOf(streamed.body), undefined, 'a stream that ends clean, never a failure');
+  assert.deepEqual(policy.capRefusalAnswer(refusal, { path: `/v1beta/models/${MODEL}:generateContent` }), { contentType: 'application/json', body: JSON.stringify(answer) });
+  assert.deepEqual(said[0], refusal, 'the words are made from the refusal as the proxy read it');
+  assert.equal(policy.capRefusalAnswer({ message: 'spend_cap_reached: raising the cap does not add to it' }, { path: `/v1beta/models/${MODEL}:generateContent` }), undefined, 'no words: refused as before');
+  assert.equal(geminiPolicy({ model: MODEL, tools: ['echo'] }).capRefusalAnswer, undefined, 'a headless run (no words given) is refused, and its run ends in those words');
+  assert.deepEqual(geminiAnswer('x', '/v1beta/models/m:generateContent'), { contentType: 'application/json', body: JSON.stringify({ ...answer, candidates: [{ ...answer.candidates[0], content: { role: 'model', parts: [{ text: 'x' }] } }] }) });
 });
