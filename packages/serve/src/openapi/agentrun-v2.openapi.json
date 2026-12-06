@@ -950,8 +950,8 @@
         "tags": [
           "runs"
         ],
-        "summary": "End the current turn",
-        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n",
+        "summary": "End the current turn; a TUI pane's run ends for good",
+        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA TUI pane's run (`agentrun claude`, `codex`, `pi` or `agy`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"

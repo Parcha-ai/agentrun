@@ -14113,7 +14113,7 @@ class RunsResource(Group):
         return self._call("startRun", (run_id,), body, None, timeout=timeout)
 
     def stop(self, run_id: str, *, timeout: float | None = None) -> StopRunResponse:
-        """End the current turn (POST /runs/{run_id}/stop)."""
+        """End the current turn; a TUI pane's run ends for good (POST /runs/{run_id}/stop)."""
         return self._call("stopRun", (run_id,), None, None, timeout=timeout)
 
     def take_over_run_computer(self, run_id: str, body: TakeOverRunComputerBody | None = None, *, timeout: float | None = None) -> TakeOverRunComputerResponse:
