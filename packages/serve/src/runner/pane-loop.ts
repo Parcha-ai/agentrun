@@ -28,6 +28,7 @@ import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
+import { composePaneInstructions, generatedSections } from "./pane-instructions.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
@@ -35,6 +36,7 @@ import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
+import { instructionLayers, paneDiskOf, paneTakeOver } from "../workspace/pane-folder.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
@@ -114,6 +116,12 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 /** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
  *  open at its hold itself. */
 const PAID_SETTLE_MS = 10_000;
+
+/** The run's workspace as a section source is told it: none where the run and its agent have none. */
+async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{ workspace?: string }> {
+  const workspace = await store.runs.workspace(runId);
+  return typeof workspace === "string" ? { workspace } : {};
+}
 
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
@@ -322,15 +330,21 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const archilSettings = await loadArchilSettings(host.store, host.env);
             const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
             const noExec = noExecRegionOf(archilSettings);
+            // EXPERIMENTAL: the workspace's disk, where the run's workspace has one (pane-folder.ts): the agent's workspace
+            // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
+            const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId);
+            const diskOfRun = paneDisk !== undefined ? { launch: { kind: "launch" as const, diskId: paneDisk } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
             const archil = archilSettings === undefined
               ? undefined
-              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
+              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...diskOfRun, store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
             holds.hold({ archil, keys: archil });
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
             const ws = archil === undefined
               ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
-              : await openRunWorkspace({ mode: 2, folder: "agent", agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+            // A pane folder found held at the mount: taken over from a dead box by the server alone, never forced.
+            const archilTakeOver = paneDisk !== undefined && archil !== undefined ? paneTakeOver(archil, { signal: held.signal }) : undefined;
             holds.hold({ ws });
 
             // A sandbox each time the session needs one: the claim's computer, made anew (its own create request), the
@@ -343,7 +357,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
               const box = computer.computer;
               if (!box || box.kind !== "sandbox") {
@@ -677,8 +691,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
               redact,
               log: paneLog,
-              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository.
-              instructions: [typeof body.instructions === "string" ? body.instructions.trim() : "", repoNote.note].filter(Boolean).join("\n\n"),
+              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository,
+              // then the sections the runner's sources generate for this claim (pane-instructions.ts).
+              instructions: composePaneInstructions({
+                agent: typeof body.instructions === "string" ? body.instructions : "",
+                repoNote: repoNote.note,
+                // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.
+                ...(paneDisk !== undefined && archil !== undefined ? { layers: await instructionLayers(archil.disk, run.agentId, paneLog) } : {}),
+                generated: await generatedSections(
+                  host.instructionSections ?? [],
+                  { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },
+                  paneLog,
+                ),
+              }),
             };
             // A pane MCP tool call may push or check out a branch (CHECKOUT_MS each way), so it gets their time and some.
             const mcpTimeoutSec = Math.ceil(CHECKOUT_MS / 1000) * 2 + 30;

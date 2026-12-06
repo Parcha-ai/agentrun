@@ -29,6 +29,7 @@ import {
 	type ArchilEgress,
 	type ArchilMount,
 	type ArchilRoot,
+	type ArchilTakeOver,
 	archilEgressOf,
 	archilLabels,
 	archilMount,
@@ -884,9 +885,20 @@ export class HostedProvider implements ComputerProvider {
 			// The checks #again makes of a computer listed already, made here of the spec in flight: what it gives is shared
 			// only with a create that asks the same.
 			userOf: (asked) => this.#userOf(asked),
-			make: (name) => (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark))),
+			make: async (name) => {
+				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
+				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
+				try {
+					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
+				} finally {
+					this.#takeOvers.delete(name);
+				}
+			},
 		});
 	}
+
+	/** The takeover each create in flight was given (CreateContext.archilTakeOver), by its computer's name. */
+	readonly #takeOvers = new Map<string, ArchilTakeOver>();
 
 	/**
 	 * A dial create of one request after any other of it on this server, whichever provider instance makes it. A
@@ -1907,7 +1919,7 @@ export class HostedProvider implements ComputerProvider {
 		let wire: Promise<Result<ProbeReport>> | undefined;
 		let kept = false;
 		try {
-			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
+			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder, ...(spec.mount.view === true ? { view: true } : {}) } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
 			at = performance.now();
 			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads, mark);
@@ -2038,6 +2050,19 @@ export class HostedProvider implements ComputerProvider {
 			self: computer,
 			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
 			timeoutMs: this.#timeouts.mountMs,
+			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
+			// Every computer this provider lists recording a mount of the same folder, with or without the view at /ws (a
+			// box of that folder made before the view, or without it, holds it just the same): the takeover's boxGone.
+			holders: async () => {
+				const { view: _view, ...bare } = mount;
+				const refs: ComputerRef[] = [];
+				for (const one of [bare, { ...bare, view: true }]) {
+					const listed = await this.list({ [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! }, signal ? { signal } : {});
+					if (!listed.ok) return listed;
+					for (const { ref } of listed.value) if (!refs.some((seen) => seen.id === ref.id)) refs.push(ref);
+				}
+				return ok(refs);
+			},
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),
 		});

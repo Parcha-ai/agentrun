@@ -22,7 +22,7 @@ export const WORKSPACE = "/workspace";
  * and keeps a working copy there, pushed at claim and pulled back after every call that may change it, so the computer
  * holds no disk, region or token.
  */
-export type MountSpec = { kind: "bind"; path: string } | { kind: "archil"; disk: string; region: string; folder: string; token: string } | { kind: "sync" };
+export type MountSpec = { kind: "bind"; path: string } | { kind: "archil"; disk: string; region: string; folder: string; token: string; view?: boolean } | { kind: "sync" };
 export type MountKind = MountSpec["kind"];
 export const MOUNT_KINDS: readonly MountKind[] = ["bind", "archil", "sync"];
 
@@ -35,12 +35,12 @@ export const MOUNT_KINDS: readonly MountKind[] = ["bind", "archil", "sync"];
  */
 export type MountReadBack =
 	| { kind: "bind"; path: string }
-	| { kind: "archil"; disk: string; region: string; folder: string; exclusive: boolean; epoch: number }
+	| { kind: "archil"; disk: string; region: string; folder: string; exclusive: boolean; epoch: number; view?: boolean }
 	| { kind: "sync"; epoch: number }
 	| { other: string };
 
 const SHAPE = 'mount is { kind: "bind", path }, { kind: "archil", disk, region, folder, token } or { kind: "sync" }';
-const FIELDS: Record<MountKind, readonly string[]> = { bind: ["kind", "path"], archil: ["kind", "disk", "region", "folder", "token"], sync: ["kind"] };
+const FIELDS: Record<MountKind, readonly string[]> = { bind: ["kind", "path"], archil: ["kind", "disk", "region", "folder", "token", "view"], sync: ["kind"] };
 const NAMES: Record<MountKind, string> = { bind: "a bind", archil: "an archil", sync: "a sync" };
 const NUL = "a NUL byte cannot be passed to a mount";
 const filled = (value: unknown): value is string => typeof value === "string" && value !== "";
@@ -98,8 +98,9 @@ function bindRefusals(path: unknown): string[] {
 }
 
 /** An Archil mount's refusals, by field: no value is ever in them, since the token may be in any field by mistake. */
-function archilRefusals({ disk, region, folder, token }: Record<string, unknown>): string[] {
+function archilRefusals({ disk, region, folder, token, view }: Record<string, unknown>): string[] {
 	const found: string[] = [];
+	if (view !== undefined && typeof view !== "boolean") found.push("mount.view is true or false: whether the whole disk is mounted read-only at /ws too");
 	if (!filled(disk)) found.push("mount.disk is required: the Archil disk's name");
 	else if (disk.includes("\0")) found.push(`mount.disk: ${NUL}`);
 	if (!filled(region)) found.push("mount.region is required: the Archil disk's region");
@@ -124,5 +125,5 @@ export function readBackOf(mount: MountSpec, epoch?: number): MountReadBack {
 	const problem = epochProblem(epoch);
 	if (mount.kind === "sync") return problem === undefined ? { kind: "sync", epoch: epoch as number } : { other: `a synced folder with no epoch to read it back under (${problem})` };
 	if (problem !== undefined) return { other: `an Archil mount of ${mount.disk}:/${mount.folder} with no epoch to read it back under (${problem})` };
-	return { kind: "archil", disk: mount.disk, region: mount.region, folder: mount.folder, exclusive: true, epoch: epoch as number };
+	return { kind: "archil", disk: mount.disk, region: mount.region, folder: mount.folder, exclusive: true, epoch: epoch as number, ...(mount.view === true ? { view: true } : {}) };
 }
