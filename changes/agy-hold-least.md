@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve, @parcha/agentrun-kernel, @parcha/agentrun-harness-acp
-kind: fix
----
-agy's steps under a spend cap are sized like Codex's. A step may now be cut to 1,024 output tokens plus a thinking allowance for its Gemini thinking level (HIGH: 16,384), shrunk to twice the most thinking the session's answers have reported. Before, the least was 32,768 tokens. On Gemini 4 Neon at gateway prices, a step's least drops from about $0.63 to about $0.38 (and to about $0.16 once thinking has been seen), so a $1 run that had spent $0.44 is no longer refused its next one-word prompt. Each step still asks for its share of what the run has left, so nothing changes away from the cap. A run is refused at its start only if its model budget can't pay for one step at 17,408 tokens (was 32,768). In an agy pane, an answer the cap cut now ends in the cap's words and the `agentrun runs raise-cap` command, sent once. Before, agy discarded it and asked again four times, each request paid.
