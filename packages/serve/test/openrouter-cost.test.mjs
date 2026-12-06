@@ -204,19 +204,45 @@ test("a gateway timeout or a server error OpenRouter answers by status (a 504, a
   }
 });
 
-test("a Messages client's request with no stream whose answer failed after it began (content, or a failure in words) is handed back as the stream it came as, so the proxy books it as a stream, never joined into an error of $0", async () => {
+test("a Messages client's request with no stream whose answer failed after it began, or in words (a provider's 5xx, a transport error), is answered as a Messages error it does not ask again, and its cost said to be unknown", async () => {
   const { forMessagesClients } = await import("../dist/runner/model-route.js");
   const ev = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
   const start = ev("message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 0, output_tokens: 0 } } });
   const began = start + ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) + ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "Hel" } }) + ev("error", { message: "Provider disconnected", error: { type: "api_error", message: "Provider disconnected" } });
-  const worded = start + "event: error\ndata: socket hang up\n\n";
-  for (const [what, sse] of [["after content", began], ["in words", worded]]) {
+  const status = start + `event: error\ndata: 502 {"error":{"code":502,"message":"Provider returned error"}}\n\n`;
+  const transport = start + "event: error\ndata: socket hang up\n\n";
+  for (const [what, sse, code, words] of [["after content", began, 500, /Provider disconnected/], ["a 5xx in words", status, 502, /^Provider returned error$/], ["a transport error in words", transport, 500, /socket hang up/]]) {
     const route = async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-    const answer = await forMessagesClients(route)("https://model-route.invalid/v1/messages", { method: "POST", body: JSON.stringify({ model: "m", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }) });
-    assert.equal(answer.status, 200, what);
-    assert.match(answer.headers.get("content-type") ?? "", /text\/event-stream/, `${what}: the stream as it came`);
-    assert.equal(await answer.text(), sse, what);
+    let said = 0;
+    const answer = await forMessagesClients(route)("https://model-route.invalid/v1/messages", { method: "POST", body: JSON.stringify({ model: "m", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }), costUnknown: () => void said++ });
+    const read = await answer.json();
+    assert.equal(answer.status, code, `${what}: ${JSON.stringify(read)}`);
+    assert.equal(read.type, "error", what);
+    assert.equal(read.error.type, "api_error", what);
+    assert.match(read.error.message, words, `${what}: in the provider's words`);
+    assert.equal(answer.headers.get("x-should-retry"), "false", `${what}: the route already asked; each ask again is held at an unknown cost`);
+    assert.equal(said, 1, `${what}: its cost said to be unknown, once`);
   }
+});
+
+test("a Messages client's request with no stream, its provider failing with a 5xx, is booked at an unknown cost in the provider's words, and its client reads the error whole, never a stream", async (t) => {
+  const { forMessagesClients } = await import("../dist/runner/model-route.js");
+  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const route = await routeOf(MODEL, OR_ALONE, "default", undefined, statusUpstream(502, { error: { code: 502, message: "Provider returned error" } }));
+  const booked = [];
+  const policy = { id: "test", routes: [{ method: "POST", path: "/v1/messages" }], keyOf: (headers) => String(headers.authorization ?? "").replace(/^Bearer /, ""), authHeaders: (credential) => ({ authorization: `Bearer ${credential}` }), apply: (body) => body, usageOf: () => undefined };
+  const p = await startModelProxy({ policy, model: route.model, origin: route.provider.origin, credential: () => "k", hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage, _ticket, ended) => void booked.push({ usage, ended }) }, price: () => 0.001, log: () => {}, fetch: forMessagesClients(route.fetch) }, "session-key");
+  t.after(() => p.close());
+  const answer = await fetch(`${p.url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer session-key" }, body: JSON.stringify({ model: route.model, max_tokens: 100, stream: false, messages: [{ role: "user", content: "hi" }] }) });
+  const read = await answer.json();
+  assert.equal(answer.status, 502, JSON.stringify(read));
+  assert.match(answer.headers.get("content-type") ?? "", /application\/json/);
+  assert.equal(answer.headers.get("x-should-retry"), "false", "the client does not ask again");
+  assert.match(read.error?.message ?? "", /Provider returned error/);
+  for (const end = Date.now() + 10_000; booked.length === 0; await new Promise((resolve) => setTimeout(resolve, 5))) if (Date.now() > end) throw new Error("nothing was booked");
+  assert.equal(booked[0].usage.usd, null, `an unknown cost, never $0: ${JSON.stringify(booked[0])}`);
+  assert.deepEqual({ end: booked[0].ended.end, usd: booked[0].ended.usd, label: booked[0].ended.label }, { end: "answered", usd: null, label: "error" }, JSON.stringify(booked[0].ended));
+  assert.match(booked[0].ended.reason, /Provider returned error/, "in the provider's words");
 });
 
 // An error with no usage is refused at $0 only when the provider generated nothing. The route's translation holds some of
