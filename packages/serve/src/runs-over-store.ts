@@ -814,6 +814,10 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  a run this start made. */
 export type StartedRun = RunRow & { existing?: true };
 
+/** The fields of a pane start that may join the agent's live pane before prepareLaunch (startRun): what a pane command
+ *  sends, each about the run a start would make, none naming anything of the caller's that a check guards. */
+const JOIN_FIELDS: ReadonlySet<string> = new Set(["input", "pane", "effort", "max_cost_usd"]);
+
 /** The CLI pane run `runId` is a session of, as its launch names it (undefined when it names none). */
 async function paneCliOf(store: Store, runId: string): Promise<unknown> {
   return ((await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
@@ -847,11 +851,14 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   // EXPERIMENTAL: a pane start of an agent whose pane of the same CLI is live answers that pane (as create's PaneLive
   // does below), before any check of a new run's. The live run keeps its own cap, model and runner, so a start's checks
   // (its cap against its harness's first request, the runners' presence) are not its, and a join is never refused by
-  // them. A pane of another CLI, or none live, starts as before: create decides under its lock. Only a body that reads
-  // right joins: one with a field wrong (runBodyIssues, a quote) is refused by prepareLaunch in its own words, join or not.
+  // them. A pane of another CLI, or none live, starts as before: create decides under its lock.
+  // Only a start that names nothing a check guards joins here: a body of JOIN_FIELDS alone that reads right
+  // (runBodyIssues), with no key, seal, trigger or firing handed. Any other (a file, a disk, a repo, a revision, a key the
+  // caller hands) goes through prepareLaunch, whose checks of those are never skipped, and joins at create as before.
   // Who may start the agent's runs at all (the caller's token, its workspace, the agent in it, its archive) is checked by
   // the route before this (server.ts needRunnableAgent), and the agent's own checks above still run.
-  const asked = isObject(body) && typeof body.pane === "string" && body.quote_id === undefined && deps.runBodyIssues(body).length === 0 ? body.pane : undefined;
+  const joinable = isObject(body) && typeof body.pane === "string" && Object.keys(body).every((field) => JOIN_FIELDS.has(field)) && !keys?.length && !sealed && !trigger && !firing && !from && !ownModelKey && deps.runBodyIssues(body).length === 0;
+  const asked = joinable ? (body.pane as string) : undefined;
   const livePane = asked !== undefined ? await store.runs.livePane(entry.agent.id) : undefined;
   if (livePane !== undefined && asked !== undefined) {
     const joined = await liveOfCli(store, livePane, asked);

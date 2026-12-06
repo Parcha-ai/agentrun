@@ -172,6 +172,9 @@ test("a pane start of an agent whose pane of the same CLI is live joins it befor
   // A body with a field wrong is refused as it is today, live pane or not: only a start that reads right joins.
   const wrongDeps = { ...paneDeps([]), runBodyIssues: (body) => (body.bogus !== undefined ? [{ field: "bogus", reason: "unknown", message: "bogus is not a field" }] : []) };
   await assert.rejects(startRun(store, wrongDeps, paneEntry(), { input: { content: "agy session" }, pane: "agy", bogus: 1 }), (error) => error.code === "input_invalid" && /bogus/.test(JSON.stringify(error.extra ?? error.message)));
+  // A start naming anything a check guards (here a repo; a file, a disk, a revision alike) is not joined early: it goes
+  // through every check of a start, the cap's first, as before.
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", repo: "acme/widgets", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
   // A pane start of another CLI is no join: it is checked as a start (here its cap refused first), as before.
   await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "pi session" }, pane: "pi", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
   // The pane ended: a start is a new run's again, its cap checked.
