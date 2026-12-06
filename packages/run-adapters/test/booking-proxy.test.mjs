@@ -132,6 +132,8 @@ const HIDDEN = 2_000;
 const summarized = {
   ...policy,
   reasoningHidden: () => HIDDEN,
+  // A speed no model reaches: its stop comes at its first bytes, and the budget its summary left counts whole.
+  outputTokensPerSecondMost: () => 1e12,
   reasoningBytesOf: (event) => Buffer.byteLength(dataOf(event).summary ?? ''),
   contentBytesOf: (event) => { const data = dataOf(event); return Buffer.byteLength(data.summary ?? '') + Buffer.byteLength(data.text ?? ''); },
 };

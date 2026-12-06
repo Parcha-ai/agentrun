@@ -8,7 +8,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
+import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
@@ -736,4 +736,69 @@ test("a pane's agy: tools kept from each of its MCP servers (the sandbox's and a
   assert.ok(routes.includes(`/v1beta/models/${AGY_SIDE_MODEL}:generateContent -> /v1beta/models/${MODEL}:generateContent`));
   assert.equal(geminiPolicy({ model: MODEL, tools: [], sideModels: [rater] }).routes.length, 4);
   assert.equal(geminiPolicy({ model: MODEL, tools: [] }).routes.length, 2, 'the ACP session sends no side model: its title is refused');
+});
+
+test("a reply agy cut off (Esc) is put back as the model's turn in its next requests, which leave it out; a whole answer, a retry, thoughts and a call agy never ran are not", async () => {
+  const replies = interruptedReplies();
+  const policy = geminiPolicy({ model: "gemini-4-neon", tools: ["read"], replies });
+  const tools = [{ functionDeclarations: [{ name: agyToolName("read") }] }];
+  const route = geminiRoutes("gemini-4-neon")[0];
+  const user = (text) => ({ role: "user", parts: [{ text }] });
+  const model = (text) => ({ role: "model", parts: [{ text }] });
+  const sse = (parts) => `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts } }] })}\r\n\r\n`;
+  // The provider: each answer's events as listed; `hang` keeps the stream open after them, as a long answer does.
+  const provider = (events, hang) => async (_input, init) => {
+    const body = new ReadableStream({
+      start(controller) {
+        for (const event of events) controller.enqueue(new TextEncoder().encode(event));
+        if (!hang) controller.close();
+        init.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+      },
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  // One turn through the policy and the kept-replies fetch: what the provider was sent, and the answer read until `abort`.
+  const turn = async (contents, events, { hang = false, abort = false, note } = {}) => {
+    const applied = await policy.apply({ contents, tools }, route);
+    // Near the run's cap the proxy adds its wrap-up note after apply: the request leaves with it.
+    const body = note ? policy.addNote(applied, note) : applied;
+    const controller = new AbortController();
+    const response = await replies.fetch(provider(events, hang))("http://provider.test/x?alt=sse", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
+    const reader = response.body.getReader();
+    for (let i = 0; i < events.length; i++) await reader.read();
+    if (abort) controller.abort();
+    else if (!hang) while (!(await reader.read()).done);
+    await reader.read().catch(() => undefined);
+    return body.contents;
+  };
+
+  // The essay streams; the person presses Esc in its third paragraph: agy aborts the request.
+  const essay = [user("Write an essay")];
+  await turn(essay, [sse([{ text: "Thinking it over", thought: true }]), sse([{ text: "Terminals began as " }]), sse([{ text: "teleprinters, and" }])], { hang: true, abort: true });
+  // agy's next request leaves the reply out (two of the person's turns in a row): it goes with the reply put back.
+  const goOn = [...essay, user("Go on from where you stopped")];
+  assert.deepEqual(await turn(goOn, [sse([{ text: " then glass terminals came." }])]), [...essay, model("Terminals began as teleprinters, and"), goOn[1]]);
+  // And in every later request of that conversation, which leaves it out too.
+  const later = [...goOn, model(" then glass terminals came."), user("Thanks")];
+  assert.deepEqual(await turn(later, [sse([{ text: "You're welcome." }])]), [essay[0], model("Terminals began as teleprinters, and"), ...later.slice(1)]);
+  // A retry of the interrupted request itself (nothing after it) goes as agy sent it.
+  assert.deepEqual(await turn(essay, [sse([{ text: "Again." }])]), essay);
+
+  // An answer that ended whole is agy's to keep: nothing is put back after it.
+  const whole = [user("Say hi")];
+  await turn(whole, [sse([{ text: "Hi." }])]);
+  assert.deepEqual(await turn([...whole, user("Again")], [sse([{ text: "Hi again." }])]), [...whole, user("Again")]);
+
+  // Cut off while the proxy's wrap-up note rides on the request (a capped run near its cap): kept all the same, and put
+  // back without the note, which was the proxy's and not agy's.
+  for (const shape of ["on the person's turn", "after a model turn"]) {
+    const capped = shape === "on the person's turn" ? [user(`Summarize ${shape}`)] : [user(`Summarize ${shape}`), model("Sure."), { role: "model", parts: [{ text: "More." }] }];
+    await turn(capped, [sse([{ text: `Summary so far ${shape}` }])], { hang: true, abort: true, note: "Finish now: the run is near its cap." });
+    assert.deepEqual(await turn([...capped, user("go on")], [sse([{ text: "Done." }])]), [...capped, model(`Summary so far ${shape}`), user("go on")], shape);
+  }
+
+  // A cut answer holding only a call agy never ran (and its thought) puts nothing back: a call needs its response.
+  const call = [user("Read it")];
+  await turn(call, [sse([{ text: "Plan", thought: true }, { functionCall: { name: agyToolName("read"), args: { path: "a" } } }])], { hang: true, abort: true });
+  assert.deepEqual(await turn([...call, user("Stop")], [sse([{ text: "Stopped." }])]), [...call, user("Stop")]);
 });
