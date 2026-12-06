@@ -232,6 +232,11 @@ export interface ProviderPolicy {
    *  its figures when a raise sends the request; `request.path`: the path its client called. Nothing is sent or booked.
    *  Undefined: refused at `refusedStatus`, as any refusal. */
   capRefusalAnswer?(refusal: CapRefusalSaid, request: { path: string }): { contentType: string; body: string } | undefined;
+  /** The provider's answer to the turn's own request (`answers`) that the run's cap sent with less output than it asked
+   *  (ModelTicket.capCut), as its client gets it: for a client that discards an answer cut at its limit and asks again
+   *  (agy), one that ends it in the cut's words. Its usage must be the provider's, as it came: the answer is booked from
+   *  what this returns. Absent: the answer goes as it came. */
+  capCutAnswer?(response: Response, cut: CapCut, request: { path: string }): Response;
 }
 
 /** A cap's refusal as the proxy read it from the admission's error (ProviderPolicy.capRefusalAnswer). */
@@ -2287,6 +2292,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard } as RequestInit);
       waitProvider();
+      // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
+      const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutOf((ticket as { capCut?: unknown }).capCut) : undefined;
+      if (capCut && policy.capCutAnswer) {
+        try {
+          upstream = policy.capCutAnswer(upstream, capCut, { path: route.path });
+        } catch (error) {
+          say(`model proxy (${policy.id}): the cap's cut could not be put in the client's words; the answer goes as it came`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
       try {
