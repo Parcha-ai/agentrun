@@ -383,6 +383,8 @@ test("a stopped request whose policy says its reasoning is hidden (only a summar
   const reasoning = {
     ...policy,
     reasoningHidden: (body) => (typeof body.hidden === 'number' ? body.hidden : 0),
+    // A speed no model reaches: its stop comes at its first byte, and its budget counts whole.
+    outputTokensPerSecondMost: () => 1e12,
     reasoningBytesOf: (event) => { const data = JSON.parse(event.replace(/^data: /, '')); return typeof data.reasoning === 'string' ? Buffer.byteLength(data.reasoning) : 0; },
   };
   const thought = 'Weighing it: é ✓';
