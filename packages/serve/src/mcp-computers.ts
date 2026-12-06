@@ -252,7 +252,7 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
     },
     {
       name: "computers_start", title: "Start a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      description: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone. The computer is held by a run of this server's (POST /v2/runs with hold: true; its agent never starts), billed while it is held: release it when you are done. It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}). A refusal of the run itself (its cap, the token, the agent) is answered at once, with no other provider tried.`,
+      description: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone. The computer is held by a run of this server's (POST /v2/runs with hold: true; its agent never starts), billed while it is held: release it when you are done. It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}) and no process you started on it with process.start still runs (nor ended within those minutes), so a long job started that way keeps it, up to the computer's lifetime. A refusal of the run itself (its cap, the token, the agent) is answered at once, with no other provider tried.`,
       inputSchema: {
         type: "object", required: ["kind"],
         properties: {
@@ -260,7 +260,7 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
           provider: { type: "string", description: "auto (default): the best provider here; or a provider's id from computers_providers." },
           prefer: PREFER,
           region: REGION,
-          minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `Optional: how long the computer waits with no call before it is let go (default ${HOLD_MINUTES}).` },
+          minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `Optional: how long the computer waits with no call, and no process you started with process.start running, before it is let go (default ${HOLD_MINUTES}).` },
           max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Optional: the most its run may spend, in dollars." },
         },
       },

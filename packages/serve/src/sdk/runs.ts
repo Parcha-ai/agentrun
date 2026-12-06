@@ -6,7 +6,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { inspectWorkflow, resolveSchemaForWorkflow } from "@parcha/agentrun-dsl";
 import { ApiError, invalid } from "../errors.js";
 import { canonical, isObject, cliLearningOf, learningSettingForBody, type AgenticBody } from "../store/agent-body.js";
-import type { Claim, LearningAt, RunOrigin, Store, SettingsGuard } from "../store/store.js";
+import type { Claim, LearningAt, RunOrigin, Store, SettingRow, SettingsGuard } from "../store/store.js";
 import type { AgentEntry } from "../agents-store.js";
 import { uuidv7 } from "../ids.js";
 import { launchBody, type RunLaunch } from "../run-launch.js";
@@ -175,26 +175,39 @@ export async function sdkInbox(store: Pick<Store, "settings">, runId: string): P
 const unwritten = (inbox: SdkInbox): boolean =>
   inbox.learning_writers === undefined && (inbox.learning_commits !== undefined || !!inbox.learning_workflows?.length || !!inbox.learning_check);
 
+type SdkCopyCleanup = "clean" | "cleared" | "retry";
+
+async function clearSdkCopy(store: Pick<Store, "settings" | "runs">, row: SettingRow, agentId: string, runId: string): Promise<SdkCopyCleanup> {
+  let value = row.value;
+  for (let attempts = 0; ; attempts++) {
+    if (!isObject(value)) return "clean";
+    const inbox = value as unknown as SdkInbox;
+    if (!inbox.learning_workflows?.length && !inbox.learning_check) return "clean";
+    const legacy = unwritten(inbox);
+    if (!legacy && !inbox.learning_writers?.includes(runId)) return "clean";
+    if (legacy && (await store.runs.get(inbox.run_id))?.agentId !== agentId) return "clean";
+    // Check the final reread too: the competing write may have cleared the copy.
+    if (attempts === 20) return "retry";
+    const { learning_check: _check, ...rest } = inbox;
+    const cleared = { ...rest, learning_workflows: [], ...(legacy ? { learning_commits: inbox.learning_commits ?? {} } : {}) };
+    if (await store.settings.replaceIf(row.key, value, cleared)) return "cleared";
+    value = await store.settings.get(row.key);
+  }
+}
+
 /** What every SDK run's inbox holds of run `runId`'s text, gone (its purge; `agentId` the run's agent): an inbox whose
  *  workflows or check draft it wrote (`learning_writers` names it) keeps none of them, its writers kept, so its receipt
  *  answers 410 purged. An inbox that names no writers (unwritten) is emptied by the purge of any run of its own agent,
  *  since the run may be one of them, its learning_commits kept, so its receipt is refused still. A run of another agent
- *  never wrote that agent's learning, so its purge writes no row of such an inbox. Run after the run's purge committed,
- *  and a start checks its writers after its inbox is written (start), so one of the two always sees the other: no
- *  inbox keeps a purged run's workflow text. */
+ *  never wrote that agent's learning, so its purge writes no row of such an inbox. The purge checks again after its
+ *  tombstone commits, and an SDK start checks its writers after writing its inbox. An unfinished cleanup is retryable. */
 export async function forgetSdkCopies(store: Pick<Store, "settings" | "runs">, agentId: string, runId: string): Promise<void> {
+  let needsRetry = false;
   for (const row of await store.settings.all({ prefix: keyOf("") })) {
-    for (let value = row.value, retry = 0; retry < 20; retry++) {
-      if (!isObject(value)) break;
-      const inbox = value as unknown as SdkInbox;
-      if (!inbox.learning_workflows?.length && !inbox.learning_check) break;
-      const legacy = unwritten(inbox);
-      if (!legacy && !inbox.learning_writers?.includes(runId)) break;
-      if (legacy && (await store.runs.get(inbox.run_id))?.agentId !== agentId) break;
-      const { learning_check: _check, ...rest } = inbox;
-      if (await store.settings.replaceIf(row.key, value, { ...rest, learning_workflows: [], ...(legacy ? { learning_commits: inbox.learning_commits ?? {} } : {}) })) break;
-      value = await store.settings.get(row.key);
-    }
+    if ((await clearSdkCopy(store, row, agentId, runId)) === "retry") needsRetry = true;
+  }
+  if (needsRetry) {
+    throw new ApiError("unavailable", "SDK evidence changed concurrently. Send the DELETE again to finish it.", { retry_after_ms: 5_000 });
   }
 }
 

@@ -503,6 +503,139 @@ test("a call that runs longer than the hold keeps the computer, and the count st
   assert.deepEqual([held.state(), held.lapse()], ["released", "timeout"]);
 });
 
+test("a process the owner started in the background keeps the computer while it runs, the journal saying when the hold lapses next; once none runs it lapses", async () => {
+  const written = [];
+  let clock = 1_000;
+  const minutes = 0.01; // 600 ms
+  const running = new Set(["p1", "p2"]);
+  const asked = [];
+  const probe = async (ids) => (asked.push([...ids]), ids.filter((one) => running.has(one)));
+  const held = journalHeld({ minutes }, async (entries) => void written.push(...entries), () => clock, probe);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1");
+  held.ownerStarted("p2");
+  const waiting = held.untilStarted(new Promise(() => {}));
+  let over = false;
+  waiting.then(() => (over = true));
+  const lastHeld = () => written.filter((one) => one.kind === "computer.held").at(-1).data;
+
+  // The count runs out: both still run, so the hold is kept, its count starting again from now.
+  clock = 1_700;
+  await until(() => asked.length === 1 && lastHeld().kept === 2, "the hold asks the computer and is kept");
+  assert.deepEqual(asked[0], ["p1", "p2"]);
+  assert.deepEqual(lastHeld(), { state: "waiting", at: 1_700, minutes, kept: 2 });
+  assert.equal(heldIn(written).until, 1_700 + minutes * 60_000, "the run's read says when the hold lapses next");
+  assert.match(written.at(-1).data.summary, /^The computer is kept: no call came from its owner for 0\.01 minutes, but a process they started in the background still runs/);
+  assert.deepEqual([held.state(), over], ["waiting", false]);
+
+  // One ended: only the other is asked after, and keeps it.
+  running.delete("p1");
+  clock = 2_400;
+  await until(() => asked.length === 2 && lastHeld().at === 2_400, "kept again");
+  assert.deepEqual([asked[1], lastHeld().kept], [["p1", "p2"], 1]);
+
+  // The last one ended: the owner has the hold's whole minutes from then to read what it left.
+  running.clear();
+  clock = 3_100;
+  await until(() => asked.length === 3 && lastHeld().at === 3_100, "kept once more after the end");
+  assert.deepEqual([asked[2], lastHeld().kept], [["p2"], 0]);
+  assert.equal(heldIn(written).until, 3_100 + minutes * 60_000);
+  assert.match(written.at(-1).data.summary, /^The computer is kept for 0\.01 more minutes: the processes its owner started in the background have ended/);
+  assert.deepEqual([held.state(), over], ["waiting", false]);
+
+  // Then nothing runs and no call came: the hold lapses as one with no process does, the computer not asked again.
+  clock = 3_800;
+  assert.equal(await waiting, "moved");
+  assert.equal(asked.length, 3, "an ended process is not asked about again");
+  assert.deepEqual([held.state(), held.lapse()], ["released", "timeout"]);
+  held.ownerStarted("p3");
+
+  // A probe that fails tells nothing (neither running nor ended): the hold lapses as it would have.
+  const failing = journalHeld({ minutes }, async () => {}, () => clock, async () => assert.fail("no computer answers"));
+  assert.equal(await failing.up([]), "held");
+  failing.ownerStarted("p1");
+  const lapsed = failing.untilStarted(new Promise(() => {}));
+  clock += 700;
+  assert.equal(await lapsed, "moved");
+  assert.deepEqual([failing.state(), failing.lapse()], ["released", "timeout"]);
+
+  // No process of the owner's: the computer is not asked.
+  const none = journalHeld({ minutes }, async () => {}, () => clock, async () => assert.fail("not asked"));
+  assert.equal(await none.up([]), "held");
+  const idle = none.untilStarted(new Promise(() => {}));
+  clock += 700;
+  assert.equal(await idle, "moved");
+});
+
+test("a process.list that never answers holds up no owner's start or release and no cut: the wait ends at once, the probe aborted, nothing kept", async () => {
+  const minutes = 0.01; // 600 ms
+  for (const end of ["start", "release", "cut"]) {
+    const written = [];
+    let clock = 1_000;
+    const signals = [];
+    // The computer never answers: only the signal the hold hands it can end its wait.
+    const probe = (ids, signal) => (signals.push(signal), new Promise(() => {}));
+    const held = journalHeld({ minutes }, async (entries) => void written.push(...entries), () => clock, probe);
+    assert.equal(await held.up([]), "held");
+    held.ownerStarted("p1");
+    let cutNow;
+    const cut = new Promise((resolve) => (cutNow = resolve));
+    clock = 1_700; // the count ran out: the wait asks the computer at once
+    const waiting = held.untilStarted(cut);
+    await until(() => signals.length === 1, `${end}: the wait asks the computer`);
+    const sent = Date.now();
+    if (end === "start") await held.decide({ id: 7, kind: "computer_start", body: {} }).write();
+    if (end === "release") await held.decide({ id: 7, kind: "computer_release", body: {} }).write();
+    if (end === "cut") cutNow();
+    assert.equal(await waiting, end === "cut" ? "cut" : "moved", end);
+    assert.ok(Date.now() - sent < 1_000, `${end}: the wait ended at once, not after the probe's 15 s`);
+    assert.equal(signals[0].aborted, true, `${end}: the probe that lost the race is aborted`);
+    assert.equal(signals.length, 1, `${end}: asked once`);
+    assert.deepEqual(written.filter((one) => one.kind === "computer.held").map((one) => [one.data.state, one.data.kept, one.data.why]), [["waiting", undefined, undefined], ...(end === "cut" ? [] : [[end === "start" ? "started" : "released", undefined, undefined]])], `${end}: nothing kept, nothing let go for a lapse`);
+  }
+
+  // An owner's call while the probe hangs: the probe is dropped and the call's count holds the computer, nothing kept.
+  const written = [];
+  let clock = 1_000;
+  const signals = [];
+  const held = journalHeld({ minutes }, async (entries) => void written.push(...entries), () => clock, (ids, signal) => (signals.push(signal), new Promise(() => {})));
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1");
+  clock = 1_700;
+  const waiting = held.untilStarted(new Promise(() => {}));
+  await until(() => signals.length === 1, "the wait asks the computer");
+  held.callStarted();
+  await until(() => signals[0].aborted, "the call drops the probe");
+  assert.equal(held.state(), "waiting");
+  held.callEnded(clock);
+  await held.decide({ id: 8, kind: "computer_release", body: {} }).write();
+  assert.equal(await waiting, "moved");
+  assert.deepEqual(written.filter((one) => one.kind === "computer.held").map((one) => one.data.kept), [undefined, undefined], "never kept");
+});
+
+test("a held run: a process the owner started through the channel keeps the computer past the hold's minutes while it runs, and the hold lapses once it ends", async (t) => {
+  const world = await setup(t, { hold: { minutes: 0.01 } });
+  const client = fakeClient();
+  const quick = client.call;
+  let running = true;
+  client.call = async (method, params) => {
+    if (method === "process.start") return client.calls.push({ method, params }), { ok: true, value: { id: "p1", pid: 41 } };
+    if (method === "process.list") return client.calls.push({ method, params }), { ok: true, value: { processes: [{ id: "p1", pid: 41, argv: ["sleep", "9"], argvClipped: false, pty: false, running, exitCode: running ? null : 0, signal: null, startedAt: 1, endedAt: running ? null : 2 }], truncated: false, next: 1 } };
+    return quick(method, params);
+  };
+  await world.start({ client, minutes: 0.01 });
+  await until(async () => (await world.state()) === "waiting", "the computer is up and held");
+  assert.deepEqual(await world.route("callRunComputer", { method: "process.start", params: { argv: ["sleep", "9"] } }), { answer: { ok: true, value: { id: "p1", pid: 41 } } });
+  await until(() => client.calls.some((one) => one.method === "process.list"), "the hold asks the computer once its count runs out");
+  await new Promise((resolve) => setTimeout(resolve, 1_500)); // 2.5 times the hold's 600 ms, no call
+  assert.equal(await world.state(), "waiting", "the computer is still held while the process runs");
+  assert.ok((await world.phases()).some((one) => /^The computer is kept: /.test(one)), "the Timeline says why");
+  running = false;
+  await until(async () => (await world.state()) === "released", "the hold lapses once the process ended");
+  assert.equal((await world.field()).why, "timeout");
+  assert.ok((await world.phases()).some((one) => /^The computer is kept for 0\.01 more minutes: /.test(one)), "after the end, the hold's minutes once more to read what it left");
+});
+
 test("a held run: an owner's call longer than the hold's minutes keeps the computer and answers", async (t) => {
   const world = await setup(t, { hold: { minutes: 0.01 } });
   const client = fakeClient();
