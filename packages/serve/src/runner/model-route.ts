@@ -236,6 +236,30 @@ function tapped(upstream: typeof fetch | undefined): { fetch: typeof fetch; kept
   return { fetch: fetcher, kept: () => kept, status: () => status };
 }
 
+/** A model's refusal, read from the end of its answer the tap kept (`kept`): the last message_delta, when its stop_reason
+ *  is `refusal` (an Anthropic model's classifier declined the request, which OpenRouter's Messages passes on), with its
+ *  stop_details, their explanation through `redact`. pi-ai reads a refusal as an error in the explanation's words; a
+ *  Messages client reads it as an answer. Undefined for any other end. */
+function refusalOf(kept: string, redact: Redact): { details?: unknown } | undefined {
+  for (const frame of kept.replace(/\r\n|\r/g, "\n").split("\n\n").reverse()) {
+    const data = frame.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice("data:".length).trimStart()).join("\n");
+    let event: { type?: unknown; delta?: { stop_reason?: unknown; stop_details?: unknown } };
+    try {
+      event = JSON.parse(data) as typeof event;
+    } catch {
+      // Not an event (a frame the window cut, a ping's comment): read on.
+      continue;
+    }
+    if (event?.type !== "message_delta") continue;
+    if (event.delta?.stop_reason !== "refusal") return undefined;
+    const details = event.delta.stop_details;
+    if (details === undefined || details === null) return {};
+    const explanation = (details as { explanation?: unknown }).explanation;
+    return { details: typeof explanation === "string" ? { ...(details as object), explanation: redact(explanation) } : details };
+  }
+  return undefined;
+}
+
 /** The provider's own error, read by its fields, from what the tap kept of its last answer: the error event its 200
  *  stream ended in (streamErrorOf), or its refusal by status (a 4xx before any stream: a request it will not take, a rate
  *  limit), whose body is its error object (OpenRouter's `{error: {code, message}}`, Messages' error) or, unread, no words
@@ -427,14 +451,20 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
             } else if (event.type === "text_end") send({ type: "content_block_stop", index: blockOf.get(at ?? -1) });
             else if (event.type === "done" || event.type === "error") {
               const message = (event.type === "done" ? event.message : event.error) ?? {};
-              if (event.type === "error") {
+              // A model's refusal (refusalOf), which pi-ai reads as an error, ends as the answer it is: its stop_reason and
+              // stop_details after the usage of what the model read, as Anthropic sends one. Claude Code shows it and goes
+              // on; read as an error, it asked again and every try was booked at its hold.
+              const refused = event.type === "error" && tap ? refusalOf(tap.kept(), redact) : undefined;
+              if (event.type === "error" && !refused) {
                 sendHeld();
                 sendError(redact(message.errorMessage ?? event.reason ?? "the model's request failed"), message.usage, reportedOf(message.usage));
                 break;
               }
+              if (refused) sendHeld();
               const used: NonNullable<PiMessage["usage"]> = message.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
               const cost = reportedOf(message.usage);
-              send({ type: "message_delta", delta: { stop_reason: stopReasonOf(event.reason ?? message.stopReason), stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }), ...(cost === undefined ? {} : { cost }) } });
+              const stop = refused ? { stop_reason: "refusal", ...(refused.details === undefined ? {} : { stop_details: refused.details }) } : { stop_reason: stopReasonOf(event.reason ?? message.stopReason) };
+              send({ type: "message_delta", delta: { ...stop, stop_sequence: null }, usage:{ input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }), ...(cost === undefined ? {} : { cost }) } });
               send({ type: "message_stop" });
             }
           }
