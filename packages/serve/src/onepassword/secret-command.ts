@@ -2,7 +2,7 @@
 // tool bridge (pane-bridge.ts /exec) in the text of each command it is sent. Each CLI sends that text its own way: pi the
 // command as the model wrote it, Claude Code its whole wrapped invocation (`source <snapshot> … && eval '<command>' …`).
 // So the bridge looks for its own syntax anywhere in the text, never at a position of the shell's: each
-// `agentrun-secret exec --keys A,B --` names keys, `agentrun-secret ls` lists the names granted, and any other use of the
+// `agentrun-secret exec --keys A,B --` names keys, `agentrun-secret ls` (no arguments) lists the names granted, and any other use of the
 // word is refused with the usage, unsent.
 //
 // The command then runs in the sandbox with the keys asked in its process's environment (process.start env: never the
@@ -16,7 +16,9 @@ const NAME = SECRET_NAME.source.replace(/^\^|\$$/g, "");
 /** Not part of a longer word: no letter, digit, _ or - on either side. */
 const WORD = (body: string) => new RegExp(`(?<![A-Za-z0-9_-])${body}(?![A-Za-z0-9_-])`, "g");
 const ANY = WORD(SECRET_PROGRAM);
-const LS = WORD(`${SECRET_PROGRAM}\\s+ls`);
+/** `ls` ends its shell word and takes no arguments: what may follow is the end, a redirection, a separator or a closing
+ *  quote (Claude Code's `eval '…'`). `agentrun-secret ls --keys A; touch x` is not a list, so it is refused. */
+const LS = new RegExp(`(?<![A-Za-z0-9_-])${SECRET_PROGRAM}\\s+ls(?=[ \\t]*(?:$|[0-9]*[<>]|[;&|)\\n\\r'"\`]))`, "g");
 const EXEC = new RegExp(`(?<![A-Za-z0-9_-])${SECRET_PROGRAM}\\s+exec\\s+--keys(?:\\s+|=)(${NAME}(?:,${NAME})*)\\s+--(?=\\s)`, "g");
 
 /** What a pane is told when it uses the command any other way. */
@@ -47,7 +49,7 @@ export function secretPrelude(names: readonly string[]): string {
   const listed = names.length ? `printf '%s\\n' ${names.join(" ")}` : ":";
   return [
     `${SECRET_PROGRAM}() { case "$1" in`,
-    `  ls) ${listed} ;;`,
+    `  ls) if [ "$#" -ne 1 ]; then printf '%s\\n' ${shellQuote(SECRET_USAGE)} >&2; return 2; fi; ${listed} ;;`,
     `  exec) shift; while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done; [ "$#" -gt 0 ] && shift; "$@" ;;`,
     `  *) printf '%s\\n' ${shellQuote(SECRET_USAGE)} >&2; return 2 ;;`,
     "esac; }",

@@ -33,8 +33,11 @@ test("agentrun-secret is found in a command's text as pi sends it and inside Cla
   assert.deepEqual(secretAsk("agentrun-secret exec --keys GH_TOKEN -- gh api user"), { keys: ["GH_TOKEN"], ls: false });
   assert.deepEqual(secretAsk("agentrun-secret exec --keys=A,B_2 -- curl -s x | jq . && agentrun-secret exec --keys B_2,C -- true"), { keys: ["A", "B_2", "C"], ls: false });
   assert.deepEqual(secretAsk("agentrun-secret ls"), { keys: [], ls: true });
+  for (const listing of ["agentrun-secret ls | wc -l", "agentrun-secret ls > names.txt", "agentrun-secret ls 2>/dev/null; true", "agentrun-secret ls\nls", claudeWrapped("agentrun-secret ls")]) {
+    assert.deepEqual(secretAsk(listing), { keys: [], ls: true }, listing);
+  }
   assert.deepEqual(secretAsk(claudeWrapped("agentrun-secret exec --keys GH_TOKEN -- gh api user --jq '.login'")), { keys: ["GH_TOKEN"], ls: false });
-  for (const wrong of ["agentrun-secret", "agentrun-secret exec gh", "agentrun-secret exec --keys GH_TOKEN gh", "agentrun-secret exec --keys 1BAD -- x", "agentrun-secret get GH_TOKEN", "x=$(agentrun-secret exec --keys A --)"]) {
+  for (const wrong of ["agentrun-secret", "agentrun-secret exec gh", "agentrun-secret exec --keys GH_TOKEN gh", "agentrun-secret exec --keys 1BAD -- x", "agentrun-secret get GH_TOKEN", "x=$(agentrun-secret exec --keys A --)", "agentrun-secret ls --keys OPS_KEY; touch ran", "agentrun-secret ls GH_TOKEN", "agentrun-secret lsx"]) {
     assert.deepEqual(secretAsk(wrong), { refused: SECRET_USAGE }, wrong);
   }
 });
@@ -114,7 +117,7 @@ const GRANTS = [
 
 test("a pane's command gets its granted keys in its own process's environment, bare or in Claude Code's invocation, pipes included; ls lists the names", async (t) => {
   const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
-  const { sh } = await bridged(t, secrets);
+  const { sh, root } = await bridged(t, secrets);
   const bare = await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN | tr -d '\\n' | wc -c");
   assert.deepEqual(bare, { code: 0, out: `${fx.values.github.length}\n` });
   const piped = await sh(claudeWrapped("agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- printenv LINEAR_API_KEY | tr -d '\\n' | wc -c"));
@@ -123,6 +126,12 @@ test("a pane's command gets its granted keys in its own process's environment, b
   assert.deepEqual(listed, { code: 0, out: "GH_TOKEN\nLINEAR_API_KEY\n" }, "the names granted to this agent, never another agent's");
   const nested = await sh("agentrun-secret exec --keys GH_TOKEN -- bash -c 'agentrun-secret ls'");
   assert.equal(nested.out, "GH_TOKEN\nLINEAR_API_KEY\n", "a bash under it has the function too");
+  // A list with arguments is refused whole, and what follows it never runs: by the bridge, and by the function itself.
+  const listArgs = await sh("agentrun-secret ls --keys OPS_KEY; touch ran");
+  assert.deepEqual(listArgs, { code: 2, out: `agentrun-secret: ${SECRET_USAGE}\n` });
+  assert.equal(existsSync(join(root, "ran")), false);
+  const inner = await sh("agentrun-secret exec --keys GH_TOKEN -- bash -c 'agentrun-secret ls \"$0\"' extra");
+  assert.equal(inner.code, 2, "the function refuses a list with arguments that only the shell sees");
   assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear].sort(), "each value carried into the run's redactor before the command ran");
   assert.deepEqual(audit.map((line) => [line.name, line.to, line.outcome]), [["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"]], "one line each, the first time");
   assert.equal(process.env.GH_TOKEN === fx.values.github, false, "never in the runner's own environment");
