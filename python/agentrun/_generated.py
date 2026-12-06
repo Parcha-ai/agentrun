@@ -561,6 +561,8 @@ __all__ = [
     "GetRunUsageResponseLinesItemTokens",
     "GetRunUsageResponseTotal",
     "GetSdkRunResponse",
+    "GetSecretGrantsResponse",
+    "GetSecretGrantsResponseGrantsItem",
     "GetSlackResponse",
     "GetSlackResponseObject1",
     "GetSlackResponseObject1Events",
@@ -995,6 +997,10 @@ __all__ = [
     "PutLearningCorrectionsResponse",
     "PutMcpPrivateHostsBody",
     "PutMcpPrivateHostsResponse",
+    "PutSecretGrantsBody",
+    "PutSecretGrantsBodyGrantsItem",
+    "PutSecretGrantsResponse",
+    "PutSecretGrantsResponseGrantsItem",
     "PutToolSettingsBody",
     "PutToolSettingsBodyAskPerson",
     "PutToolSettingsBodyBash",
@@ -5702,6 +5708,16 @@ class GetPricesResponseBrowserItem(TypedDict):
     source: Literal["setting", "list", "unpriced"]
 
 
+class GetSecretGrantsResponse(TypedDict):
+    grants: list[GetSecretGrantsResponseGrantsItem]
+
+
+class GetSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    ref: str
+
+
 class GetSuggestionResponse(TypedDict):
     id: str
     repo: str
@@ -6757,6 +6773,26 @@ class PutMcpPrivateHostsBody(TypedDict):
 
 class PutMcpPrivateHostsResponse(TypedDict):
     hosts: list[str]
+
+
+class PutSecretGrantsBody(TypedDict):
+    grants: list[PutSecretGrantsBodyGrantsItem]
+
+
+class PutSecretGrantsBodyGrantsItem(TypedDict):
+    agent: str
+    name: str
+    ref: str
+
+
+class PutSecretGrantsResponse(TypedDict):
+    grants: list[PutSecretGrantsResponseGrantsItem]
+
+
+class PutSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    ref: str
 
 
 class _PutWorkspaceArchilBodyRequired(TypedDict):
@@ -13252,6 +13288,7 @@ OPERATIONS: dict[str, Operation] = {
     "getLocalModel": Operation(method="GET", path="/settings/local-model", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getSecretGrants": Operation(method="GET", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getTemplateSample": Operation(method="GET", path="/templates/{template}/samples/{file}", path_params=("template", "file"), multi_segment=(), query=(), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13272,6 +13309,7 @@ OPERATIONS: dict[str, Operation] = {
     "listSuggestions": Operation(method="GET", path="/suggestions", path_params=(), multi_segment=(), query=("repo", "status"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "pullLocalModel": Operation(method="POST", path="/settings/local-model/pull", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putMcpPrivateHosts": Operation(method="PUT", path="/settings/mcp-servers/oauth/private-hosts", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "putSecretGrants": Operation(method="PUT", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putWorkspaceArchil": Operation(method="PUT", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "receiveHook_composio": Operation(method="POST", path="/hooks/composio/{hook}", path_params=("hook",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("*/*",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreSuggestion": Operation(method="POST", path="/suggestions/{suggestion_id}/restore", path_params=("suggestion_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13787,6 +13825,10 @@ class LocalResource(Group):
     def get_prices(self, *, timeout: float | None = None) -> GetPricesResponse:
         """The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices)."""
         return self._call("getPrices", (), None, None, timeout=timeout)
+
+    def get_secret_grants(self, *, timeout: float | None = None) -> GetSecretGrantsResponse:
+        """The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants)."""
+        return self._call("getSecretGrants", (), None, None, timeout=timeout)
 
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""

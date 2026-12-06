@@ -3403,6 +3403,29 @@ curl -X PUT "$BASE/v2/settings/mcp-servers/linear" -H 'content-type: application
   rate limit refuses what the claim does not hold yet and keeps what it does. A value shorter than 8 characters is
   refused: it could not be cut from what the run writes.
 
+#### Keys for a pane's commands
+
+The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/secret-grants` with
+`{"grants": [{"agent": "<agent id, or *>", "name": "GH_TOKEN", "ref": "op://Agents/GitHub/token"}]}`, or the
+**Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
+changes the list. An agent's own grant of a name wins over one to every agent.
+
+In a pane (pi, Claude Code, agy), a command asks for granted names:
+
+```sh
+agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
+agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- ./sync.sh | tee out.txt
+agentrun-secret ls        # the names granted to this agent
+```
+
+The pane's tool bridge finds `agentrun-secret exec --keys … --` in the command it is sent, reads the values through the
+run's claim, and runs the command in the sandbox with them in that process's environment alone: never in the CLI's
+environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
+run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
+(`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
+`agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
+and are not covered yet.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of

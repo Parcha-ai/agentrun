@@ -283,7 +283,7 @@ describe("KeysPage", () => {
     const vault = servedKey({ id: "onepassword", kind: "vault", label: "1Password", fields: [field("OP_SERVICE_ACCOUNT_TOKEN", null)], unlocks: [], harnesses: [], check: null } as KeyIn);
     const base = view({});
     const page = await open(server([{ ...base, keys: [...base.keys, vault] }]).v2);
-    expect([...page.host.querySelectorAll("h2")].map((h) => h.textContent)).toEqual(["Tool keys", "Vaults"]);
+    expect([...page.host.querySelectorAll("h2")].map((h) => h.textContent)).toEqual(["Tool keys", "Vaults", "Granted to panes"]);
     const row = page.row("1Password");
     expect(row.closest("section")?.getAttribute("aria-label")).toBe("Vaults");
     expect(row.textContent).toContain("Service account: no run is handed it; runs get only the values granted to them");

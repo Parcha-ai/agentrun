@@ -4040,6 +4040,16 @@ export interface operations {
       learning: unknown;
     };
   };
+  getSecretGrants: {
+    body: never;
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        ref: string;
+      }[];
+    };
+  };
   getSlack: {
     body: never;
     answer: {
@@ -6566,6 +6576,22 @@ export interface operations {
     };
     answer: {
       hosts: string[];
+    };
+  };
+  putSecretGrants: {
+    body: {
+      grants: {
+        agent: string;
+        name: string;
+        ref: string;
+      }[];
+    };
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        ref: string;
+      }[];
     };
   };
   putToolSettings: {
