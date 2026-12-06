@@ -79,7 +79,7 @@ export const PANE_MCP_TOOLS = {
       type: "object",
       properties: {
         path: { type: "string", description: "The file's path on the workspace disk, as desk/notes.md or as you read it, /ws/desk/notes.md." },
-        content: { type: "string", description: "The whole file's text (UTF-8), at most 1 MiB." },
+        content: { type: "string", description: "The whole file's text (UTF-8), at most 128 KiB." },
       },
       required: ["path", "content"],
       additionalProperties: false,

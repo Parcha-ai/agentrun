@@ -196,8 +196,17 @@ test("desk_write: offered on a workspace disk alone, written by the server for t
   const refused = await client.callTool({ name: "desk_write", arguments: { path: `${agentFolderKey("codex")}/AGENTS.md`, content: "x" } });
   assert.equal(refused.isError, true);
   assert.match(refused.content[0].text, /another agent's folder/);
+  // The limit's boundary through the client: a file at the limit whose every byte JSON escapes 6-fold still reaches the
+  // writer (never the server's 413), and one byte past it is refused in words.
+  const { DESK_WRITE_BYTES } = await import("../dist/workspace/desk-write.js");
+  const edge = await client.callTool({ name: "desk_write", arguments: { path: "desk/edge.txt", content: "\u0001".repeat(DESK_WRITE_BYTES) } });
+  assert.equal(edge.isError, undefined, edge.content[0].text);
+  const over = await client.callTool({ name: "desk_write", arguments: { path: "desk/over.txt", content: "x".repeat(DESK_WRITE_BYTES + 1) } });
+  assert.equal(over.isError, true);
+  assert.match(over.content[0].text, /desk_write writes at most 131072/);
+  assert.equal(puts.pop().key, "desk/edge.txt");
   assert.deepEqual(puts, [{ key: "desk/notes.md", text: "claude was here" }]);
-  assert.deepEqual(journal.filter(({ kind }) => kind === KINDS.callEnd).map(({ data }) => data.status), ["done", "refused"]);
+  assert.deepEqual(journal.filter(({ kind }) => kind === KINDS.callEnd).map(({ data }) => data.status), ["done", "refused", "done", "refused"]);
   assert.equal(journal.find(({ kind }) => kind === KINDS.callStart).data.tool, `${PANE_MCP_NAME}.desk_write`);
 
   const none = await startPaneMcp({ journal: async () => {}, redact: (text) => text });

@@ -52,6 +52,6 @@ test("deskWriter: a file written whole by one PUT, named as the disk holds it or
     assert.match(refused.text, words, path);
   }
   const big = await write("desk/big.txt", "x".repeat(DESK_WRITE_BYTES + 1));
-  assert.match(big.text, /desk_write writes at most 1048576/);
+  assert.match(big.text, /desk_write writes at most 131072/);
   assert.equal(disk.puts.length, 2, "nothing refused was written");
 });

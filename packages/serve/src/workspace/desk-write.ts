@@ -14,8 +14,9 @@ import { archilWorkspace } from "./archil.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import { agentFolderKey } from "./workspace-disk.js";
 
-/** The most bytes one desk_write writes. */
-export const DESK_WRITE_BYTES = 1024 * 1024;
+/** The most bytes one desk_write writes: small enough that its MCP request fits the pane server's body limit
+ *  (pane-mcp.ts BODY_MAX, 1 MiB) even when JSON escapes every byte as \uXXXX (6 bytes each), path and wrapper included. */
+export const DESK_WRITE_BYTES = 128 * 1024;
 
 /** /ws/, where a pane reads the disk. */
 const WORKSPACE_VIEW_PREFIX = `${WORKSPACE_VIEW}/`;
