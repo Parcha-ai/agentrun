@@ -6866,6 +6866,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const learn = body.learn;
           if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
           if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
+          // `question_asked_at`: the message is the answer to the question the run asked then (pending.asked_at), or
+          // nothing. Checked in the write's turn below, against the run read there.
+          const asked = body.question_asked_at;
+          if (asked !== undefined && (typeof asked !== "string" || !asked)) throw invalid([{ field: "question_asked_at", reason: "wrong_type", message: "question_asked_at is a non-empty string when sent: the asked_at of the question the run waits on" }]);
+          if (asked !== undefined && hostFiring) throw invalid([{ field: "question_asked_at", reason: "not_allowed", message: "A message for a trigger firing is the trigger's, never a person's answer: send it without question_asked_at." }]);
           if (hostFiring) {
             // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
             // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -6880,10 +6885,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
           // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
           // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
+          // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
+          // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
+          // (412), never sent as a steer or a follow-up.
           const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
+            const now = asked === undefined ? run : await needRun(run.id);
+            if (asked !== undefined && now.questionAskedAt !== asked) {
+              const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
+              throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
+            }
             const content = await cutHeld(run.id, given, handedSecretValues(secrets));
             const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
-            return message(store, run, content, { ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}) });
+            return message(store, now, content, { ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}) });
           });
           // The run's state after the command row is written (the run view): the runner applies the steer; the client polls.
           const { status, state } = await runStatusState(run.id);

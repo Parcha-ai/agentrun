@@ -8693,6 +8693,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    question_asked_at: str
     said: str
     learn: bool
     model_key: str
