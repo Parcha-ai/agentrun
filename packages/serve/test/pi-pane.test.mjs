@@ -435,15 +435,15 @@ test("a pi pane's bash asks for 1Password keys as the model wrote the command: q
     { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
   ];
   // Connected as the owner connects it: the token sealed in the store; the grants in Settings.
-  const late = {};
+  const sourced = {};
   const revised = async (server) => {
-    late.server = server;
+    sourced.server = server;
     await putSealedKey(server, SEAL_KEY, TOKEN_ENV, fx.token);
     await server.settings.put(SECRET_GRANTS_KEY, { grants });
     return {};
   };
   // The runner's own sources, as main.ts composes them: the Keys section read from the server's settings at the claim.
-  const instructionSections = paneSectionSources({ get: (key) => late.server.settings.get(key) });
+  const instructionSections = paneSectionSources({ get: (key) => sourced.server.settings.get(key) });
   const { server, logged, plan, entries, folder, requests } = await piPaneRun(t, { revised, env: { [FAKE_ENV]: fx.path }, hosted: { instructionSections } });
   const said = () => logged.join("\n");
   const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
