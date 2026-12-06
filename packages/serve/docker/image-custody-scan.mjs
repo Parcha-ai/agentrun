@@ -38,6 +38,16 @@ if (read("/proc/1/comm").toString().trim() !== "tini") fail(`PID 1 is ${read("/p
 let checked = 0;
 let runs = 0;
 let pid1Pipe = false;
+// The launcher's pipe as the server (PID 1) holds it on fd 3: an anonymous pipe (pipe:[inode]) on the launcher's usual
+// path, a FIFO under agentrun-serve.*/secrets on its fallback. Another process holding the same pipe is a leak.
+const launcherTarget = (() => {
+  try {
+    const target = readlinkSync("/proc/1/fd/3");
+    return target.startsWith("pipe:") || /agentrun-serve\.[^/]+\/secrets/.test(target) ? target : undefined;
+  } catch {
+    return undefined;
+  }
+})();
 for (const pid of pids) {
   let status;
   try {
@@ -70,7 +80,7 @@ for (const pid of pids) {
   const ends = new Map();
   for (const target of targets.values()) ends.set(target, (ends.get(target) ?? 0) + 1);
   for (const [fd, target] of targets) {
-    const launcherPipe = /agentrun-serve\.[^/]+\/secrets/.test(target);
+    const launcherPipe = /agentrun-serve\.[^/]+\/secrets/.test(target) || (launcherTarget !== undefined && target === launcherTarget);
     if (launcherPipe && pid !== "1") fail(`pid ${pid} (${what}) holds the launcher's pipe on fd ${fd}`);
     if (launcherPipe) pid1Pipe = true;
     if (!target.startsWith("pipe:") && !target.endsWith(" (deleted)")) continue;
