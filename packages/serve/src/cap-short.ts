@@ -9,7 +9,7 @@ import { o200kModel, o200kTokens, providerInputOverhead, type ProviderPolicy } f
 import { type CapModel, centsMoney, requestFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import { AGY_CLI } from "./attach-clis.js";
 import { harnessOf } from "./harness-table.js";
-import { hostModel, thinkingLevel } from "./model.js";
+import { hostModel, type ModelRef, thinkingLevel } from "./model.js";
 import { capBelowWarning, stepAndAnswerFor } from "./wrap-up.js";
 
 /** What the warning reads of an agent's definition: its model, its thinking level, its instructions. */
@@ -67,14 +67,14 @@ export async function capShortOf(env: NodeJS.ProcessEnv, harness: string, revisi
   }
 }
 
-/** An agy pane run's first request as its pane sends it: on the pane's route (pane-drivers.ts agyPricedRoute, as the
- *  pane's driver prices it), at the level a pane runs agy's model at (agy-attach.ts AGY_PANE_LEVEL, whatever the
- *  revision says), its own base measured (AGY_PANE_BASE_INPUT_TOKENS, its tool prompt in it), and the title request it
- *  sends beside it (AGY_TITLE). Undefined when that model has no route here (the run's other checks name it), and the
- *  check then prices it as a headless run's. */
-async function agyPaneFirst(env: NodeJS.ProcessEnv, revision: CapShortRevision): Promise<{ capModel: CapModel; baseTokens: number; reasoning: Record<string, unknown>; title: { readonly baseInputTokens: number; readonly thinkingLevel: string } } | undefined> {
+/** An agy pane run's first request as its pane sends it: on the model its pane's driver runs (pane-drivers.ts agyDriver:
+ *  its launch's model, `launched`, else agy's choice for its revision's), on the pane's route (agyPricedRoute, as that
+ *  driver prices it), at the level a pane runs agy's model at (agy-attach.ts AGY_PANE_LEVEL, whatever the revision says),
+ *  its own base measured (AGY_PANE_BASE_INPUT_TOKENS, its tool prompt in it), and the title request it sends beside it
+ *  (AGY_TITLE). Undefined when that model has no priced route here (the run's other checks name it). */
+async function agyPaneFirst(env: NodeJS.ProcessEnv, revision: CapShortRevision, launched: ModelRef | undefined): Promise<{ capModel: CapModel; baseTokens: number; reasoning: Record<string, unknown>; title: { readonly baseInputTokens: number; readonly thinkingLevel: string } } | undefined> {
   const [{ agyModel }, { agyPricedRoute }, { routeOf }, { capModelOf, PI_WIRES }, { AGY_PANE_BASE_INPUT_TOKENS, AGY_PANE_LEVEL, AGY_TITLE }] = await Promise.all([import("./harness-agy.js"), import("./runner/pane-drivers.js"), import("./runner/model-route.js"), import("./runner/adapter-run-spec.js"), import("./runner/agy-attach.js")]);
-  const chosen = agyModel(env, revision.model, { route: true });
+  const chosen = launched ? { model: launched } : agyModel(env, revision.model, { route: true });
   if ("why" in chosen) return undefined;
   const { provider, priced } = await agyPricedRoute(env, chosen.model, (named) => routeOf(named, env, "default", PI_WIRES));
   if (!priced) return undefined;
@@ -98,14 +98,17 @@ export type ShareShort = { readonly message: string; readonly modelUsd: number; 
  * its model's provider's rate, as the cap prices it.
  * Never throws: a model or route that cannot be priced here says nothing (the run's other checks name it).
  */
-export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = "", rateOf?: (provider: string | undefined) => number, pane?: string): Promise<ShareShort | undefined> {
+export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = "", rateOf?: (provider: string | undefined) => number, pane?: string, launched?: ModelRef): Promise<ShareShort | undefined> {
   try {
     // A run in an agy pane sends its requests through agy, whatever its agent's harness (a pi agent can run in one): its
     // first request is agy's, priced as its pane sends it (agyPaneFirst), on the pane's route, its own base measured.
     const found = await firstRequestOf(env, pane === AGY_CLI ? AGY_CLI : harness, revision);
     const share = found?.policy.outputShare;
     if (!found || !share) return undefined;
-    const agyPane = pane === AGY_CLI ? await agyPaneFirst(env, revision) : undefined;
+    // On the model the pane runs (`launched`: its launch's, as the server resolves it); one that cannot be priced as the
+    // pane sends it says nothing here, never another model's figure.
+    const agyPane = pane === AGY_CLI ? await agyPaneFirst(env, revision, launched) : undefined;
+    if (pane === AGY_CLI && !agyPane) return undefined;
     const first = agyPane ? { ...found, capModel: agyPane.capModel, baseTokens: agyPane.baseTokens, reasoning: agyPane.reasoning } : found;
     if (first.capModel.plan || first.capModel.price === null) return undefined;
     const { capModel } = first;

@@ -57,6 +57,21 @@ test("a pi agent's run in an agy pane is checked as the pane sends its first pro
   assert.equal(await shareShortOf(env, "pi", AGY, 0.37, "", undefined, "agy"), undefined);
 });
 
+// The pane's driver runs its launch's model (runner/pane-drivers.ts agyDriver: launch.model, as the server resolves it), so
+// a pi agent naming no model, whose host's pi default is Gemini 4 Hydrogen, runs Hydrogen there: priced at Hydrogen's
+// least, never at agy's own default's (Neon's $0.37).
+test("an agy pane's start check prices the model its launch runs: a pi agent launched on Gemini 4 Hydrogen starts at $0.20 and is refused at $0.10 for $0.19", async (t) => {
+  const env = await envOf(t);
+  const hydrogen = { provider: "agent-model", modelId: "gemini-4-hydrogen" };
+  const bare = { instructions: "Answer." };
+  assert.equal(await shareShortOf(env, "pi", bare, 0.2, "", undefined, "agy", hydrogen), undefined, "Neon's $0.37 refused it before");
+  const short = await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", hydrogen);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.1, leastUsd: 0.19 });
+  assert.match(short?.message ?? "", /on gemini-4-hydrogen:/);
+  // A launch model the pane cannot price says nothing here (the run's other checks name it), never another model's figure.
+  assert.equal(await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", { provider: "agent-model", modelId: "no-such-model" }), undefined);
+});
+
 const revisionOf = () => ({ id: "r1", agentId: "a1", kind: "agentic", body: { instructions: "Answer.", harness: "agy", model: "gemini-4-neon", tools: [], skills: {} }, createdAt: 0 });
 const entryOf = () => ({ agent: { id: "a1", name: "Agent one", description: null, currentRevision: "r1", createdAt: 0, archivedAt: null }, revision: revisionOf(), version: 1, revisions: 1, sizes: new Map() });
 const startDeps = (env, asked) => ({
