@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fakeMaker } from "../dist/onepassword/fake.js";
-import { LEASE_TTL_MS, NOT_CONNECTED, VaultLease } from "../dist/onepassword/lease.js";
+import { dropLease, LEASE_TTL_MS, leaseFor, NOT_CONNECTED, VaultLease } from "../dist/onepassword/lease.js";
 import { holdsRef, refIn, resolveSlots } from "../dist/onepassword/resolve.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { scratch } from "./support.mjs";
@@ -147,11 +147,64 @@ test("slots: literals pass through, references resolve alone or after Bearer, ea
     { authorization: "Bearer op://Panes/GitHub Token/password", "x-region": "eu-west-1", "x-key": "op://Panes/Linear/credential", "x-missing": "op://Panes/Nothing/credential" },
     { lease, carry: (values) => carried.push(...values), to: "mcp:echo" },
   );
-  assert.deepEqual(got.values, { authorization: `Bearer ${fx.values.github}`, "x-region": "eu-west-1", "x-key": fx.values.linear });
+  assert.deepEqual({ ...got.values }, { authorization: `Bearer ${fx.values.github}`, "x-region": "eu-west-1", "x-key": fx.values.linear });
   assert.deepEqual(Object.keys(got.refused), ["x-missing"]);
   assert.deepEqual(carried.sort(), [fx.values.github, fx.values.linear].sort());
   assert.deepEqual(got.audit.map((line) => [line.name, line.to, line.outcome]), [["authorization", "mcp:echo", "granted"], ["x-key", "mcp:echo", "granted"], ["x-missing", "mcp:echo", "refused"]]);
   const text = JSON.stringify(got.audit);
   for (const secret of Object.values(fx.values)) assert.equal(text.includes(secret), false);
   assert.equal(text.includes("op://"), false);
+});
+
+test("references told ahead (a claim's servers) are kept from one Environment read: a second server's variable is served without reading it again", async (t) => {
+  const { fx, lease, reads } = await leaseOver(t);
+  const linear = "op-env://envpanes01/LINEAR_API_KEY";
+  const sentry = "op-env://envpanes01/SENTRY_TOKEN";
+  lease.expect([linear, sentry, "not a reference"]);
+  assert.equal(reads.getVariables, 0, "told, nothing is read");
+  assert.deepEqual(await grantOf(lease, linear), { [linear]: { value: fx.values.envLinear } });
+  assert.deepEqual(await grantOf(lease, sentry), { [sentry]: { value: fx.values.envSentry } });
+  assert.equal(reads.getVariables, 1, "one read for both");
+});
+
+test("a token changed under two asks made together: one connection is made for both, and both are answered", async (t) => {
+  const fx = onePasswordFixture(await scratch(t));
+  const fake = fakeMaker(fx.path);
+  let made = 0;
+  // A slow sign-in, so the second ask comes while the first connection is still being made.
+  const maker = async (token) => (made++, await new Promise((resolve) => setTimeout(resolve, 50)), fake(token));
+  const env = { OP_SERVICE_ACCOUNT_TOKEN: "an-old-token-no-longer-known" };
+  const lease = new VaultLease({ store: NO_STORE, sealKey: undefined, env, maker });
+  assert.match((await grantOf(lease, "op://Panes/Linear/credential"))["op://Panes/Linear/credential"].refused, /refused the connection/);
+  env.OP_SERVICE_ACCOUNT_TOKEN = fx.token;
+  made = 0;
+  const [linear, github] = await Promise.all([grantOf(lease, "op://Panes/Linear/credential"), grantOf(lease, "op://Panes/GitHub Token/password")]);
+  assert.deepEqual([linear["op://Panes/Linear/credential"], github["op://Panes/GitHub Token/password"]], [{ value: fx.values.linear }, { value: fx.values.github }]);
+  assert.equal(made, 1, "one connection, shared");
+});
+
+test("leases are a claim's: a run claimed again gets a new lease and the earlier one forgets its values; the earlier claim's end leaves the later lease alone", async (t) => {
+  const fx = onePasswordFixture(await scratch(t));
+  const deps = { store: NO_STORE, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) };
+  const ref = "op://Panes/Linear/credential";
+  const first = leaseFor({ runId: "run-lease", epoch: 1 }, deps);
+  assert.equal(leaseFor({ runId: "run-lease", epoch: 1 }, deps), first, "one lease per claim");
+  assert.deepEqual(await grantOf(first, ref), { [ref]: { value: fx.values.linear } });
+  const second = leaseFor({ runId: "run-lease", epoch: 2 }, deps);
+  assert.notEqual(second, first);
+  assert.deepEqual(await grantOf(first, ref), { [ref]: { refused: "the run's claim has ended" } }, "the earlier claim's values serve nothing");
+  dropLease({ runId: "run-lease", epoch: 1 });
+  assert.equal(leaseFor({ runId: "run-lease", epoch: 2 }, deps), second, "the earlier claim's end left the later lease");
+  assert.deepEqual(await grantOf(leaseFor({ runId: "run-lease", epoch: 1 }, deps), ref), { [ref]: { refused: "the run's claim has ended" } }, "an earlier claim asking late gets nothing");
+  dropLease({ runId: "run-lease", epoch: 2 });
+  assert.deepEqual(await grantOf(second, ref), { [ref]: { refused: "the run's claim has ended" } });
+});
+
+test("a slot named __proto__ is a slot like any other: its value or its refusal is kept", async (t) => {
+  const { fx, lease } = await leaseOver(t);
+  const got = await resolveSlots(Object.fromEntries([["__proto__", "Bearer op://Panes/Linear/credential"]]), { lease, carry: () => undefined, to: "mcp:x" });
+  assert.equal(Object.hasOwn(got.values, "__proto__"), true);
+  assert.equal(got.values.__proto__, `Bearer ${fx.values.linear}`);
+  const refused = await resolveSlots(Object.fromEntries([["__proto__", "op://Panes/Nope/credential"]]), { lease, carry: () => undefined, to: "mcp:x" });
+  assert.equal(Object.hasOwn(refused.refused, "__proto__"), true);
 });
