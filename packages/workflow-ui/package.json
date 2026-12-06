@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-workflow-ui",
-  "version": "0.1.0-beta.83",
+  "version": "0.1.0-beta.334",
   "private": true,
   "description": "React components that draw, edit and follow an AgentRun workflow: the graph, the editor's canvas and forms, and a run's graph.",
   "keywords": [
@@ -36,7 +36,7 @@
   },
   "dependencies": {
     "@headlessui/react": "2.2.10",
-    "@parcha/agentrun-dsl": "0.1.0-beta.83",
+    "@parcha/agentrun-dsl": "0.1.0-beta.334",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "lucide-react": "0.468.0",
