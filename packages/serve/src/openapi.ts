@@ -1522,7 +1522,7 @@ const RUN_COMPUTER = {
       }, {
         until: { type: "string", format: "date-time", description: "When the hold lets the computer go if no call comes first. Absent once released." },
         why: { enum: ["timeout", "lost"], description: "Why it was let go when no release did: `timeout`, no call came for `minutes`; `lost`, the runner that held it lost the run, and its computer with it." },
-        agent: { const: false, description: "Present on a computer held with no agent (POST /computers/held): its run's start and every message are 409 `agent_not_runnable`, and its computer holds no run folder, so nothing of this server or the run's disk is in it and the run's files are none. Absent on an agent's run.", "x-agentrun-serve": "heldcomputers/1" },
+        agent: { const: false, description: "Present on a computer held with no agent (POST /computers/held): its run's start and every message are 409 `agent_not_runnable`, and its computer holds no run folder, so nothing of this server or the run's disk is in it and the run's files are none. Absent on an agent's run." },
       }),
       description: "A run started with `hold: true`: where its held computer is.",
     },

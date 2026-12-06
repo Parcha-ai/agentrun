@@ -332,7 +332,7 @@ test("a provider is ready for a held computer by deps.ready (one that mounts no 
   ] }] };
   const call = async ({ method, path }) => (assert.equal(`${method} ${path}`, "GET /computers"), answer(200, view));
   const got = (await heldComputersRoute("listComputerProviders", call, { providers: async () => PROVIDERS, ready, table: [], now: () => new Date() }, { query: new URLSearchParams({ kind: "sandbox" }) })).body;
-  assert.deepEqual(got.picks.map((one) => one.provider), ["modal"], JSON.stringify(got));
+  assert.deepEqual(got.picks.map((one) => [one.provider, one.unmeasured, one.measured_from]), [["modal", true, null]], `a pick with no row is offered, unmeasured: ${JSON.stringify(got)}`);
   const why = Object.fromEntries(got.skipped.map((one) => [one.provider, one.reason]));
   assert.equal(why.daytona, "Daytona needs its key DAYTONA_API_KEY saved: add it in Settings → Computers.");
   assert.equal(why.e2b, "E2B's machines dial this server, and no runner here reaches it");
