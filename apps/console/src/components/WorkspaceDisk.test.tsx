@@ -19,7 +19,7 @@ const json = (status: number, body: unknown) => new Response(JSON.stringify(body
 /** A server holding the disk (`made`) and its files, refusing a write when `refuse` says so. */
 /** `failReads` answers that many file reads with a 503 first; `gate` holds each write until it settles. */
 /** `agents`: each agent GET /agents/{id} answers, by id, with its name; any other id is a 404. */
-function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agents/agent-a-0123456789abcdef/AGENTS.md": "You own billing.\n" } as Record<string, string>, refuse, failReads = 0, gate, agents = {} }: { made?: boolean; files?: Record<string, string>; refuse?: Response; failReads?: number; gate?: Promise<void>; agents?: Record<string, string> } = {}) {
+function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agents/agent-a-0123456789abcdef/AGENTS.md": "You own billing.\n" } as Record<string, string>, refuse, failReads = 0, gate, agents = {}, readGates = [] }: { made?: boolean; files?: Record<string, string>; refuse?: Response; failReads?: number; gate?: Promise<void>; agents?: Record<string, string>; readGates?: Promise<void>[] } = {}) {
   const calls: Call[] = [];
   let disk = made;
   const fetch = (async (url: string, init?: RequestInit) => {
@@ -34,6 +34,7 @@ function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agent
       return json(200, disk ? madeView : none);
     }
     const file = decodeURIComponent(call.path.replace("/v2/workspace/disk/files/", ""));
+    if (call.method === "GET" && readGates.length > 0) await readGates.shift();
     if (call.method === "GET" && failReads > 0) { failReads -= 1; return json(503, { error: { code: "unavailable", message: "the disk was not reached", retryable: true } }); }
     if (call.method === "GET") return file in files ? new Response(files[file], { status: 200, headers: { "content-type": "text/markdown" } }) : json(404, { error: { code: "not_found", message: "no such file" } });
     if (gate) await gate;
@@ -157,5 +158,22 @@ describe("Workspace disk", () => {
     const gone = host.querySelector('[data-agent-id="agent-gone"]') as HTMLElement;
     expect(gone.textContent).toBe("agent-gone");
     expect(gone.getAttribute("aria-describedby")).toBeNull();
+  });
+
+  it("a slow read of a file closed and opened again never lands over the newer open's draft", async () => {
+    let releaseFirst!: () => void;
+    const first = new Promise<void>((r) => { releaseFirst = r; });
+    const { v2 } = server({ readGates: [first] });
+    const { click, row, type, settle } = await open(v2);
+    const path = "desk/AGENTS.md";
+    await click(/^Edit$/, row(path));
+    await click(/^Cancel$/, row(path));
+    await click(/^Edit$/, row(path));
+    const area = row(path).querySelector("textarea") as HTMLTextAreaElement;
+    expect(area.value).toBe("Use pnpm.\n");
+    await type(area, "My draft.\n");
+    await act(async () => { releaseFirst(); });
+    await settle();
+    expect((row(path).querySelector("textarea") as HTMLTextAreaElement).value).toBe("My draft.\n");
   });
 });

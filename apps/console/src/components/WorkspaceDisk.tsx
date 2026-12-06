@@ -14,7 +14,7 @@ export const DISK_COPY = "One disk every pane of this workspace mounts whole: ea
 type Row = { key: string; label: string; path: string; agentId?: string };
 /** A file open in place. `text` is null until a read succeeds (a 404 opens it empty: the file is new), and stays null
  *  after a failed read, so a file that could not be read is never saved over. */
-type Editing = { row: Row; text: string | null; problem: string | null; saving: boolean };
+type Editing = { row: Row; read: number; text: string | null; problem: string | null; saving: boolean };
 
 /** EXPERIMENTAL. Settings → Workspace → Workspace disk, over GET and POST /v2/workspace/disk and GET and PUT
  *  /v2/workspace/disk/files/{path}: the disk's id, or Set up when there is none; then the workspace's desk/AGENTS.md and
@@ -29,6 +29,8 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
   /** Each agent's name by id, as GET /agents/{id} gives it: an agent whose read fails stays shown by its id. */
   const [names, setNames] = useState<Record<string, string>>({});
   const reads = useRef(0);
+  /** Each open()'s own number: a read answers only the open that asked for it, never a later one of the same file. */
+  const fileReads = useRef(0);
 
   const load = useCallback(() => {
     const n = ++reads.current;
@@ -55,13 +57,14 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
     finally { setBusy(false); }
   };
   const open = async (row: Row) => {
-    setEditing({ row, text: null, problem: null, saving: false });
-    try { const text = await v2.readWorkspaceDiskFile(row.path); setEditing((now) => (now?.row.key === row.key ? { ...now, text, problem: null } : now)); }
+    const read = ++fileReads.current;
+    setEditing({ row, read, text: null, problem: null, saving: false });
+    try { const text = await v2.readWorkspaceDiskFile(row.path); setEditing((now) => (now?.read === read ? { ...now, text, problem: null } : now)); }
     catch (err) {
       // Not there yet: the file is new, and opens empty. Any other failure keeps the editor closed, so an empty text can't
       // replace instructions that were only out of reach.
       const fresh = err instanceof ClientError && err.status === 404;
-      setEditing((now) => (now?.row.key === row.key ? { ...now, text: fresh ? "" : null, problem: fresh ? null : problemOf(err) } : now));
+      setEditing((now) => (now?.read === read ? { ...now, text: fresh ? "" : null, problem: fresh ? null : problemOf(err) } : now));
     }
   };
   const save = async () => {
