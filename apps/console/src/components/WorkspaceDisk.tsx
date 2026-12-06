@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ListSkeleton } from "@/components/Skeleton";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/field";
-import { type Client, problemOf } from "@/lib/client";
+import { type Client, ClientError, problemOf } from "@/lib/client";
 import type { WorkspaceDisk } from "@/lib/v2";
 
 /** The section's one line: what the disk is and what its instruction files do. */
@@ -11,12 +11,15 @@ export const DISK_COPY = "One disk every pane of this workspace mounts whole: ea
 
 /** One instruction file people write on the disk: the workspace's, or an agent's. */
 type Row = { key: string; label: string; path: string };
+/** A file open in place. `text` is null until a read succeeds (a 404 opens it empty: the file is new), and stays null
+ *  after a failed read, so a file that could not be read is never saved over. */
 type Editing = { row: Row; text: string | null; problem: string | null; saving: boolean };
 
 /** EXPERIMENTAL. Settings → Workspace → Workspace disk, over GET and POST /v2/workspace/disk and GET and PUT
  *  /v2/workspace/disk/files/{path}: the disk's id, or Set up when there is none; then the workspace's desk/AGENTS.md and
  *  each agent's agents/<agent>/AGENTS.md, each opened in place to read and edit, saved whole. A save refused, or a file
- *  that can't be read, is said under it as the server said it. */
+ *  that can't be read, is said under it as the server said it. One file is open at a time, and it is read-only while
+ *  its save is in flight. */
 export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
   const [view, setView] = useState<WorkspaceDisk | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -39,14 +42,19 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
   };
   const open = async (row: Row) => {
     setEditing({ row, text: null, problem: null, saving: false });
-    try { const text = await v2.readWorkspaceDiskFile(row.path); setEditing((now) => (now?.row.key === row.key ? { ...now, text } : now)); }
-    catch (err) { setEditing((now) => (now?.row.key === row.key ? { ...now, text: "", problem: problemOf(err) } : now)); }
+    try { const text = await v2.readWorkspaceDiskFile(row.path); setEditing((now) => (now?.row.key === row.key ? { ...now, text, problem: null } : now)); }
+    catch (err) {
+      // Not there yet: the file is new, and opens empty. Any other failure keeps the editor closed, so an empty text can't
+      // replace instructions that were only out of reach.
+      const fresh = err instanceof ClientError && err.status === 404;
+      setEditing((now) => (now?.row.key === row.key ? { ...now, text: fresh ? "" : null, problem: fresh ? null : problemOf(err) } : now));
+    }
   };
   const save = async () => {
     if (!editing || editing.text === null) return;
     const { row, text } = editing;
     setEditing({ ...editing, saving: true, problem: null });
-    try { await v2.writeWorkspaceDiskFile(row.path, text); setEditing(null); }
+    try { await v2.writeWorkspaceDiskFile(row.path, text); setEditing((now) => (now?.row.key === row.key && now.text === text ? null : now)); }
     catch (err) { setEditing((now) => (now?.row.key === row.key ? { ...now, saving: false, problem: problemOf(err) } : now)); }
   };
 
@@ -76,17 +84,18 @@ export function WorkspaceDiskSection({ v2 }: { v2: Client }) {
               <div className="flex flex-wrap items-center gap-3">
                 <span className="font-mono text-body font-semibold">{row.label}</span>
                 <span className="min-w-0 flex-1 truncate font-mono text-small text-muted-foreground">{row.path}</span>
-                {editing?.row.key !== row.key && <Button size="sm" onClick={() => void open(row)}>Edit</Button>}
+                {editing?.row.key !== row.key && <Button size="sm" onClick={() => void open(row)} disabled={editing !== null}>Edit</Button>}
               </div>
               {editing?.row.key === row.key && (
                 <div className="mt-3 space-y-3">
                   {editing.text === null
-                    ? <p role="status" className="text-body text-muted-foreground">Reading {row.path}…</p>
-                    : <Textarea aria-label={row.path} value={editing.text} rows={10} spellCheck={false}
-                        onChange={(e) => { const text = e.currentTarget.value; setEditing((now) => (now ? { ...now, text } : now)); }} />}
+                    ? !editing.problem && <p role="status" className="text-body text-muted-foreground">Reading {row.path}…</p>
+                    : <Textarea aria-label={row.path} value={editing.text} rows={10} spellCheck={false} readOnly={editing.saving}
+                        onChange={(e) => { const text = e.currentTarget.value; setEditing((now) => (now && !now.saving ? { ...now, text } : now)); }} />}
                   {editing.problem && <p role="alert" className="font-mono text-small text-destructive-text">{editing.problem}</p>}
                   <div className="flex gap-3">
-                    <Button size="sm" onClick={() => setEditing(null)}>Cancel</Button>
+                    <Button size="sm" onClick={() => setEditing(null)} disabled={editing.saving}>Cancel</Button>
+                    {editing.text === null && editing.problem && <Button size="sm" onClick={() => void open(row)}>Read again</Button>}
                     <Button size="sm" variant="primary" onClick={() => void save()} disabled={editing.text === null || editing.saving}>{editing.saving ? "Saving" : "Save"}</Button>
                   </div>
                 </div>

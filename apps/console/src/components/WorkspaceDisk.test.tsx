@@ -17,7 +17,8 @@ type Call = { method: string; path: string; type: string | null; body: unknown }
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 /** A server holding the disk (`made`) and its files, refusing a write when `refuse` says so. */
-function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agents/agent-a-0123456789abcdef/AGENTS.md": "You own billing.\n" } as Record<string, string>, refuse }: { made?: boolean; files?: Record<string, string>; refuse?: Response } = {}) {
+/** `failReads` answers that many file reads with a 503 first; `gate` holds each write until it settles. */
+function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agents/agent-a-0123456789abcdef/AGENTS.md": "You own billing.\n" } as Record<string, string>, refuse, failReads = 0, gate }: { made?: boolean; files?: Record<string, string>; refuse?: Response; failReads?: number; gate?: Promise<void> } = {}) {
   const calls: Call[] = [];
   let disk = made;
   const fetch = (async (url: string, init?: RequestInit) => {
@@ -28,7 +29,9 @@ function server({ made = true, files = { "desk/AGENTS.md": "Use pnpm.\n", "agent
       return json(200, disk ? madeView : none);
     }
     const file = decodeURIComponent(call.path.replace("/v2/workspace/disk/files/", ""));
+    if (call.method === "GET" && failReads > 0) { failReads -= 1; return json(503, { error: { code: "unavailable", message: "the disk was not reached", retryable: true } }); }
     if (call.method === "GET") return file in files ? new Response(files[file], { status: 200, headers: { "content-type": "text/markdown" } }) : json(404, { error: { code: "not_found", message: "no such file" } });
+    if (gate) await gate;
     if (refuse) return refuse;
     files[file] = (call.body as { content: string }).content;
     return json(200, { path: file, size_bytes: files[file]!.length, modified_at: "2026-12-06T00:00:00.000Z", content_type: "text/markdown" });
@@ -95,5 +98,43 @@ describe("Workspace disk", () => {
     expect(page.row("desk/AGENTS.md").querySelector('[role="alert"]')?.textContent).toMatch(/did not take desk\/AGENTS\.md/);
     expect((page.row("desk/AGENTS.md").querySelector("textarea") as HTMLTextAreaElement).value).toBe("Use bun.\n");
     expect(s.files["desk/AGENTS.md"]).toBe("Use pnpm.\n");
+  });
+
+  it("a file that could not be read is never opened to be saved over; a new one (404) opens empty", async () => {
+    const s = server({ failReads: 1, files: { "desk/AGENTS.md": "Use pnpm.\n" } });
+    const page = await open(s.v2);
+    await page.click(/^Edit$/, page.row("desk/AGENTS.md"));
+    const desk = page.row("desk/AGENTS.md");
+    expect(desk.querySelector("textarea")).toBeNull();
+    expect(desk.querySelector('[role="alert"]')?.textContent).toMatch(/the disk was not reached/);
+    expect((page.button(/^Save$/, desk) as HTMLButtonElement).disabled).toBe(true);
+    await page.click(/^Read again$/, desk);
+    expect((desk.querySelector("textarea") as HTMLTextAreaElement).value).toBe("Use pnpm.\n");
+    await page.click(/^Cancel$/, desk);
+    const agent = page.row("agents/agent-a-0123456789abcdef/AGENTS.md");
+    await page.click(/^Edit$/, agent);
+    expect((agent.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+    expect(agent.querySelector('[role="alert"]')).toBeNull();
+    expect((page.button(/^Save$/, agent) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("one file is open at a time, and it can't change while its save is in flight", async () => {
+    let release!: () => void;
+    const s = server({ gate: new Promise<void>((r) => { release = r; }) });
+    const page = await open(s.v2);
+    const desk = page.row("desk/AGENTS.md");
+    await page.click(/^Edit$/, desk);
+    expect((page.button(/^Edit$/, page.row("agents/agent-a-0123456789abcdef/AGENTS.md")) as HTMLButtonElement).disabled).toBe(true);
+    const area = desk.querySelector("textarea") as HTMLTextAreaElement;
+    await page.type(area, "Use bun.\n");
+    await page.click(/^Save$/, desk);
+    expect(area.readOnly).toBe(true);
+    expect((page.button(/^Cancel$/, desk) as HTMLButtonElement).disabled).toBe(true);
+    await page.type(area, "Use bun. And deno.\n");
+    await act(async () => { release(); });
+    await page.settle();
+    expect(s.files["desk/AGENTS.md"]).toBe("Use bun.\n");
+    expect(desk.querySelector("textarea")).toBeNull();
+    expect((page.button(/^Edit$/, page.row("agents/agent-a-0123456789abcdef/AGENTS.md")) as HTMLButtonElement).disabled).toBe(false);
   });
 });
