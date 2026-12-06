@@ -5,7 +5,7 @@
 // this machine (workspace-fake-processes.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -249,4 +249,26 @@ test("the owner's grants: saved and read whole through the API, 422 in words for
   assert.equal(bad.status, 422);
   assert.match(JSON.stringify(bad.body), /grants\[0\]\.reference is not a 1Password reference/);
   assert.deepEqual(await readGrants(store.settings), GRANTS, "a refused PUT changes nothing");
+});
+
+test("a new claim cuts every value granted to the agent from the start: a key an earlier claim's command saved in the workspace is masked on a plain read, given to no command that does not ask, and on no timeline", async (t) => {
+  const grants = [...GRANTS, { agent: "triage", name: "BROKEN", reference: "op://Panes/No Such Item/password" }];
+  const { fx, secrets, carried, audit } = await paneKeys(t, grants);
+  const { sh, root } = await bridged(t, secrets);
+  // What an earlier claim's command left in the agent's workspace, which outlives the claim.
+  writeFileSync(join(root, "saved.env"), `GH_TOKEN=${fx.values.github}\nLINEAR=${fx.values.envLinear}\n`);
+  assert.deepEqual(secrets.shown(), [], "nothing given yet in this claim");
+  const primed = await secrets.prime();
+  assert.deepEqual(primed, { held: ["GH_TOKEN", "LINEAR_API_KEY"], unread: ["BROKEN"] }, "another agent's OPS_KEY is not read");
+  assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear].sort(), "each carried into the run's redactor");
+  assert.deepEqual(audit, [], "no command was given one: nothing on the timeline");
+  const read = await sh("cat saved.env");
+  assert.equal(read.out, `GH_TOKEN=${"*".repeat(fx.values.github.length)}\nLINEAR=${"*".repeat(fx.values.envLinear.length)}\n`);
+  assert.deepEqual(await sh("printenv GH_TOKEN; echo end"), { code: 0, out: "end\n" }, "a command that does not ask has none");
+  // The file keeps the value: only what leaves the sandbox toward the CLI is cut.
+  assert.equal(readFileSync(join(root, "saved.env"), "utf8").includes(fx.values.github), true);
+  // A claim of an agent granted nothing reads nothing.
+  const { secrets: none, carried: noneCarried } = await paneKeys(t, []);
+  assert.deepEqual(await none.prime(), { held: [], unread: [] });
+  assert.deepEqual(noneCarried, []);
 });

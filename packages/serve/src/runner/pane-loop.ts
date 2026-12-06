@@ -118,6 +118,8 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 /** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
  *  open at its hold itself. */
 const PAID_SETTLE_MS = 10_000;
+/** How long a claim waits for the values granted to its agent (pane-secrets.ts prime) before it serves the pane anyway. */
+const PRIME_MS = 10_000;
 
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
@@ -681,6 +683,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
                 })
               : undefined;
+            // Every value granted to the agent, cut from the start (pane-secrets.ts prime): one an earlier claim's command
+            // saved in the agent's workspace is shown to no one. Bounded, so a slow 1Password never holds the pane back.
+            if (secrets) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              clearTimeout(timer);
+              if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
+              else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+            }
             const common = {
               runId: claim.runId,
               ...(secrets ? { secrets } : {}),
