@@ -4262,7 +4262,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "End the current turn"
+    "summary": "End the current turn; a TUI pane's run ends for good"
   },
   {
     "command": [
