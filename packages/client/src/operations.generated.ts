@@ -5764,7 +5764,7 @@ export type StartRunResponse = {
   };
 };
 
-/** End the current turn; a TUI pane's run ends for good (POST /runs/{run_id}/stop). */
+/** End the current turn (POST /runs/{run_id}/stop). */
 export type StopRunResponse = StopResult;
 
 /** Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over). */
@@ -8877,7 +8877,7 @@ export function resources(call: Call) {
       start: (agentId: string, body: CreateRunBody, params?: CreateRunParams, options?: RequestOptions): Promise<CreateRunResponse> => call("createRun", [agentId], body, params, options),
       /** Start a held run's agent (POST /runs/{run_id}/start). */
       startHeld: (runId: string, body?: StartRunBody, options?: RequestOptions): Promise<StartRunResponse> => call("startRun", [runId], body, undefined, options),
-      /** End the current turn; a TUI pane's run ends for good (POST /runs/{run_id}/stop). */
+      /** End the current turn (POST /runs/{run_id}/stop). */
       stop: (runId: string, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, undefined, options),
       /** Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over). */
       takeOverRunComputer: (runId: string, body?: TakeOverRunComputerBody, options?: RequestOptions): Promise<TakeOverRunComputerResponse> => call("takeOverRunComputer", [runId], body, undefined, options),
