@@ -16,6 +16,7 @@
 //
 // A server with no launch hook asks nothing (servedCheckOf answers undefined), and neither does a run that learns
 // nothing, or one with nothing to give: what such a run is given is the same, byte for byte, as before this check.
+import { createHash } from "node:crypto";
 import type { ServedCheck, ServedItem } from "../learning-judge.js";
 import type { LearnedWorkflow } from "../learning.js";
 import type { RunLaunch } from "../run-launch.js";
@@ -64,6 +65,12 @@ export function servedItems(learned: Pick<Learned, "section" | "workflows">): Se
   const items: ServedItem[] = learned.section ? [{ id: CORRECTIONS_ITEM, kind: "corrections", text: learned.section }] : [];
   for (const { name, description, workflow } of learned.workflows) items.push({ id: workflowItem(name), kind: "workflow", name, description, workflow });
   return items;
+}
+
+/** What a claim gives a run's thread of `learned`, by digest: one per item it serves (servedItems), over the item's whole
+ *  text, so an item withheld, or changed, at a later claim is missing from that claim's digests (SessionSpec.withdrawable). */
+export function servedDigests(learned: Pick<Learned, "section" | "workflows">): string[] {
+  return servedItems(learned).map((item) => createHash("sha256").update(JSON.stringify(item)).digest("hex"));
 }
 
 /** The run a `learning_served` ask is about: its agent, id and labels, as its start gave them. */
