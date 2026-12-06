@@ -169,6 +169,9 @@ test("a pane start of an agent whose pane of the same CLI is live joins it befor
   assert.deepEqual(asked, [], "a join prices no start: the live run's cap is its own");
   assert.deepEqual((await store.runs.list({})).map((row) => row.id), ["pane-1"], "no run is made");
 
+  // A body with a field wrong is refused as it is today, live pane or not: only a start that reads right joins.
+  const wrongDeps = { ...paneDeps([]), runBodyIssues: (body) => (body.bogus !== undefined ? [{ field: "bogus", reason: "unknown", message: "bogus is not a field" }] : []) };
+  await assert.rejects(startRun(store, wrongDeps, paneEntry(), { input: { content: "agy session" }, pane: "agy", bogus: 1 }), (error) => error.code === "input_invalid" && /bogus/.test(JSON.stringify(error.extra ?? error.message)));
   // A pane start of another CLI is no join: it is checked as a start (here its cap refused first), as before.
   await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "pi session" }, pane: "pi", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
   // The pane ended: a start is a new run's again, its cap checked.

@@ -847,8 +847,11 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   // EXPERIMENTAL: a pane start of an agent whose pane of the same CLI is live answers that pane (as create's PaneLive
   // does below), before any check of a new run's. The live run keeps its own cap, model and runner, so a start's checks
   // (its cap against its harness's first request, the runners' presence) are not its, and a join is never refused by
-  // them. A pane of another CLI, or none live, starts as before: create decides under its lock.
-  const asked = isObject(body) && typeof body.pane === "string" ? body.pane : undefined;
+  // them. A pane of another CLI, or none live, starts as before: create decides under its lock. Only a body that reads
+  // right joins: one with a field wrong (runBodyIssues, a quote) is refused by prepareLaunch in its own words, join or not.
+  // Who may start the agent's runs at all (the caller's token, its workspace, the agent in it, its archive) is checked by
+  // the route before this (server.ts needRunnableAgent), and the agent's own checks above still run.
+  const asked = isObject(body) && typeof body.pane === "string" && body.quote_id === undefined && deps.runBodyIssues(body).length === 0 ? body.pane : undefined;
   const livePane = asked !== undefined ? await store.runs.livePane(entry.agent.id) : undefined;
   if (livePane !== undefined && asked !== undefined) {
     const joined = await liveOfCli(store, livePane, asked);
