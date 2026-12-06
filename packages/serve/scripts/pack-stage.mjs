@@ -36,6 +36,7 @@ export const ENTRIES = {
   "runner/code-wasm-worker": "serveFile",
   "runner/conformance/child": "serveFile",
   "runner/run-child": "serveFile",
+  "runner/run-cut-worker": "serveFile",
   secrets: "serveFile",
   "store/sqlite/worker": "serveFile",
   "workspace/grep-worker": "serveFile",

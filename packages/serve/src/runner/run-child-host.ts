@@ -41,7 +41,8 @@ import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
-import { CARRIED_NAMES_ENV, carriedNamesOf, cutDeep, type HeldRedact, mustHold, type Redact, requestCut, runnerSecrets } from "./redact.js";
+import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
+import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
@@ -669,35 +670,19 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
 // ---------------------------------------------------------------------------------------------------------------------
 // The journal, as the run's process writes it: the runner's own of the claim.
 
-/** A stage from the run's process as the runner writes it: what each take answers (a computer call's answer, read once
- *  by its route: Store.answerOf) cut in place (requestCut: each value `cut` holds, in every form, put as "[redacted]",
- *  the rest byte for byte, so a screen shot's or a file's base64 comes back whole); the rest of it cut by `cut`, as
- *  before. A `cut` that does not know its values cuts the answers with itself, whole (requestCut). */
-function stagedCut(staged: unknown, cut: Redact): unknown {
-  if (!isObject(staged) || !Array.isArray(staged.take) || !staged.take.some((one) => isObject(one) && one.answer !== undefined)) return cutDeep(staged, cut);
-  const inPlace = requestCut(cut);
-  const answers: Redact = cut.heldValues ? Object.assign((text: string) => inPlace(text), { heldValues: cut.heldValues }) : cut;
-  const { take, ...rest } = staged;
-  return {
-    ...cutDeep(rest, cut),
-    take: staged.take.map((one) => {
-      if (!isObject(one) || one.answer === undefined) return cutDeep(one, cut);
-      const { answer, ...fields } = one;
-      return { ...cutDeep(fields, cut), answer: cutDeep(answer, answers) };
-    }),
-  };
-}
-
 /** The journal target: the claim's journal (LoopDeps.journal, behind the runner's fence). Its records are kept as the run
  *  wrote them, as a runner's own loop keeps them (every read that shows one cuts it as it is served, and the run's
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Redact, cap?: PageCap) {
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap) {
   let staged: unknown;
+  /** The stage being cut (off the event loop, run-cut-pool.ts): a commit after it waits for it, so it lands in order. */
+  let staging: Promise<void> = Promise.resolve();
   return async (method: string, args: unknown[]): Promise<unknown> => {
     switch (method) {
       case "commit": {
+        await staging;
         if (staged !== undefined) {
           const error = staged;
           staged = undefined;
@@ -707,13 +692,27 @@ function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Redact, ca
         const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
         return { result: dataOnly(result), seqs };
       }
-      case "stage":
-        try {
-          journal.stage(stagedCut(args[0], cut) as never);
-        } catch (error) {
-          staged = error;
-        }
+      case "stage": {
+        // Cut by the runner's redactor and the run's carried cut both, off the event loop when it is large; the fenced
+        // journal writes it as it comes (markCarriedCut). A cut refused (RunCutUnserved) is the stage's failure: nothing of
+        // it is written, and the next commit fails with it.
+        const given = args[0];
+        const run = carried();
+        const answers = answersCutOf(cut);
+        staging = staging.then(async () => {
+          try {
+            // Two passes: the carried cut reads what the runner's cut made of the stage, which the first pass's walk
+            // (cutOffLoop) cannot know before that cut is made.
+            const once = await cutOffLoop([heldUse(cut), answersUse(cut, answers)], ([held, answered]) => stagedCut(given, held!, answered!));
+            const out = run ? await cutOffLoop([carriedUse(run)], ([carriedCut]) => cutCarriedWrites(once, carriedCut!)) : once;
+            journal.stage(markCarriedCut(out) as never);
+          } catch (error) {
+            staged = error;
+          }
+        });
+        await staging;
         return undefined;
+      }
       case "mintId":
         return journal.mintId();
       case "close":
@@ -1680,7 +1679,7 @@ export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: 
 export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined, reaper?: Promise<readonly string[] | undefined>): Loop {
   const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
-  const log = (line: string) => options.log(cut(line));
+  const log = (line: string) => options.log(headCut(cut, line, SHOWN_HEAD_CHARS));
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
   let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
@@ -1975,7 +1974,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, pages));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
@@ -2067,7 +2066,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             if (endedFor !== undefined) throw new PlatformEnded(endedFor);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
             // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
-            if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(cut(`the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`));
+            if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
             throw error;
           }
         } finally {
