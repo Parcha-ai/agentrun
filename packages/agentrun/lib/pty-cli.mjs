@@ -17,7 +17,7 @@
 // The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live pane of the same CLI with that pane (`existing: true`), so the command in the same checkout joins it.
-import { attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 import { runPtyPane, statsLine } from "./pty-pane.mjs";
 
 /** The first attach's ask (pty-host.ts's hello): with `resume ID` that conversation; with `resume` alone the CLI's
@@ -38,16 +38,21 @@ export const newRefused = (say, values, args) =>
 /** The run a command attaches to, and its first attach's ask. Starts the agent's pane, or joins the one live. Flags are
  *  checked by the caller. `spec`: the command's (ptyCommand). */
 export async function ptyPane(spec, { values, args, env, io, cli, target }) {
-  if (values.run !== undefined) return { runId: values.run, hello: ptyHello(values, args, true) };
+  const say = `agentrun ${spec.name}`;
+  const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
+  if (values.run !== undefined) {
+    await sayCapKept({ cli, target, io, say, runId: values.run, cap });
+    return { runId: values.run, hello: ptyHello(values, args, true) };
+  }
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the command's default agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[spec.agentEnv] || spec.defaultAgent;
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: spec.name, harness: spec.harness ?? spec.pane, fallback }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `${spec.agentEnv} ${agent}: not an id.`);
-  const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   const body = { input: { content: values.task ?? `${spec.label} session` }, pane: spec.pane, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   const { runId, existing } = await startPane({ cli, target, io, agent, body });
-  io.stderr.write(existing ? `agentrun ${spec.name}: joining run ${runId}, the agent's live ${spec.label}\n` : `agentrun ${spec.name}: run ${runId}\n`);
+  io.stderr.write(existing ? `${say}: joining run ${runId}, the agent's live ${spec.label}\n` : `${say}: run ${runId}\n`);
+  if (existing) await sayCapKept({ cli, target, io, say, runId, cap });
   return { runId, hello: ptyHello(values, args, existing) };
 }
 

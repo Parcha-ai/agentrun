@@ -23,7 +23,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -363,6 +363,8 @@ export const CODEX = {
       // The agent's pane already live (one pane per agent): this TUI joins its session, as --run does.
       io.stderr.write(started.existing ? `agentrun codex: joining run ${runId}, the agent's live session, at its latest conversation (--new opens a new one, \`agentrun codex resume\` an earlier one)\n` : `agentrun codex: run ${runId}\n`);
     }
+    // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
+    if (joined) await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap });
     const base = new URL(target.base);
     const path = attachPath(target, runId, "codex");
 

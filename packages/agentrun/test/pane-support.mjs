@@ -7,10 +7,11 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { runLocal } from "../lib/cli.mjs";
 
-/** A server on `token` with `agents` (one page), their creation, and a pane's start (answered `existing: true` when
- *  `existing`; 404 for an agent named in `missing`). `seen.requests` in order; the bodies of `seen.agents` and
- *  `seen.runs`. */
-export async function projectServer(t, token, { agents = [], existing = false, missing = [] } = {}) {
+/** A server on `token` with `agents` (one page), their creation, a pane's start (answered `existing: true` when
+ *  `existing`; 404 for an agent named in `missing`), and, when `run` is given, a run's read: `run.cap` its cap (null for
+ *  none), or `run.status` the status it answers instead (a refused read). `seen.requests` in order; the bodies of
+ *  `seen.agents` and `seen.runs`. */
+export async function projectServer(t, token, { agents = [], existing = false, missing = [], run } = {}) {
   const seen = { requests: [], agents: [], runs: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -20,6 +21,11 @@ export async function projectServer(t, token, { agents = [], existing = false, m
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
     seen.requests.push(`${req.method} ${req.url}`);
     if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: listed, next_cursor: null });
+    const read = /^\/v2\/runs\/([^/]+)$/.exec(req.url);
+    if (req.method === "GET" && read && run) {
+      if (run.status) return json(run.status, { error: { code: "not_found", message: `no run ${decodeURIComponent(read[1])}` } });
+      return json(200, { run_id: decodeURIComponent(read[1]), status: "running", cost: run.cap === null ? { usd: 0.1 } : { usd: 0.1, cap_usd: run.cap } });
+    }
     if (req.method === "POST" && req.url === "/v2/agents") {
       const made = JSON.parse(body);
       seen.agents.push(made);

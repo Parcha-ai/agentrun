@@ -171,6 +171,31 @@ export async function startPane({ cli, target, io, agent, body, missing }) {
   return { runId, existing: made.answer?.existing === true };
 }
 
+/** What `say` (a pane command) tells a person who gave --max-cost-usd `asked` to a run already started (--run, or the
+ *  agent's live pane joined): a run's cap is set at its start, so the flag changes nothing here, and the command says so,
+ *  with the run's own cap `kept` (null: none; undefined: its read failed) and how to raise it. Undefined when the run's
+ *  cap is the one asked for. Only words: nothing here changes a cap. */
+export function capKeptLine(say, runId, asked, kept) {
+  const flag = `${say}: --max-cost-usd ${asked} is not applied`;
+  if (kept === undefined) return `${flag}: run ${runId} was started already and keeps its own cap (agentrun runs get ${runId} shows it).`;
+  if (kept === null) return `${flag}: run ${runId} was started with no cap and keeps none.`;
+  if (kept === asked) return undefined;
+  const dollars = `$${kept.toFixed(2)}`;
+  if (asked > kept) return `${flag}: run ${runId} keeps its cap of ${dollars}. To raise it: agentrun runs raise-cap ${runId} --max-cost-usd ${asked}`;
+  return `${flag}: run ${runId} keeps its cap of ${dollars}; a run's cap is raised, never lowered.`;
+}
+
+/** Says capKeptLine for `runId`, a run this command attaches to without starting it, when --max-cost-usd `cap` was given:
+ *  the run read for its cap (`cost.cap_usd`, absent when it has none). No cap given: no read, nothing said. */
+export async function sayCapKept({ cli, target, io, say, runId, cap }) {
+  if (cap === undefined) return;
+  const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`).catch(() => undefined);
+  const capUsd = read?.answer?.cost?.cap_usd;
+  const kept = !read?.answer ? undefined : typeof capUsd === "number" ? capUsd : null;
+  const line = capKeptLine(say, runId, cap, kept);
+  if (line) io.stderr.write(`${line}\n`);
+}
+
 /** The server's socket for `base` (http or https). */
 export function dial(base, connectors = { tcp, tls }) {
   const secure = base.protocol === "https:";

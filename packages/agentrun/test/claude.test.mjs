@@ -140,3 +140,45 @@ test("agentrun claude exits once its terminal is gone, even when the server neve
   assert.equal(await within(5_000), 0, `the process exits with the command's code: ${JSON.stringify(out)}`);
   assert.equal(silent.held.length, 2, "no WebSocket opened again after the leave");
 });
+
+test("--max-cost-usd on a run already started (--run, or the agent's live pane joined) is said not applied, with the run's own cap and how to raise it; nothing changes the cap", { timeout: 60_000 }, async (t) => {
+  const { env } = scratch("claude-cap-kept");
+  delete env.AGENTRUN_CLAUDE_AGENT;
+  const of = (base, argv) => paneOf(claudePane, TOKEN, base, argv, env);
+  const said = async (run, argv) => {
+    const server = await projectServer(t, TOKEN, { run });
+    const got = await of(server.base, ["--run", "run-9", ...argv]);
+    assert.equal(got.code, 0, got.said);
+    assert.deepEqual(got.pane, { runId: "run-9", hello: { pty: "last" } }, "the attach goes on as asked");
+    return { said: got.said, requests: server.seen.requests };
+  };
+
+  // Asked above the run's cap: kept, and the raise named.
+  const above = await said({ cap: 2 }, ["--max-cost-usd", "5"]);
+  assert.equal(above.said, "agentrun claude: --max-cost-usd 5 is not applied: run run-9 keeps its cap of $2.00. To raise it: agentrun runs raise-cap run-9 --max-cost-usd 5\n");
+  assert.deepEqual(above.requests, ["GET /v2/runs/run-9"], "the run is read, never patched");
+  // Asked below it: kept, and a cap is never lowered.
+  assert.equal((await said({ cap: 2 }, ["--max-cost-usd", "1"])).said, "agentrun claude: --max-cost-usd 1 is not applied: run run-9 keeps its cap of $2.00; a run's cap is raised, never lowered.\n");
+  // A run with no cap.
+  assert.equal((await said({ cap: null }, ["--max-cost-usd", "5"])).said, "agentrun claude: --max-cost-usd 5 is not applied: run run-9 was started with no cap and keeps none.\n");
+  // The run's read refused: still said, with where to read the cap.
+  assert.equal((await said({ status: 404 }, ["--max-cost-usd", "5"])).said, "agentrun claude: --max-cost-usd 5 is not applied: run run-9 was started already and keeps its own cap (agentrun runs get run-9 shows it).\n");
+  // The cap asked for is the run's: nothing to say.
+  assert.equal((await said({ cap: 2 }, ["--max-cost-usd", "2"])).said, "");
+  // No --max-cost-usd: the run is not read.
+  assert.deepEqual((await said({ cap: 2 }, [])).requests, []);
+
+  // The agent's live pane joined with a cap: the same line, for the run joined.
+  const live = await projectServer(t, TOKEN, { existing: true, run: { cap: 2 } });
+  const joined = await of(live.base, ["--max-cost-usd", "5"]);
+  assert.equal(joined.code, 0, joined.said);
+  assert.match(joined.said, /agentrun claude: joining run run-7, the agent's live Claude Code\nagentrun claude: --max-cost-usd 5 is not applied: run run-7 keeps its cap of \$2\.00\. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\n$/);
+  assert.deepEqual(live.seen.requests, ["POST /v2/agents/claude/runs", "GET /v2/runs/run-7"]);
+
+  // A run this command starts takes the cap at its start: no read, nothing said.
+  const fresh = await projectServer(t, TOKEN, { run: { cap: 2 } });
+  const started = await of(fresh.base, ["--max-cost-usd", "5"]);
+  assert.equal(started.said, "agentrun claude: run run-7\n");
+  assert.deepEqual(fresh.seen.requests, ["POST /v2/agents/claude/runs"]);
+  assert.equal(fresh.seen.runs[0].body.max_cost_usd, 5);
+});
