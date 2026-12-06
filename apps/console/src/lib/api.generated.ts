@@ -2886,6 +2886,11 @@ export interface operations {
         pending: boolean;
         folders: string[];
         desk: string;
+        agents: {
+          agent_id: string;
+          folder: string;
+          instructions: string;
+        }[];
       } | null;
       made: boolean;
       created: string[];
@@ -4775,6 +4780,11 @@ export interface operations {
         pending: boolean;
         folders: string[];
         desk: string;
+        agents: {
+          agent_id: string;
+          folder: string;
+          instructions: string;
+        }[];
       } | null;
     };
   };
@@ -6405,6 +6415,20 @@ export interface operations {
       }[];
     };
   };
+  listWorkspaceDiskFiles: {
+    body: never;
+    answer: {
+      files: {
+        path: string;
+        size_bytes: number;
+        modified_at: components["Timestamp"];
+        content_type?: string | null;
+        unreadable?: true;
+      }[];
+      complete: boolean;
+      truncated: boolean;
+    };
+  };
   mcpOAuthCallback: {
     body: never;
     answer: never;
@@ -6819,6 +6843,10 @@ export interface operations {
     answer: unknown;
   };
   readRunFile: {
+    body: never;
+    answer: never;
+  };
+  readWorkspaceDiskFile: {
     body: never;
     answer: never;
   };
@@ -8618,6 +8646,18 @@ export interface operations {
   };
   writeHomeFile: {
     body: never;
+    answer: {
+      path: string;
+      size_bytes: number;
+      modified_at: components["Timestamp"];
+      content_type?: string | null;
+      unreadable?: true;
+    };
+  };
+  writeWorkspaceDiskFile: {
+    body: {
+      content: string;
+    };
     answer: {
       path: string;
       size_bytes: number;

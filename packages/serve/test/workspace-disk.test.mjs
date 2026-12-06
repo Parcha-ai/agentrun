@@ -47,7 +47,7 @@ test("a workspace's disk is none until it is asked for, then made once, named fo
   assert.ok(made, "the disk is made under the workspace's name");
   assert.deepEqual(ensured, {
     on: true,
-    workspace_disk: { disk_id: made.id, pending: false, folders: ["wt/", "repos/", "desk/", "agents/"], desk: DESK_INSTRUCTIONS },
+    workspace_disk: { disk_id: made.id, pending: false, folders: ["wt/", "repos/", "desk/", "agents/"], desk: DESK_INSTRUCTIONS, agents: ["agent-a", "agent-b"].map((agent_id) => ({ agent_id, folder: `${agentFolderKey(agent_id)}/`, instructions: agentInstructionsKey(agent_id) })) },
     made: true,
     created: [DESK_INSTRUCTIONS, agentInstructionsKey("agent-a"), agentInstructionsKey("agent-b")],
   });
@@ -58,7 +58,7 @@ test("a workspace's disk is none until it is asked for, then made once, named fo
   for (const folder of ["wt", "repos", "desk", "agents", agentFolderKey("agent-a"), agentFolderKey("agent-b")]) assert.ok(disk.dirs.has(folder), `${folder}/ is there`);
   assert.equal(text(disk, DESK_INSTRUCTIONS), DESK_SEED);
   assert.match(text(disk, agentInstructionsKey("agent-a")), /^# Instructions for agent-a\n/);
-  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: ensured.workspace_disk });
+  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a", ["agent-b", "agent-a"]), { on: true, workspace_disk: ensured.workspace_disk });
 });
 
 test("asked again, the ensure makes no new disk and replaces no file people edited; an agent made since gets its folder", async (t) => {
@@ -109,7 +109,7 @@ test("an ensure cut off while it waits for the disk leaves it stored as pending,
   await assert.rejects(ensureWorkspaceDisk({ store: env.store, workspace: "team-a", agents: [], control, disk, availableMs: 50 }), /can't be made or read in region aws-us-east-1/);
   const stored = await workspaceDiskOf(env.store, "team-a");
   assert.equal(stored?.pending, true, "stored as pending while Archil reads it creating");
-  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: { disk_id: stored.diskId, pending: true, folders: ["wt/", "repos/", "desk/", "agents/"], desk: DESK_INSTRUCTIONS } });
+  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: { disk_id: stored.diskId, pending: true, folders: ["wt/", "repos/", "desk/", "agents/"], desk: DESK_INSTRUCTIONS, agents: [] } });
   const makes = () => env.control.requests.filter((one) => one.method === "POST" && one.path === "/api/disks").length;
   assert.equal(makes(), 1);
   ready = true;
