@@ -34,7 +34,8 @@
 // so a path under it names the same files there.
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import type { CapRefusalSaid, ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import { CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { AGY_CLI } from "../attach-clis.js";
 import { claudeBinOf, linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
 import { BOX_CWD } from "./codex-attach.js";
@@ -139,6 +140,16 @@ export function agyServersOf(files: { readonly name: string; readonly url: strin
     ...(mcp ? [{ name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, ...limit }] : []),
     ...(mcp?.servers ?? []).map((server) => ({ name: server.name, url: server.url, token: mcp!.token, tools: server.tools, ...limit })),
   ];
+}
+
+/** What an agy pane's person reads in place of the model's answer when the run's spend cap refuses their prompt: the
+ *  cap's own words (what the run spent of its cap, what the step needs, the cap that sends it) without their code, and,
+ *  when a raise sends it, the command that raises the cap to that figure. agy shows any error only inside its own frame
+ *  ("Error 400, Message: …, Status: …, Details: []"). */
+export function agyCapWords(runId: string, refusal: CapRefusalSaid): string {
+  const words = refusal.message.startsWith(CAP_REFUSAL_CODE) ? refusal.message.slice(CAP_REFUSAL_CODE.length) : refusal.message.startsWith(`${SPEND_CAP_REACHED}: `) ? refusal.message.slice(SPEND_CAP_REACHED.length + 2) : refusal.message;
+  const raise = refusal.figures ? `\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${refusal.figures.leastCapUsd.toFixed(2)}\`, then send your prompt again.` : "";
+  return `agentrun: ${words}${raise}`;
 }
 
 /** The tools agy's Gemini policy lets the model be offered, by server: the session's file server's, the pane's and each
@@ -260,6 +271,8 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         // rater and the turn stalls.
         sideModels: [acp.AGY_SIDE_MODEL, acp.AGY_RATER_MODEL],
         replies,
+        // A prompt the run's cap refuses is answered in plain words on the person's screen, never in agy's error frame.
+        capWords: (refusal) => agyCapWords(opts.runId, refusal),
         ...(opts.route.provider.auth === "x-api-key" ? { auth: "x-goog-api-key" as const } : {}),
       }),
     configure: async ({ bridge, sandbox, proxy }) => {

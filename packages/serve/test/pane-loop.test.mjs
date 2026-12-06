@@ -1527,6 +1527,8 @@ test("a pane's model request is judged by the cap's rule before it is sent: one 
   await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the stand-in went on past its refused request: ${said()}`);
   assert.equal(requests.length, 0, `no request reached the model: ${requests.join(" | ")}`);
   assert.deepEqual((await entries()).filter((e) => e.kind.startsWith("runner.")), [], "nothing booked for a request never sent");
+  // Refused as the cap's, by its code: what a CLI's proxy answers the cap's refusal by (agy's in plain words).
+  assert.match(said(), /model: model proxy \([^)]*\): refused \{[^\n]*"code":"spend_cap_reached"/, `the refusal carries the cap's code: ${said()}`);
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 0.0000001 } });
   await until(async () => (await server.commands(RUN, 0)).find((one) => one.kind === "raise")?.refused, `a lower cap is refused: ${said()}`);
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
