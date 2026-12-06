@@ -134,6 +134,8 @@ export type ArchilWorkspaceOptions = {
   readonly region?: string;
   /** The disk token a computer's mount takes, asked for when a mount is made (the claim's, archil-claim.ts). */
   readonly mountToken?: () => string | Promise<string>;
+  /** EXPERIMENTAL. A pane's folder on its workspace disk: a computer's mount has the whole disk read-only at /ws too. */
+  readonly view?: boolean;
   /** The run whose files these are and the runner's log: where Archil's own words go when a call fails, the caller
    *  answered in serve's (provider-error-words.ts). Default: the runner's stderr, under no run. */
   readonly tell?: ProviderTell;
@@ -244,6 +246,7 @@ class ArchilWorkspace implements Workspace {
   readonly #onCleanupFailed: (message: string) => void;
   readonly #region: string | undefined;
   readonly #mountToken: (() => string | Promise<string>) | undefined;
+  readonly #view: boolean;
   readonly #tell: ProviderTell;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
@@ -268,6 +271,7 @@ class ArchilWorkspace implements Workspace {
     this.#onCleanupFailed = options.onCleanupFailed ?? ((message) => process.emitWarning(message, "ArchilWorkspaceCleanup"));
     this.#region = options.region;
     this.#mountToken = options.mountToken;
+    this.#view = options.view === true;
     this.#tell = options.tell ?? NO_TELL;
   }
 
@@ -919,7 +923,7 @@ class ArchilWorkspace implements Workspace {
   /** The Archil mount of the root with `token`: refused without a region and a token function. */
   #mount(token: string): MountSpec {
     if (this.#region === undefined || this.#mountToken === undefined) throw new WorkspaceError("REFUSED", NOT_IN_A_COMPUTER);
-    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token };
+    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token, ...(this.#view ? { view: true } : {}) };
   }
 
   /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token. */

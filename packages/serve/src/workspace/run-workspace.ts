@@ -48,6 +48,9 @@ export type RunWorkspaceOptions = {
   /** Which folder the Workspace is over: the run's own (`run`, the default), or its agent's workspace (`agent`), which
    *  a pane mounts. */
   readonly folder?: "run" | "agent";
+  /** EXPERIMENTAL. The agent's workspace is on its workspace's disk (pane-folder.ts): a computer's mount has the whole
+   *  disk read-only at /ws beside it. Mode 2 and `agent` alone. */
+  readonly view?: boolean;
 } & (
   | { readonly mode: 1; /** The data directory. */ readonly data: string }
   | {
@@ -100,6 +103,7 @@ export function openedAtUse(open: () => Promise<RunWorkspace>): { workspace(): P
 export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<RunWorkspace> {
   const { agentId, runId, log } = options;
   if (options.mode === 1) {
+    if (options.view) throw new TypeError("a workspace disk's view is on Archil: Mode 2 alone");
     // The run's folder, made here at the claim (the server's start made it before the per-run process ran): a fresh run has
     // none yet, and its Workspace, its tools and its first turn all open over it. Recursive and private, left as it is when
     // it is already there (a resumed claim).
@@ -116,7 +120,9 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   const say = (message: string): void => {
     try { log(message); } catch { /* the caller's log */ }
   };
+  if (options.view && options.folder !== "agent") throw new TypeError("a workspace disk's view goes with an agent's workspace alone");
   const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
+    ...(options.view ? { view: true } : {}),
     ...(claim.image === undefined ? {} : { image: claim.image }),
     onCleanupFailed: say,
     // Archil's own words, when a call on the run's folder fails, to the runner's log under the run; the run reads serve's.
