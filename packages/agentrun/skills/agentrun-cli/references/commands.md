@@ -430,7 +430,7 @@ Route: `POST /computers/held`.
 - `--provider STRING` (string): A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks.
 - `--prefer fast|cheap` (string, one of these): How the picks are ranked (GET /computers/providers).
 - `--region STRING` (string): Where the caller is: rows measured there rank first.
-- `--hold-minutes INTEGER` (integer): How long the computer is held with no call before it is let go. Absent: 30.
+- `--hold-minutes INTEGER` (integer): How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30.
 - `--max-cost-usd NUMBER` (number): The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap.
 - `--wait` (boolean): True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.

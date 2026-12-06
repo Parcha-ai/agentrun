@@ -3187,7 +3187,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
               needs: { type: "object", additionalProperties: false, properties: { gpu: HELD_GPU, image: { type: "string", minLength: 1, description: "The image to start from: one a pick's `images` lists. Absent: the kind's default." }, isolation: HELD_ISOLATION }, description: "What the computer needs. Absent: any." },
               prefer: { enum: [...PREFERS], default: "fast", description: "How the picks are ranked (GET /computers/providers)." },
               region: { type: "string", minLength: 1, description: "Where the caller is: rows measured there rank first." },
-              hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `How long the computer is held with no call before it is let go. Absent: ${HOLD_MINUTES}.` },
+              hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: ${HOLD_MINUTES}.` },
               max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap." },
               wait: { type: "boolean", default: true, description: "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}." },
             }),

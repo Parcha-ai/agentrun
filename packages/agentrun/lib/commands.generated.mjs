@@ -1420,7 +1420,7 @@ export const COMMANDS = [
         "name": "hold_minutes",
         "type": "integer",
         "required": false,
-        "description": "How long the computer is held with no call before it is let go. Absent: 30."
+        "description": "How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30."
       },
       {
         "name": "max_cost_usd",
