@@ -290,7 +290,10 @@ export async function settled(api, runId, learns, deadline) {
 
 /** Why a series stops after `result`, a step whose learning had not settled by its deadline, or null: the next step
  *  would run without that step's lesson, and read as learning that did not help. */
-export const unsettledStop = (result) => (result.learning_unsettled ? `the learning of step ${result.id} had not settled by its deadline (--run-timeout-s): no later step runs without its lesson` : null);
+export const unsettledStop = (result) => {
+  if (result.correction?.failed) return `the correction of step ${result.id} was not taken (${result.correction.via} answered ${result.correction.status}): no later step runs without its lesson`;
+  return result.learning_unsettled ? `the learning of step ${result.id} had not settled by its deadline (--run-timeout-s): no later step runs without its lesson` : null;
+};
 
 /** Run `runId`'s whole timeline, page by page (next_after while has_more), as the template eval reads one: each page
  *  with calls=whole (each call's arguments and output, which its graders read), its rows by id, in seq order. */
@@ -365,9 +368,11 @@ export async function correct(api, runId, agentId, correction, pass, deadline) {
     via = "message";
     status = (await api("POST", `/runs/${q(runId)}/messages`, { content: correction.label })).status;
   }
-  const round = status < 300 ? await settled(api, runId, true, deadline) : { learningUnsettled: false };
+  const round = status < 300 ? await settled(api, runId, true, deadline) : { learningUnsettled: false, timedOut: false };
   const after = await lines();
-  return { via, status, kept: after > before, unsettled: round.learningUnsettled };
+  // A request the server did not take (a 409 still at the deadline, any other error) or a round that did not settle:
+  // the series stops (unsettledStop), since no later step would have the lesson.
+  return { via, status, kept: after > before, failed: status >= 300, unsettled: Boolean(round.learningUnsettled || round.timedOut) };
 }
 
 /** Whether a check is at work on the agent's workflows: a newest promotion record of a digest that says replaying. */
@@ -375,6 +380,20 @@ export function checkRunning(promotions) {
   const newest = new Map();
   for (const record of promotions?.promotions ?? []) newest.set(record.digest, record);
   return [...newest.values()].some((record) => record.decided === "replaying") || (promotions?.serving ?? []).some((s) => s.replaying);
+}
+
+/** The replays to read while a check is at work: each digest's newest record that says replaying, by its replay id. A
+ *  check is decided at a later run's claim or at its replay's read (GET .../replays/{replay_id}), never by the
+ *  promotions read alone, so the wait reads each one to let a finished check decide. */
+export function replaysToRead(promotions) {
+  const newest = new Map();
+  for (const record of promotions?.promotions ?? []) newest.set(record.digest, record);
+  return [...newest.values()].filter((r) => r.decided === "replaying" && r.replay_id).map((r) => ({ workflow: r.workflow, digest: r.digest, replay_id: r.replay_id }));
+}
+
+/** Read each replay `promotions` says is at work (replaysToRead): the read that decides a finished check. */
+async function readReplays(api, agentId, promotions) {
+  for (const r of replaysToRead(promotions)) await api("GET", `/agents/${q(agentId)}/learning/workflows/${q(r.workflow)}/revisions/${q(r.digest)}/replays/${q(r.replay_id)}`);
 }
 
 /** One step's run graded by its case's graders, as the template eval grades one; on the on arm its correction given, and
@@ -398,9 +417,16 @@ async function step(ctx, job, one, kase, agentId, harness, learns) {
   if (learns && !learningUnsettled) {
     const until = waitUntil(options);
     const read = async () => (await api("GET", `/agents/${q(agentId)}/learning/promotions`)).body;
-    if (checkRunning(await read())) {
+    let promotions = await read();
+    if (checkRunning(promotions)) {
       checkWaited = "decided";
-      while (checkRunning(await read())) { if (Date.now() > until) { checkWaited = "timed_out"; break; } await sleep(5000); }
+      for (;;) {
+        await readReplays(api, agentId, promotions);
+        promotions = await read();
+        if (!checkRunning(promotions)) break;
+        if (Date.now() > until) { checkWaited = "timed_out"; break; }
+        await sleep(5000);
+      }
     }
   }
   const approvals = [];
@@ -428,7 +454,7 @@ async function step(ctx, job, one, kase, agentId, harness, learns) {
     learning: learning ? { state: learning.state ?? null, reason: learning.reason ?? null, detail: learning.detail ?? null } : null,
     compiled: compiled ? { workflow: compiled.workflow ?? null, digest: compiled.digest ?? null, attempts: (compiled.attempts ?? []).length, promoted: compiled.promoted ?? null } : null,
     draft_errors: (learning?.draft_errors ?? []).slice(0, 3).map((e) => String(e).slice(0, 300)),
-    correction: corrected ? { via: corrected.via, status: corrected.status, kept: corrected.kept } : null,
+    correction: corrected ? { via: corrected.via, status: corrected.status, kept: corrected.kept, ...(corrected.failed ? { failed: true } : {}) } : null,
     check_waited: checkWaited, approvals,
     eval_grader_cost_usd: graders.some((g) => g.type === "llm") ? round(graders.reduce((s, g) => s + (g.cost_usd ?? 0), 0)) : null,
     after: learns ? await learningNow(api, agentId) : null,
@@ -459,7 +485,16 @@ const sum = (xs) => { const ys = xs.filter((x) => typeof x === "number"); return
  *  rounds), the promotion records and the audit rows, each cut to what the metrics read. */
 export function learningOf(cost, promotions, audits) {
   const runs = {};
-  for (const r of cost.runs ?? []) if (r.path !== "replay") runs[r.run_id] = { path: r.path, cost_usd: usd(r.cost_usd), learning_usd: usd(r.learning_usd), all_in_usd: usd(r.total_usd), audited: Boolean(r.audited) };
+  for (const r of cost.runs ?? []) {
+    if (r.path === "replay") continue;
+    // As GET /runs/{id} says it (learn/ledger.ts figuresOf): its follow-up rounds, its audit's shadow, its own-key check
+    // and its share of the revision that served it. The cost route's learning_usd and total_usd charge the run's own
+    // compile turns instead, which are its revision's and spread over the runs that revision serves.
+    const parts = [r.followup_usd, r.shadow_usd, r.check_usd, r.share_usd].map(usd);
+    const learning = parts.some((x) => x === null) ? null : round(parts.reduce((a, b) => a + b, 0));
+    const own = usd(r.cost_usd);
+    runs[r.run_id] = { path: r.path, cost_usd: own, learning_usd: learning, all_in_usd: own === null || learning === null ? null : round(own + learning), audited: Boolean(r.audited) };
+  }
   const all = cost.runs ?? [];
   const bill = cost.bill ?? {};
   const revisions = bill.revisions ?? [];

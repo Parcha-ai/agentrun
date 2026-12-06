@@ -189,10 +189,12 @@ test("the series' learning read: each run's settled figures by id (replays left 
   assert.equal(typeof bench.learningOf, "function", "the bench reads a series' learning from the server");
   const cost = {
     runs: [
-      { run_id: "r1", path: "agent", cost_usd: 0.004, learning_usd: 0.001, total_usd: 0.005, followup_usd: 0.001, compile_usd: 0, shadow_usd: 0, check_usd: 0, digest: null },
-      { run_id: "r4", path: "agent", cost_usd: 0.004, learning_usd: 0, total_usd: 0.004, followup_usd: 0, compile_usd: 0.006, shadow_usd: 0, check_usd: 0, digest: null },
+      { run_id: "r1", path: "agent", cost_usd: 0.004, learning_usd: 0.001, total_usd: 0.005, followup_usd: 0.001, compile_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, digest: null },
+      // The cost route's learning_usd and total_usd charge a run its own compile turns (r4's) and leave out its share of the
+      // revision that served it (r6's): the run read's figures are its follow-ups, shadow, own-key check and share.
+      { run_id: "r4", path: "agent", cost_usd: 0.004, learning_usd: 0.006, total_usd: 0.01, followup_usd: 0, compile_usd: 0.006, shadow_usd: 0, check_usd: 0, share_usd: 0, digest: null },
       { run_id: "rp", path: "replay", cost_usd: 0.001, learning_usd: 0, total_usd: 0.001, digest: "abc" },
-      { run_id: "r6", path: "workflow", cost_usd: 0.0005, learning_usd: 0.004, total_usd: 0.0045, shadow_usd: 0.003, share_usd: 0.001, check_usd: 0, digest: "abc", audited: true },
+      { run_id: "r6", path: "workflow", cost_usd: 0.0005, learning_usd: 0.003, total_usd: 0.0035, followup_usd: 0, compile_usd: 0, shadow_usd: 0.003, share_usd: 0.001, check_usd: 0, digest: "abc", audited: true },
     ],
     unknown_cost_runs: 0,
     bill: { booked_usd: 0.0215, learning_usd: 0.012, unattributed_usd: 0.002, revisions: [{ workflow: "weekly", digest: "abc", compile_usd: 0.006, check_usd: 0.002 }] },
@@ -201,7 +203,8 @@ test("the series' learning read: each run's settled figures by id (replays left 
   const audits = { audits: [{ run: "r6", shadow_run: "audit.r6", workflow: "weekly", digest: "abc", source: "shadow", agreed: true, served_cost: 0.0005, shadow_cost: 0.003, at: "t" }] };
   const read = bench.learningOf(cost, promotions, audits);
   assert.deepEqual(Object.keys(read.runs), ["r1", "r4", "r6"], "a replay serves no one: it is learning's spend, never a step");
-  assert.deepEqual(read.runs.r6, { path: "workflow", cost_usd: 0.0005, learning_usd: 0.004, all_in_usd: 0.0045, audited: true });
+  assert.deepEqual(read.runs.r6, { path: "workflow", cost_usd: 0.0005, learning_usd: 0.004, all_in_usd: 0.0045, audited: true }, "a served run carries its share of its revision's compile and check");
+  assert.deepEqual([read.runs.r4.learning_usd, read.runs.r4.all_in_usd], [0, 0.004], "the compile turn r4 asked is its revision's, not r4's");
   assert.equal(read.booked_usd, 0.0215);
   // Each compile turn on the run whose session asked it (r4's, the same money its revision's compile_usd names: once);
   // the check's replays on the server's key (the revision's) and on a run's own key (the run's).
@@ -269,7 +272,7 @@ test("the owner's correction goes as the run's grade, its words the label; a 409
     return { status: 404, body: null };
   };
   const got = await bench.correct(api, "r1", "a1", { label: "Flag over $300.", expected: { x: 1 } }, false, Date.now() + 60_000);
-  assert.deepEqual(got, { via: "grade", status: 200, kept: true, unsettled: false });
+  assert.deepEqual(got, { via: "grade", status: 200, kept: true, failed: false, unsettled: false });
   const puts = calls.filter(([m]) => m === "PUT");
   assert.equal(puts.length, 2, "graded again once the run's own end moved on");
   assert.deepEqual(puts[1][2], { correct: false, label: "Flag over $300.", source: "feedback", expected: { x: 1 } });
@@ -288,8 +291,22 @@ test("a run its learned workflow answered alone opens no round on a grade: the c
     return { status: 200, body: { state: "merged" } };
   };
   const got = await bench.correct(api, "r1", "a1", { label: "Flag over $300." }, true, Date.now() + 60_000);
-  assert.deepEqual(got, { via: "message", status: 202, kept: false, unsettled: false });
+  assert.deepEqual(got, { via: "message", status: 202, kept: false, failed: false, unsettled: false });
   assert.deepEqual(calls.find(([m, p]) => m === "POST" && p.endsWith("/messages"))[2], { content: "Flag over $300." });
+});
+
+test("a correction the server did not take (a 409 still at the deadline, any other error) stops the series: no later step runs without its lesson", async () => {
+  const api = (grade) => async (method, path) => {
+    if (method === "PUT") return grade;
+    if (path.startsWith("/agents/")) return { status: 200, body: { corrections: "", workflows: [] } };
+    return { status: 200, body: { status: "completed", state: "merged" } };
+  };
+  const late = await bench.correct(api({ status: 409, body: { error: { code: "run_learning" } } }), "r1", "a1", { label: "Flag over $300." }, false, Date.now() + 10);
+  assert.deepEqual([late.status, late.failed], [409, true]);
+  const broken = await bench.correct(api({ status: 500, body: null }), "r1", "a1", { label: "Flag over $300." }, false, Date.now() + 60_000);
+  assert.deepEqual([broken.status, broken.failed], [500, true]);
+  assert.match(bench.unsettledStop({ id: "07", learning_unsettled: false, correction: { via: "grade", status: 409, kept: false, failed: true } }), /the correction of step 07 was not taken \(grade answered 409\)/);
+  assert.equal(bench.unsettledStop({ id: "07", learning_unsettled: false, correction: { via: "grade", status: 200, kept: false } }), null, "a correction taken and not kept is a result, not a stop");
 });
 
 test("a run's learning is settled once merged or dropped and no grade's round on it runs; a check is at work while a digest's newest record replays", () => {
@@ -302,6 +319,12 @@ test("a run's learning is settled once merged or dropped and no grade's round on
   assert.equal(bench.checkRunning({ promotions: [{ digest: "a", decided: "replaying" }, { digest: "a", decided: "promote" }], serving: [] }), false);
   assert.equal(bench.checkRunning({ promotions: [], serving: [{ replaying: "b" }] }), true);
   assert.equal(bench.checkRunning(undefined), false);
+  // A check is decided at a claim or at its replay's read: the wait reads each digest's newest replaying record's replay.
+  assert.deepEqual(bench.replaysToRead({ promotions: [
+    { workflow: "w", digest: "a", decided: "replaying", replay_id: "old" }, { workflow: "w", digest: "a", decided: "hold" },
+    { workflow: "w", digest: "b", decided: "replaying", replay_id: "rb" },
+  ] }), [{ workflow: "w", digest: "b", replay_id: "rb" }]);
+  assert.deepEqual(bench.replaysToRead(undefined), []);
 });
 
 test("the bench's spend: its graders, its finished series and the live one's, an unknown cost at its cap; the server's total when that says more", () => {

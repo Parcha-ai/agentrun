@@ -42,16 +42,18 @@ Two grader names carry meaning:
      before the next. A teach or change step's run is then graded with its correction (`PUT /runs/{id}/grade`, the
      words as `label`, `correct` the graders' verdict), which appends them to `corrections.md`; a run its learned
      workflow answered alone opens no round on a grade, so the words go as a follow-up message instead. A check the
-     step's run started (the replay of a new workflow revision) is waited for, so the next step meets the workflow as
+     step's run started (the replay of a new workflow revision) is waited for, reading its replay
+     (`GET .../replays/{replay_id}`, the read that decides a finished check), so the next step meets the workflow as
      the check decided. A workflow draft waiting for its owner's OK (it calls a tool with no price) is approved by the
      owner's password session (`--no-approve` leaves it pending). A run whose learning has not settled by its
-     deadline (`--run-timeout-s`) stops its series (`hard_stop`).
+     deadline (`--run-timeout-s`), or a correction the server did not take, stops its series (`hard_stop`).
    - **off:** a fresh agent per step, learning off, no correction.
 3. **Grade each step** as the template eval grades a run: `outputVerdict` for a template with an output schema,
    `gradeDeterministic`, and an `llm` grader as a grader-agent run.
 4. **Read the series' learning** once its last step settled: `GET /agents/{id}/learning/cost` (each run's own cost,
-   learning cost, all in and path; the bill), `.../promotions` and `.../audits`. Each step's costs are the cost route's
-   settled figures.
+   learning cost's parts and path; the bill), `.../promotions` and `.../audits`. Each step's costs are those settled
+   figures as `GET /runs/{id}` says them: its learning cost is its follow-ups, audit shadow, own-key check and share of
+   the revision that served it (`share_usd`), never the compile turns its session asked, which are that revision's.
 5. **The metrics**, per series:
    - cost per run (the run's own booked cost) and its trend; all in (on: the agent's bill, every run and every piece of
      learning's work; off: its runs);
