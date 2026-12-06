@@ -615,7 +615,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   const next = turn + 1;
                   // The run booking reads the run's spend and its requests in flight itself, in place of these.
                   const answer = await rule({ ...request, key: PANE_SESSION, label: "pane", turn: next, maxTurns: null, spentUsd: 0, inFlight: [] });
-                  if (answer && "refuse" in answer) throw new Error(answer.refuse);
+                  // Refused in the rule's words, with its code and figures: the proxy tells the cap's refusal by its code,
+                  // and a CLI's policy that answers it in its client's words (agy's) names the raise from its figures.
+                  if (answer && "refuse" in answer) throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   turn = next;
