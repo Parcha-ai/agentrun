@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
@@ -107,6 +107,18 @@ export interface GeminiPolicyOptions {
   sideModels?: readonly string[];
   /** The replies agy cut off, put back into its turns' requests (interruptedReplies): its fetch must be the proxy's too. */
   replies?: InterruptedReplies;
+  /** The words a turn's request the run's spend cap refused is answered in, as the model's answer (capAnswer), from the
+   *  cap's refusal: a pane's agy, whose person reads its screen, where agy shows a refusal only inside its own error
+   *  frame ("Error 400, Message: …, Status: …, Details: []"). Absent, or undefined for a refusal: refused as any, which
+   *  a headless run ends on (turnRefusedWords). */
+  capWords?: (refusal: CapRefusalSaid) => string | undefined;
+}
+
+/** `text` as a whole answer of the model's on Gemini's API, for a request on `path`: one server-sent event on a streamed
+ *  path, else the JSON. Nothing was sent, so it bills no token. */
+export function geminiAnswer(text: string, path: string): { contentType: string; body: string } {
+  const answer = { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP", index: 0 }], usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } };
+  return path.endsWith(":streamGenerateContent") ? { contentType: "text/event-stream", body: `data: ${JSON.stringify(answer)}\r\n\r\n` } : { contentType: "application/json", body: JSON.stringify(answer) };
 }
 
 /** A host tool's name as agy offers it to its model: `mcp_`, our MCP server's name at this start, `_`, the tool's. */
@@ -788,8 +800,17 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     cut,
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
     ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
+    ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords) } : {}),
   };
 }
+
+/** A turn's request the run's cap refused, answered as the model's answer in `words` of the refusal
+ *  (ProviderPolicy.capRefusalAnswer): agy shows it as it shows any answer, its turn ends, and the person's next prompt
+ *  asks again. No words for it: refused as any. */
+const capAnswer = (words: (refusal: CapRefusalSaid) => string | undefined) => (refusal: CapRefusalSaid, request: { path: string }) => {
+  const text = words(refusal);
+  return text ? geminiAnswer(text, request.path) : undefined;
+};
 
 /** The provider agy's requests go to through the proxy. */
 export interface GeminiProvider {

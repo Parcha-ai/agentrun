@@ -1,0 +1,225 @@
+// A pane's keys from 1Password: the owner's grants (src/onepassword/grants.ts), `agentrun-secret` as the pane's tool
+// bridge finds it in a command's text (secret-command.ts), the values a command gets (pane-secrets.ts, through a claim's
+// lease over the fake at the SDK's boundary), and the bridge running it with them in its own process's environment in the
+// sandbox (runner/pane-bridge.ts), the CLI's never. The sandbox is the stand-in whose process calls run real programs on
+// this machine (workspace-fake-processes.mjs).
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fakeMaker } from "../dist/onepassword/fake.js";
+import { checkGrants, grantedTo, readGrants, SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
+import { VaultLease } from "../dist/onepassword/lease.js";
+import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
+import { SECRET_USAGE, secretAsk } from "../dist/onepassword/secret-command.js";
+import { onePasswordFixture } from "./fixtures/onepassword.mjs";
+import { scratch, serve, withEnv } from "./support.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
+
+const { startPaneBridge } = await import("../dist/runner/pane-bridge.js");
+const { runInBox } = await import("../dist/runner/pane-sh.js");
+const { sharedBox } = await import("../dist/runner/codex-attach.js");
+const { activityClock } = await import("../dist/runner/activity-clock.js");
+
+/** Claude Code's whole invocation around the model's command, as its shell prefix is handed it. */
+const claudeWrapped = (command) => `source ~/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && { shopt -u extglob; } >/dev/null 2>&1 || true && eval '${command.replace(/'/g, `'\\''`)}' < /dev/null && pwd -P >| /tmp/claude-cwd`;
+
+test("agentrun-secret is found in a command's text as pi sends it and inside Claude Code's wrapped invocation; any other use is refused with the usage", () => {
+  assert.equal(secretAsk("gh api user"), undefined);
+  assert.equal(secretAsk("echo my-agentrun-secret-notes agentrun-secrets"), undefined, "a longer word is not the command");
+  assert.deepEqual(secretAsk("agentrun-secret exec --keys GH_TOKEN -- gh api user"), { keys: ["GH_TOKEN"], ls: false });
+  assert.deepEqual(secretAsk("agentrun-secret exec --keys=A,B_2 -- curl -s x | jq . && agentrun-secret exec --keys B_2,C -- true"), { keys: ["A", "B_2", "C"], ls: false });
+  assert.deepEqual(secretAsk("agentrun-secret ls"), { keys: [], ls: true });
+  for (const listing of ["agentrun-secret ls | wc -l", "agentrun-secret ls > names.txt", "agentrun-secret ls 2>/dev/null; true", "agentrun-secret ls\nls", claudeWrapped("agentrun-secret ls"), "agentrun-secret ls        # the names granted to this agent"]) {
+    assert.deepEqual(secretAsk(listing), { keys: [], ls: true }, listing);
+  }
+  assert.deepEqual(secretAsk(claudeWrapped("agentrun-secret exec --keys GH_TOKEN -- gh api user --jq '.login'")), { keys: ["GH_TOKEN"], ls: false });
+  for (const wrong of ["agentrun-secret", "agentrun-secret exec gh", "agentrun-secret exec --keys GH_TOKEN gh", "agentrun-secret exec --keys 1BAD -- x", "agentrun-secret get GH_TOKEN", "x=$(agentrun-secret exec --keys A --)", "agentrun-secret ls --keys OPS_KEY; touch ran", "agentrun-secret ls GH_TOKEN", "agentrun-secret lsx", "agentrun-secret ls#x"]) {
+    assert.deepEqual(secretAsk(wrong), { refused: SECRET_USAGE }, wrong);
+  }
+});
+
+test("grants: each {agent, name, reference} checked in words; an agent's own grant of a name wins over one to every agent", () => {
+  const grants = checkGrants({ grants: [
+    { agent: "*", name: "GH_TOKEN", reference: "op://Shared/Sentry/credential" },
+    { agent: "triage", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" },
+    { agent: "triage", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" },
+  ] });
+  assert.deepEqual([...grantedTo(grants, "triage")], [["GH_TOKEN", "op://Panes/GitHub Token/password"], ["LINEAR_API_KEY", "op-env://envpanes01/LINEAR_API_KEY"]]);
+  assert.deepEqual([...grantedTo(grants, "other")], [["GH_TOKEN", "op://Shared/Sentry/credential"]]);
+  const refused = (body) => {
+    try {
+      checkGrants(body);
+    } catch (error) {
+      return error.extra?.fields?.map((issue) => [issue.field, issue.reason]) ?? String(error);
+    }
+    return "accepted";
+  };
+  assert.deepEqual(refused({ grants: [{ agent: "a", name: "1X", reference: "op://V/I/f" }] }), [["grants[0].name", "invalid"]]);
+  assert.deepEqual(refused({ grants: [{ agent: "a b", name: "X", reference: "op://V/I/f" }] }), [["grants[0].agent", "invalid"]]);
+  assert.deepEqual(refused({ grants: [{ agent: "a", name: "X", reference: "ghp_literal_value" }] }), [["grants[0].reference", "invalid"]], "a value is never a grant");
+  assert.deepEqual(refused({ grants: [{ agent: "a", name: "X", reference: "op://V/I/f" }, { agent: "a", name: "X", reference: "op://V/I/g" }] }), [["grants[1].name", "duplicate"]]);
+  assert.deepEqual(refused({}), [["grants", "missing"]]);
+});
+
+/** A bridge over a sandbox of real processes, with `secrets`. */
+async function bridged(t, secrets, wrap = (client) => client) {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-"));
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "op-pane-private-"));
+  t.after(() => (rmSync(root, { recursive: true, force: true }), rmSync(dir, { recursive: true, force: true })));
+  const computer = realProcesses(fakeComputer(root), root);
+  let made = 0;
+  const clock = activityClock();
+  const box = sharedBox(async () => ((made += 1), { client: wrap(computer.client), release: async () => undefined }), 60_000, clock);
+  const bridge = await startPaneBridge({ box, dir, clock, ...(secrets ? { secrets } : {}) });
+  t.after(async () => (await bridge.close(), await box.drop("the test's end")));
+  const sh = async (command) => {
+    const out = [];
+    const code = await runInBox(command, bridge.env, (data) => out.push(data), () => undefined, new AbortController().signal);
+    return { code, out: Buffer.concat(out).toString("utf8") };
+  };
+  return { sh, made: () => made, root };
+}
+
+/** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
+async function paneKeys(t, grants, events = []) {
+  const fx = onePasswordFixture(await scratch(t));
+  const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
+  const carried = [];
+  const audit = [];
+  const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
+  const secrets = paneSecrets({ agentId: "triage", settings: { get: async (key) => rows.get(key) }, lease: () => lease, carry: (values) => (events.push({ carried: [...values] }), carried.push(...values)), audit: (lines) => audit.push(...lines) });
+  return { fx, secrets, carried, audit, rows };
+}
+
+const GRANTS = [
+  { agent: "triage", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" },
+  { agent: "*", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" },
+  { agent: "someone-else", name: "OPS_KEY", reference: "op://Ops/Deploy Host/credential" },
+];
+
+test("a pane's command gets its granted keys in its own process's environment, bare or in Claude Code's invocation, pipes included; ls lists the names", async (t) => {
+  const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
+  const { sh, root } = await bridged(t, secrets);
+  const bare = await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN");
+  assert.deepEqual(bare, { code: 0, out: `${fx.values.github}\n` });
+  const piped = await sh(claudeWrapped("agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- printenv LINEAR_API_KEY | tr -d '\\n' | wc -c"));
+  assert.deepEqual(piped, { code: 0, out: `${fx.values.envLinear.length}\n` });
+  const listed = await sh("agentrun-secret ls");
+  assert.deepEqual(listed, { code: 0, out: "GH_TOKEN\nLINEAR_API_KEY\n" }, "the names granted to this agent, never another agent's");
+  assert.deepEqual(await sh("agentrun-secret ls        # the names granted to this agent"), listed, "the README's line, its comment and all");
+  const nested = await sh("agentrun-secret exec --keys GH_TOKEN -- bash -c 'agentrun-secret ls'");
+  assert.equal(nested.out, "GH_TOKEN\nLINEAR_API_KEY\n", "a bash under it has the function too");
+  // A list with arguments is refused whole, and what follows it never runs: by the bridge, and by the function itself.
+  const listArgs = await sh("agentrun-secret ls --keys OPS_KEY; touch ran");
+  assert.deepEqual(listArgs, { code: 2, out: `agentrun-secret: ${SECRET_USAGE}\n` });
+  assert.equal(existsSync(join(root, "ran")), false);
+  const inner = await sh("agentrun-secret exec --keys GH_TOKEN -- bash -c 'agentrun-secret ls \"$0\"' extra");
+  assert.equal(inner.code, 2, "the function refuses a list with arguments that only the shell sees");
+  assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear].sort(), "each value carried into the run's redactor before the command ran");
+  assert.deepEqual(audit.map((line) => [line.name, line.to, line.outcome]), [["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"]], "one line each, the first time");
+  assert.equal(process.env.GH_TOKEN === fx.values.github, false, "never in the runner's own environment");
+});
+
+test("the syntax inside a quoted string or a heredoc still asks: each name through the grant check, the union of every use in one command, granted names only, and the keys in that one command's environment alone", async (t) => {
+  const grants = [...GRANTS, { agent: "triage", name: "SENTRY_TOKEN", reference: "op-env://envpanes01/SENTRY_TOKEN" }];
+  const { fx, secrets } = await paneKeys(t, grants);
+  const { sh, made, root } = await bridged(t, secrets);
+  // Text that only names the command (an echo's quoted argument, a heredoc's body) is a use of it: a name not granted
+  // refuses the whole command, and nothing runs.
+  const quoted = await sh(`echo "agentrun-secret exec --keys OPS_KEY -- x" > quoted.txt`);
+  assert.deepEqual(quoted, { code: 2, out: "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n" });
+  const heredoc = await sh("cat > heredoc.txt <<'EOF'\nagentrun-secret exec --keys OPS_KEY -- x\nEOF");
+  assert.equal(heredoc.code, 2);
+  assert.match(heredoc.out, /^agentrun-secret: OPS_KEY is not granted/);
+  assert.equal(made(), 0, "neither ran: no sandbox was asked for");
+  assert.equal(existsSync(join(root, "quoted.txt")) || existsSync(join(root, "heredoc.txt")), false);
+  // Granted, the quoted text asks for the key as a use would: the command runs with it, and the text is written as is.
+  const granted = await sh(`echo "agentrun-secret exec --keys GH_TOKEN -- x" > quoted.txt && printenv GH_TOKEN | tr -d '\\n' | wc -c`);
+  assert.deepEqual(granted, { code: 0, out: `${fx.values.github.length}\n` });
+  assert.equal(readFileSync(join(root, "quoted.txt"), "utf8"), "agentrun-secret exec --keys GH_TOKEN -- x\n");
+  // Two uses with different keys: the command's environment holds the union of the names asked, and only those: not
+  // SENTRY_TOKEN, granted but not asked, nor another agent's OPS_KEY.
+  const names = "env | grep -E '^(GH_TOKEN|LINEAR_API_KEY|SENTRY_TOKEN|OPS_KEY)=' | cut -d= -f1 | sort";
+  const union = await sh(`agentrun-secret exec --keys GH_TOKEN -- true && agentrun-secret exec --keys LINEAR_API_KEY -- ${names}`);
+  assert.deepEqual(union, { code: 0, out: "GH_TOKEN\nLINEAR_API_KEY\n" });
+  // One name in the union not granted refuses all of it, by that name alone.
+  const mixed = await sh("agentrun-secret exec --keys GH_TOKEN -- true; agentrun-secret exec --keys OPS_KEY,LINEAR_API_KEY -- touch mixed");
+  assert.deepEqual([mixed.code, mixed.out], [2, "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n"]);
+  assert.equal(existsSync(join(root, "mixed")), false);
+  // The next command, which does not ask, has none of them: each command's environment is its own process's.
+  assert.deepEqual(await sh(names), { code: 0, out: "" });
+});
+
+test("a command's values go into the run's redactor before the sandbox is asked to start it; a refused one starts nothing", async (t) => {
+  const events = [];
+  const { fx, secrets } = await paneKeys(t, GRANTS, events);
+  const wrap = (client) => ({
+    ...client,
+    call: (method, params) => {
+      if (method === "process.start") events.push({ started: Object.keys(params.env ?? {}).sort() });
+      return client.call(method, params);
+    },
+  });
+  const { sh } = await bridged(t, secrets, wrap);
+  assert.equal((await sh("agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- true")).code, 0);
+  assert.deepEqual(events, [{ carried: [fx.values.github, fx.values.envLinear] }, { started: ["GH_TOKEN", "LINEAR_API_KEY"] }], "carried first, then started with them");
+  events.length = 0;
+  assert.equal((await sh("agentrun-secret exec --keys OPS_KEY -- true")).code, 2);
+  assert.deepEqual(events, [], "nothing carried, nothing started");
+});
+
+test("a key not granted, one 1Password refuses, a malformed use, or a pane with no keys: refused by name, and nothing runs in the sandbox", async (t) => {
+  const { fx, secrets, audit } = await paneKeys(t, GRANTS);
+  const { sh, made } = await bridged(t, secrets);
+  const other = await sh("agentrun-secret exec --keys OPS_KEY -- touch ran");
+  assert.equal(other.code, 2);
+  assert.match(other.out, /^agentrun-secret: OPS_KEY is not granted to this agent/);
+  const usage = await sh(claudeWrapped("agentrun-secret --keys GH_TOKEN gh api user"));
+  assert.equal(usage.code, 2);
+  assert.match(usage.out, /agentrun-secret exec --keys NAME\[,NAME\] -- cmd args/);
+  fx.edit((fixture, token) => (fixture.tokens[token].revoked = true));
+  const revoked = await sh("agentrun-secret exec --keys GH_TOKEN -- touch ran");
+  assert.equal(revoked.code, 2);
+  assert.match(revoked.out, /^agentrun-secret: 1Password refused GH_TOKEN \(1Password refused the connection \(.*revoked\)\): its owner checks the connection and each grant's reference in Settings → API Keys → 1Password\n$/);
+  assert.deepEqual(audit.map((line) => [line.name, line.outcome]), [["GH_TOKEN", "refused"]]);
+  assert.equal(made(), 0, "no sandbox was asked for");
+  const { sh: bare, made: bareMade } = await bridged(t, undefined);
+  const none = await bare("agentrun-secret ls");
+  assert.deepEqual([none.code, none.out], [2, "agentrun-secret: this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does\n"]);
+  assert.equal(bareMade(), 0);
+});
+
+test("the owner's grants: saved and read whole through the API, 422 in words for a bad one, none by default", async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const { api, store } = await serve(t, { runner: false });
+  assert.deepEqual((await api("GET", "/settings/secret-grants")).body, { grants: [] });
+  const saved = await api("PUT", "/settings/secret-grants", { grants: GRANTS });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.deepEqual(saved.body, { grants: GRANTS });
+  assert.deepEqual((await api("GET", "/settings/secret-grants")).body, { grants: GRANTS });
+  assert.deepEqual(await readGrants(store.settings), GRANTS);
+  const bad = await api("PUT", "/settings/secret-grants", { grants: [{ agent: "triage", name: "GH_TOKEN", reference: "a literal token" }] });
+  assert.equal(bad.status, 422);
+  assert.match(JSON.stringify(bad.body), /grants\[0\]\.reference is not a 1Password reference/);
+  assert.deepEqual(await readGrants(store.settings), GRANTS, "a refused PUT changes nothing");
+});
+
+test("a grant taken back while the claim runs reads as refused on the timeline, once; given back, granted again; a name never granted here stays off it", async (t) => {
+  const { secrets, audit, rows } = await paneKeys(t, GRANTS);
+  const lines = () => audit.map((line) => [line.name, line.outcome, line.reason ?? ""]);
+  assert.ok("env" in (await secrets.grant(["GH_TOKEN"])));
+  rows.set(SECRET_GRANTS_KEY, { grants: GRANTS.filter((grant) => grant.name !== "GH_TOKEN") });
+  const refused = await secrets.grant(["GH_TOKEN"]);
+  assert.match(refused.refused, /^GH_TOKEN is not granted to this agent/);
+  await secrets.grant(["GH_TOKEN"]);
+  assert.deepEqual(lines(), [["GH_TOKEN", "granted", ""], ["GH_TOKEN", "refused", "its grant was taken back"]], "the refusal once, not at each ask");
+  rows.set(SECRET_GRANTS_KEY, { grants: GRANTS });
+  assert.ok("env" in (await secrets.grant(["GH_TOKEN"])));
+  assert.deepEqual(lines().at(-1), ["GH_TOKEN", "granted", ""], "given back, it shows as granted again");
+  await secrets.grant(["OPS_KEY"]);
+  assert.equal(audit.length, 3, "another agent's name, never granted here, writes nothing");
+});

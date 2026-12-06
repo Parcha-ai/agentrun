@@ -221,6 +221,7 @@ import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } fr
 import type { SourceRecord } from "./mcp-sources.js";
 import { getMcpServer, listMcpServers } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
+import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
@@ -916,6 +917,8 @@ export const ROUTES: readonly Route[] = [
   { method: "PUT", pattern: /^\/workspace\/archil$/, name: "putWorkspaceArchil" },
   { method: "DELETE", pattern: /^\/workspace\/archil$/, name: "deleteWorkspaceArchil" },
   { method: "POST", pattern: /^\/workspace\/archil\/test$/, name: "testWorkspaceArchil" },
+  { method: "GET", pattern: /^\/workspace\/disk$/, name: "getWorkspaceDisk" },
+  { method: "POST", pattern: /^\/workspace\/disk$/, name: "ensureWorkspaceDisk" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/files\/(.+)$/, name: "readRunFile" },
   { method: "POST", pattern: /^\/files$/, name: "createFile", raw: true },
   { method: "GET", pattern: /^\/files$/, name: "listFiles" },
@@ -993,6 +996,9 @@ export const ROUTES: readonly Route[] = [
   // one secret-write check takes it from the owner's session alone.
   { method: "GET", pattern: /^\/settings\/mcp-servers\/oauth\/private-hosts$/, name: "getMcpPrivateHosts" },
   { method: "PUT", pattern: /^\/settings\/mcp-servers\/oauth\/private-hosts$/, name: "putMcpPrivateHosts" },
+  // The owner's grants of 1Password keys to agents' panes (onepassword/grants.ts); the PUT is a secret write as a whole.
+  { method: "GET", pattern: /^\/settings\/secret-grants$/, name: "getSecretGrants" },
+  { method: "PUT", pattern: /^\/settings\/secret-grants$/, name: "putSecretGrants" },
   { method: "GET", pattern: /^\/settings\/tools$/, name: "getToolSettings" },
   { method: "PUT", pattern: /^\/settings\/tools$/, name: "putToolSettings" },
   // The API keys a person makes for their apps (api-keys.ts): a read with any token; making and revoking one are secret
@@ -6866,6 +6872,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const learn = body.learn;
           if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
           if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
+          // `question_asked_at`: the message is the answer to the question the run asked then (pending.asked_at), or
+          // nothing. Checked in the write's turn below, against the run read there.
+          const asked = body.question_asked_at;
+          if (asked !== undefined && (typeof asked !== "string" || !asked)) throw invalid([{ field: "question_asked_at", reason: "wrong_type", message: "question_asked_at is a non-empty string when sent: the asked_at of the question the run waits on" }]);
+          if (asked !== undefined && hostFiring) throw invalid([{ field: "question_asked_at", reason: "not_allowed", message: "A message for a trigger firing is the trigger's, never a person's answer: send it without question_asked_at." }]);
           if (hostFiring) {
             // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
             // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -6880,10 +6891,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
           // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
           // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
+          // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
+          // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
+          // (412), never sent as a steer or a follow-up.
           const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
+            const now = asked === undefined ? run : await needRun(run.id);
+            if (asked !== undefined && now.questionAskedAt !== asked) {
+              const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
+              throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
+            }
             const content = await cutHeld(run.id, given, handedSecretValues(secrets));
             const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
-            return message(store, run, content, { ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}) });
+            return message(store, now, content, { ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}) });
           });
           // The run's state after the command row is written (the run view): the runner applies the steer; the client polls.
           const { status, state } = await runStatusState(run.id);
@@ -7146,6 +7165,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // account key and its region.
         const answer = await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }).finally(() => (found.name === "putWorkspaceArchil" || found.name === "deleteWorkspaceArchil" ? boxesAgain() : undefined));
         return send(res, 200, answer, { "cache-control": "no-store" });
+      }
+      case "getWorkspaceDisk":
+      case "ensureWorkspaceDisk": {
+        // The request's workspace's own disk (archil-routes.ts, workspace/workspace-disk.ts): the rules are the handler's;
+        // the dispatch names the workspace (none for a request with no header) and its agents, unarchived ones, each of
+        // which gets its folder. A request with no workspace lays out the agents that are in none.
+        const workspace = workspaceNow() ?? null;
+        const controller = new AbortController();
+        req.once("close", () => controller.abort());
+        const agentsOf = async (): Promise<string[]> => {
+          const ids: string[] = [];
+          for (const entry of await agents.list({ archived: false })) if (workspace !== null || ((await store.agents.workspace(entry.agent.id)) ?? null) === null) ids.push(entry.agent.id);
+          return ids;
+        };
+        return send(res, 200, await archilRoute(archil, found.name, { workspace: { name: workspace, agents: agentsOf }, signal: controller.signal }), { "cache-control": "no-store" });
       }
       case "listRunFiles": {
         await needRun(id);
@@ -7720,6 +7754,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         log?.(logLine("github", { condition: "github_disconnected", app_id: view.app_id, triggers_off: off }));
         return send(res, 200, { disconnected: true, triggers_off: off, note: `Delete the App itself on GitHub: ${settingsUrl}` });
       }
+      case "getSecretGrants":
+        return send(res, 200, await secretGrantsRoute(store.settings, { method: "GET" }), { "cache-control": "no-store" });
+      case "putSecretGrants":
+        return send(res, 200, await secretGrantsRoute(store.settings, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
       case "getMcpPrivateHosts":
         return send(res, 200, await privateHostsRoute(mcpServers, { method: "GET" }), { "cache-control": "no-store" });
       case "putMcpPrivateHosts":

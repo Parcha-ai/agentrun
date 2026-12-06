@@ -28,6 +28,7 @@
 // runner's user, and its commands that name a runner path are not a client's), and every line pi writes goes to every
 // client, get_state's session file path taken out. The bridge's token sits in this process's
 // private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -118,6 +119,8 @@ export const PI_PANE_EXTENSION = servePath("dist/runner/pi-pane-extension.js");
 
 export type PiAttachOptions = {
   readonly runId: string;
+  /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
+  readonly secrets?: PaneSecrets;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool call needs one and the session has
    *  none (the pane loop's makeBox, Codex's too). `lost` is told, with serve's words, when its provider is found to have
    *  lost it: the session lets it go then, so the next tool call makes a new one. */
@@ -385,7 +388,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     };
     // The bridge (pane-bridge.ts): pi's tool operations, on loopback behind their own token (pi is this process's child),
     // and its output files kept in the sandbox by keepOutput.
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput, ...(opts.secrets ? { secrets: opts.secrets } : {}) });
     stops.push(() => bridge.close());
 
     // The run's model proxy: the pane's booking admits and books each request, under the policy that admits the tools

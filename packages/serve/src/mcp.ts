@@ -17,6 +17,7 @@ import { DEFAULT_HARNESS, HARNESSES } from "./harness.js";
 import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
+import { createdRunTask, declaresTasks, TASKS_EXTENSION } from "./mcp-tasks.js";
 import { COMPUTER_INSTRUCTIONS, type ComputerToolsDeps, computerTools } from "./mcp-computers.js";
 import { type Answered, ArgumentError, type Call, type Context, id, json, MAX_ANSWER, MAX_TEXT, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, without, WRITE } from "./mcp-tool.js";
 
@@ -40,10 +41,19 @@ const UNSUPPORTED_VERSION = -32022;
 /** How long a client may keep `server/discover`'s and `tools/list`'s answers: they change only with this server's
  *  version, and are the same for every caller. */
 const CACHED = { ttlMs: 60 * 60_000, cacheScope: "public" };
-/** An MCP extension this endpoint serves (modelcontextprotocol.io/extensions): its identifier, and the settings object
- *  `capabilities.extensions` gives it. */
-type Extension = { id: string; settings: Json };
-const EXTENSIONS: readonly Extension[] = [];
+/** A JSON-RPC error a method answers with. */
+export type Failure = { error: { code: number; message: string; data?: unknown } };
+/** An MCP extension this endpoint serves to 2026-07-28 requests (modelcontextprotocol.io/extensions): its identifier,
+ *  the settings object `capabilities.extensions` gives it, the methods it adds (each with the param its Mcp-Name header
+ *  carries, if any), and its answer to one of them. `client` is the request's client capabilities. */
+export type Extension = {
+  id: string;
+  settings: Json;
+  methods: Record<string, { named?: string }>;
+  answer: (method: string, params: Json, context: Context, client: Json) => Promise<{ result: Json } | Failure>;
+};
+const EXTENSIONS: readonly Extension[] = [TASKS_EXTENSION];
+const extensionOf = (method: string): Extension | undefined => EXTENSIONS.find((extension) => Object.hasOwn(extension.methods, method));
 const MAX_BODY = 1 << 20;
 /** `runs_events`' page when the caller names no limit: small enough for a client's tool output. */
 const EVENTS_LIMIT = 100;
@@ -153,7 +163,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "runs_start", title: "Start a run", annotations: { ...WRITE, openWorldHint: true },
-    description: "Starts a run of the agent's current revision, or of `revision` (POST /v2/agents/{agent_id}/runs), and answers at once with the run, queued. Then call runs_get until its status is completed, failed or cancelled, or input_required (answer with runs_respond). An agentic run's input is {content: \"the first message\"}, or, when its definition has an input_schema (agents_list shows it), an object that schema takes: its fields by name, content among them when the schema says so; one it refuses is input_invalid, a path per field. A workflow run's is what its workflow's input schema takes. max_cost_usd caps what this run may spend.",
+    description: "Starts a run of the agent's current revision, or of `revision` (POST /v2/agents/{agent_id}/runs), and answers at once with the run, queued. Then call runs_get until its status is completed, failed or cancelled, or input_required (answer with runs_respond). An agentic run's input is {content: \"the first message\"}, or, when its definition has an input_schema (agents_list shows it), an object that schema takes: its fields by name, content among them when the schema says so; one it refuses is input_invalid, a path per field. A workflow run's is what its workflow's input schema takes. max_cost_usd caps what this run may spend. A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets the run as a task: tasks/get follows it to its answer.",
     inputSchema: {
       type: "object", required: ["agent_id", "input"],
       properties: {
@@ -164,7 +174,12 @@ export const TOOLS: Tool[] = [
         max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Optional: this run's spend cap in dollars, above 0. Absent, the agent's default (its definition's max_cost_usd), or none. A run that reaches it pauses at input_required, pending kind budget, until a person raises it." },
       },
     },
-    run: routed((args) => ({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id"]) })),
+    // A caller that declares the Tasks extension gets the run started as a task (mcp-tasks.ts); a refusal is the tool's
+    // error either way.
+    run: async (args, context) => {
+      const answer = await context.call({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id"]) });
+      return answer.status < 300 && !answer.tooBig && declaresTasks(context.client) ? createdRunTask(json(answer)) : resultOf(answer);
+    },
   },
   {
     name: "runs_get", title: "Get a run", annotations: READ,
@@ -290,38 +305,39 @@ function decoded(value: string): string | null {
 
 /** Which era a request is served in. One that names its version in `params._meta` is served at it once the transport's
  *  checks pass: the MCP-Protocol-Version header says the same, and at 2026-07-28 the client's capabilities are there,
- *  Mcp-Method is the method and a tools/call's Mcp-Name its tool. One that names none is an older client's, after its
- *  `initialize`; but one whose header says 2026-07-28 lacks the field that revision requires. */
-function eraOf(method: string, params: unknown, req: IncomingMessage): { modern: boolean } | Refusal {
+ *  Mcp-Method is the method and Mcp-Name the param it mirrors (a tools/call's tool; an extension's method's own param).
+ *  One that names none is an older client's, after its `initialize`; but one whose header says 2026-07-28 lacks the
+ *  field that revision requires. `client`: the request's client capabilities (none for an older client). */
+function eraOf(method: string, params: unknown, req: IncomingMessage): { modern: boolean; client: Json } | Refusal {
   const meta = isObject(params) && isObject(params._meta) ? params._meta : undefined;
   const declared = meta?.[VERSION_KEY];
   const asked = header(req, "mcp-protocol-version");
   if (declared === undefined) {
     if (asked !== undefined && MODERN_VERSIONS.includes(asked)) return { status: 400, code: -32602, message: `a ${asked} request names its version in params._meta["${VERSION_KEY}"]` };
-    return { modern: false };
+    return { modern: false, client: {} };
   }
   if (typeof declared !== "string") return { status: 400, code: -32602, message: `params._meta["${VERSION_KEY}"] is a string` };
   if (!PROTOCOL_VERSIONS.includes(declared)) return unsupported(declared);
   if (asked !== declared) return mismatch(asked === undefined ? "the MCP-Protocol-Version header is missing" : `the MCP-Protocol-Version header says ${asked}, the body ${declared}`);
-  if (!MODERN_VERSIONS.includes(declared)) return { modern: false };
-  if (!isObject(meta?.[CLIENT_CAPABILITIES_KEY])) return { status: 400, code: -32602, message: `params._meta["${CLIENT_CAPABILITIES_KEY}"] is required: the client's capabilities, {} for none` };
+  if (!MODERN_VERSIONS.includes(declared)) return { modern: false, client: {} };
+  const client = meta?.[CLIENT_CAPABILITIES_KEY];
+  if (!isObject(client)) return { status: 400, code: -32602, message: `params._meta["${CLIENT_CAPABILITIES_KEY}"] is required: the client's capabilities, {} for none` };
   const named = header(req, "mcp-method");
   if (named !== method) return mismatch(named === undefined ? "the Mcp-Method header is missing" : `the Mcp-Method header says ${named}, the body ${method}`);
-  if (method === "tools/call") {
+  const mirrored = method === "tools/call" ? "name" : extensionOf(method)?.methods[method]?.named;
+  if (mirrored !== undefined) {
     const name = header(req, "mcp-name");
     if (name === undefined) return mismatch("the Mcp-Name header is missing");
     const value = decoded(name);
     if (value === null) return mismatch("the Mcp-Name header's =?base64?...?= value is not Base64");
-    if (!isObject(params) || value !== params.name) return mismatch(`the Mcp-Name header says ${name}, the body ${JSON.stringify(isObject(params) ? params.name : undefined)}`);
+    if (!isObject(params) || value !== params[mirrored]) return mismatch(`the Mcp-Name header says ${name}, the body's ${mirrored} ${JSON.stringify(isObject(params) ? params[mirrored] : undefined)}`);
   }
-  return { modern: true };
+  return { modern: true, client };
 }
 
-/** This endpoint's capabilities. `extensions` is the 2026-07-28 field; an `initialize` answer carries it only once
- *  there is one, as SDKs negotiate extensions over the older handshake too. */
+/** This endpoint's capabilities, its extensions among them at 2026-07-28 (none is negotiated over `initialize`). */
 function capabilities(modern: boolean): Json {
-  const extensions = Object.fromEntries(EXTENSIONS.map((extension) => [extension.id, extension.settings]));
-  return { tools: { listChanged: false }, ...(modern || EXTENSIONS.length > 0 ? { extensions } : {}) };
+  return { tools: { listChanged: false }, ...(modern ? { extensions: Object.fromEntries(EXTENSIONS.map((extension) => [extension.id, extension.settings])) } : {}) };
 }
 
 /** GET /llms.txt: what this server is, for a coding agent, without a credential. The text is the repository's
@@ -375,9 +391,21 @@ export function mcpEndpoint({ route, authorized, authFailed, version, computers 
 
   const serverInfo = { name: "agentrun-serve", title: "AgentRun Server", version };
 
+  /** What a tool or an extension's method answering `req` works with. */
+  function contextOf(req: IncomingMessage, requestId: string, client: Json): Context {
+    const context: Context = {
+      call: (call, limit) => dispatch(call, req, requestId, limit),
+      tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
+      client, origin: ownOrigin(req), version, requestId,
+    };
+    return context;
+  }
+
   /** One JSON-RPC request's result, or its error. `modern`: a 2026-07-28 request, which has no `initialize` or `ping`
-   *  and has `server/discover`. */
-  async function handle(method: string, params: unknown, req: IncomingMessage, requestId: string, modern: boolean): Promise<{ result: Json } | { error: { code: number; message: string } }> {
+   *  and has `server/discover` and the extensions' methods; `client`, its client capabilities. */
+  async function handle(method: string, params: unknown, req: IncomingMessage, requestId: string, modern: boolean, client: Json): Promise<{ result: Json } | Failure> {
+    const extension = modern ? extensionOf(method) : undefined;
+    if (extension) return extension.answer(method, isObject(params) ? params : {}, contextOf(req, requestId, client), client);
     switch (method) {
       case "initialize": {
         if (modern) break;
@@ -397,10 +425,9 @@ export function mcpEndpoint({ route, authorized, authFailed, version, computers 
         if (!isObject(params) || typeof params.name !== "string") return { error: { code: -32602, message: "tools/call takes {name, arguments}" } };
         const tool = tools.find((t) => t.name === params.name);
         if (!tool) return { error: { code: -32602, message: `no tool ${params.name}: tools/list names them` } };
-        const context: Context = { call: (call, limit) => dispatch(call, req, requestId, limit), origin: ownOrigin(req), version, requestId };
         try {
           if (params.arguments !== undefined && !isObject(params.arguments)) throw new ArgumentError("arguments", "wrong_type", "arguments is an object");
-          return { result: await tool.run((params.arguments as Json | undefined) ?? {}, context) };
+          return { result: await tool.run((params.arguments as Json | undefined) ?? {}, contextOf(req, requestId, client)) };
         } catch (error) {
           // An argument the tool cannot take is the tool's error, as the protocol asks, in the routes' own 422 shape.
           if (!(error instanceof ArgumentError)) throw error;
@@ -409,7 +436,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version, computers 
         }
       }
     }
-    const offered = modern ? "server/discover, tools/list and tools/call" : "initialize, ping, tools/list and tools/call";
+    const offered = modern ? ["server/discover, tools/list", ...EXTENSIONS.flatMap((extension) => Object.keys(extension.methods))].join(", ") + " and tools/call" : "initialize, ping, tools/list and tools/call";
     return { error: { code: -32601, message: `no method ${method} here: this server offers ${offered}` } };
   }
 
@@ -460,10 +487,11 @@ export function mcpEndpoint({ route, authorized, authFailed, version, computers 
     if (rpcId === null) return reply(res, 400, rpcError(null, -32600, "a request's id is a string or a number"));
     const era = eraOf(message.method, message.params, req);
     if ("status" in era) return refuse(res, rpcId, era);
-    const answered = await handle(message.method, message.params, req, requestId, era.modern);
+    const answered = await handle(message.method, message.params, req, requestId, era.modern, era.client);
     if (!era.modern) return reply(res, 200, { jsonrpc: "2.0", id: rpcId, ...answered });
-    // At 2026-07-28 a method this server lacks is 404, and every result says it is complete and names this server.
-    if ("error" in answered) return reply(res, answered.error.code === -32601 ? 404 : 200, { jsonrpc: "2.0", id: rpcId, ...answered });
+    // At 2026-07-28 a method this server lacks is 404 and a capability the client did not declare 400, and every result
+    // says it is complete (a tool's result that is a task says so itself, resultType "task") and names this server.
+    if ("error" in answered) return reply(res, answered.error.code === -32601 ? 404 : answered.error.code === -32021 ? 400 : 200, { jsonrpc: "2.0", id: rpcId, ...answered });
     const { result } = answered;
     return reply(res, 200, { jsonrpc: "2.0", id: rpcId, result: { resultType: "complete", ...result, _meta: { ...(isObject(result._meta) ? result._meta : {}), [SERVER_INFO_KEY]: serverInfo } } });
   };
