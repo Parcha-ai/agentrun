@@ -183,10 +183,12 @@ test("on: computers_start takes the first pick, and when it is at capacity lets 
   assert.equal(typeof listed.computers[0].until, "string");
 
   const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
-  assert.deepEqual([released.id, released.released], [got.id, true], JSON.stringify(released));
+  assert.deepEqual(released, { id: got.id, released: true, run_status: "cancelled" }, `the release answers its run ended, never the "queued" an unstarted hold reads: ${JSON.stringify(released)}`);
+  const ended = (await server.api("GET", `/runs/${got.id}`)).body;
+  assert.deepEqual([ended.status, ended.computer?.held?.state], ["cancelled", "released"], `the run itself ended, no run row left queued: ${JSON.stringify(ended)}`);
   assert.deepEqual((await mcp.tool("computers_list", {})).structuredContent.computers, [], "a released computer is not listed");
   const again = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
-  assert.equal(again.released, true, "a second release answers released too");
+  assert.deepEqual(again, { id: got.id, released: true, run_status: "cancelled" }, "a second release answers released too");
   for (let at = Date.now(); !seam.released.includes(got.id) && Date.now() - at < 30_000;) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(seam.released.includes(got.id), "the claim let the computer go");
 });
@@ -298,6 +300,43 @@ function shotServer(bytes, chunk) {
 }
 const callTool = () => computerTools({ providers: () => fauxComputers().kinds.PROVIDERS, table: tableNow(), now: () => new Date() }).find((tool) => tool.name === "computers_call");
 
+/** computers_release over a server whose run-1 reads `reads` in turn (its last repeated) after the release's POST. */
+function releaseServer(reads) {
+  const calls = [];
+  let read = 0;
+  const answer = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const call = async ({ method, path }) => {
+    calls.push(`${method} ${path}`);
+    if (method === "POST" && path === "/runs/run-1/computer/release") return answer(200, { held: { state: "released" } });
+    assert.equal(`${method} ${path}`, "GET /runs/run-1");
+    return answer(200, { run_id: "run-1", ...reads[Math.min(read++, reads.length - 1)] });
+  };
+  return { calls, context: { call, origin: "http://serve.test", version: "0", requestId: "req_test" } };
+}
+const releaseTool = (timing) => computerTools({ providers: () => fauxComputers().kinds.PROVIDERS, table: tableNow(), now: () => new Date(), timing }).find((tool) => tool.name === "computers_release");
+const RELEASED = (status) => ({ status, computer: { kind: "desktop", provider: "faux-desktop", held: { state: "released" } } });
+
+test("computers_release: once the hold reads released, the run is read until it ended, and the answer is its status then", async () => {
+  const server = releaseServer([RELEASED("queued"), RELEASED("queued"), RELEASED("cancelled")]);
+  const result = await releaseTool({ pollMs: 5 }).run({ id: "run-1" }, server.context);
+  assert.deepEqual(result.structuredContent, { id: "run-1", released: true, run_status: "cancelled" }, JSON.stringify(result));
+  assert.equal(server.calls.filter((one) => one === "GET /runs/run-1").length, 3, "read until the run ended");
+});
+
+test("computers_release: a released hold whose run has not ended in time answers released with the status it reads, not an error", async () => {
+  const server = releaseServer([RELEASED("queued")]);
+  const result = await releaseTool({ pollMs: 5, releaseMs: 30 }).run({ id: "run-1" }, server.context);
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  assert.deepEqual(result.structuredContent, { id: "run-1", released: true, run_status: "queued" });
+});
+
+test("computers_release: a hold that never reads released is refused as not released", async () => {
+  const server = releaseServer([{ status: "queued", computer: { kind: "desktop", provider: "faux-desktop", held: { state: "waiting" } } }]);
+  const result = await releaseTool({ pollMs: 5, releaseMs: 30 }).run({ id: "run-1" }, server.context);
+  assert.equal(result.isError, true, JSON.stringify(result));
+  assert.equal(result.structuredContent.error.code, "computer_not_released");
+});
+
 test("computers_call: a screen shot bigger than its first answer is read whole with screen.read and answered as one image; one over the limit is refused in words", async () => {
   const bytes = Buffer.from(Array.from({ length: 10 }, (_, i) => i + 1));
   const server = shotServer(bytes, 4);
@@ -346,7 +385,7 @@ test("on a server with no model key: computers_start holds a Docker sandbox (the
   assert.deepEqual([got.provider, got.kind, got.why], ["docker", "sandbox", "named"], JSON.stringify(got));
   const listed = (await mcp.tool("computers_call", { id: got.id, method: "files.list", params: { path: "/workspace" } })).structuredContent;
   assert.equal(listed.ok, true, JSON.stringify(listed));
-  assert.equal((await mcp.tool("computers_release", { id: got.id })).structuredContent.released, true);
+  assert.deepEqual((await mcp.tool("computers_release", { id: got.id })).structuredContent, { id: got.id, released: true, run_status: "cancelled" });
   for (let at = Date.now(); !released.includes(got.id) && Date.now() - at < 30_000;) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(released.includes(got.id), "the claim let the sandbox go");
 });
