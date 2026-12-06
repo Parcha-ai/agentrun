@@ -85,8 +85,7 @@ import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
-import { isWorkflowRevision } from "./workflow-loop.js";
+import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
@@ -1480,8 +1479,24 @@ export interface ChildLoopsOptions {
   readonly tracing?: Promise<GenAiTracing | undefined>;
 }
 
-/** The node and module a run's process starts with. */
-export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
+/** The most a run's process's young generation holds, in MiB per semi-space (V8's --max-semi-space-size). V8 sizes it from
+ *  the heap limit, 32 MiB a semi-space on a 2 GB host, and grows it to that while the process loads its modules, then
+ *  keeps it: about 58 MiB of a pi run's 150 MiB of private memory at its first turn, empty between collections. At 4 MiB
+ *  that is about 55 MiB less, its start about the same, a light step's cpu the same and a step that allocates a lot (16 KiB
+ *  of streamed text) about 11% more (measured on the faux model in a 2 GB, 1 vCPU scope). AGENTRUN_RUN_SEMI_SPACE_MIB (a
+ *  whole number, 1 to 64) sets another size. */
+export const RUN_SEMI_SPACE_MIB = 4;
+export const RUN_SEMI_SPACE_ENV = "AGENTRUN_RUN_SEMI_SPACE_MIB";
+
+/** The semi-space size `env` names (RUN_SEMI_SPACE_ENV), else RUN_SEMI_SPACE_MIB: a value that is not a whole number from 1
+ *  to 64 is not read. */
+export function runSemiSpaceMib(env: NodeJS.ProcessEnv = process.env): number {
+  const given = env[RUN_SEMI_SPACE_ENV]?.trim();
+  return given && /^\d+$/.test(given) && Number(given) >= 1 && Number(given) <= 64 ? Number(given) : RUN_SEMI_SPACE_MIB;
+}
+
+/** The node and module a run's process starts with, its young generation capped (runSemiSpaceMib). */
+export const childArgv = (env: NodeJS.ProcessEnv = process.env): string[] => [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,
