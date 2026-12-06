@@ -21,6 +21,7 @@
 import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys, Settings } from "../store/store.js";
+import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
 import { archilApiKey } from "./archil-key.js";
@@ -92,6 +93,10 @@ export interface ArchilClaim {
   readonly image: ArchilImage;
   /** The run's mount credential's token, minted the first time a mount asks (once per claim), held in memory only. */
   token(): Promise<string>;
+  /** EXPERIMENTAL. A pane's folder on this disk (wt/<pane>) handed over from a dead box (folder-takeover.ts): FolderHeld
+   *  when its holder is live or its box is not confirmed gone, and nothing is revoked. Optional: a claim of another
+   *  making has none. */
+  takeOverFolder?(folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal): Promise<FolderTakeover>;
   /** Removes the run's mount credential at Archil by its identifier (the computer's release, the run's end). Idempotent:
    *  none minted, or removed already, is nothing to do. */
   revoke(): Promise<void>;
@@ -277,7 +282,13 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   };
   options.signal.addEventListener("abort", lost, { once: true });
   if (options.signal.aborted) lost();
+  // The takeover's calls ask for the key as every other call does: none once the claim's keys are released.
+  const takeOverControl = { ...control, key: () => {
+    if (released) throw new Error(RELEASED);
+    return apiKey;
+  } };
   return {
+    takeOverFolder: (folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal) => takeOverFolder({ control: takeOverControl, diskId: chosen.diskId, folder, boxGone, ...(signal ? { signal } : {}) }),
     disk,
     diskKind: chosen.kind,
     region: settings.region,
