@@ -337,6 +337,27 @@ test("computers_release: a hold that never reads released is refused as not rele
   assert.equal(result.structuredContent.error.code, "computer_not_released");
 });
 
+test("computers_call: an exec.run that names no timeoutMs is sent with EXEC_MS (the computer refuses one without); one it names, and other methods' params, go as given", async () => {
+  const { EXEC_MS, EXEC_MAX_MS } = await import("../dist/mcp-computers.js");
+  assert.deepEqual([EXEC_MS, EXEC_MAX_MS], [120_000, 1_785_000]);
+  const sent = [];
+  const context = { call: async ({ body }) => (sent.push(body), { status: 200, headers: {}, bytes: Buffer.from(JSON.stringify({ ok: true, value: {} })), tooBig: false }), origin: "http://serve.test", version: "0", requestId: "req_test" };
+  const argv = ["sh", "-c", "true"];
+  await callTool().run({ id: "run-1", method: "exec.run", params: { argv } }, context);
+  await callTool().run({ id: "run-1", method: "exec.run", params: { argv, timeoutMs: 5_000 } }, context);
+  await callTool().run({ id: "run-1", method: "exec.run" }, context);
+  await callTool().run({ id: "run-1", method: "files.list", params: { path: "/" } }, context);
+  await callTool().run({ id: "run-1", method: "process.start", params: { argv } }, context);
+  assert.deepEqual(sent, [
+    { method: "exec.run", params: { argv, timeoutMs: EXEC_MS } },
+    { method: "exec.run", params: { argv, timeoutMs: 5_000 } },
+    { method: "exec.run", params: { timeoutMs: EXEC_MS } },
+    { method: "files.list", params: { path: "/" } },
+    { method: "process.start", params: { argv } },
+  ]);
+  assert.match(callTool().description, new RegExp(`timeoutMs is ${EXEC_MS} when left out, at most ${EXEC_MAX_MS}`));
+});
+
 test("computers_call: a screen shot bigger than its first answer is read whole with screen.read and answered as one image; one over the limit is refused in words", async () => {
   const bytes = Buffer.from(Array.from({ length: 10 }, (_, i) => i + 1));
   const server = shotServer(bytes, 4);

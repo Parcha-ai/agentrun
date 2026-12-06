@@ -13,6 +13,7 @@
 // names none, and a call of one is answered as a tool it does not have.
 import { setTimeout as sleep } from "node:timers/promises";
 import { type ComputerSettingKind, type ProviderEntry, type RoutePick, type RouteRow, routeComputer } from "@parcha/agentrun-computer";
+import { CALL_GRACE_MS, CALL_MAX_MS } from "./computer-channel.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { ArgumentError, type Context, id, json, MAX_TEXT, optionalText, ownResult, READ, resultOf, RUN_ID, text, type Tool } from "./mcp-tool.js";
 import { isObject, type Json } from "./validate.js";
@@ -38,6 +39,10 @@ export const MAX_TRIES = 3;
 export const RELEASE_MS = 30_000;
 const END_MS = 15_000;
 const POLL_MS = 1_000;
+/** An exec.run's timeoutMs when its call names none (the computer refuses an exec.run without one), and the longest one
+ *  whose answer comes back: the longest call less the time its answer is given on top (callBudgetMs). */
+export const EXEC_MS = 120_000;
+export const EXEC_MAX_MS = CALL_MAX_MS - CALL_GRACE_MS;
 
 /** The label every computers_start run carries, which computers_list finds them by. */
 export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as const;
@@ -296,7 +301,7 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/runs/{id}/computer/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs} (its stdout and stderr as text when they are UTF-8); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends the computer one protocol call (POST /v2/runs/{id}/computer/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out, at most ${EXEC_MAX_MS}: longer work is process.start); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -309,7 +314,10 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
         const runId = text(args, "id");
         const method = text(args, "method");
         if (args.params !== undefined && !isObject(args.params)) throw new ArgumentError("params", "wrong_type", "params is an object");
-        const answer = await context.call({ method: "POST", path: `/runs/${id(runId)}/computer/call`, body: { method, ...(args.params === undefined ? {} : { params: args.params }) } });
+        // The computer refuses an exec.run that names no timeoutMs: one left out is EXEC_MS.
+        const given = isObject(args.params) ? args.params : undefined;
+        const params = method === "exec.run" && given?.timeoutMs === undefined ? { ...given, timeoutMs: EXEC_MS } : args.params;
+        const answer = await context.call({ method: "POST", path: `/runs/${id(runId)}/computer/call`, body: { method, ...(params === undefined ? {} : { params }) } });
         if (answer.status >= 400 || answer.tooBig) return resultOf(answer);
         const body = json(answer);
         if (method === "screen.shot" && body.ok !== false && isObject(body.value) && body.value.eof === false) return wholeShot(context, runId, body);
