@@ -264,6 +264,7 @@ import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJ
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadedFile, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
 import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
+import { diskFilePath, LISTED_BY_DEFAULT } from "./workspace-disk-files.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
@@ -910,6 +911,11 @@ export const ROUTES: readonly Route[] = [
   { method: "PUT", pattern: /^\/workspace\/archil$/, name: "putWorkspaceArchil" },
   { method: "DELETE", pattern: /^\/workspace\/archil$/, name: "deleteWorkspaceArchil" },
   { method: "POST", pattern: /^\/workspace\/archil\/test$/, name: "testWorkspaceArchil" },
+  { method: "GET", pattern: /^\/workspace\/disk$/, name: "getWorkspaceDisk" },
+  { method: "POST", pattern: /^\/workspace\/disk$/, name: "ensureWorkspaceDisk" },
+  { method: "GET", pattern: /^\/workspace\/disk\/files$/, name: "listWorkspaceDiskFiles" },
+  { method: "GET", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "readWorkspaceDiskFile" },
+  { method: "PUT", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "writeWorkspaceDiskFile" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/files\/(.+)$/, name: "readRunFile" },
   { method: "POST", pattern: /^\/files$/, name: "createFile", raw: true },
   { method: "GET", pattern: /^\/files$/, name: "listFiles" },
@@ -7139,6 +7145,68 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // account key and its region.
         const answer = await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }).finally(() => (found.name === "putWorkspaceArchil" || found.name === "deleteWorkspaceArchil" ? boxesAgain() : undefined));
         return send(res, 200, answer, { "cache-control": "no-store" });
+      }
+      case "getWorkspaceDisk":
+      case "ensureWorkspaceDisk": {
+        // The request's workspace's own disk (archil-routes.ts, workspace/workspace-disk.ts): the rules are the handler's;
+        // the dispatch names the workspace (none for a request with no header) and its agents, unarchived ones, each of
+        // which gets its folder. A request with no workspace lays out the agents that are in none.
+        const workspace = workspaceNow() ?? null;
+        const controller = new AbortController();
+        req.once("close", () => controller.abort());
+        const agentsOf = async (): Promise<string[]> => {
+          const ids: string[] = [];
+          for (const entry of await agents.list({ archived: false })) if (workspace !== null || ((await store.agents.workspace(entry.agent.id)) ?? null) === null) ids.push(entry.agent.id);
+          return ids;
+        };
+        return send(res, 200, await archilRoute(archil, found.name, { workspace: { name: workspace, agents: agentsOf }, signal: controller.signal }), { "cache-control": "no-store" });
+      }
+      case "listWorkspaceDiskFiles": {
+        // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
+        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files.
+        const under = url.searchParams.get("under");
+        const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
+        const files: { path: string }[] = [];
+        let deep = false;
+        for (const root of roots) {
+          const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
+          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })));
+          deep ||= walked.deep;
+        }
+        files.sort((a, b) => a.path.localeCompare(b.path));
+        return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
+      }
+      case "readWorkspaceDiskFile": {
+        // A Workspace over the path's first folder (an Archil workspace's root is a folder, never the disk's root): a file
+        // at the root itself is none, since the root holds its folders only.
+        const rel = diskFilePath(first!, false);
+        const cut = rel.indexOf("/");
+        if (cut < 0) throw new ApiError("not_found", "no such file");
+        return sendWorkspaceFile(req, res, url, await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
+      }
+      case "writeWorkspaceDiskFile": {
+        // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
+        // last one wins.
+        // A workspace with no disk is 404 before the path's rules are said, as a read's is.
+        await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
+        const rel = diskFilePath(first!, true);
+        const cut = rel.indexOf("/");
+        const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
+        // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
+        let bytes: Buffer;
+        if (String(req.headers["content-type"] ?? "").startsWith("application/json")) {
+          const body = await bodyOf(req);
+          const issues = unknownFields(body, BODY_FIELDS.writeWorkspaceDiskFile);
+          if (typeof (body as { content?: unknown } | null)?.content !== "string") issues.push({ field: "content", reason: "missing", message: "a JSON body is { content }: the file's text" });
+          if (issues.length) throw invalid(issues);
+          bytes = Buffer.from((body as { content: string }).content, "utf8");
+        } else bytes = await bytesOf(req);
+        await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
+          throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+        });
+        const written = await entryAt(disk, rel.slice(cut + 1));
+        if (written?.kind !== "file") throw new ApiError("not_found", "no such file");
+        return send(res, 200, viewOf(rel, written), { "cache-control": "no-store" });
       }
       case "listRunFiles": {
         await needRun(id);

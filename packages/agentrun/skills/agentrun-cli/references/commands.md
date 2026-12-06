@@ -585,6 +585,46 @@ Route: `PUT /files/{file_id}`.
 - `--body JSON|@FILE|-` (application/octet-stream, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/octet-stream; any other than JSON is sent as given.
 
+## fs
+
+### `agentrun fs cat PATH`
+
+EXPERIMENTAL: one file of the workspace's own disk, raw.
+
+Route: `GET /workspace/disk/files/{path}`. It prints the answer's bytes as they are. PATH keeps its slashes.
+
+- `--download INTEGER` (integer): `1` forces a download.
+
+### `agentrun fs disk`
+
+EXPERIMENTAL: the workspace's own Archil disk, once it is made.
+
+Route: `GET /workspace/disk`.
+
+### `agentrun fs ls`
+
+EXPERIMENTAL: files on the workspace's own disk.
+
+Route: `GET /workspace/disk/files`.
+
+- `--under STRING` (string): A folder of the disk to list instead of `desk/` and `agents/`, from its root.
+
+### `agentrun fs setup`
+
+EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again.
+
+Route: `POST /workspace/disk`.
+
+### `agentrun fs write PATH`
+
+EXPERIMENTAL: write one file under desk/ or an agent's folder.
+
+Route: `PUT /workspace/disk/files/{path}`. PATH keeps its slashes.
+
+- `--content STRING` (string, required): The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON.
+- `--body JSON|@FILE|-` (application/json, application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any other than JSON is sent as given.
+
 ## harness
 
 ### `agentrun harness install HARNESS`
