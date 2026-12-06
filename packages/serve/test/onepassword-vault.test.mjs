@@ -8,7 +8,8 @@ import { test } from "node:test";
 import { AuthExpiredError, RateLimitExceededError } from "@1password/sdk";
 import { fakeMaker } from "../dist/onepassword/fake.js";
 import { looksLikeRef, parseRef } from "../dist/onepassword/refs.js";
-import { failureOf, VaultFailure, vaultReader } from "../dist/onepassword/vault.js";
+import { checkVaultToken } from "../dist/onepassword/check.js";
+import { FAKE_ENV, failureOf, VaultFailure, vaultReader } from "../dist/onepassword/vault.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { scratch } from "./support.mjs";
 
@@ -53,6 +54,12 @@ test("references resolve by name (any case) or ID, with a section; each one that
     "op://Panes/GitHub Token/API/token",
     "op://Shared/Sentry/credential",
     "op://Panes/Linear/credential?attribute=id",
+    "op://Panes/Linear/credential?attribute=type",
+    "op://Panes/Linear/username?attribute=purpose",
+    "op://Panes/Linear/username?attribute=type",
+    "op://Panes/Linear/credential?attribute=otp",
+    "op://Panes/Linear/one-time password?attribute=otp",
+    "op://Panes/Linear/credential?ssh-format=openssh",
     "op://Ops/Deploy Host/credential",
     "op://Panes/Nope/credential",
     "op://Panes/Linear/nope",
@@ -66,6 +73,13 @@ test("references resolve by name (any case) or ID, with a section; each one that
     "op://Panes/GitHub Token/API/token": { value: fx.values.sectioned },
     "op://Shared/Sentry/credential": { value: fx.values.shared },
     "op://Panes/Linear/credential?attribute=id": { value: "credential" },
+    "op://Panes/Linear/credential?attribute=type": { value: "concealed" },
+    "op://Panes/Linear/username?attribute=purpose": { value: "USERNAME" },
+    "op://Panes/Linear/username?attribute=type": { value: "text" },
+    // A query the fake can't answer as 1Password does is refused in the SDK's words, never answered with the value.
+    "op://Panes/Linear/credential?attribute=otp": { refused: "?attribute=otp reads a one-time password field, and this field is not one" },
+    "op://Panes/Linear/one-time password?attribute=otp": { refused: "1Password could not make the one-time code" },
+    "op://Panes/Linear/credential?ssh-format=openssh": { refused: "?ssh-format reads an SSH key field, and this field is not one" },
     // A vault the token can't read is not found, as 1Password answers a service account.
     "op://Ops/Deploy Host/credential": { refused: "no vault of that name or ID that the service account can read" },
     "op://Panes/Nope/credential": { refused: "no item of that name or ID in the vault" },
@@ -120,4 +134,16 @@ test("a reader signs in once and keeps its client; a failure drops it, so a toke
   fx.edit((f, token) => void delete f.tokens[token].revoked);
   assert.deepEqual(Object.fromEntries(await reader.resolve(refs("op://Panes/Linear/credential"))), { "op://Panes/Linear/credential": { value: fx.values.linear } });
   assert.equal(signIns, 2, "the failed client was dropped, and the next read signed in again");
+});
+
+test("a check whose stop was already given asks 1Password nothing and answers at once, not checked", async (t) => {
+  const fx = onePasswordFixture(await scratch(t));
+  const env = { [FAKE_ENV]: fx.path };
+  assert.equal((await checkVaultToken(fx.token, env)).state, "accepted");
+  // An aborted signal never fires its listener again: without the early answer, a stalled read would wait out the limit.
+  fx.edit((f) => void (f.down = true));
+  const started = Date.now();
+  const stopped = await checkVaultToken(fx.token, env, 60_000, AbortSignal.abort());
+  assert.deepEqual([stopped.state, stopped.reason], ["not_checked", "the check was stopped before 1Password was asked"]);
+  assert.ok(Date.now() - started < 5_000);
 });

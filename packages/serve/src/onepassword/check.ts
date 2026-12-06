@@ -15,6 +15,8 @@ export const VAULT_CHECK_MS = 15_000;
 export async function checkVaultToken(token: string, env: NodeJS.ProcessEnv, ms = VAULT_CHECK_MS, stop?: AbortSignal, name = "this token"): Promise<CheckOutcome> {
   const at = new Date().toISOString();
   const reader = vaultReader(token, await makerFor(env));
+  // A stop already given (the server stopping) checks nothing: an aborted signal never fires its listener again.
+  if (stop?.aborted) return { state: "not_checked", reason: "the check was stopped before 1Password was asked", at };
   const signal = stop ? AbortSignal.any([AbortSignal.timeout(ms), stop]) : AbortSignal.timeout(ms);
   const late = new Promise<"late">((resolve) => signal.addEventListener("abort", () => resolve("late"), { once: true }));
   try {
