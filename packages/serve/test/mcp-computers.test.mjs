@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { readBackOf } from "@parcha/agentrun-computer";
+import { PROVIDERS, readBackOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -214,6 +214,41 @@ test("on: a named provider is tried alone: at capacity, the start fails naming i
   assert.deepEqual(runs.map((one) => one.status), ["failed"]);
 });
 
+test("on: computers_start with an idempotency_key, retried, answers the computer the first call got and makes no new run; another computer under the key is refused; once it is let go, the key starts none", { timeout: 240_000 }, async (t) => {
+  const root = await scratch(t);
+  const seam = claimSeam(root, { full: ["faux-dial"] });
+  const { server, mcp } = await onServer(t, { seam });
+  const runs = async () => (await server.api("GET", "/runs?label=agentrun.mcp:computer")).body.runs.length;
+
+  const first = (await mcp.tool("computers_start", { kind: "desktop", minutes: 5, idempotency_key: "job-42" })).structuredContent;
+  assert.deepEqual(first.tried.map((one) => [one.provider, one.outcome === "up" ? "up" : one.code]), [["faux-dial", "computer_unavailable"], ["faux-desktop", "up"]], JSON.stringify(first));
+  assert.equal(await runs(), 2);
+
+  const again = (await mcp.tool("computers_start", { kind: "desktop", minutes: 5, idempotency_key: "job-42" })).structuredContent;
+  assert.deepEqual([again.id, again.provider, again.why], [first.id, "faux-desktop", "replayed"], JSON.stringify(again));
+  assert.deepEqual(again.tried.map((one) => [one.provider, one.run_id]), first.tried.map((one) => [one.provider, one.run_id]), "the first call's runs, read in its order");
+  assert.equal(await runs(), 2, "no new run");
+  assert.deepEqual(seam.opened, { "faux-desktop": 1 }, "no new computer");
+
+  const other = await mcp.tool("computers_start", { kind: "sandbox", idempotency_key: "job-42" }, { ok: false });
+  assert.equal(other.structuredContent.error.code, "idempotency_mismatch", JSON.stringify(other.structuredContent));
+  assert.match(other.structuredContent.error.message, /started a desktop on faux-dial, not a sandbox computer/);
+  const isolated = await mcp.tool("computers_start", { kind: "desktop", isolation: "vm", idempotency_key: "job-42" }, { ok: false });
+  assert.equal(isolated.structuredContent.error.code, "idempotency_mismatch", "a faux computer is isolated by nothing: the first call's needs were others");
+  assert.match(isolated.structuredContent.error.message, /not a desktop computer, isolated by vm or more/);
+
+  assert.equal((await mcp.tool("computers_release", { id: first.id })).structuredContent.released, true);
+  const gone = await mcp.tool("computers_start", { kind: "desktop", minutes: 5, idempotency_key: "job-42" }, { ok: false });
+  assert.equal(gone.structuredContent.error.code, "computer_unavailable", JSON.stringify(gone.structuredContent));
+  assert.match(gone.structuredContent.error.message, /let go, or never came up.*A new key starts another/);
+  assert.equal(await runs(), 2, "still no new run");
+
+  const fresh = (await mcp.tool("computers_start", { kind: "desktop", minutes: 5, idempotency_key: "job-43" })).structuredContent;
+  assert.notEqual(fresh.id, first.id, "a new key starts another");
+  assert.equal(await runs(), 4);
+  await mcp.tool("computers_release", { id: fresh.id });
+});
+
 /** computers_start over a scripted server (the tool's context.call): each run's reads follow `script[provider]`, a list of
  *  the run's reads in turn (its last repeated); a release and a cancel are recorded, and a cancel ends the run. */
 function scripted(script) {
@@ -280,6 +315,88 @@ test("computers_start: a run whose end could not be read stops the fallback: no 
   assert.equal(error.details.id, "run-1");
   assert.deepEqual(error.details.tried.map((one) => [one.provider, one.left]), [["faux-dial", "the store is not answering"]]);
   assert.equal(server.calls.filter((one) => one === "POST /runs").length, 1, `one run made, no other provider tried: ${JSON.stringify(server.calls)}`);
+});
+
+/** The tools over the computer package's own providers (their descriptors' GPUs and isolation), with a scripted server
+ *  whose Settings view says each of `ready` is ready for a sandbox, and whose runs read `script[provider]` in turn. */
+function needsServer(script, ready = ["daytona", "e2b", "modal"]) {
+  const calls = [];
+  const bodies = [];
+  const runs = new Map();
+  const answer = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const call = async ({ method, path, body }) => {
+    calls.push(`${method} ${path}`);
+    if (path === "/computers") return answer(200, { kinds: [{ kind: "sandbox", providers: ready.map((id) => ({ id, ready: true, runs_refused: null })) }] });
+    if (method === "POST" && path === "/runs") {
+      bodies.push(body);
+      const run = { id: `run-${runs.size + 1}`, computer: body.definition.computer, reads: 0 };
+      runs.set(run.id, run);
+      return answer(202, { run_id: run.id });
+    }
+    const [, runId] = path.match(/^\/runs\/([^/]+)/);
+    const run = runs.get(runId);
+    const reads = script[run.computer.provider];
+    const read = reads[Math.min(run.reads++, reads.length - 1)];
+    return answer(200, { run_id: runId, ...read, computer: { ...run.computer, ...read.computer } });
+  };
+  const tools = computerTools({ providers: () => PROVIDERS, table: [], now: () => new Date(), timing: { pollMs: 5, startMs: 1_000 } });
+  const tool = (name) => tools.find((one) => one.name === name);
+  return { calls, bodies, tool, context: { call, origin: "http://serve.test", version: "0", requestId: "req_test" } };
+}
+
+const UP = { status: "queued", computer: { held: { state: "waiting", until: "2026-12-06T01:00:00.000Z" } } };
+
+test("computers_providers: with needs, only the providers that give them are picks, each other one skipped saying why; each pick says what it offers", async () => {
+  const server = needsServer({});
+  const plain = (await server.tool("computers_providers").run({ kind: "sandbox" }, server.context)).structuredContent;
+  const offers = Object.fromEntries(plain.picks.map((one) => [one.provider, { isolation: one.isolation, gpu: one.gpu, images: one.images }]));
+  assert.deepEqual(offers.modal.isolation, "vm");
+  assert.equal(offers.modal.gpu.max, 8);
+  assert.ok(offers.modal.gpu.types.includes("A100-80GB") && offers.modal.gpu.types.includes("H100"), JSON.stringify(offers.modal));
+  assert.equal(offers.modal.gpu.isolation, "gvisor", "a GPU computer's own isolation");
+  assert.deepEqual(offers.daytona.gpu, { types: ["H100"], max: 1 });
+  assert.deepEqual([offers.daytona.isolation, offers.e2b.isolation, offers.e2b.gpu, offers.e2b.images], ["container", "microvm", null, []]);
+
+  const h100 = (await server.tool("computers_providers").run({ kind: "sandbox", gpu: { type: "H100", count: 2 } }, server.context)).structuredContent;
+  assert.deepEqual(h100.picks.map((one) => [one.provider, one.isolation]), [["modal", "gvisor"]], "Modal's GPU computer is gVisor's");
+  const why = Object.fromEntries(h100.skipped.map((one) => [one.provider, one.reason]));
+  assert.match(why.daytona, /^Daytona: gpu.count 2 is not a whole number from 1 to 1/);
+  assert.match(why.e2b, /^E2B: this provider offers no GPU/);
+
+  const vm = (await server.tool("computers_providers").run({ kind: "sandbox", isolation: "vm" }, server.context)).structuredContent;
+  assert.deepEqual(vm.picks.map((one) => one.provider), ["e2b", "modal"], "a microVM meets vm");
+  assert.equal(vm.skipped.find((one) => one.provider === "daytona").reason, "Daytona: its sandbox is isolated by container, less than vm");
+
+  for (const [args, field] of [[{ gpu: { type: "H100" } }, "gpu"], [{ gpu: "H100" }, "gpu"], [{ isolation: "firecracker" }, "isolation"], [{ image: "" }, "image"]]) {
+    await assert.rejects(server.tool("computers_providers").run({ kind: "sandbox", ...args }, server.context), (error) => error.field === field, JSON.stringify(args));
+  }
+});
+
+test("computers_start: needs pick the provider, go into the run's computer setting, and the answer says what the run reads it got; a named provider that can't is refused in words, no run made", async () => {
+  const server = needsServer({ modal: [UP] });
+  const got = (await server.tool("computers_start").run({ kind: "sandbox", gpu: { type: "H100", count: 2 } }, server.context)).structuredContent;
+  assert.equal(got.provider, "modal", JSON.stringify(got));
+  assert.deepEqual([got.gpu, got.image], [{ type: "H100", count: 2 }, null], "as GET /runs/{id} reads them");
+  assert.deepEqual(server.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 2 } });
+  assert.match(server.bodies[0].external.id, /^sandbox-modal-[0-9a-f]{12}$/, "an agent of its own for each computer setting");
+  assert.deepEqual(server.calls.filter((one) => one === "POST /runs").length, 1, "Daytona (one GPU) and E2B (none) were never tried");
+
+  const plain = needsServer({ modal: [UP] }, ["modal"]);
+  await plain.tool("computers_start").run({ kind: "sandbox" }, plain.context);
+  assert.deepEqual([plain.bodies[0].external.id, plain.bodies[0].definition.computer], ["sandbox-modal", { kind: "sandbox", provider: "modal" }], "no needs: the agent as before");
+
+  const none = await server.tool("computers_start").run({ kind: "sandbox", gpu: { type: "H100", count: 1 }, isolation: "vm" }, server.context);
+  assert.equal(none.isError, true);
+  assert.equal(none.structuredContent.error.code, "computer_unavailable");
+  assert.equal(none.structuredContent.error.message, "no provider can give a sandbox computer with 1 H100, isolated by vm or more here");
+  assert.deepEqual(none.structuredContent.error.details.skipped.filter((one) => ["daytona", "e2b", "modal"].includes(one.provider)).map((one) => one.reason).sort(), ["Daytona: its sandbox with GPUs is isolated by container, less than vm", "E2B: this provider offers no GPU: ask a provider that declares one (capabilities().gpu) for a GPU computer", "Modal: its sandbox with GPUs is isolated by gvisor, less than vm"]);
+
+  const before = server.calls.length;
+  const named = await server.tool("computers_start").run({ kind: "sandbox", provider: "e2b", gpu: { type: "H100", count: 1 } }, server.context);
+  assert.equal(named.isError, true);
+  assert.equal(named.structuredContent.error.code, "computer_unavailable");
+  assert.match(named.structuredContent.error.message, /^e2b can't give a sandbox computer with 1 H100: E2B: this provider offers no GPU/);
+  assert.deepEqual(server.calls.slice(before), [], "nothing was called: no run made");
 });
 
 /** computers_call over a fake computer whose screen.shot is `bytes` in chunks of `chunk` (screen.read by offset). */

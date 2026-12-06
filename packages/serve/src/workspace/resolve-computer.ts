@@ -60,7 +60,7 @@ export const noPrograms = <C extends { readonly kind: string; readonly exec?: bo
  *  one (servingRefusals, whose words a refusal here carries), and the providers. */
 export type KindRegistry = {
   readonly SETTING_KINDS: Readonly<Record<ComputerSettingKind, SettingKindSpec>>;
-  servingRefusals(capabilities: KindCapabilities, kind: ComputerSettingKind): string[];
+  servingRefusals(capabilities: Pick<KindCapabilities, "kind" | "groups">, kind: ComputerSettingKind): string[];
   readonly PROVIDERS: readonly ProviderEntry[];
 };
 

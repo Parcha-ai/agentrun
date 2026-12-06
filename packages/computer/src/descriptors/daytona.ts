@@ -137,8 +137,11 @@ export const DAYTONA = defineProvider({
 	// X server, started through computerd over the socket the sandbox dialed, and xfwm4, which computerd starts itself
 	// (init --window-manager), at the snapshot's 2 CPUs and 4 GiB (box/build-daytona.py). The desktop's configuration
 	// selects dial itself, whatever daytonaConnect says: a provider on connect exec refuses kind desktop when it is made
-	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet).
-	capabilities: [{ ...SANDBOX, gpu: DAYTONA_GPU }, { ...LINUX_DESKTOP, options: { kind: "desktop", connect: "dial" } }],
+	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet). Both are containers, the provider's default sandbox class.
+	capabilities: [
+		{ ...SANDBOX, isolation: "container", gpu: DAYTONA_GPU },
+		{ ...LINUX_DESKTOP, isolation: "container", options: { kind: "desktop", connect: "dial" } },
+	],
 	defaultImage: { sandbox: DAYTONA_DEFAULT_SNAPSHOT },
 	// The operator's own snapshot for every Daytona computer, named here; the default snapshot stands while unset. A
 	// computer with an Archil mount needs a snapshot of box/Dockerfile (box/build-daytona.py prints its name).

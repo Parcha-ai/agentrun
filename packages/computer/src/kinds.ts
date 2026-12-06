@@ -16,19 +16,20 @@ import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type Setti
 
 /**
  * The capabilities serves() and kindOf() read: one configuration a provider offers, with the GPUs it offers (Settings'
- * GPU choice), and whether it keeps a computer for an agent (`persistence`, as its built provider declares it: Settings'
- * persistent choice). In a descriptor, `image` is the name an agent's setting selects it by (Orgo's `windows`), the image
- * its computer starts from, and `options` are what create() takes to build it ({ os: "windows" }), beside the keys. A
- * configuration with no image is the one a setting that names none gets, as is the one whose image is the kind's
- * defaultImage.
+ * GPU choice), whether it keeps a computer for an agent (`persistence`, as its built provider declares it: Settings'
+ * persistent choice), and what keeps its programs apart (`isolation`, as its provider built with the configuration's
+ * options declares it: the router's isolation need). In a descriptor, `image` is the name an agent's setting selects it
+ * by (Orgo's `windows`), the image its computer starts from, and `options` are what create() takes to build it
+ * ({ os: "windows" }), beside the keys. A configuration with no image is the one a setting that names none gets, as is
+ * the one whose image is the kind's defaultImage.
  */
-export type KindCapabilities = Pick<ComputerCapabilities, "kind" | "groups" | "gpu" | "persistence"> & {
+export type KindCapabilities = Pick<ComputerCapabilities, "kind" | "groups" | "gpu" | "persistence" | "isolation"> & {
 	readonly image?: string;
 	readonly options?: Readonly<Record<string, unknown>>;
 };
 
 /** Why capabilities do not serve a setting kind, in words; none when they do. */
-export function servingRefusals(capabilities: KindCapabilities, kind: ComputerSettingKind): string[] {
+export function servingRefusals(capabilities: Pick<KindCapabilities, "kind" | "groups">, kind: ComputerSettingKind): string[] {
 	const spec = Object.hasOwn(SETTING_KINDS, kind) ? SETTING_KINDS[kind] : undefined;
 	if (spec === undefined) return [`${JSON.stringify(kind)} is not a setting kind: ${SETTING_KIND_NAMES.join(", ")}`];
 	if (spec.machineKinds.length === 0) return [`kind ${kind} is no computer: no provider serves it`];
@@ -58,12 +59,12 @@ export function kindServed(hello: Pick<HelloResult, "kind" | "groups">): Group[]
 }
 
 /** Whether a provider with these capabilities serves the kind: its machine kind is one of the kind's, and it declares every required group. */
-export function serves(capabilities: KindCapabilities, kind: ComputerSettingKind): boolean {
+export function serves(capabilities: Pick<KindCapabilities, "kind" | "groups">, kind: ComputerSettingKind): boolean {
 	return servingRefusals(capabilities, kind).length === 0;
 }
 
 /** The setting kind these capabilities serve, or undefined when they serve none. Machine kinds are apart, so at most one. */
-export function kindOf(capabilities: KindCapabilities): ComputerSettingKind | undefined {
+export function kindOf(capabilities: Pick<KindCapabilities, "kind" | "groups">): ComputerSettingKind | undefined {
 	return SETTING_KIND_NAMES.find((kind) => serves(capabilities, kind));
 }
 

@@ -136,7 +136,7 @@ export {
 	type ProviderOptions,
 	providers,
 } from "./providers.js";
-export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, type HostCommand, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
+export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
 export {
 	AGENT37,
 	AGENT37_BASE_TEMPLATE,
@@ -183,6 +183,6 @@ export {
 	type TestConnectionOptions,
 } from "./kinds.js";
 export { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
-export { type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSkip } from "./route.js";
+export { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSkip } from "./route.js";
 export { ROUTE_TABLE } from "./route-table.js";
 export * from "./conformance/index.js";

@@ -1109,6 +1109,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      image?: string;
+      gpu?: {
+        type: string;
+        count: number;
+      };
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -1386,6 +1391,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      image?: string;
+      gpu?: {
+        type: string;
+        count: number;
+      };
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";

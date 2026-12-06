@@ -1529,7 +1529,8 @@ and `VERCEL_PROJECT_ID`, `SPRITES_TOKEN`, `INSTABOX_API_KEY`, `NORTHFLANK_API_TO
 takes none.
 `GET /v2/computers/running` lists every run still going (queued, working, paused or waiting on its person) whose agent
 has a computer, newest first, each as `GET /v2/runs/{run_id}` answers it: its `computer` says the kind and provider,
-`starting`, `ready` or `taken_over` while its owner drives it, and a held run's hold. The runs list carries no
+the image and a sandbox's GPUs where the agent's setting names them, `starting`, `ready` or `taken_over` while its
+owner drives it, and a held run's hold. The runs list carries no
 computer, so this is the one read of the computers up across runs and agents; the console's Settings → Computers shows
 it as Running now. An agent's own computer kept between runs is on the agent's read (`own_computer`), and a paired
 computer under `paired` in `GET /v2/computers`.
@@ -5374,7 +5375,7 @@ run is started, then polled with `runs_get`; no call is held open for one, and a
 page's session cookie is never taken there), refuses a browser `Origin` other than this server's own, and on loopback
 refuses a `Host` that is not a loopback name, as every route does.
 
-**Computer tools: `AGENTRUN_MCP_COMPUTERS=1`.** Off by default. On, the endpoint adds five tools that get a client a held computer from the best provider here and let it go: `computers_providers` (Settings → Computers' ready providers, ranked by measured boot time, round trip and price), `computers_start` (an inline run with `hold: true`, falling back to the next pick when one is at capacity), `computers_call` (`POST /runs/{id}/computer/call`), `computers_list` and `computers_release`. Every token gets a computer on this server's provider accounts, so turn it on only where every token holder may spend them. Off, `tools/list` names none of them and a call of one is answered as an unknown tool.
+**Computer tools: `AGENTRUN_MCP_COMPUTERS=1`.** Off by default. On, the endpoint adds five tools that get a client a held computer from the best provider here and let it go: `computers_providers` (Settings → Computers' ready providers, ranked by measured boot time, round trip and price, each with its isolation, GPU types and images), `computers_start` (an inline run with `hold: true`, falling back to the next pick when one is at capacity), `computers_call` (`POST /runs/{id}/computer/call`), `computers_list` and `computers_release`. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`). `computers_start`'s `idempotency_key` makes a retry answer the computer the first call got: each provider it tries is a run created under the key and the try's number (`<key>:1`, `<key>:2`, ...), and a retry reads those runs back (`AgentRun-Replay-Only`), making none. Every token gets a computer on this server's provider accounts, so turn it on only where every token holder may spend them. Off, `tools/list` names none of them and a call of one is answered as an unknown tool.
 
 ```sh
 claude mcp add --transport http agentrun "$AGENTRUN_BASE_URL/mcp" --header "Authorization: Bearer $AGENTRUN_API_KEY"

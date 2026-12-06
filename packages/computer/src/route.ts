@@ -1,20 +1,37 @@
-// The router's choice of a computer: for what a run asks (a setting kind, GPUs, a computer kept between runs, fast or
-// cheap), which providers can give it, in the order to try them, and why each other one can't. A provider is offered by
-// the rules Settings offers it by (kinds.ts servingRefusals and configurationOf, provider.ts checkGpu), so the router
-// never picks one a save would refuse; whether it can run here (its keys, its network) is the caller's word, ready(id).
+// The router's choice of a computer: for what a run asks (a setting kind, an image, GPUs, an isolation at least, a
+// computer kept between runs, fast or cheap), which providers can give it, in the order to try them, and why each other
+// one can't. A provider is offered by the rules Settings offers it by (kinds.ts servingRefusals and configurationOf,
+// provider.ts checkGpu), read off its descriptor's configurations alone, so the router never picks one a save would
+// refuse; whether it can run here (its keys, its network) is the caller's word, ready(id).
 // The order is read from a table of measurements, each row one provider's kind measured from one place on one day: its
 // boot time, its round trip, its price, its last conformance pass. A measured provider whose kind passed no conformance
 // within maxAgeDays is dropped. A provider with no row is offered last, unmeasured: the table says nothing of it, fast
 // or slow, passing or not. Rows measured from the caller's region rank before the others, since a round trip measured
 // from elsewhere is not the caller's. Pure: no I/O, no clock (now comes in), no environment.
-import { configurationOf, type ProviderEntry, servingRefusals } from "./kinds.js";
-import { checkGpu, type GpuSpec } from "./provider.js";
+import { configurationOf, imagesOf, type ProviderEntry, servingRefusals } from "./kinds.js";
+import { checkGpu, type GpuSpec, type Isolation } from "./provider.js";
 import type { ComputerSettingKind } from "./setting-kinds.js";
 
-/** What a run asks of its computer. region: where the caller is, by the names the table's measuredFrom uses. */
+/**
+ * Isolation as a need reads it, weakest first: a container shares the host's kernel; gVisor puts a kernel of its own,
+ * in user space, between the programs and the host's; a microVM and a VM each run a guest kernel behind a hypervisor,
+ * one level, as the lighter monitor is no thinner a wall; a machine is hardware of its own. host is none of these, so
+ * no need asks for it. A computer meets a need at its level or above.
+ */
+export const ISOLATION_RANK: Readonly<Record<Isolation, number>> = { host: 0, container: 1, gvisor: 2, microvm: 3, vm: 3, machine: 4 };
+/** The isolations a request may need, weakest first. */
+export const ISOLATION_NEEDS = ["container", "gvisor", "microvm", "vm", "machine"] as const satisfies readonly Isolation[];
+
+/**
+ * What a run asks of its computer. image: one the provider offers for the kind by name (kinds.ts imagesOf, as an agent's
+ * setting names it); absent, the kind's default. isolation: the least it may have (ISOLATION_RANK). region: where the
+ * caller is, by the names the table's measuredFrom uses.
+ */
 export interface RouteRequest {
 	readonly kind: ComputerSettingKind;
+	readonly image?: string;
 	readonly gpu?: GpuSpec;
+	readonly isolation?: (typeof ISOLATION_NEEDS)[number];
 	readonly persistent?: boolean;
 	/** fast: least boot time, then least round trip. cheap: least price an hour (an unknown one after every known), then least boot time. */
 	readonly prefer: "fast" | "cheap";
@@ -83,8 +100,13 @@ export function routeComputer(request: RouteRequest, candidates: RouteCandidates
 	return { picks: [...measured, ...unmeasured], skipped };
 }
 
-/** Why Settings would not offer `entry` for `request`: it serves no such kind, gives no such GPUs, or keeps no computer. */
-function offerRefusal(request: RouteRequest, entry: ProviderEntry): string | undefined {
+/**
+ * Why Settings would not offer `entry` for `request`: it serves no such kind, offers no such image, gives no such GPUs,
+ * isolates less than asked, or keeps no computer. Each is the configuration's the request's image selects, as the
+ * claim reads it (configurationOf): the kind's default where it names none. A caller that names its provider asks this
+ * alone, the provider's readiness being the run's to refuse.
+ */
+export function offerRefusal(request: Omit<RouteRequest, "prefer" | "region">, entry: ProviderEntry): string | undefined {
 	const { kind } = request;
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	if (serving.length === 0) {
@@ -94,16 +116,25 @@ function offerRefusal(request: RouteRequest, entry: ProviderEntry): string | und
 		const nearest = entry.capabilities.map((one) => servingRefusals(one, kind)).sort((a, b) => a.length - b.length)[0] ?? [];
 		return `${entry.label}: ${nearest.join("; ")}`;
 	}
+	const configuration = configurationOf(serving, request.image, entry.defaultImage?.[kind]);
+	if (configuration === undefined) {
+		const images = imagesOf(serving, entry.defaultImage?.[kind]);
+		return `${entry.label} has no ${kind} image ${JSON.stringify(request.image)}: ${images.length === 0 ? `it offers none to choose` : `its ${kind} images are ${images.join(", ")}`}`;
+	}
 	if (request.gpu !== undefined) {
-		// Only a sandbox takes GPUs (serve's computerIssues), and the ones it gives are its sandbox configuration's (sandboxGpu).
+		// Only a sandbox takes GPUs (serve's computerIssues).
 		if (kind !== "sandbox") return `only a sandbox computer takes a gpu, not a ${kind} one`;
-		const offered = serving.find((one) => one.gpu !== undefined)?.gpu;
-		const [refused] = checkGpu(request.gpu, offered === undefined ? {} : { gpu: offered });
+		const [refused] = checkGpu(request.gpu, configuration.gpu === undefined ? {} : { gpu: configuration.gpu });
 		if (refused !== undefined) return `${entry.label}: ${refused.message}`;
 	}
-	// A kept computer is the default configuration's to keep, as Settings' save reads it (persistenceIssues).
-	if (request.persistent === true && configurationOf(serving, undefined, entry.defaultImage?.[kind])?.persistence === undefined) {
-		return `${entry.label}'s default ${kind} keeps no computer for an agent between runs: it declares no persistence`;
+	if (request.isolation !== undefined) {
+		// A GPU computer's isolation is its GPUs', where they say one (Modal's run on gVisor).
+		const isolation = (request.gpu !== undefined ? configuration.gpu?.isolation : undefined) ?? configuration.isolation;
+		if (ISOLATION_RANK[isolation] < ISOLATION_RANK[request.isolation]) return `${entry.label}: its ${kind}${request.gpu !== undefined ? " with GPUs" : ""} is isolated by ${isolation}, less than ${request.isolation}`;
+	}
+	// A kept computer is the selected configuration's to keep, as Settings' save reads it (persistenceIssues).
+	if (request.persistent === true && configuration.persistence === undefined) {
+		return `${entry.label}'s ${request.image === undefined ? "default" : JSON.stringify(request.image)} ${kind} keeps no computer for an agent between runs: it declares no persistence`;
 	}
 	return undefined;
 }

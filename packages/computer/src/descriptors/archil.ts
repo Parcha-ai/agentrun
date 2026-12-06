@@ -20,7 +20,7 @@ export const ARCHIL = defineProvider({
 	// mount is made with Archil's egress deny as a second layer. Open and a list: Archil's default egress, and its programs' one way out is
 	// init's egress proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	// No default image: every computer starts from the box image its prepareImage() answers.
 	prepareImage: true,
 	load: () => import("../archil.js"),
