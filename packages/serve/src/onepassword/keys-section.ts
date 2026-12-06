@@ -4,16 +4,17 @@
 // told. An agent granted nothing gets no section. A codex pane gets none either: its commands do not reach the pane's
 // tool bridge yet, so `agentrun-secret` is not there to use.
 import type { Settings } from "../store/index.js";
-import type { GeneratedSection, SectionContext, SectionSource } from "../runner/pane-instructions.js";
+import { type GeneratedSection, SECTION_BYTES, type SectionContext, type SectionSource } from "../runner/pane-instructions.js";
 import { grantedTo, readGrants } from "./grants.js";
 
 export const KEYS_SECTION = "keys";
 
-/** The section's text for `names` (each a SECRET_NAME, sorted). */
-export function keysBody(names: readonly string[]): string {
+/** The section's text for `names` (each a SECRET_NAME, sorted), at most `bytes` long (pane-instructions.ts cuts a
+ *  longer body, which would cut the commands off): the commands are always kept, and the names listed as far as they
+ *  fit, the rest counted and left to `agentrun-secret ls`. */
+export function keysBody(names: readonly string[], bytes = SECTION_BYTES): string {
   const first = names[0]!;
-  return [
-    `Keys: ${names.join(", ")}.`,
+  const rest = [
     "",
     "The owner granted these to this agent from 1Password. A command gets them in its environment only when it asks:",
     "",
@@ -24,6 +25,16 @@ export function keysBody(names: readonly string[]): string {
     "",
     `Ask for several as \`--keys A,B\`. A value a command prints is shown as \`*\`s. A name not granted, or one 1Password refuses, refuses the whole command, naming the key; nothing runs.`,
   ].join("\n");
+  const body = (line: string) => `${line}\n${rest}`;
+  const fits = (text: string) => Buffer.byteLength(text, "utf8") <= bytes;
+  const whole = body(`Keys: ${names.join(", ")}.`);
+  if (fits(whole)) return whole;
+  // As many names as fit beside the count of the others.
+  for (let shown = names.length - 1; shown >= 1; shown--) {
+    const text = body(`Keys: ${names.slice(0, shown).join(", ")}, and ${names.length - shown} more (\`agentrun-secret ls\` lists them all).`);
+    if (fits(text)) return text;
+  }
+  return body(`Keys: ${names.length} granted (\`agentrun-secret ls\` lists them).`);
 }
 
 /** The source of the "Keys" section, reading the grants in `settings` at each claim. */
