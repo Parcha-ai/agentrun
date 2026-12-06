@@ -160,6 +160,8 @@ const NOT_FOR_RUN = {
   AGENTRUN_PANE_RUNNER_CWD: "a pane's working folder: its driver sets it for the pane's own process (claude-attach.ts, agy-attach.ts), never from the runner's",
   AGENTRUN_MCP_COMPUTERS: "the server's MCP endpoint's computer tools (cli.ts, mcp-computers.ts): env-switch.ts, which a run's code loads, only names it",
   AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
+  AGENTRUN_STORE_POOL_SIZE: "the store's own: run-env.ts runEnv keeps every AGENTRUN_STORE_* to the runner (RUNNER_ONLY) before childEnv",
+  AGENTRUN_STORE_SCHEMA: "as AGENTRUN_STORE_POOL_SIZE",
 };
 
 /** A Kubernetes service's link variables' names: <SERVICE>_SERVICE_HOST, _SERVICE_PORT[_NAME], _PORT_<n>_<PROTO>[...]. */
@@ -239,4 +241,44 @@ test("every name a run's model's provider reads beside its key reaches the run's
   assert.ok(found.has("GOOGLE_CLOUD_PROJECT") && found.has("OPENAI_API_KEY"), `pi-ai's providers' names (${found.size})`);
   const cut = [...found].filter((name) => !forRun(name, "") && !SECRET_NAMES.includes(name) && !keyShaped(name));
   assert.deepEqual(cut, [], "a provider's setting the list would cut from the run that reads it: add it to run-env.ts PACKAGE_SETTINGS");
+});
+
+/** The names pi-ai's code reads by name with getProviderEnvValue that a run's process is not started with, each with why.
+ *  Every other name it reads that way is on run-env.ts' list. */
+const PI_AI_WITHHELD = {
+  AWS_ACCESS_KEY_ID: "Bedrock's key: a secret, handed on the run's pipe when its model is Bedrock's (model.ts PROVIDER_KEYS)",
+  AWS_SECRET_ACCESS_KEY: "as AWS_ACCESS_KEY_ID",
+  AWS_SESSION_TOKEN: "as AWS_ACCESS_KEY_ID",
+  AWS_BEARER_TOKEN_BEDROCK: "as AWS_ACCESS_KEY_ID",
+  GOOGLE_APPLICATION_CREDENTIALS: "a file of the runner's own Google identity (its service account's key): a run's Vertex model is reached on its own key (GOOGLE_CLOUD_API_KEY, on its pipe), never as the runner",
+  AWS_WEB_IDENTITY_TOKEN_FILE: "a file of the runner's own AWS identity (a workload's token): a run's Bedrock model is reached on the keys on its pipe, never as the runner",
+  AWS_CONTAINER_CREDENTIALS_FULL_URI: "where the runner's container gets its own AWS role's keys: as AWS_WEB_IDENTITY_TOKEN_FILE",
+  AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "as AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  PI_OAUTH_CALLBACK_HOST: "the address a person's interactive sign-in listens on for its callback: a run signs in to no provider",
+};
+
+/** Each name pi-ai's code passes to getProviderEnvValue as a string, read from its installed dist: its providers' settings
+ *  and keys, as each request and sign-in reads them. */
+function piAiReadNames() {
+  const found = new Set();
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (/\.m?js$/.test(entry.name)) for (const match of readFileSync(path, "utf8").matchAll(/getProviderEnvValue\(\s*["'`]([A-Za-z0-9_]+)["'`]/g)) found.add(match[1]);
+    }
+  };
+  walk(join(packageDir("@earendil-works/pi-ai"), "dist"));
+  return found;
+}
+
+test("every name pi-ai reads with getProviderEnvValue reaches a run's process, or is named here as withheld, with why: a new one fails until it is classed", () => {
+  const found = piAiReadNames();
+  assert.ok(found.size > 20 && found.has("AZURE_OPENAI_BASE_URL") && found.has("AWS_REGION"), `the names pi-ai reads (${found.size})`);
+  const unclassed = [...found].filter((name) => !forRun(name, "") && !(name in PI_AI_WITHHELD));
+  assert.deepEqual(unclassed, [], "a name pi-ai reads that a run's process is not started with and is not named as withheld: add it to run-env.ts PACKAGE_SETTINGS, or to PI_AI_WITHHELD with why");
+  for (const name of Object.keys(PI_AI_WITHHELD)) {
+    assert.equal(forRun(name, ""), false, `${name} is named as withheld, yet run-env.ts passes it`);
+    assert.ok(found.has(name), `${name} is named as withheld, yet pi-ai no longer reads it: take it off`);
+  }
 });

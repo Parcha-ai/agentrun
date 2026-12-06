@@ -132,6 +132,30 @@ test("no secret reaches a run's process from its runner's environment: a compute
   for (const name of Object.keys(keys)) assert.equal(forRun(name, keys[name]), false, `${name} is not on the list`);
 });
 
+/** A run's process environment, as the kernel holds it, as an object. */
+const envOf = (environ) => Object.fromEntries(environ.split("\0").filter(Boolean).map((pair) => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)]));
+
+test("a run whose runner names Azure OpenAI's resource, Bedrock's region and Node's proxy and CA switches has them in its process: pi-ai resolves the Azure endpoint there; NODE_PATH never reaches it", { timeout: 60_000 }, async (t) => {
+  const { resolveAzureBaseUrl } = await import("@earendil-works/pi-ai/api/azure-openai-config");
+  const settings = {
+    AZURE_OPENAI_RESOURCE_NAME: "contoso-example",
+    AZURE_OPENAI_API_VERSION: "2025-04-01-preview",
+    AZURE_OPENAI_DEPLOYMENT_NAME_MAP: "gpt-5=contoso-gpt5",
+    AWS_REGION: "eu-central-1",
+    AWS_DEFAULT_REGION: "eu-central-1",
+    AWS_BEDROCK_FORCE_HTTP1: "1",
+    NODE_USE_ENV_PROXY: "1",
+    NODE_USE_SYSTEM_CA: "1",
+  };
+  const env = envOf(await startedWith(t, { ...settings, ...KEPT, NODE_PATH: `/tmp/${fake("node-path")}` }));
+  for (const [name, value] of Object.entries(settings)) assert.equal(env[name], value, `${name} reaches the run's process as its runner had it`);
+  assert.equal(env.NODE_PATH, undefined, "NODE_PATH, which names where Node loads code from, does not");
+  // The catalog's Azure models name no endpoint (baseUrl ""): the run's own environment must.
+  assert.equal(resolveAzureBaseUrl({ baseUrl: "" }, { env }), "https://contoso-example.openai.azure.com/openai/v1");
+  const without = Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("AZURE_OPENAI_")));
+  assert.throws(() => resolveAzureBaseUrl({ baseUrl: "" }, { env: without }), /Azure OpenAI base URL is required/, "a check of this test: with none of them, the endpoint is not resolved");
+});
+
 test("the list's rule: the named settings pass; a platform's variable, a pointer, a name no run reads and a service's link address never do", () => {
   for (const name of ["AGENTRUN_MAX_RUNS", "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "LC_ALL", "LC_CTYPE", "PATH", "HOME", "TMPDIR", "NODE_OPTIONS", "PI_OFFLINE"]) assert.equal(forRun(name, "x"), true, `${name} passes`);
   for (const vars of [PLATFORM, POINTERS, UNREAD]) for (const [name, value] of Object.entries(vars)) assert.equal(forRun(name, value), false, `${name} does not pass`);

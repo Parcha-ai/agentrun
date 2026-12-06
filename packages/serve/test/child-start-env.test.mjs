@@ -88,7 +88,7 @@ const BY_HAND = {
   "serve/src/runner/conformance/harness.ts": [1, "the conformance command's runner process, which a developer's test starts: the runner under test, with that test's environment as a runner has its own"],
   "run-adapters-codex/src/state-seed.ts": [2, "the state seed's Codex (--version, then app-server): its one caller, makeStateSeed, gives stateSeedEnv, PATH and the seed's own folders written out"],
   "serve/src/harness-opencode/project-root.ts": [1, "git, run as OpenCode will run it: its one caller (harness.ts) gives OpenCode's own environment, host/server.ts childEnv"],
-  "serve/src/runner/pane-jail.ts": [2, "a pane's CLI, jailed or not: its environment is its driver's (cli.env), each driver's names written out (codex-attach.ts, claude-attach.ts, agy-attach.ts)"],
+  "serve/src/runner/pane-jail.ts": [2, "a pane's CLI, jailed or not: its environment is its caller's (cli.env); the one caller, codex-attach.ts, writes every name out"],
   "serve/src/runner/pi-attach.ts": [1, "a pane's pi: every name written out but the model proxy's key's and the pane MCP's token's, whose names are consts of the start, and the pane bridge's two (pane-bridge.ts)"],
   "serve/src/runner/run-child-host.ts": [1, "a run's process under the subreaper shim: childEnv's list (run-env.ts), less the shim's own names and with perl's startup names renamed for the shim to give back (subreaper.ts subreaperEnv)"],
   "serve/src/workspace/local.ts": [1, "a workspace's exec: its caller gives the command's whole environment (options.env, checked to be names and strings), none of this process's"],

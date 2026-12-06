@@ -30,10 +30,13 @@ import { SECOND_LOGS_ENDPOINT } from "../otel/logs-on.js";
 import { keyShaped } from "../secret-name.js";
 
 /** The process's own, read by Node, the C library, OpenSSL and the programs a run starts: where programs, the home and
- *  the temp folder are, the time zone, who the user is, the terminal, Node's options and CA bundle, the proxy. */
+ *  the temp folder are, the time zone, who the user is, the terminal, Node's options and CA bundle, the proxy. Node's
+ *  NODE_USE_ENV_PROXY and NODE_USE_SYSTEM_CA pass: a run's fetch goes through the proxy and trusts the system's CAs only
+ *  by them (a run's process sets no proxy of its own). NODE_PATH does not: it names folders Node loads code from. */
 export const PROCESS_ENV: readonly string[] = [
   "PATH", "HOME", "TMPDIR", "TZ", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM",
-  "NODE_OPTIONS", "NODE_ENV", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "DO_NOT_TRACK",
+  "NODE_OPTIONS", "NODE_ENV", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY", "NODE_USE_SYSTEM_CA", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "DO_NOT_TRACK",
   // node --test's own mark: a harness's stand-in CLI runs only under it (run-adapters-claude-agent adapter.ts standInAllowed).
   "NODE_TEST_CONTEXT",
   "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
@@ -71,7 +74,7 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENTRUN_SERVE_FAUX_OPENROUTER", "AGENTRUN_SERVE_FAUX_PARALLEL", "AGENTRUN_SERVE_FAUX_UPSTREAM",
   "AGENTRUN_SERVE_FAUX_VENDOR_API", "AGENTRUN_SERVE_FAUX_WEB", "AGENTRUN_SERVE_HARNESSES", "AGENTRUN_SERVE_LEARNING",
   "AGENTRUN_SERVE_OPEN", "AGENTRUN_SERVE_OPENCODE_STANDIN", "AGENTRUN_SERVE_PORT", "AGENTRUN_SERVE_TOOL_PLANE",
-  "AGENTRUN_SERVE_WEB_HOLDS", "AGENTRUN_SHARE_HOST", "AGENTRUN_STORE_POOL_SIZE", "AGENTRUN_STORE_SCHEMA",
+  "AGENTRUN_SERVE_WEB_HOLDS", "AGENTRUN_SHARE_HOST",
   "AGENTRUN_WEBHOOK_PRIVATE_TARGETS", "AGENTRUN_WEB_JEV_OFF", "AGENTRUN_WORKSPACE_TOKENS",
   // The run's model: its name, route, gateway and price, never its key.
   "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_FAST", "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG",
@@ -105,8 +108,22 @@ export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
   CLOUDFLARE_GATEWAY_ID: "@earendil-works/pi-ai",
   ANTHROPIC_FEDERATION_RULE_ID: "@earendil-works/pi-ai",
   PI_CACHE_RETENTION: "@earendil-works/pi-ai",
-  // Bedrock's profile name (its keys are secrets, on the pipe).
+  // Bedrock's profile name, region and switches (its keys are secrets, on the pipe).
   AWS_PROFILE: "@earendil-works/pi-ai",
+  AWS_REGION: "@earendil-works/pi-ai",
+  AWS_DEFAULT_REGION: "@earendil-works/pi-ai",
+  AWS_BEDROCK_SKIP_AUTH: "@earendil-works/pi-ai",
+  AWS_BEDROCK_FORCE_CACHE: "@earendil-works/pi-ai",
+  AWS_BEDROCK_FORCE_HTTP1: "@earendil-works/pi-ai",
+  // Azure OpenAI's endpoint, API version and deployments: its catalog's models name no endpoint, so a run's Azure model
+  // has none without these (its key is a secret, on the pipe).
+  AZURE_OPENAI_BASE_URL: "@earendil-works/pi-ai",
+  AZURE_OPENAI_RESOURCE_NAME: "@earendil-works/pi-ai",
+  AZURE_OPENAI_API_VERSION: "@earendil-works/pi-ai",
+  AZURE_OPENAI_DEPLOYMENT_NAME_MAP: "@earendil-works/pi-ai",
+  // Kimi Code's sign-in host, which its token's refresh asks.
+  KIMI_CODE_OAUTH_HOST: "@earendil-works/pi-ai",
+  KIMI_OAUTH_HOST: "@earendil-works/pi-ai",
   // pi-coding-agent, which a workflow's model nodes run in the run's process (workflow/runner.ts).
   OPENAI_BASE_URL: "@earendil-works/pi-coding-agent",
   PI_OFFLINE: "@earendil-works/pi-coding-agent",
