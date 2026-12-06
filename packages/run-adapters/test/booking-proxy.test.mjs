@@ -169,6 +169,29 @@ test("a request its client stops part way once its content streamed books what i
   assert.equal(Math.round((await later(store)) * 1e9) / 1e9, Math.round(want * 1e9) / 1e9, 'read again at the same figure');
 });
 
+test("an answer that streams its content and ends whole with no usage says what streamed, its content and nothing of its hidden reasoning budget, and is booked by it", async (t) => {
+  const [summary, text] = ['Weighing the two readings', 'The answer, whole: 思考'];
+  const stream = Buffer.from(`event: summary\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 1, summary })}\n\nevent: text\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 2, text })}\n\n`);
+  const stoppedUsd = (tokens) => (tokens + 1_024) * 10 / 1e6;
+  const store = memorySessionStore();
+  const booking = await modelPortFor(await store.open('chat:n'), { key: 'chat:n', beforeRequest: () => ({ holdUsd: HOLD, stoppedUsd }) });
+  const { hooks, ends, settled } = watched(booking.models);
+  // The provider ends the stream itself, with no usage in it: an answer, its cost unknown.
+  const p = await startModelProxy({ policy: summarized, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch: async () => new Response(new Uint8Array(stream), { status: 200, headers: { 'content-type': 'text/event-stream' } }) }, KEY);
+  t.after(() => p.close());
+  const { hostname, port } = new URL(p.url);
+  await new Promise((resolve) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => { res.resume(); res.on('end', resolve); res.on('error', resolve); });
+    req.on('error', resolve);
+    req.end('{}');
+  });
+  await settled;
+  const content = Buffer.byteLength(summary) + Buffer.byteLength(text);
+  assert.deepEqual(ends, [{ end: 'answered', usd: null, streamedTokens: content }], 'its content, and nothing of its 2,000-token budget');
+  assert.ok(stoppedUsd(content) < HOLD, 'setup: below its hold, so the count decides the figure');
+  assert.equal(Math.round(booking.spentUsd() * 1e9) / 1e9, Math.round(stoppedUsd(content) * 1e9) / 1e9, 'booked by what streamed');
+});
+
 /** One request whose client hangs up once it has the answer's first piece (`first`, a string, or several pieces the
  *  provider sends one by one as network chunks), over a route's own fetch (serve's model-route: pi-ai's stream ends on
  *  its abort in an error event, and the route closes it cleanly, never throwing): on the proxy's abort, the provider's
