@@ -61,7 +61,7 @@ import type { LoopFactory } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
 import { paneSectionSources } from "./pane-instructions.js";
 import { keyRefusalsWriter } from "../key-refusals.js";
-import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
+import { runnerMemory, runProcessMib } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
 import { sweepEndedScratch } from "./scratch-sweep.js";
 import { removingWorkflowTemp, sweepEndedWorkflowTemp } from "./workflow-temp.js";
@@ -107,7 +107,7 @@ export interface RunnerProcessOptions {
    *  harness (memory-claim.ts runnerMemory). */
   memory?: RunnerMemory;
   /** With the default memory: what each run's own process weighs beside its harness's run (memory-claim.ts
-   *  RUN_PROCESS_MIB), for a runner whose runs are each a process of their own. Default 0. */
+   *  runProcessMib), for a runner whose runs are each a process of their own. Default 0. */
   processMib?: number;
   /** This runner's name in the runs it claims, its lines and its heartbeat. Default runner.ts runnerName(). */
   name?: string;
@@ -801,8 +801,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       // Each run a process of its own (`isolation`); its computer, with this runner's relay's dial, held here in the
       // runner, which the run's process asks for it over its channel (run-child-host.ts, held.ts computer).
       createLoop: ofStore((store, sealKey, dial, paired) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired)),
-      // Each run's own process weighed beside its harness's run (memory-claim.ts RUN_PROCESS_MIB).
-      processMib: RUN_PROCESS_MIB,
+      // Each run's own process weighed beside its harness's run, by its young generation (memory-claim.ts runProcessMib).
+      processMib: runProcessMib(),
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).
       janitor: true,
       onEvent: (event) => {
