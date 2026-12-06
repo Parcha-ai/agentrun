@@ -162,8 +162,8 @@ export function redactedAnswer(text: string, secrets: readonly string[]): string
  *  never splits a URL (it is cut at whitespace, after a quote, or in a run of numbers), so a piece shows as the whole
  *  text would. Only the head the reader is shown is read: pieces stop once they show more than `shown` characters, and
  *  the pass also reads the text where they stopped (peek), so a value or a shape the stop split is seen whole. Every
- *  character returned was read; the caller cuts it to `shown`. A bounded result also checks property names using the
- *  whole text's joins, with the part after the display stop covered. */
+ *  character returned was read; the caller cuts it to `shown`. For a bounded result the property-name check reads the
+ *  whole text, with the part after the display stop covered. */
 export function redactedCall(text: string, secrets: readonly string[], shown: number, show: (piece: string) => string = (piece) => piece): string {
   if (!text) return text;
   const { out, seen, short, readTo } = inPieces(text, secrets, shown, show);
