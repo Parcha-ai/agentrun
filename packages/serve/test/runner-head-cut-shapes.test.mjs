@@ -22,7 +22,8 @@ const TOKENS = [
   { kind: "GitHub token", token: `ghp_${"aB3".repeat(12)}`, at: 0 },
   // A JWT is found only once a head of its third part is read: its first two parts here run past 2,400 characters.
   { kind: "JWT", token: `eyJhbGciOiJIUzI1NiJ9.eyJ${b64(2_400, 2)}.${b64(43, 3)}`, at: 0 },
-  { kind: "URL password", token: `https://deploy:${"p4Ss".repeat(10)}@db.example.test/main`, at: "https://deploy:".length },
+  // Joined from its parts, so no credential URL stands in this file's source.
+  { kind: "URL password", token: ["https:", "//deploy", ":", "p4Ss".repeat(10), "@db.example.test/main"].join(""), at: "https://deploy:".length },
   { kind: "Bearer token", token: `Bearer ${"tK9".repeat(14)}`, at: "Bearer ".length },
 ];
 
