@@ -13,6 +13,9 @@
 //     with a token for that one repository, never to the default branch);
 //   - open_pull_request {title, body, base?}: EXPERIMENTAL, a pull request from the branch this claim last pushed, into
 //     `base` (absent: the repository's default branch), through GitHub's REST API (agent-repo.ts openPullRequest).
+//   - desk_write {path, content}: EXPERIMENTAL, a file of the workspace disk's desk/ or the agent's own folder written
+//     whole by the server (workspace/desk-write.ts), where the pane is on a workspace disk: everything under /ws is
+//     read-only to the pane's commands, so this is how it writes there;
 //   - read, write, edit (and bash, when asked): the agent's sandbox's files and shell, for a CLI whose own file tools would
 //     run on the runner (Claude Code's, agy's): pi's own tool definitions (their schema, words and limits, as a pi pane's
 //     and a headless pi run's), each operation run in the sandbox through the pane's tool bridge (pane-bridge.ts). A path
@@ -70,6 +73,18 @@ export const PANE_MCP_TOOLS = {
       additionalProperties: false,
     },
   },
+  desk_write: {
+    description: "EXPERIMENTAL. Write a file in the workspace's shared folders, through the server: desk/<file> (the workspace's notes and instructions; every agent reads desk/AGENTS.md) or your agent's own folder, agents/<agent>/<file> (its AGENTS.md, its notes). Everything under /ws is read-only to your commands, so this is how you write there. The file is written whole, replacing what was there, and every pane reads it at /ws/<path> within a few seconds. Write your own /workspace directly, never through this; another agent's folder is never written.",
+    input: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "The file's path on the workspace disk, as desk/notes.md or as you read it, /ws/desk/notes.md." },
+        content: { type: "string", description: "The whole file's text (UTF-8), at most 1 MiB." },
+      },
+      required: ["path", "content"],
+      additionalProperties: false,
+    },
+  },
 } as const;
 
 /** The sandbox's folder, the agent's workspace mounted there (pi-pane-extension.ts CWD). */
@@ -122,6 +137,9 @@ export interface PaneMcpOptions {
   /** The sandbox's files (and shell, `bash`), through the pane's tool bridge: its environment (pane-bridge.ts env), and
    *  the CLI's own working directory on the runner when it is not /workspace. Absent: none of these tools is offered. */
   readonly sandbox?: { readonly env: Readonly<Record<string, string>>; readonly bash?: boolean; readonly cwd?: string };
+  /** desk_write (workspace/desk-write.ts deskWriter): the pane's agent's writer on its workspace disk. Absent (a pane on
+   *  its agent's own disk): the tool is not offered. */
+  readonly desk?: (path: string, content: string, signal: AbortSignal) => Promise<{ ok: boolean; text: string; refused?: true }>;
   /** GitHub's REST API (a test's own); absent, api.github.com. */
   readonly api?: string;
   /** One journal entry on the run, written before the call goes on. */
@@ -292,6 +310,16 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
         }
       });
     }
+    const desk = opts.desk;
+    if (desk) {
+      server.registerTool("desk_write", { description: PANE_MCP_TOOLS.desk_write.description, inputSchema: fromJsonSchema(PANE_MCP_TOOLS.desk_write.input as never) }, (args: unknown, ctx) => {
+        const given = (args ?? {}) as { path?: unknown; content?: unknown };
+        return call("desk_write", given as Record<string, unknown>, ctx.mcpReq.signal, async () => {
+          if (typeof given.path !== "string" || given.path.trim() === "" || typeof given.content !== "string") return { ok: false, refused: true, text: "Nothing was written: path and content are strings (path not empty)." };
+          return desk(given.path, given.content, ctx.mcpReq.signal);
+        }) as never;
+      });
+    }
     const repo = opts.repo;
     if (!repo) return server;
     server.registerTool("push_branch", { description: PANE_MCP_TOOLS.push_branch.description, inputSchema: fromJsonSchema(PANE_MCP_TOOLS.push_branch.input as never) }, (args: unknown, ctx) => {
@@ -349,7 +377,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
     url: `http://${LOOPBACK}:${port}/mcp`,
     token,
     servers: [...servers.keys()].map((name) => ({ name, url: `http://${LOOPBACK}:${port}/mcp/${encodeURIComponent(name)}`, tools: opts.servers!.find((one) => one.name === name)!.tools.map((tool) => tool.name) })),
-    tools: [...(opts.web ? WEB_TOOLS : []), ...sandboxNames, ...(opts.repo ? (["push_branch", "open_pull_request"] as const) : [])],
+    tools: [...(opts.web ? WEB_TOOLS : []), ...sandboxNames, ...(opts.desk ? (["desk_write"] as const) : []), ...(opts.repo ? (["push_branch", "open_pull_request"] as const) : [])],
     close: () => new Promise<void>((resolve) => (http.close(() => resolve()), http.closeAllConnections())),
   };
 }
