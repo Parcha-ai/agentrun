@@ -133,3 +133,18 @@ test("an agy request stopped part way counts its streamed content, and the reply
   assert.deepEqual(sent[1].contents.map((c) => c.role), ['user', 'model', 'user'], JSON.stringify(sent[1].contents));
   assert.equal(sent[1].contents[1].parts[0].text, pieces.join(''), 'the text it streamed, never its thought');
 });
+
+// A long agy session on a Gemini route that says its usage on every piece: a stop prices its input by the last
+// usageMetadata it read (the prompt less what was read from the cache, and that), never its whole input bound uncached.
+test("an agy request stopped part way says the input its last usageMetadata reported: the prompt less the cache it read, and that", { timeout: 30_000 }, async (t) => {
+  const cachedFrame = (parts) => `data: ${JSON.stringify({ candidates: [{ content: { parts, role: 'model' }, index: 0 }], usageMetadata: { promptTokenCount: 101_200, cachedContentTokenCount: 100_000, candidatesTokenCount: 12, totalTokenCount: 101_212 }, modelVersion: MODEL, responseId: 'resp-0123456789abcdef' })}\r\n\r\n`;
+  const stream = cachedFrame([{ text: 'Planning.', thought: true }]) + cachedFrame([{ text: 'The essay begins.' }]);
+  const { ended } = await escAt(t, stream, 3_000);
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('Planning.') + Buffer.byteLength('The essay begins.'), input: { input: 1_200, cacheRead: 100_000 } });
+});
+
+test("an agy request through a gateway's translation, whose pieces say no usage until its end, says no input: priced by its bound", { timeout: 30_000 }, async (t) => {
+  const bare = (parts) => `data: ${JSON.stringify({ candidates: [{ content: { parts, role: 'model' }, index: 0 }], modelVersion: MODEL })}\r\n\r\n`;
+  const { ended } = await escAt(t, bare([{ text: 'The essay begins.' }]), 3_000);
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('The essay begins.') });
+});

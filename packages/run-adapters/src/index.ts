@@ -9,8 +9,8 @@ export { READ_SKILL_FILE, readSkillFileTool, SKILL_BYTES, skillProblems } from "
 export type { HostSkill, SkillFileList } from "./skill-files.js";
 export type { HarnessRunReason } from "./errors.js";
 export { CONTENT_FILTERED, HOST_RESULT_MAX_CHARS, hostedTool, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, PROVIDER_REFUSAL_CODES, withdrawnSince } from "./types.js";
-export { bookRequest, isConnectCode, isGatewayTimeout, rejectionCode } from "./booking.js";
-export type { Booked, Ended, Priced } from "./booking.js";
+export { bookRequest, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "./booking.js";
+export type { Booked, Ended, InputRead, Priced } from "./booking.js";
 export type {
   AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, JsonValue, ModelPort, ModelTicket, CapCut, ModelRequest, ModelUsage, NoteRequest, OutputShare,
   NodeRequest, OwnCalls, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus,
