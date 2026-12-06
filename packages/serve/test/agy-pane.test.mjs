@@ -724,8 +724,8 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
 
 test("an agy pane's answer the run's cap cut ends in the cap's words: where it stopped, the cap that finishes this step, and the command that raises it", () => {
   assert.equal(
-    agyCapCutWords("run-agy-cap", { capUsd: 0.3, raiseToUsd: 0.47 }, 9_853),
-    "agentrun: the run's $0.30 cap stopped the model at 9,853 tokens, before it finished this step. To finish this step, raise the cap to at least $0.47.\n\nTo raise it, run `agentrun runs raise-cap run-agy-cap --max-cost-usd 0.47`, then ask again.",
+    agyCapCutWords("run-agy-cap", { capUsd: 0.3, raiseToUsd: 0.68 }, 9_853),
+    "agentrun: the run's $0.30 cap stopped the model at 9,853 tokens, before it finished this step. To finish this step, raise the cap to at least $0.68.\n\nTo raise it, run `agentrun runs raise-cap run-agy-cap --max-cost-usd 0.68`, then ask again.",
   );
   assert.match(agyCapCutWords("run-agy-cap", { capUsd: 1, raiseToUsd: 1.42 }, undefined), /^agentrun: the run's \$1 cap stopped the model, before it finished this step\. To finish this step, raise the cap to at least \$1\.42\./);
 });

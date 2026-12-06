@@ -48,6 +48,15 @@ test("an agy pane run's start counts its first prompt as its pane sends it, agy'
   assert.equal((await shareShortOf(dear, "agy", AGY, 0.3, "", undefined, "agy"))?.leastUsd, 0.74);
 });
 
+// A pi agent can run in an agy pane: its requests are agy's there, so its start is checked as agy's pane's (it was not
+// checked at all: pi's policy shares no output).
+test("a pi agent's run in an agy pane is checked as the pane sends its first prompt: $0.30 is refused at $0.37, as an agy agent's", async (t) => {
+  const env = await envOf(t);
+  const short = await shareShortOf(env, "pi", AGY, 0.3, "", undefined, "agy");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
+  assert.equal(await shareShortOf(env, "pi", AGY, 0.37, "", undefined, "agy"), undefined);
+});
+
 const revisionOf = () => ({ id: "r1", agentId: "a1", kind: "agentic", body: { instructions: "Answer.", harness: "agy", model: "gemini-4-neon", tools: [], skills: {} }, createdAt: 0 });
 const entryOf = () => ({ agent: { id: "a1", name: "Agent one", description: null, currentRevision: "r1", createdAt: 0, archivedAt: null }, revision: revisionOf(), version: 1, revisions: 1, sizes: new Map() });
 const startDeps = (env, asked) => ({

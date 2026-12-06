@@ -218,7 +218,8 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // is the cap's cut too. The cap it names is the one that sends the same step with twice the output it was cut at
     // (shareRaiseUsd), beside what the cap already leaves out: the run's spend and what its paid tools hold (on a run
     // with allowances, all of the cap but what its room leaves the turn's requests), its requests in flight, what it keeps
-    // back for a side request, and the host's keep-back. Not its whole ask: a step cut at 5,000 tokens rarely needs 65,000.
+    // back for a side request, this request's own hold (the cut answer is billed before the step is asked again), and the
+    // host's keep-back. Not its whole ask: a step cut at 5,000 tokens rarely needs 65,000.
     const shareCut = share && request.outputShare && capLeft <= unspent && share.outputAsked !== undefined && share.outputAsked < Math.min(asked.outputAsked ?? request.outputShare.most, request.outputShare.most);
     const besideShare = room ? capUsd - capLeft : spentUsd !== null && isFigure(toolHeld) ? spentUsd + toolHeld : undefined;
     const judge = (input: number | undefined) => {
@@ -236,7 +237,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         const keepBack = isFigure(keepUsd) && keepUsd > 0 ? keepUsd + 2 * FIT_TOLERANCE : 0;
         const shareRaise = shareCut ? shareRaiseUsd(asked, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!) : undefined;
         const capCut = shareCut
-          ? besideShare !== undefined && shareRaise !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, besideShare + inFlight + besideUsd + shareRaise + keepBack) } : undefined
+          ? besideShare !== undefined && shareRaise !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, besideShare + inFlight + besideUsd + judged.heldUsd + shareRaise + keepBack) } : undefined
           : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;

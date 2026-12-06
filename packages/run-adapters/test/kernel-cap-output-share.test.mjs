@@ -120,24 +120,26 @@ test("with spend, the share is of what is left", async () => {
   assert.equal(verdict.outputTokensMax, (await judge(1.5)).outputTokensMax);
 });
 
-test("a share the cap sized below the request's own ask is the cap's cut, named with the least cap that sends it whole", async () => {
+test("a share the cap sized below the request's own ask is the cap's cut, named with the least cap that sends it whole once the cut answer is billed", async () => {
   const cut = await judge(1.5);
   assert.ok(cut.outputTokensMax < SHARE.most, JSON.stringify(cut));
   assert.equal(cut.capCut?.capUsd, 1.5, JSON.stringify(cut));
-  // At that cap its share sends the same request whole, and a cent less does not: two requests' worst cases at 65,535.
-  const raised = await judge(cut.capCut.raiseToUsd);
+  // The cut answer is billed before the step is asked again, at most its hold. At that cap, after it, the share sends the
+  // same request whole, and a cent less does not: the cut's bill and two requests' worst cases at 65,535.
+  const after = { spentUsd: cut.holdUsd };
+  const raised = await judge(cut.capCut.raiseToUsd, after);
   assert.equal(raised.outputTokensMax, SHARE.most, `sent whole at ${cut.capCut.raiseToUsd}: ${JSON.stringify(raised)}`);
   assert.equal(raised.capCut, undefined, JSON.stringify(raised));
-  assert.ok((await judge(cut.capCut.raiseToUsd - 0.01)).outputTokensMax < SHARE.most);
-  assert.ok(Math.abs(cut.capCut.raiseToUsd - 2 * worst(SHARE.most)) < 0.01, `${cut.capCut.raiseToUsd} ~ ${2 * worst(SHARE.most)}`);
+  assert.ok((await judge(cut.capCut.raiseToUsd - 0.01, after)).outputTokensMax < SHARE.most);
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - (cut.holdUsd + 2 * worst(SHARE.most))) < 0.01, `${cut.capCut.raiseToUsd} ~ ${cut.holdUsd + 2 * worst(SHARE.most)}`);
 });
 
 test("a request sent at the share's floor is the cap's cut too, after what the run spent", async () => {
   const cut = await judge(2, { spentUsd: 1 });
   assert.equal(cut.outputTokensMax, SHARE.least, JSON.stringify(cut));
   assert.equal(cut.capCut?.capUsd, 2, JSON.stringify(cut));
-  assert.ok(Math.abs(cut.capCut.raiseToUsd - (1 + 2 * worst(SHARE.most))) < 0.01, JSON.stringify(cut));
-  assert.equal((await judge(cut.capCut.raiseToUsd, { spentUsd: 1 })).outputTokensMax, SHARE.most);
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - (1 + cut.holdUsd + 2 * worst(SHARE.most))) < 0.01, JSON.stringify(cut));
+  assert.equal((await judge(cut.capCut.raiseToUsd, { spentUsd: 1 + cut.holdUsd })).outputTokensMax, SHARE.most);
 });
 
 test("a share cut's figure counts what the run's paid tools hold: at that cap the request is sent whole beside them", async () => {
@@ -147,8 +149,8 @@ test("a share cut's figure counts what the run's paid tools hold: at that cap th
   const tools = { heldUsd: () => 1.5 };
   const cut = await judge(2.2, {}, tools);
   assert.ok(cut.outputTokensMax < SHARE.most && cut.capCut, JSON.stringify(cut));
-  assert.ok(Math.abs(cut.capCut.raiseToUsd - (1.5 + 2 * worst(SHARE.most))) < 0.01, JSON.stringify(cut));
-  const raised = await judge(cut.capCut.raiseToUsd, {}, tools);
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - (1.5 + cut.holdUsd + 2 * worst(SHARE.most))) < 0.01, JSON.stringify(cut));
+  const raised = await judge(cut.capCut.raiseToUsd, { spentUsd: cut.holdUsd }, tools);
   assert.equal(raised.outputTokensMax, SHARE.most, `sent whole at ${cut.capCut.raiseToUsd}: ${JSON.stringify(raised)}`);
   assert.equal(raised.capCut, undefined, JSON.stringify(raised));
 });
@@ -157,9 +159,9 @@ test("a share cut's figure keeps the host's keep-back: at that cap both requests
   const keep = { keepBackUsd: () => 0.25 };
   const cut = await judge(1.5, {}, keep);
   assert.ok(cut.capCut, JSON.stringify(cut));
-  const first = await judge(cut.capCut.raiseToUsd, {}, keep);
+  const first = await judge(cut.capCut.raiseToUsd, { spentUsd: cut.holdUsd }, keep);
   assert.equal(first.outputTokensMax, SHARE.most, `the first at ${cut.capCut.raiseToUsd}: ${JSON.stringify(first)}`);
-  const second = await judge(cut.capCut.raiseToUsd, { inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] }, keep);
+  const second = await judge(cut.capCut.raiseToUsd, { spentUsd: cut.holdUsd, inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] }, keep);
   assert.equal(second.outputTokensMax, SHARE.most, `the second beside it: ${JSON.stringify(second)}`);
   assert.equal(second.capCut, undefined, JSON.stringify(second));
 });
@@ -190,11 +192,13 @@ test("a share that keeps a side request's tokens back asks what the run has left
 test("a share cut far below its ask names the cap that sends the same step with twice the output it was cut at, not its whole ask", async () => {
   const cut = await judge(0.4, { outputShare: ALONE, spentUsd: 0.02 });
   assert.ok(cut.outputTokensMax > 1_024 && cut.outputTokensMax < 32_000 && cut.capCut, JSON.stringify(cut));
-  // $0.02 spent, the side's tokens, and this request at twice its output: well under its whole ask's worst case.
-  const want = 0.02 + BESIDE_USD + worst(2 * cut.outputTokensMax);
+  // $0.02 spent, the cut answer's bill (at most its hold), the side's tokens, and this request at twice its output: well
+  // under its whole ask's worst case.
+  const want = 0.02 + cut.holdUsd + BESIDE_USD + worst(2 * cut.outputTokensMax);
   assert.ok(Math.abs(cut.capCut.raiseToUsd - want) < 0.011, `${cut.capCut.raiseToUsd} ~ ${want}`);
   assert.ok(cut.capCut.raiseToUsd < worst(ALONE.most), "not the whole worst case");
-  // At that cap the same step goes with twice that output (to a token), short of its ask.
-  const raised = await judge(cut.capCut.raiseToUsd, { outputShare: ALONE, spentUsd: 0.02 });
+  // The retry, after the cut answer is billed at its hold: at that cap the same step goes with twice that output (to a
+  // token), short of its ask.
+  const raised = await judge(cut.capCut.raiseToUsd, { outputShare: ALONE, spentUsd: 0.02 + cut.holdUsd });
   assert.ok(raised.outputTokensMax >= 2 * cut.outputTokensMax - 1 && raised.outputTokensMax < ALONE.most, `${raised.outputTokensMax} vs twice ${cut.outputTokensMax}`);
 });

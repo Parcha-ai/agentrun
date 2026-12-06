@@ -100,11 +100,12 @@ export type ShareShort = { readonly message: string; readonly modelUsd: number; 
  */
 export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = "", rateOf?: (provider: string | undefined) => number, pane?: string): Promise<ShareShort | undefined> {
   try {
-    const found = await firstRequestOf(env, harness, revision);
+    // A run in an agy pane sends its requests through agy, whatever its agent's harness (a pi agent can run in one): its
+    // first request is agy's, priced as its pane sends it (agyPaneFirst), on the pane's route, its own base measured.
+    const found = await firstRequestOf(env, pane === AGY_CLI ? AGY_CLI : harness, revision);
     const share = found?.policy.outputShare;
     if (!found || !share) return undefined;
-    // An agy pane's first request as its pane sends it (agyPaneFirst): priced on the pane's route, its own base measured.
-    const agyPane = pane === AGY_CLI && harness === AGY_CLI ? await agyPaneFirst(env, revision) : undefined;
+    const agyPane = pane === AGY_CLI ? await agyPaneFirst(env, revision) : undefined;
     const first = agyPane ? { ...found, capModel: agyPane.capModel, baseTokens: agyPane.baseTokens, reasoning: agyPane.reasoning } : found;
     if (first.capModel.plan || first.capModel.price === null) return undefined;
     const { capModel } = first;

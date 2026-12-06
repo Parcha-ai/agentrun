@@ -918,11 +918,14 @@ test("a long ask near a small cap (C): agy's turn asks all the run has left less
   const sent = origin.requests[1].body.generationConfig.maxOutputTokens;
   assert.equal(sent, now.outputTokensMax);
   assert.ok(sent > 9_500 && sent < 10_200, `now: ${sent}`);
-  // Its cut's figure: the run's $0.02, the title's 4,096 tokens, and this step at twice its output: about $0.47, where
-  // the doubled worst case (65,535 output tokens, twice) said $2.11.
-  const twice = (15_000 * 3.3 + 2 * sent * 16.5) / 1e6;
+  // Its cut's figure: the run's $0.02, the cut answer's own bill (at most its hold: its input and the output it was cut
+  // at, billed before the step is asked again), the title's 4,096 tokens, and this step at twice its output: about $0.68,
+  // where the doubled worst case (65,535 output tokens, twice) said $2.11.
+  const cutBill = (step.inputTokensMax * 3.3 + sent * 16.5) / 1e6;
+  const twice = (step.inputTokensMax * 3.3 + 2 * sent * 16.5) / 1e6;
   assert.equal(now.capCut.capUsd, 0.3);
-  assert.ok(now.capCut.raiseToUsd > 0.3 && Math.abs(now.capCut.raiseToUsd - (0.02 + (4_096 * 16.5) / 1e6 + twice)) < 0.015, `twice its cut beside what it holds and keeps back: ${JSON.stringify(now.capCut)}`);
+  assert.ok(now.capCut.raiseToUsd > 0.3 && Math.abs(now.capCut.raiseToUsd - (0.02 + cutBill + (4_096 * 16.5) / 1e6 + twice)) < 0.015, `twice its cut beside its bill, what it holds and keeps back: ${JSON.stringify(now.capCut)}`);
+  assert.ok(now.capCut.raiseToUsd < 0.75, `well under the $2.11 the doubled worst case said: ${now.capCut.raiseToUsd}`);
 });
 
 test("a pane's agy answer the run's cap cut (MAX_TOKENS on the output the cap left) ends clean, in the cap's words and the figure to raise to, so agy shows it and never asks again; any other answer is passed as it came", async () => {
