@@ -763,3 +763,19 @@ test("agentrun pi exits once its TUI is gone, even when the server never answers
   assert.equal(await within(bounded.exited, 5_000), 0, `the process exits with the command's code: ${bounded.out()}`);
   assert.equal(silent.held.length, 2, "one WebSocket each, none opened again after its leave");
 });
+
+test("agentrun pi: --max-cost-usd on a run already started (--run, or the live pane joined) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
+  const { env } = scratch("pi-cap-kept");
+  delete env.AGENTRUN_PI_AGENT;
+  const again = await projectServer(t, { run: { cap: 2 } });
+  const back = await piPaneOf(again.base, ["--run", "run-9", "--max-cost-usd", "5"], env);
+  assert.equal(back.code, 0, back.said);
+  assert.equal(back.pane.runId, "run-9");
+  assert.equal(back.said, "agentrun pi: --max-cost-usd 5 is not applied: run run-9 keeps its cap of $2.00. To raise it: agentrun runs raise-cap run-9 --max-cost-usd 5\n");
+  assert.deepEqual(again.seen.requests, ["GET /v2/runs/run-9"]);
+
+  const live = await projectServer(t, { existing: true, run: { cap: 2 } });
+  const joined = await piPaneOf(live.base, ["--max-cost-usd", "1"], env);
+  assert.equal(joined.code, 0, joined.said);
+  assert.equal(joined.said, "agentrun pi: joining run run-7, the agent's live pi\nagentrun pi: --max-cost-usd 1 is not applied: run run-7 keeps its cap of $2.00; a run's cap is raised, never lowered.\n");
+});

@@ -255,9 +255,9 @@ function checkout(dir, url, env) {
 }
 
 /** A server with agents (listed `page` at a time, by cursor), their creation (409 agent_exists for `taken` ids), a pane's
- *  start of any of them (answered `existing: true` when `existing`), the run's read and its attach. `seen.requests`: every
+ *  start of any of them (answered `existing: true` when `existing`), the run's read (its cap `cap`, null for none) and its attach. `seen.requests`: every
  *  request but the run's reads and the attach, in order. */
-async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [] } = {}) {
+async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [], cap } = {}) {
   const seen = { requests: [], agents: [], runs: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -266,7 +266,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     const url = new URL(req.url, "http://x");
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
-    if (req.method === "GET" && url.pathname === "/v2/runs/run-7") return json(200, { run_id: "run-7", status: "running" });
+    if (req.method === "GET" && url.pathname === "/v2/runs/run-7") return json(200, { run_id: "run-7", status: "running", ...(cap === undefined ? {} : { cost: { usd: 0.1, ...(cap === null ? {} : { cap_usd: cap }) } }) });
     seen.requests.push(`${req.method} ${req.url}`);
     if (req.method === "GET" && url.pathname === "/v2/agents") {
       const from = Number(url.searchParams.get("cursor") ?? 0);
@@ -783,4 +783,20 @@ test("the CLI's line reopens the conversation left, by its thread, on the same r
   const resumed = await cli(env, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex, "resume", THREAD]);
   assert.equal(resumed.code, 0, resumed.err);
   assert.match(resumed.err, new RegExp(`To reopen this conversation: agentrun codex --run run-7 resume ${THREAD}\\n`), "a resumed one, the same");
+});
+
+test("agentrun codex: --max-cost-usd on a run already started (--run, or the live pane joined) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-cap-kept");
+  const cwd = checkout(dir, "https://github.com/acme/widget", base0);
+  const { codex, env } = codexIn(dir, base0);
+  const again = await projectServer(t, { cap: 2 });
+  const back = await cli(env, ["codex", "--run", "run-7", "--max-cost-usd", "5", "--base-url", again.base, "--codex", codex], { cwd });
+  assert.equal(back.code, 0, back.err);
+  assert.match(back.err, /^agentrun codex: --max-cost-usd 5 is not applied: run run-7 keeps its cap of \$2\.00\. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\n/m);
+  assert.deepEqual(again.seen.requests, [], "nothing but the run's reads and the attach: the cap is not changed");
+
+  const live = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true, cap: null });
+  const joined = await cli(env, ["codex", "--max-cost-usd", "5", "--base-url", live.base, "--codex", codex], { cwd });
+  assert.equal(joined.code, 0, joined.err);
+  assert.match(joined.err, /agentrun codex: joining run run-7, the agent's live session, [^\n]*\nagentrun codex: --max-cost-usd 5 is not applied: run run-7 was started with no cap and keeps none\.\n/);
 });

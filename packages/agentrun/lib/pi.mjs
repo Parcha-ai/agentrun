@@ -15,7 +15,7 @@
 // on this machine, an `agentrun pi` that starts the pane opens a new session, and `agentrun pi resume` picks an earlier
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
-import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, ENDED, githubRepo, ID, leaveWith, noAgentHint, originOf, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "pi";
@@ -25,13 +25,16 @@ const DEFAULT_AGENT = "pi";
  *  pane, or joins the one live. Flags are checked by the caller. */
 export async function piPane({ values, args, env, io, cli, target }) {
   const resume = args[0] === "resume" ? "resume" : undefined;
-  if (values.run !== undefined) return { runId: values.run, open: resume };
+  const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
+  if (values.run !== undefined) {
+    await sayCapKept({ cli, target, io, say: "agentrun pi", runId: values.run, cap });
+    return { runId: values.run, open: resume };
+  }
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default pi agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env.AGENTRUN_PI_AGENT || DEFAULT_AGENT;
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "pi", harness: "pi", fallback }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
-  const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   const body = { input: { content: values.task ?? "pi session" }, pane: "pi", ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo ? noAgentHint("pi", "AGENTRUN_PI_AGENT") : undefined;
@@ -39,6 +42,7 @@ export async function piPane({ values, args, env, io, cli, target }) {
   // The agent's pane already live (one pane per agent): this TUI joins its pi in the session it is in, which every TUI
   // attached shows; a new one would leave the others drawing the session their prompts no longer go to.
   io.stderr.write(existing ? `agentrun pi: joining run ${runId}, the agent's live pi\n` : `agentrun pi: run ${runId}\n`);
+  if (existing) await sayCapKept({ cli, target, io, say: "agentrun pi", runId, cap });
   return { runId, open: resume ?? (existing ? undefined : "new") };
 }
 
