@@ -191,6 +191,6 @@ test("the undici the package loads is 6.29.1 or later, and its range admits noth
   const floor = range.match(/^\^(\d+\.\d+\.\d+)$/)?.[1];
   assert.ok(floor && atLeast(floor, "6.29.1"), `the range ${range} starts at 6.29.1 or later`);
   // Resolved from the built file that loads it, so a copy installed anywhere else in the tree does not answer.
-  const loaded = createRequire(path.join(SRC, "..", "dist", "providers", "http.js"))("undici/package.json").version;
+  const loaded = createRequire(path.join(SRC, "..", "dist", "core", "public-fetch.js"))("undici/package.json").version;
   assert.ok(atLeast(loaded, "6.29.1"), `the package loads undici ${loaded}`);
 });
