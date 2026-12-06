@@ -136,16 +136,16 @@ test("the runner's own ledger of its paid steps counts each at its provider's ra
   await plain.admit(step("t#1", 1.26));
 });
 
-test("the start check of a harness that shares its output prices its first request at its rate: $1 at 2 cannot pay for agy's $0.55", async (t) => {
+test("the start check of a harness that shares its output prices its first request at its rate: $0.50 at 2 cannot pay for agy's $0.30", async (t) => {
   const { join } = await import("node:path");
   const { scratch } = await import("./support.mjs");
   const [{ shareShortOf }, { DATA_ENV }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/files.js")]);
   const env = { [DATA_ENV]: join(await scratch(t), "agents"), AGENT_MODEL_BASE_URL: "https://gateway.invalid" };
   const AGY = { model: "gemini-4-neon", instructions: "Answer." };
-  assert.equal(await shareShortOf(env, "agy", AGY, 1), undefined, "without rates $1 pays for it");
-  const short = await shareShortOf(env, "agy", AGY, 1, "", () => 2);
-  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 1, leastUsd: 1.1 }, JSON.stringify(short));
-  assert.equal(await shareShortOf(env, "agy", AGY, 1.2, "", () => 2), undefined, "$1.20 pays for it at 2");
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.5), undefined, "without rates $0.50 pays for it");
+  const short = await shareShortOf(env, "agy", AGY, 0.5, "", () => 2);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.5, leastUsd: 0.59 }, JSON.stringify(short));
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.6, "", () => 2), undefined, "$0.60 pays for it at 2");
 });
 
 test("an SDK run's learning ask through OpenRouter keeps its route's charger, so a run's rates count it at OpenRouter's rate", async () => {

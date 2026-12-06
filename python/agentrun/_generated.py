@@ -358,6 +358,8 @@ __all__ = [
     "EnrollRemoteConnectorBody",
     "EnrollRemoteConnectorBodyCapabilities",
     "EnrollRemoteConnectorResponse",
+    "EnsureWorkspaceDiskResponse",
+    "EnsureWorkspaceDiskResponseWorkspaceDisk",
     "ExternalRef",
     "Features",
     "FeaturesAgents",
@@ -573,6 +575,8 @@ __all__ = [
     "GetRunUsageResponseLinesItemTokens",
     "GetRunUsageResponseTotal",
     "GetSdkRunResponse",
+    "GetSecretGrantsResponse",
+    "GetSecretGrantsResponseGrantsItem",
     "GetSlackResponse",
     "GetSlackResponseObject1",
     "GetSlackResponseObject1Events",
@@ -690,6 +694,8 @@ __all__ = [
     "GetWebhookResponseObject2Disabled",
     "GetWorkspaceArchilResponse",
     "GetWorkspaceArchilResponseSecret",
+    "GetWorkspaceDiskResponse",
+    "GetWorkspaceDiskResponseWorkspaceDisk",
     "GetWrappedResponse",
     "GetWrappedResponseCache",
     "GetWrappedResponseCacheBreaks",
@@ -1019,6 +1025,10 @@ __all__ = [
     "PutLearningCorrectionsResponse",
     "PutMcpPrivateHostsBody",
     "PutMcpPrivateHostsResponse",
+    "PutSecretGrantsBody",
+    "PutSecretGrantsBodyGrantsItem",
+    "PutSecretGrantsResponse",
+    "PutSecretGrantsResponseGrantsItem",
     "PutToolSettingsBody",
     "PutToolSettingsBodyAskPerson",
     "PutToolSettingsBodyBash",
@@ -2582,6 +2592,20 @@ class DiscoverNativeResponseTargetsItemCapabilities(TypedDict):
     usage: bool
 
 
+class EnsureWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: EnsureWorkspaceDiskResponseWorkspaceDisk | None
+    made: bool
+    created: list[str]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+
+
 class ForgetSignInResponse(TypedDict):
     key: str
     removed: list[ForgetSignInResponseRemovedItem]
@@ -2914,6 +2938,18 @@ class GetSourceSyncResponseToolConnectionsItem(_GetSourceSyncResponseToolConnect
 class GetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
     name: str
     auth: str
+
+
+class GetWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
+
+
+class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
 
 
 ListAgentsResponse: TypeAlias = "AgentList"
@@ -6023,6 +6059,16 @@ class GetPricesResponseBrowserItem(TypedDict):
     source: Literal["setting", "list", "unpriced"]
 
 
+class GetSecretGrantsResponse(TypedDict):
+    grants: list[GetSecretGrantsResponseGrantsItem]
+
+
+class GetSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
+
+
 class GetSuggestionResponse(TypedDict):
     id: str
     repo: str
@@ -7085,6 +7131,26 @@ class PutMcpPrivateHostsBody(TypedDict):
 
 class PutMcpPrivateHostsResponse(TypedDict):
     hosts: list[str]
+
+
+class PutSecretGrantsBody(TypedDict):
+    grants: list[PutSecretGrantsBodyGrantsItem]
+
+
+class PutSecretGrantsBodyGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
+
+
+class PutSecretGrantsResponse(TypedDict):
+    grants: list[PutSecretGrantsResponseGrantsItem]
+
+
+class PutSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
 
 
 class _PutWorkspaceArchilBodyRequired(TypedDict):
@@ -9021,6 +9087,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    question_asked_at: str
     said: str
     learn: bool
     model_key: str
@@ -9905,6 +9972,7 @@ class _FeaturesMcpClientRequired(TypedDict):
 
 class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_key_envs: list[str]
+    composio_max_tools: int
 
 
 class FeaturesWebhooks(TypedDict):
@@ -13495,12 +13563,14 @@ OPERATIONS: dict[str, Operation] = {
     "deleteAgentArchil": Operation(method="DELETE", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "disconnectNative": Operation(method="POST", path="/agents/{agent_id}/native/disconnect", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "discoverNative": Operation(method="POST", path="/native/discover", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "forgetSignIn": Operation(method="DELETE", path="/agents/{agent_id}/sign-ins/{key}", path_params=("agent_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getAgent": Operation(method="GET", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=True),
     "getAgentArchil": Operation(method="GET", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLearningLoop": Operation(method="GET", path="/agents/{agent_id}/learning/loop", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getNative": Operation(method="GET", path="/agents/{agent_id}/native", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSourceSync": Operation(method="GET", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listAgents": Operation(method="GET", path="/agents", path_params=(), multi_segment=(), query=("limit", "cursor", "archived"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningAudits": Operation(method="GET", path="/agents/{agent_id}/learning/audits", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningPromotions": Operation(method="GET", path="/agents/{agent_id}/learning/promotions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13586,6 +13656,7 @@ OPERATIONS: dict[str, Operation] = {
     "getLocalModel": Operation(method="GET", path="/settings/local-model", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getSecretGrants": Operation(method="GET", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getTemplateSample": Operation(method="GET", path="/templates/{template}/samples/{file}", path_params=("template", "file"), multi_segment=(), query=(), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13606,6 +13677,7 @@ OPERATIONS: dict[str, Operation] = {
     "listSuggestions": Operation(method="GET", path="/suggestions", path_params=(), multi_segment=(), query=("repo", "status"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "pullLocalModel": Operation(method="POST", path="/settings/local-model/pull", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putMcpPrivateHosts": Operation(method="PUT", path="/settings/mcp-servers/oauth/private-hosts", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "putSecretGrants": Operation(method="PUT", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putWorkspaceArchil": Operation(method="PUT", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "receiveHook_composio": Operation(method="POST", path="/hooks/composio/{hook}", path_params=("hook",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("*/*",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreSuggestion": Operation(method="POST", path="/suggestions/{suggestion_id}/restore", path_params=("suggestion_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13758,6 +13830,10 @@ class AgentsResource(Group):
         """Discover existing native projects on this source machine without running a model (POST /native/discover)."""
         return self._call("discoverNative", (), body, None, timeout=timeout)
 
+    def ensure_workspace_disk(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
+        """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""
+        return self._call("ensureWorkspaceDisk", (), None, None, timeout=timeout)
+
     def forget_sign_in(self, agent_id: str, key: str, *, timeout: float | None = None) -> ForgetSignInResponse:
         """Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key})."""
         return self._call("forgetSignIn", (agent_id, key), None, None, timeout=timeout)
@@ -13781,6 +13857,10 @@ class AgentsResource(Group):
     def get_source_sync(self, agent_id: str, *, timeout: float | None = None) -> GetSourceSyncResponse:
         """Read source sync and managed Move readiness (GET /agents/{agent_id}/source)."""
         return self._call("getSourceSync", (agent_id,), None, None, timeout=timeout)
+
+    def get_workspace_disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
+        """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
+        return self._call("getWorkspaceDisk", (), None, None, timeout=timeout)
 
     def list(self, *, limit: int | None = None, cursor: str | None = None, archived: bool | None = None, timeout: float | None = None) -> ListAgentsResponse:
         """List agents (GET /agents)."""
@@ -14149,6 +14229,10 @@ class LocalResource(Group):
     def get_prices(self, *, timeout: float | None = None) -> GetPricesResponse:
         """The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices)."""
         return self._call("getPrices", (), None, None, timeout=timeout)
+
+    def get_secret_grants(self, *, timeout: float | None = None) -> GetSecretGrantsResponse:
+        """The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants)."""
+        return self._call("getSecretGrants", (), None, None, timeout=timeout)
 
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""

@@ -321,6 +321,8 @@ test("the protocol's own refusals: an unknown method or tool, a batch, bad JSON,
 const MODERN = "2026-07-28";
 const META = { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" } };
 const SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+/** What server/discover says the endpoint does: tools, and the Tasks extension (mcp-tasks.test.mjs). */
+const CAPABILITIES = { tools: { listChanged: false }, extensions: { "io.modelcontextprotocol/tasks": {} } };
 
 /** A 2026-07-28 request, as that revision's client sends one: no initialize, its version and capabilities in its _meta,
  *  mirrored in the transport's headers. `headers` overrides them (null leaves one out); `meta` replaces the _meta. */
@@ -380,14 +382,14 @@ test("2026-07-28: tools/list and tools/call with no initialize, each result comp
   assert.deepEqual([unknown.status, unknown.body.error.code], [200, -32602]);
 });
 
-test("2026-07-28: server/discover names the versions, the capabilities with an empty extensions, the server, its instructions, cacheable", async (t) => {
+test("2026-07-28: server/discover names the versions, the capabilities with the Tasks extension, the server, its instructions, cacheable", async (t) => {
   const server = await serve(t);
   const mcp = mcpClient(server);
   const res = await modern(mcp, "server/discover");
   assert.equal(res.status, 200, res.text);
   const { result } = res.body;
   assert.deepEqual(result.supportedVersions, PROTOCOL_VERSIONS);
-  assert.deepEqual(result.capabilities, { tools: { listChanged: false }, extensions: {} });
+  assert.deepEqual(result.capabilities, CAPABILITIES);
   assert.deepEqual([result.resultType, result.ttlMs, result.cacheScope, result._meta[SERVER_INFO].name], ["complete", 3_600_000, "public", "agentrun-serve"]);
   assert.match(result.instructions, /whoami.*runs_start.*runs_get/s);
   // An older client has no server/discover: it opens with initialize.
@@ -451,7 +453,7 @@ test("the MCP SDK's 2026-07-28 client connects with no handshake, pinned and by 
     await client.connect(transport);
     t.after(() => client.close());
     assert.deepEqual([client.getNegotiatedProtocolVersion(), client.getServerVersion()?.name], [MODERN, "agentrun-serve"], JSON.stringify(mode));
-    assert.deepEqual(client.getServerCapabilities(), { tools: { listChanged: false }, extensions: {} });
+    assert.deepEqual(client.getServerCapabilities(), CAPABILITIES);
     assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), TOOLS);
     assert.equal((await client.callTool({ name: "whoami", arguments: {} })).structuredContent.authenticated, true);
     assert.deepEqual((await client.callTool({ name: "agents_list", arguments: {} })).structuredContent, { agents: [], next_cursor: null });

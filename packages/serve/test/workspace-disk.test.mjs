@@ -1,0 +1,169 @@
+// A workspace's own Archil disk (workspace/workspace-disk.ts, GET and POST /v2/workspace/disk through archil-routes.ts):
+// made on request, named for the server and the workspace, stored on the workspace, and laid out as wt/ repos/ desk/
+// agents/<agent>/, each instruction file made only where none is, so an ensure asked again keeps what people wrote. Over
+// the fake control plane (archil-control-fake.mjs, a fetch with no port) and the fake disk (fixtures/archil-fake.mjs).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { launchDiskHolder, saveArchilSettings, serverIdOf, workspaceOfDisk } from "../dist/archil-settings.js";
+import { ArchilClaimRefused } from "../dist/workspace/archil-claim.js";
+import { runDiskOf } from "../dist/workspace/run-disk.js";
+import { archilRoute, createArchilRoutes } from "../dist/archil-routes.js";
+import { ApiError } from "../dist/errors.js";
+import { agentFolderKey, agentInstructionsKey, DESK_INSTRUCTIONS, DESK_SEED, ensureWorkspaceDisk, workspaceDiskKey, workspaceDiskNameOf, workspaceDiskOf } from "../dist/workspace/workspace-disk.js";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { storeOn } from "./store-helpers.mjs";
+
+const API = "fake-archil-account-key-0002";
+const REGION = "aws-us-east-1";
+const SETTINGS = { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+
+/** The store in Archil mode, the fake control plane, and one fake disk per disk id the routes open. */
+async function setup(t, fakeOptions = {}, { archil = true } = {}) {
+  const { store } = await storeOn(t);
+  if (archil) await saveArchilSettings(store, SETTINGS);
+  const control = archilControlFetch({ region: REGION, strict: true, ...fakeOptions });
+  const disks = new Map();
+  const makeDisk = (options) => {
+    if (!disks.has(options.disk)) disks.set(options.disk, Object.assign(new FakeArchilDisk(), { id: options.disk }));
+    return disks.get(options.disk);
+  };
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env: { ARCHIL_API_KEY: API }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
+  const call = (name, workspace, agents = []) => archilRoute(routes, name, { workspace: { name: workspace, agents: async () => agents } });
+  return { store, control, disks, routes, call };
+}
+
+const text = (disk, key) => Buffer.from(disk.files.get(key)).toString("utf8");
+
+test("a workspace's disk is none until it is asked for, then made once, named for the server and the workspace, and laid out", async (t) => {
+  const env = await setup(t);
+  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: null });
+  assert.equal(env.control.requests.length, 0, "a read makes nothing and asks Archil nothing");
+
+  const ensured = await env.call("ensureWorkspaceDisk", "team-a", ["agent-a", "agent-b"]);
+  const name = workspaceDiskNameOf(await serverIdOf(env.store), "team-a");
+  assert.match(name, /^agentrun-[0-9a-f]{12}-w-team-a$/);
+  const [made] = [...env.control.disks.values()].filter((disk) => disk.name === name);
+  assert.ok(made, "the disk is made under the workspace's name");
+  assert.deepEqual(ensured, {
+    on: true,
+    workspace_disk: { disk_id: made.id, pending: false, folders: ["wt/", "repos/", "desk/", "agents/"], desk: DESK_INSTRUCTIONS },
+    made: true,
+    created: [DESK_INSTRUCTIONS, agentInstructionsKey("agent-a"), agentInstructionsKey("agent-b")],
+  });
+  assert.ok(!JSON.stringify(ensured).includes(API), "never a key");
+  assert.deepEqual(await workspaceDiskOf(env.store, "team-a"), { diskId: made.id });
+
+  const disk = env.disks.get(made.id);
+  for (const folder of ["wt", "repos", "desk", "agents", agentFolderKey("agent-a"), agentFolderKey("agent-b")]) assert.ok(disk.dirs.has(folder), `${folder}/ is there`);
+  assert.equal(text(disk, DESK_INSTRUCTIONS), DESK_SEED);
+  assert.match(text(disk, agentInstructionsKey("agent-a")), /^# Instructions for agent-a\n/);
+  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: ensured.workspace_disk });
+});
+
+test("asked again, the ensure makes no new disk and replaces no file people edited; an agent made since gets its folder", async (t) => {
+  const env = await setup(t);
+  const first = await env.call("ensureWorkspaceDisk", "team-a", ["agent-a"]);
+  const disk = env.disks.get(first.workspace_disk.disk_id);
+  await disk.putObject(DESK_INSTRUCTIONS, Buffer.from("Use pnpm.\n"));
+  await disk.putObject(agentInstructionsKey("agent-a"), Buffer.from("You own billing.\n"));
+  const makes = () => env.control.requests.filter((one) => one.method === "POST" && one.path === "/api/disks").length;
+  const before = makes();
+
+  const again = await env.call("ensureWorkspaceDisk", "team-a", ["agent-a", "agent-c"]);
+  assert.equal(makes(), before, "no disk is made again: the stored one is used");
+  assert.equal(again.made, false);
+  assert.equal(again.workspace_disk.disk_id, first.workspace_disk.disk_id);
+  assert.deepEqual(again.created, [agentInstructionsKey("agent-c")]);
+  assert.equal(text(disk, DESK_INSTRUCTIONS), "Use pnpm.\n");
+  assert.equal(text(disk, agentInstructionsKey("agent-a")), "You own billing.\n");
+});
+
+test("two workspaces get two disks, and the requests with no workspace a third; no name is another's or an agent's", async (t) => {
+  const env = await setup(t);
+  const a = await env.call("ensureWorkspaceDisk", "team-a");
+  const b = await env.call("ensureWorkspaceDisk", "team-b");
+  const none = await env.call("ensureWorkspaceDisk", null);
+  assert.equal(new Set([a, b, none].map((one) => one.workspace_disk.disk_id)).size, 3);
+  assert.equal(workspaceDiskKey(null), "archil.workspace-disk");
+  assert.equal(workspaceDiskKey("team-a"), "archil.workspace-disk.team-a");
+  const id = "0123456789ab";
+  assert.equal(workspaceDiskNameOf(id, null), `agentrun-${id}-ws`);
+  assert.match(workspaceDiskNameOf(id, "acme:prod.eu"), new RegExp(`^agentrun-${id}-x-acme_prod_eu-[0-9a-f]{24}$`));
+  assert.notEqual(workspaceDiskNameOf(id, "acme:prod"), workspaceDiskNameOf(id, "acme_prod"), "a workspace with a colon is hashed, never the one with an underscore");
+});
+
+test("an ensure cut off while it waits for the disk leaves it stored as pending, and the next one finishes it with no new make", async (t) => {
+  const env = await setup(t);
+  // Archil reads the new disk as `creating` until `ready`.
+  let ready = false;
+  const slow = async (url, init) => {
+    const answer = await env.control.fetch(url, init);
+    const path = new URL(url).pathname;
+    if (ready || init?.method !== "GET" || !/^\/api\/disks\/dsk-[0-9a-f]{16}$/.test(path)) return answer;
+    const body = await answer.json();
+    return Response.json({ ...body, data: { ...body.data, status: "creating" } }, { status: answer.status });
+  };
+  const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: slow };
+  const disk = (id) => Object.assign(new FakeArchilDisk(), { id });
+  await assert.rejects(ensureWorkspaceDisk({ store: env.store, workspace: "team-a", agents: [], control, disk, availableMs: 50 }), /can't be made or read in region aws-us-east-1/);
+  const stored = await workspaceDiskOf(env.store, "team-a");
+  assert.equal(stored?.pending, true, "stored as pending while Archil reads it creating");
+  assert.deepEqual(await env.call("getWorkspaceDisk", "team-a"), { on: true, workspace_disk: { disk_id: stored.diskId, pending: true, folders: ["wt/", "repos/", "desk/", "agents/"], desk: DESK_INSTRUCTIONS } });
+  const makes = () => env.control.requests.filter((one) => one.method === "POST" && one.path === "/api/disks").length;
+  assert.equal(makes(), 1);
+  ready = true;
+  const again = await ensureWorkspaceDisk({ store: env.store, workspace: "team-a", agents: [], control, disk });
+  assert.equal(again.diskId, stored.diskId);
+  assert.equal(makes(), 1, "the stored disk is waited for, never made again");
+  assert.deepEqual(await workspaceDiskOf(env.store, "team-a"), { diskId: stored.diskId }, "pending cleared once Archil reads it available");
+});
+
+test("a workspace's disk is its own: another workspace, or a request with none, that names it in archil_disk is refused at the launch check and the claim", async (t) => {
+  const env = await setup(t);
+  const ours = (await env.call("ensureWorkspaceDisk", "team-a")).workspace_disk.disk_id;
+  const theirs = (await env.call("ensureWorkspaceDisk", null)).workspace_disk.disk_id;
+  assert.equal(await workspaceOfDisk(env.store, ours), "team-a");
+  assert.equal(await workspaceOfDisk(env.store, theirs), null);
+  assert.equal(await workspaceOfDisk(env.store, "dsk-0000000000000bad"), undefined);
+  assert.equal(await launchDiskHolder(env.store, ours, "team-a"), "yours");
+  assert.equal(await launchDiskHolder(env.store, ours, "team-b"), "theirs", "naming it first binds nothing");
+  assert.equal(await launchDiskHolder(env.store, ours, null), "theirs");
+  assert.equal(await launchDiskHolder(env.store, theirs, null), "yours");
+  assert.equal(await launchDiskHolder(env.store, theirs, "team-b"), "theirs");
+  assert.equal(await launchDiskHolder(env.store, ours, "team-b"), "theirs", "and still not, asked again");
+
+  await assert.rejects(env.routes.checkLaunchDisk(ours, { launch: { workspace: "team-b" } }), (error) => error instanceof ApiError && error.code === "input_invalid" && /Archil has no disk/.test(JSON.stringify(error.extra)));
+  await env.routes.checkLaunchDisk(ours, { launch: { workspace: "team-a" } });
+
+  const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: env.control.fetch };
+  const claimStore = { settings: env.store.settings, runs: { list: async () => [], workspace: async () => "team-b" }, agents: { workspace: async () => "team-b" } };
+  await assert.rejects(runDiskOf({ store: claimStore, agentId: "agent-b", runId: "run-b", launch: { diskId: ours, kind: "launch" }, control }), (error) => error instanceof ArchilClaimRefused && /Archil has no disk/.test(error.message));
+});
+
+test("an ensure whose layout fails keeps the disk the workspace's, and the next one lays it out", async (t) => {
+  const env = await setup(t);
+  const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: env.control.fetch };
+  const failing = Object.assign(new FakeArchilDisk(), { putObject: async () => { throw Object.assign(new Error("the disk's endpoint was not reached"), { status: 503 }); } });
+  await assert.rejects(ensureWorkspaceDisk({ store: env.store, workspace: "team-a", agents: [], control, disk: () => failing }), /could not be laid out: the disk's endpoint was not reached\. Ask again: what is there is kept\./);
+  const stored = await workspaceDiskOf(env.store, "team-a");
+  assert.ok(stored, "the made disk is the workspace's even though its layout failed");
+  const again = await env.call("ensureWorkspaceDisk", "team-a");
+  assert.equal(again.workspace_disk.disk_id, stored.diskId);
+  assert.deepEqual(again.created, [DESK_INSTRUCTIONS]);
+});
+
+test("Archil off, and the plan's disk limit, are 412 in words; nothing is stored", async (t) => {
+  const off = await setup(t, {}, { archil: false });
+  assert.deepEqual(await off.call("getWorkspaceDisk", "team-a"), { on: false, workspace_disk: null });
+  await assert.rejects(off.call("ensureWorkspaceDisk", "team-a"), (error) => error instanceof ApiError && error.code === "precondition_failed" && /Archil is off on this server/.test(error.message));
+
+  const full = await setup(t, { limit: 0, limitWords: "Your plan allows 3 disks per region" });
+  await assert.rejects(full.call("ensureWorkspaceDisk", "team-a"), (error) => error instanceof ApiError && error.code === "precondition_failed" && /plan allows 3 disks/.test(error.message) && !error.message.includes(API));
+  assert.equal(await workspaceDiskOf(full.store, "team-a"), undefined);
+});
+
+test("the route needs the workspace the dispatch names", async (t) => {
+  const env = await setup(t);
+  await assert.rejects(archilRoute(env.routes, "getWorkspaceDisk", {}), (error) => error instanceof ApiError && error.code === "not_found");
+});

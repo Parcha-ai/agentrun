@@ -113,6 +113,23 @@ test("the image pins the archil client the live checks ran, by version and sha25
   );
 });
 
+test("the helper's mount is exclusive on the pinned client: no mode flag before archil 0.10.7, --exclusive from it on", () => {
+  // archil 0.10.7 changed the default: a mount with no mode flag is conditional, where every create, rename and delete
+  // waits for the server. The helper names no mode, so it is exclusive only while the pin is older; a bump to 0.10.7 or
+  // later must make it pass --exclusive, or the run's folder turns conditional.
+  const pinned = /^ARCHIL_VERSION=(\d+)\.(\d+)\.(\d+)-\d+$/m.exec(INSTALL);
+  assert.ok(pinned, "install.sh pins ARCHIL_VERSION as <major>.<minor>.<patch>-<build>");
+  const [major, minor, patch] = pinned.slice(1).map(Number);
+  const conditionalByDefault = major > 0 || minor > 10 || (minor === 10 && patch >= 7);
+  const mounts = HELPER.split("\n").filter((line) => /"\$ARCHIL" mount /.test(line));
+  assert.equal(mounts.length, 1, "the helper runs archil mount once");
+  const [mount] = mounts;
+  assert.ok(!/--(shared|read-only|conditional)\b/.test(mount), "the helper never mounts shared, read-only or conditional");
+  const version = pinned.slice(1, 4).join(".");
+  if (conditionalByDefault) assert.match(mount, /\s--exclusive\s/, `archil ${version} mounts conditional by default: the helper must pass --exclusive`);
+  else assert.ok(!/--exclusive\b/.test(mount), `archil ${version} mounts exclusive by default and may not know --exclusive`);
+});
+
 test("the helper is installed root:root 0755 at the path the provider runs it from", () => {
   assert.equal(ARCHIL_HELPER, "/usr/local/sbin/agentrun-archil");
   assert.match(INSTALL, new RegExp(`^HELPER=${ARCHIL_HELPER}$`, "m"));
