@@ -72,3 +72,16 @@ test("a translation's own message_start, its usage 0, reports no input: the stop
   const { ended } = await escAfter(stream);
   assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('The ledger.') });
 });
+
+test("the input a message_start reports, read by the Anthropic policy: a cache count that is not a count makes the reading none, never 0", async () => {
+  const { anthropicInputRead } = await import('../dist/host/policy.js');
+  const start = (usage) => sse('message_start', { message: { id: 'msg_u', type: 'message', role: 'assistant', model: MODEL, content: [], usage } });
+  assert.deepEqual(anthropicInputRead(start({ input_tokens: FRESH, cache_read_input_tokens: CACHED, cache_creation_input_tokens: 300, output_tokens: 1 })), { input: FRESH, cacheRead: CACHED, cacheWrite: 300 });
+  assert.deepEqual(anthropicInputRead(start({ input_tokens: FRESH, output_tokens: 1 })), { input: FRESH, cacheRead: 0, cacheWrite: 0 }, 'no cache fields: none cached');
+  assert.deepEqual(anthropicInputRead(start({ input_tokens: FRESH, cache_read_input_tokens: null, output_tokens: 1 })), { input: FRESH, cacheRead: 0, cacheWrite: 0 }, 'null: none cached');
+  for (const bad of [1.5, -1, '100000', Number.MAX_SAFE_INTEGER + 2]) {
+    assert.equal(anthropicInputRead(start({ input_tokens: FRESH, cache_read_input_tokens: bad, output_tokens: 1 })), undefined, `cache read ${JSON.stringify(bad)}`);
+    assert.equal(anthropicInputRead(start({ input_tokens: FRESH, cache_creation_input_tokens: bad, output_tokens: 1 })), undefined, `cache write ${JSON.stringify(bad)}`);
+  }
+  assert.equal(anthropicInputRead(start({ input_tokens: 0, output_tokens: 0 })), undefined, "a translation's own start: none");
+});

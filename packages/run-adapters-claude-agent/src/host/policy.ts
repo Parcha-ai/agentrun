@@ -432,7 +432,12 @@ export function anthropicInputRead(text: string): { input: number; cacheRead: nu
     if (!usage) return undefined;
     const input = tokenCount(usage.input_tokens);
     if (input === undefined) return undefined;
-    const read = { input, cacheRead: tokenCount(usage.cache_read_input_tokens) ?? 0, cacheWrite: tokenCount(usage.cache_creation_input_tokens) ?? 0 };
+    // A cache count it names that is not a count (a fraction, below 0, a string) makes the whole reading none: read as 0,
+    // the cached tokens would be left out of the stop's price. Absent (or null): none read from or written to the cache.
+    const cacheRead = usage.cache_read_input_tokens === undefined || usage.cache_read_input_tokens === null ? 0 : tokenCount(usage.cache_read_input_tokens);
+    const cacheWrite = usage.cache_creation_input_tokens === undefined || usage.cache_creation_input_tokens === null ? 0 : tokenCount(usage.cache_creation_input_tokens);
+    if (cacheRead === undefined || cacheWrite === undefined) return undefined;
+    const read = { input, cacheRead, cacheWrite };
     return read.input + read.cacheRead + read.cacheWrite > 0 ? read : undefined;
   }
   return undefined;
