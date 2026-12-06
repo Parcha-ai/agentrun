@@ -321,7 +321,9 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   /** One pinned server's credential, opened, refreshed when due (awaited for an expired token; behind it for one near
    *  its expiry, at the claim and before a call alike). `again`: a row another claim's refresh left,
    *  opened as it is, never refreshed from here once more. */
-  const open = async (name: string, pinnedUrl: string, again?: McpServerRow): Promise<{ awaited: boolean }> => {
+  /** A server's referenced headers, opened and held back to be resolved with the rest of a fresh()'s (`later`). */
+  type Later = { refs: string[]; resolve: () => Promise<void> };
+  const open = async (name: string, pinnedUrl: string, again?: McpServerRow, later?: Later[]): Promise<{ awaited: boolean }> => {
     const row = again ?? (await getMcpServer(store, name));
     // Forgotten since the pin: its entry goes (an earlier open's URL and headers with it), so the gateway finds no URL
     // for it and refuses its calls unsent.
@@ -376,6 +378,12 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     const credential = opened.credential;
     if (credential.type === "headers") {
       if (!holdsRef(credential.headers)) return entry({ headers: { ...credential.headers }, ...(query ? { query } : {}) }), { awaited: false };
+      if (later) {
+        // A shared row's references only, as vaultHeaders reads them: a workspace's row is refused before the lease.
+        const refs = mcpRowWorkspace(row.sealedAs ?? row.name) === undefined ? Object.values(credential.headers).flatMap((text) => refIn(text)?.ref ?? []) : [];
+        later.push({ refs, resolve: async () => entry(await vaultHeaders(name, row, credential.headers, query)) });
+        return { awaited: false };
+      }
       return entry(await vaultHeaders(name, row, credential.headers, query)), { awaited: false };
     }
     const oauth = credential as OAuthCredential;
@@ -530,24 +538,14 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     if (!pin || released) return;
     perRunRead = undefined;
     let awaited = false;
-    // Every server's row read first, and the 1Password references their headers name told to the claim's lease before
-    // any is read: an Environment two servers share is read once and keeps each one's variable. Only a shared row's
-    // headers count, as vaultHeaders reads them; nothing is resolved here.
-    const rows = new Map<string, McpServerRow | undefined>();
-    for (const name of Object.keys(pin)) rows.set(name, await getMcpServer(store, name));
-    if (options.vault) {
-      const refs: string[] = [];
-      for (const row of rows.values()) {
-        if (!row || mcpRowWorkspace(row.sealedAs ?? row.name) !== undefined) continue;
-        const opened = openMcpRow(sealKey, row);
-        if ("credential" in opened && opened.credential.type === "headers") for (const text of Object.values(opened.credential.headers)) {
-          const held = refIn(text);
-          if (held) refs.push(held.ref);
-        }
-      }
-      if (refs.length) options.vault.lease().expect(refs);
+    // Each server opened as before, its headers' 1Password references held back, then told to the claim's lease all at
+    // once before any is read: an Environment two servers share is read once and keeps each one's variable.
+    const later: Later[] = [];
+    for (const [name, pinned] of Object.entries(pin)) if ((await open(name, pinned.url, undefined, later)).awaited) awaited = true;
+    if (later.length) {
+      options.vault?.lease().expect(later.flatMap((one) => one.refs));
+      for (const one of later) await one.resolve();
     }
-    for (const [name, pinned] of Object.entries(pin)) if ((await open(name, pinned.url, rows.get(name))).awaited) awaited = true;
     // A refresh waited on: the claim may have moved on meanwhile; never start (or go on with) a loop it no longer holds.
     if (awaited) await confirm(store, claim);
   };
