@@ -154,6 +154,25 @@ test("a person's answer to a dialog that went out masked goes back with what the
   assert.equal(dialogAnswer("not json", typed, [value]), typed);
 });
 
+test("a select's options that the mask makes alike stay apart: a later twin gets its count, past a text already offered, and a pick goes back as the option it was", () => {
+  const value = made();
+  const other = made(); // the same length as `value`, so both lines mask alike
+  const offered = [`deploy ${value}`, `deploy ${other}`, `deploy ${stars(value)} (2)`, "plain"];
+  const select = JSON.stringify({ type: "extension_ui_request", id: "d6", method: "select", title: "Tree", options: offered });
+  const shown = JSON.parse(lineMask(() => [value, other])(select));
+  assert.deepEqual(shown.options, [`deploy ${stars(value)}`, `deploy ${stars(value)} (3)`, `deploy ${stars(value)} (2)`, "plain"]);
+  for (const [i, option] of shown.options.entries()) {
+    const back = dialogAnswer(select, { type: "extension_ui_response", id: "d6", value: option }, [value, other]);
+    assert.equal(back.value, offered[i], `pick ${i}`);
+  }
+  // A line pi offered as it reads masked, beside one the mask makes so: each pick is the one the person saw there.
+  const alike = JSON.stringify({ type: "extension_ui_request", id: "d7", method: "select", title: "Tree", options: [`deploy ${value}`, `deploy ${stars(value)}`] });
+  const two = JSON.parse(lineMask(() => [value])(alike)).options;
+  assert.deepEqual(two, [`deploy ${stars(value)}`, `deploy ${stars(value)} (2)`]);
+  assert.equal(dialogAnswer(alike, { type: "extension_ui_response", id: "d7", value: two[0] }, [value]).value, `deploy ${value}`);
+  assert.equal(dialogAnswer(alike, { type: "extension_ui_response", id: "d7", value: two[1] }, [value]).value, `deploy ${stars(value)}`);
+});
+
 test("pi's streamed deltas: a value split across a block's text_delta events, at any point, never comes whole to a client that appends them; blocks are kept apart, and a tool call's JSON arguments too", () => {
   const value = made();
   const update = (type, contentIndex, delta) => JSON.stringify({ type: "message_update", assistantMessageEvent: { type, contentIndex, ...(delta === undefined ? {} : { delta }) } });
