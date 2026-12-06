@@ -296,7 +296,12 @@ export const claudeDriver: PaneDriver<ClaudePaneModel, string> = {
   model: async ({ launch, revisionModel, env, host, redact }) => {
     const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", ["anthropic-messages"], undefined, redact);
     const { claudePaneOutputTokens } = await import("./claude-attach.js");
-    return { model: { route, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
+    // A translated route (a Claude model through OpenRouter: model-route.ts messagesFetch) streams every answer; Claude Code
+    // asks some requests whole (a retry, a side request), so it is asked as a Messages client asks it (forMessagesClients),
+    // as the headless harness's is.
+    const { forMessagesClients } = await import("./model-route.js");
+    const asked = route.fetch ? { ...route, fetch: forMessagesClients(route.fetch) } : route;
+    return { model: { route: asked, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
   },
   start: async ({ common, home, previous, restored, model, prepared, mcp, host, run }) => {
     const { startClaudeAttach } = await import("./claude-attach.js");
@@ -324,9 +329,15 @@ export const agyCwd = (host: PaneHost, run: PaneRun) => join(host.paneAgy?.cwds 
 
 /** The files of agy's home a conversation is, kept whole (they are rewritten in place: SQLite stores and protobufs), under
  *  its settings folder: each conversation's store and its implicit context, the summaries' store, its artifacts, the
- *  last conversation of each working directory, and its own state. Its settings (written fresh at every start), its logs,
- *  its MCP schemas, its built-in files and its locks are not. */
-export const AGY_STATE_PATHS: readonly string[] = ["conversations", "implicit", "brain", "conversation_summaries.db", "conversation_summaries.db-wal", "cache/last_conversations.json", "jetski_state.pbtxt", "jetbox_summaries_proto.pb"].map((path) => `.gemini/antigravity-cli/${path}`);
+ *  last conversation of each working directory, and its own state; and the projects its conversations belong to, with
+ *  the one a new conversation joins. agy makes its project once and records that in its state, so a home restored with
+ *  the state and without the project never gets it back, and each conversation there says its project is no longer valid.
+ *  Its settings (written fresh at every start), its MCP config (the claim's tokens), its logs, its MCP schemas, its
+ *  built-in files and its locks are not kept. */
+export const AGY_STATE_PATHS: readonly string[] = [
+  ...["conversations", "implicit", "brain", "conversation_summaries.db", "conversation_summaries.db-wal", "cache/last_conversations.json", "cache/default_project_id.txt", "jetski_state.pbtxt", "jetbox_summaries_proto.pb"].map((path) => `.gemini/antigravity-cli/${path}`),
+  ".gemini/config/projects",
+];
 
 /** The route agy's pane runs on: a Gemini model on Gemini's API, serve's gateway's or one the route translates onto it
  *  (harness-agy.ts agyModel, provider.ts providerFor): its id as its proxy's path names it, its price, its upstream. */

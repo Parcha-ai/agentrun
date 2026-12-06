@@ -13,6 +13,15 @@ import { lastObjectOf, ROUTE_ORIGIN, startModelProxy, statesUsageCost } from '@p
 import { bookRequest, modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import * as testing from '@parcha/agentrun-kernel/testing';
 
+/** A streamed answer with no usage also says what it can have streamed (`streamedTokens`: its content, and the reasoning
+ *  its model can stream in the time it was open, OUTPUT_TOKENS_PER_SECOND_MOST), which a booking with a stop's price
+ *  prices it by, never past its hold; its cost is still unknown. The rest of its end, without that figure. */
+const counted = (ended) => {
+  assert.equal(typeof ended.streamedTokens, 'number', `what it can have streamed: ${JSON.stringify(ended)}`);
+  const { streamedTokens: _streamed, ...rest } = ended;
+  return rest;
+};
+
 const { memorySessionStore } = testing;
 const usageCostOf = (text) => testing.usageCostOf(text);
 
@@ -208,7 +217,7 @@ test("an error whose data is words, not JSON (a failure a translation reports wi
   const { p, after } = await proxy(t, { fetch: answering(stream('event: error\ndata: 500 the upstream failed')) });
   await send(p.url);
   await until(() => after.length === 1, 'the booking');
-  assert.deepEqual(after[0].ended, { end: 'answered', usd: null, label: 'error', reason: '500 the upstream failed' });
+  assert.deepEqual(counted(after[0].ended), { end: 'answered', usd: null, label: 'error', reason: '500 the upstream failed' });
 });
 
 test("an error once the model's content streamed with no usage reported is not refused: an unknown cost, the hold, with its words", async (t) => {
@@ -222,7 +231,7 @@ test("an error once the model's content streamed with no usage reported is not r
   t.after(() => p.close());
   await send(p.url);
   await until(() => after.length === 1, 'the booking');
-  assert.deepEqual(after[0].ended, { end: 'answered', usd: null, label: 'error', reason: 'Provider disconnected: [redacted]' });
+  assert.deepEqual(counted(after[0].ended), { end: 'answered', usd: null, label: 'error', reason: 'Provider disconnected: [redacted]' });
   assert.deepEqual(bookRequest(after[0].ended, { hold: 0.05 }), { usd: 0.05, rule: 'answered:error' });
 });
 
@@ -240,7 +249,7 @@ for (const [began, body] of Object.entries(BEGAN)) {
     const { p, after } = await proxy(t, { fetch: answering(body) });
     await send(p.url);
     await until(() => after.length === 1, 'the booking');
-    assert.deepEqual(after[0].ended, { end: 'answered', usd: null, label: 'error', reason: 'Overloaded' });
+    assert.deepEqual(counted(after[0].ended), { end: 'answered', usd: null, label: 'error', reason: 'Overloaded' });
   });
 }
 

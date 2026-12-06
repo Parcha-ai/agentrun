@@ -1351,7 +1351,7 @@ Route: `POST /runs/{run_id}/start`.
 
 ### `agentrun runs stop RUN_ID`
 
-End the current turn.
+End the current turn; a TUI pane's run ends for good.
 
 Route: `POST /runs/{run_id}/stop`.
 
