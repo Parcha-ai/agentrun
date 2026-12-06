@@ -10,7 +10,9 @@
 //
 //   { "tokens": { "<token>": { "vaults": ["<vault name or id>"], "environments": ["<id>"], "revoked"?: true, "expired"?: true } },
 //     "vaults": [{ "id", "name", "items": [{ "id", "title", "sections"?: [{ "id", "label" }],
-//                                           "fields": [{ "id", "label", "value", "section"?: "<section id>" }] }] }],
+//                                           "fields": [{ "id", "label", "value", "section"?: "<section id>",
+//                                                        "type"?: "concealed" (the default) | "text" | "totp" | "sshKey" | …,
+//                                                        "purpose"?: "USERNAME" | "PASSWORD" | "NOTES" }] }] }],
 //     "environments": [{ "id", "name", "variables": [{ "name", "value", "masked"? }] }],
 //     "rateLimit"?: { "requests": <n>, "windowMs": <ms> },   // per token; past it, RateLimitExceededError
 //     "down"?: true }                                         // every call fails, as 1Password out of reach
@@ -22,7 +24,7 @@ import type { GetVariablesResponse, ResolveAllResponse, ResolveReferenceError, V
 import { parseRef } from "./refs.js";
 import type { ClientMaker, VaultClient } from "./vault.js";
 
-type Field = { id: string; label: string; value: string; section?: string };
+type Field = { id: string; label: string; value: string; section?: string; type?: string; purpose?: string };
 type Item = { id: string; title: string; sections?: { id: string; label: string }[]; fields: Field[] };
 type Vault = { id: string; name: string; items: Item[] };
 type Environment = { id: string; name: string; variables: { name: string; value: string; masked?: boolean }[] };
@@ -57,10 +59,30 @@ function resolveOne(vaults: readonly Vault[], text: string): ResolveAllResponse[
   const field = named(fields, ref.field, (f) => f.id, (f) => f.label);
   if (field === "many") return fail({ type: "tooManyMatchingFields" });
   if (!field) return fail({ type: "fieldNotFound" });
-  // An attribute other than the value (`?attribute=id`, …) answers that attribute, as 1Password does.
+  const answer = (secret: string) => ({ content: { secret, itemId: item.id, vaultId: vault.id } });
+  const type = field.type ?? "concealed";
+  // `?ssh-format=openssh` reads an SSH key field (the fixture keeps its value in that format); any other field is refused.
+  if (ref.query === "ssh-format=openssh") return type === "sshKey" ? answer(field.value) : fail({ type: "incompatibleSshKeyQueryParameterField" });
+  // An attribute other than the value answers that attribute, as 1Password does. A one-time code is one thing this fake
+  // does not make: a TOTP field's is refused in the SDK's words for it, never answered with the field's seed.
   const attribute = ref.query?.startsWith("attribute=") ? ref.query.slice("attribute=".length) : "value";
-  const secret = attribute === "id" ? field.id : attribute === "title" ? field.label : field.value;
-  return { content: { secret, itemId: item.id, vaultId: vault.id } };
+  switch (attribute) {
+    case "value":
+      return answer(field.value);
+    case "id":
+      return answer(field.id);
+    case "title":
+      return answer(field.label);
+    case "type":
+      return answer(type);
+    case "purpose":
+      return answer(field.purpose ?? "");
+    case "otp":
+    case "totp":
+      return type === "totp" ? fail({ type: "unableToGenerateTotpCode", message: "the fake 1Password makes no one-time codes" } as ResolveReferenceError) : fail({ type: "incompatibleTOTPQueryParameterField" });
+    default:
+      return fail({ type: "parsing", message: `the fake 1Password does not answer ?${ref.query}` } as ResolveReferenceError);
+  }
 }
 
 /** A maker of fake clients over the fixture at `path`. Each maker keeps its own rate-limit window per token. */

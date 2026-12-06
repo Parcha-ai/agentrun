@@ -54,6 +54,11 @@ const REFUSED: Record<string, string> = {
   fieldNotFound: "no field of that name or ID in the item",
   tooManyMatchingFields: "more than one field has that name: use its ID or name its section",
   noMatchingSections: "no section of that name or ID in the item",
+  incompatibleTOTPQueryParameterField: "?attribute=otp reads a one-time password field, and this field is not one",
+  unableToGenerateTotpCode: "1Password could not make the one-time code",
+  incompatibleSshKeyQueryParameterField: "?ssh-format reads an SSH key field, and this field is not one",
+  sSHKeyMetadataNotFound: "the SSH key's details were not found",
+  unsupportedFileFormat: "1Password does not support that file format",
 };
 
 /** How many of 1Password's words a failure keeps. */

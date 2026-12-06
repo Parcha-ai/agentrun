@@ -25,7 +25,11 @@ export function onePasswordFixture(dir) {
     tokens: { [token]: { vaults: ["Panes", "shared-id"], environments: ["envpanes01"] } },
     vaults: [
       { id: "vpanes0001", name: "Panes", items: [
-        { id: "ilinear001", title: "Linear", fields: [{ id: "credential", label: "credential", value: values.linear }] },
+        { id: "ilinear001", title: "Linear", fields: [
+          { id: "credential", label: "credential", value: values.linear },
+          { id: "username", label: "username", value: "agents-bot", type: "text", purpose: "USERNAME" },
+          { id: "otp", label: "one-time password", value: made("seed"), type: "totp" },
+        ] },
         { id: "igithub001", title: "GitHub Token", sections: [{ id: "sapi", label: "API" }], fields: [
           { id: "password", label: "password", value: values.github },
           { id: "f2", label: "token", value: values.sectioned, section: "sapi" },
