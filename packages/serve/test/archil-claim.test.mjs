@@ -243,6 +243,16 @@ test("archil claim: an Archil that answers the view's mint without readOnly: the
   assert.equal(fake.users.size, 0, "the writable user it got was removed");
 });
 
+test("archil claim: a view mint whose reply was lost, after the folder's was heard: the revoke reads the users list again past Archil's lag and removes the view's user too", async (t) => {
+  const { fake, mount } = await controlOn(t, { lagging: 1, loseReply: (body) => typeof body?.nickname === "string" && body.nickname.endsWith(":view") });
+  const { claim } = await claimOf({ mount });
+  await claim.token();
+  await assert.rejects(claim.viewToken(), ArchilClaimRefused);
+  assert.deepEqual([...fake.users.values()].map((one) => one.nickname).sort(), ["agentrun:run-1:3", "agentrun:run-1:3:view"], "Archil made the view's user though its reply was lost");
+  await claim.revoke();
+  assert.deepEqual([...fake.users.keys()], [], "the view's user, missed by the first list, is removed by the read after the lag");
+});
+
 test("archil claim: a reclaim removes an earlier epoch's view user too; another run's view user is left", async (t) => {
   const existing = [
     { identifier: "tok-old-view", nickname: "agentrun:run-1:2:view" },
