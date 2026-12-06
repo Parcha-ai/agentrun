@@ -363,6 +363,67 @@ Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex`.
 - `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.172.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
 - `-- ARGS` (string, this CLI's own): passed to codex after --remote (default -C /workspace unless given). None: on a pane this starts a new conversation; joining the agent's live pane, or with --run, its latest (`resume --last`). `resume` picks an earlier one
 
+## computers
+
+### `agentrun computers call ID`
+
+Send a held computer one protocol call.
+
+Route: `POST /computers/held/{id}/call`.
+
+- `--method apps.install|apps.launch|apps.list|apps.terminate|deadline.extend|exec.run|files.list|files.mkdir|files.move|files.read|files.remove|files.stat|files.write|hello|input.actions|mount.sync|ping|process.list|process.read|process.resize|process.signal|process.start|process.wait|process.write|screen.read|screen.shot|screen.watch|tar.pull.begin|tar.pull.end|tar.pull.read|tar.push.begin|tar.push.end|tar.push.write|ui.act|ui.observe` (string, one of these, required): The protocol method.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun computers get ID`
+
+A held computer: where its start is, or the computer.
+
+Route: `GET /computers/held/{id}`.
+
+### `agentrun computers list`
+
+The computers held for you now.
+
+Route: `GET /computers/held`.
+
+### `agentrun computers providers`
+
+The providers a held computer of a kind would be tried on, best first, and why each other is skipped.
+
+Route: `GET /computers/providers`.
+
+- `--kind sandbox|desktop|phone` (string, one of these): The kind. Absent: each kind, under `kinds`.
+- `--prefer fast|cheap` (string, one of these): How the picks are ranked.
+- `--region STRING` (string): Where the caller is: rows measured there rank first.
+- `--image STRING` (string): An image the computer starts from: only providers that may start it are picked (a pick's `images`).
+- `--isolation container|gvisor|microvm|vm|machine` (string, one of these)
+- `--gpu-type STRING` (string): With gpu_count: a GPU type a provider declares.
+- `--gpu-count INTEGER` (integer): With gpu_type: how many.
+
+### `agentrun computers release ID`
+
+Let a held computer go.
+
+Route: `DELETE /computers/held/{id}`.
+
+### `agentrun computers start`
+
+Get a computer: a sandbox, desktop or phone from the best provider here, held for you.
+
+Route: `POST /computers/held`.
+
+- `--idempotency-key STRING` (string): Makes a start safe to retry: a retry under the same key answers the computer the first start got (`why` `replayed`, with `Idempotent-Replayed: true`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most 200 characters.
+- `--kind sandbox|desktop|phone` (string, one of these, required): The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone.
+- `--provider STRING` (string): A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks.
+- `--prefer fast|cheap` (string, one of these): How the picks are ranked (GET /computers/providers).
+- `--region STRING` (string): Where the caller is: rows measured there rank first.
+- `--hold-minutes INTEGER` (integer): How long the computer is held with no call before it is let go. Absent: 30.
+- `--max-cost-usd NUMBER` (number): The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap.
+- `--wait` (boolean): True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ## connectors
 
 ### `agentrun connectors complete-remote-command CONNECTOR_ID COMMAND_ID`

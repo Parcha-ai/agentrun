@@ -7,7 +7,7 @@ export const MAX_ANSWER = 4 << 20;
 /** The most of a file `runs_files` returns as text: a client's tool output is short (Claude Code's is about 25k tokens). */
 export const MAX_TEXT = 64 << 10;
 
-export type Call = { method: "GET" | "POST" | "PUT"; path: string; query?: Json; body?: Json; headers?: Record<string, string> };
+export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; headers?: Record<string, string> };
 /** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
 export type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
 export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; origin: string; version: string; requestId: string };
