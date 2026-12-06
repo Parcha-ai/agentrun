@@ -245,20 +245,20 @@ test("the #1592 walk on OpenCode: a request at $100 a million output tokens unde
   );
 });
 
-test("an OpenCode request whose hidden reasoning (a short summary) came before 8,000 bytes of answer text, then stopped, counts all it showed and the reasoning budget its summary left unseen: the text does not stand in for the reasoning", async (t) => {
+test("an OpenCode request whose hidden reasoning (a short summary) came before 8,000 bytes of answer text, then stopped, counts all it showed and nothing of the reasoning budget: its content streamed", async (t) => {
   const summary = "Weighing the layouts and the totals. ".repeat(8);
   const text = "The ledger balances once the March entries move to April. ".repeat(140).slice(0, 8_000);
   const event = (type, extra) => `event: ${type}\ndata: ${JSON.stringify({ type, ...extra })}\n\n`;
   const stream = event("response.created", { response: { id: "resp_1" } }) + event("response.reasoning_summary_text.delta", { item_id: "rs_1", delta: summary })
     + Array.from({ length: 8 }, (_, i) => event("response.output_text.delta", { item_id: "msg_1", delta: text.slice(i * 1_000, (i + 1) * 1_000) })).join("");
   const body = { ...RECORDED_HIGH, reasoning: { effort: "medium", summary: "auto" } };
-  // A speed no model reaches: its stop comes at once, and the budget its summary left counts whole.
+  // A speed no model reaches: the time it was open bounds nothing, and still none of the budget counts once content streamed.
   const run = await openCodeStop(t, { stream, body, perMillion: 10, cap: 1, held: 32_000, rate: 1e12 });
   const [s, x] = [Buffer.byteLength(summary), Buffer.byteLength(text)];
-  // All it showed, and medium's 8,192-token budget less the summary's bytes.
+  // All it showed, and nothing of medium's 8,192-token budget.
   assert.deepEqual(
     { streamed: run.booked.stoppedAfterBytes, hidden: run.booked.stoppedHiddenTokens, reasoning: run.booked.stoppedReasoningBytes, counted: run.counted },
-    { streamed: s + x, hidden: 8_192, reasoning: s, counted: run.stoppedUsd(s + x + 8_192 - s) },
-    "the summary and the text it showed, and the unseen reasoning, count",
+    { streamed: s + x, hidden: s, reasoning: s, counted: run.stoppedUsd(s + x) },
+    "the summary and the text it showed count, and nothing of the budget",
   );
 });

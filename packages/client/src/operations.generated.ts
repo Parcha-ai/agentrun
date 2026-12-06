@@ -1550,6 +1550,7 @@ export type Features = {
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
+    composio_max_tools?: number;
     composio_per_run: boolean;
   };
   tool_permissions?: boolean;
