@@ -26,6 +26,7 @@ const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
 const { githubTokens, GITHUB_UNUSABLE } = await import("../dist/runner/mcp-github.js");
 const { WORKSPACE_NO_GITHUB } = await import("../dist/workspace-scope.js");
 const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+const { budgetHost, forgetFetchBudgets, runnerAdmit } = await import("../dist/fetch-budget.js");
 const KEY = randomBytes(32);
 const { privateKey: PEM } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
 
@@ -312,7 +313,7 @@ async function claimedGitHub(t, { failSame } = {}) {
   // The one door: the claim's host tool, which every harness calls (pi's registry, a CLI's tool bridge).
   const doors = { host: async () => host.call({ a: 1, b: 1 }, { signal: new AbortController().signal, callId: `host-${++n}` }) };
   const calls = () => fake.log.filter((entry) => entry.method === "tools/call").length;
-  return { store, github, doors, calls };
+  return { store, github, doors, calls, url: fake.url };
 }
 
 test("the host tool every harness calls checks the App at each call: an App disconnected between two calls of one claim refuses the second unsent, and its token is revoked", async (t) => {
@@ -327,6 +328,30 @@ test("the host tool every harness calls checks the App at each call: an App disc
     for (let i = 0; i < 1000 && !github.revoked.length; i++) await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(github.revoked, ["not-a-secret-ghs-token"], `${door}: revoked`);
   }
+});
+
+test("an App disconnected while a call waits for room in its host's budget refuses the call unsent once the wait ends: its token revoked, its count on the host given back", async (t) => {
+  // The run's budget on the runner (fetch-budget.ts runnerWait): two calls a minute and three an hour, on a clock that
+  // moves only when a call waits; the owner disconnects the App during the third call's wait.
+  let now = Date.UTC(2026, 11, 2, 12, 0, 45);
+  let waiting = async () => {};
+  forgetFetchBudgets({ now: () => now, sleep: async (ms) => (await waiting(), (now += ms)), run: { minute: 2, hour: 3 }, workspace: { minute: 100, hour: 100 }, log: () => undefined });
+  t.after(() => forgetFetchBudgets());
+  const { store, github, doors, calls, url } = await claimedGitHub(t);
+  assert.deepEqual([(await doors.host()).text, (await doors.host()).text], ["2", "2"], "the minute's two calls, with the App's token");
+  const sent = calls();
+  let waits = 0;
+  waiting = async () => void (waits++ === 0 && (await store.triggerSettings.removeScope("github", "server")));
+  const refused = await doors.host();
+  assert.ok(waits > 0, "the third call waited for the minute's room");
+  assert.deepEqual([refused.isError, refused.text], [true, `The MCP server gh's credential can't be used right now: ${GITHUB_UNUSABLE.disconnected}.`], "checked again after its wait");
+  assert.equal(calls(), sent, "nothing sent");
+  for (let i = 0; i < 1000 && !github.revoked.length; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(github.revoked, ["not-a-secret-ghs-token"], "revoked");
+  // The count it took given back: the run's next read of the host is the hour's third, and the one after is over it.
+  const read = runnerAdmit("run-1", () => store.runs.fetchScope("run-1"));
+  assert.equal(await read(budgetHost(url)), undefined, "the room the refused call took is free again");
+  assert.match((await read(budgetHost(url))) ?? "", /^this run reached web_fetch's limit of 3 new pages an hour/);
 });
 
 test("a per-call check that fails (the App's read throws) refuses the call unsent in words, keeps the token, and the next call that checks goes through", async (t) => {

@@ -20,6 +20,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { type ComputerSettingKind, configurationOf, type GpuSpec, imagesOf, ISOLATION_NEEDS, offerRefusal, type ProviderEntry, type RoutePick, type RouteRequest, type RouteRow, routeComputer, servingRefusals } from "@parcha/agentrun-computer";
+import { CALL_GRACE_MS, CALL_MAX_MS } from "./computer-channel.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { ArgumentError, type Context, id, json, MAX_TEXT, optionalText, ownResult, READ, resultOf, RUN_ID, text, type Tool } from "./mcp-tool.js";
 import { isObject, type Json } from "./validate.js";
@@ -30,9 +31,9 @@ export interface ComputerToolsDeps {
   readonly providers: () => readonly ProviderEntry[];
   readonly table: readonly RouteRow[];
   readonly now: () => Date;
-  /** How often computers_start and computers_release read the run while they wait, and how long the start waits for one
-   *  provider (defaults POLL_MS, START_MS): a test's. */
-  readonly timing?: { readonly pollMs?: number; readonly startMs?: number };
+  /** How often computers_start and computers_release read the run while they wait, how long the start waits for one
+   *  provider and the release for the run's end (defaults POLL_MS, START_MS, RELEASE_MS): a test's. */
+  readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number };
 }
 
 /** A conformance pass older than this many days does not count: its provider is not offered. */
@@ -40,10 +41,15 @@ export const MAX_AGE_DAYS = 14;
 /** How long computers_start waits for one provider's computer to come up, and how many providers it tries. */
 export const START_MS = 90_000;
 export const MAX_TRIES = 3;
-/** How long computers_release waits for the hold to read released, and a fallback's cleanup for its run to end. */
+/** How long computers_release waits for the hold to read released and its run to end, and a fallback's cleanup for its
+ *  run to end. */
 export const RELEASE_MS = 30_000;
 const END_MS = 15_000;
 const POLL_MS = 1_000;
+/** An exec.run's timeoutMs when its call names none (the computer refuses an exec.run without one), and the longest one
+ *  whose answer comes back: the longest call less the time its answer is given on top (callBudgetMs). */
+export const EXEC_MS = 120_000;
+export const EXEC_MAX_MS = CALL_MAX_MS - CALL_GRACE_MS;
 
 /** The label every computers_start run carries, which computers_list finds them by. */
 export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as const;
@@ -309,6 +315,7 @@ async function wholeShot(context: Context, runId: string, body: Json): Promise<J
 export function computerTools(deps: ComputerToolsDeps): Tool[] {
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const startMs = deps.timing?.startMs ?? START_MS;
+  const releaseMs = deps.timing?.releaseMs ?? RELEASE_MS;
   return [
     {
       name: "computers_providers", title: "Rank computer providers", annotations: READ,
@@ -409,7 +416,7 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/runs/{id}/computer/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs} (its stdout and stderr as text when they are UTF-8); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends the computer one protocol call (POST /v2/runs/{id}/computer/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out, at most ${EXEC_MAX_MS}: longer work is process.start); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -422,7 +429,10 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
         const runId = text(args, "id");
         const method = text(args, "method");
         if (args.params !== undefined && !isObject(args.params)) throw new ArgumentError("params", "wrong_type", "params is an object");
-        const answer = await context.call({ method: "POST", path: `/runs/${id(runId)}/computer/call`, body: { method, ...(args.params === undefined ? {} : { params: args.params }) } });
+        // The computer refuses an exec.run that names no timeoutMs: one left out is EXEC_MS.
+        const given = isObject(args.params) ? args.params : undefined;
+        const params = method === "exec.run" && given?.timeoutMs === undefined ? { ...given, timeoutMs: EXEC_MS } : args.params;
+        const answer = await context.call({ method: "POST", path: `/runs/${id(runId)}/computer/call`, body: { method, ...(params === undefined ? {} : { params }) } });
         if (answer.status >= 400 || answer.tooBig) return resultOf(answer);
         const body = json(answer);
         if (method === "screen.shot" && body.ok !== false && isObject(body.value) && body.value.eof === false) return wholeShot(context, runId, body);
@@ -455,21 +465,24 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
     },
     {
       name: "computers_release", title: "Release a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-      description: `Lets the computer go (POST /v2/runs/{id}/computer/release) and waits until its hold reads released (up to ${RELEASE_MS / 1000} s): what was on it is gone. One already let go answers released too.`,
+      description: `Lets the computer go (POST /v2/runs/{id}/computer/release) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Answers {id, released: true, run_status}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too.`,
       inputSchema: { type: "object", required: ["id"], properties: { id: { ...RUN_ID, description: "The computer's id, from computers_start." } } },
       run: async (args, context) => {
         const runId = text(args, "id");
         const answer = await context.call({ method: "POST", path: `/runs/${id(runId)}/computer/release`, body: {} });
         // 404 is a run that holds none, or one already let go: the read says which.
         if (answer.status >= 400 && answer.status !== 404) return resultOf(answer);
-        const deadline = Date.now() + RELEASE_MS;
+        const deadline = Date.now() + releaseMs;
         for (;;) {
           const run = await readRun(context, runId);
           if ("refused" in run) return refusal(context, "not_found", run.refused);
           const state = run.computer?.held?.state;
-          if (state === "released") return ownResult({ id: runId, released: true, state: run.status });
-          if (answer.status === 404) return resultOf(answer);
-          if (Date.now() + pollMs > deadline) return refusal(context, "computer_not_released", `run ${runId}'s hold reads ${state ?? "nothing"} ${RELEASE_MS / 1000} s after its release`);
+          const late = Date.now() + pollMs > deadline;
+          // Released, the run ends next (a hold whose agent never started ends cancelled, the runner's adapter loop): read
+          // until it has, so the answer says how it ended rather than the "queued" an unstarted run reads until then.
+          if (state === "released" && (OVER.has(run.status) || late)) return ownResult({ id: runId, released: true, run_status: run.status });
+          if (state !== "released" && answer.status === 404) return resultOf(answer);
+          if (state !== "released" && late) return refusal(context, "computer_not_released", `run ${runId}'s hold reads ${state ?? "nothing"} ${releaseMs / 1000} s after its release`);
           await sleep(pollMs);
         }
       },

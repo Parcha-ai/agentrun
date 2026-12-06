@@ -17,7 +17,7 @@
 // The agent is the project, as for `agentrun codex` and `agentrun pi` (pane.mjs repoAgent): in a checkout whose origin is
 // on GitHub, the agent bound to that repo, made when there is none. The server answers a pane start of an agent with a
 // live pane of the same CLI with that pane (`existing: true`), so the command in the same checkout joins it.
-import { attachPath, call, ENDED, githubRepo, ID, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, ENDED, githubRepo, ID, leaveWith, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
 import { runPtyPane, statsLine } from "./pty-pane.mjs";
 
 /** The first attach's ask (pty-host.ts's hello): with `resume ID` that conversation; with `resume` alone the CLI's
@@ -115,12 +115,12 @@ export function ptyCommand(spec) {
       if (values.stats === true) io.stderr.write(`${say}: ${statsLine(result.stats)}\n`);
       if (result.ended) {
         io.stderr.write(`${say}: run ${runId} ended (${result.ended}): its ${label} session with it\n`);
-        return 0;
+        return leaveWith(io, 0);
       }
       if (result.failed) io.stderr.write(`${say}: ${result.failed.message}\n`);
       if (result.exited) io.stderr.write(`${say}: ${label} ended in this terminal; the pane goes on.\n`);
       io.stderr.write(`${say}: run ${runId}'s session goes on. To attach again: ${say} --run ${runId}\n  To end it: agentrun runs stop ${runId}\n`);
-      return result.failed ? 1 : 0;
+      return leaveWith(io, result.failed ? 1 : 0);
     },
   };
 }

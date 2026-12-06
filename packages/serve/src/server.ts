@@ -88,6 +88,7 @@ import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startServerGauge } from "./server-gauge.js";
+import { startHeapWatch } from "./heap-watch.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
@@ -8496,6 +8497,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Its gauge (server-gauge.ts): the loop's delay, its memory and the work under way, every minute, where it logs.
   const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
   stops.unshift(async () => gauge?.stop());
+  // Its heap watch (heap-watch.ts): a line naming the work under way while the heap climbs toward its limit, every second.
+  const heapWatch = log && !quiet ? startHeapWatch({ write: log }) : undefined;
+  stops.unshift(async () => heapWatch?.stop());
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);

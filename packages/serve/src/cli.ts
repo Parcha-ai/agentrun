@@ -40,6 +40,8 @@ installEnvProxy();
 
 const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
+       agentrun-serve secrets connect 1password [--data DIR]   (the service account token on stdin)
+       agentrun-serve secrets disconnect 1password [--data DIR]
        agentrun-serve validate-template DIR
        agentrun-serve install-harness HARNESS [--data DIR]
        agentrun-serve install-harness --list
@@ -258,6 +260,13 @@ if (process.argv[2] === "learning") {
 if (process.argv[2] === "native") {
   const { nativeMain } = await import("./native/cli.js");
   process.exit(await nativeMain(process.argv.slice(3), commandUsage));
+}
+
+// The operator connects a secret store on the server's host (onepassword/connect-command.ts): the token on stdin, saved
+// as the console saves it. 0 done, 1 refused, 2 a wrong command line.
+if (process.argv[2] === "secrets") {
+  const { secretsMain } = await import("./onepassword/connect-command.js");
+  process.exit(await secretsMain(process.argv.slice(3), defaultData, { stdin: process.stdin, out: (line) => console.log(line), err: (line) => console.error(line), env: process.env }));
 }
 
 if (process.argv[2] === "reset-password") {

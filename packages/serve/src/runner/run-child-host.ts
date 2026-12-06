@@ -41,7 +41,7 @@ import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
-import { CARRIED_NAMES_ENV, carriedNamesOf, cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
+import { CARRIED_NAMES_ENV, carriedNamesOf, cutDeep, type HeldRedact, mustHold, type Redact, requestCut, runnerSecrets } from "./redact.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
@@ -669,12 +669,31 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
 // ---------------------------------------------------------------------------------------------------------------------
 // The journal, as the run's process writes it: the runner's own of the claim.
 
+/** A stage from the run's process as the runner writes it: what each take answers (a computer call's answer, read once
+ *  by its route: Store.answerOf) cut in place (requestCut: each value `cut` holds, in every form, put as "[redacted]",
+ *  the rest byte for byte, so a screen shot's or a file's base64 comes back whole); the rest of it cut by `cut`, as
+ *  before. A `cut` that does not know its values cuts the answers with itself, whole (requestCut). */
+function stagedCut(staged: unknown, cut: Redact): unknown {
+  if (!isObject(staged) || !Array.isArray(staged.take) || !staged.take.some((one) => isObject(one) && one.answer !== undefined)) return cutDeep(staged, cut);
+  const inPlace = requestCut(cut);
+  const answers: Redact = cut.heldValues ? Object.assign((text: string) => inPlace(text), { heldValues: cut.heldValues }) : cut;
+  const { take, ...rest } = staged;
+  return {
+    ...cutDeep(rest, cut),
+    take: staged.take.map((one) => {
+      if (!isObject(one) || one.answer === undefined) return cutDeep(one, cut);
+      const { answer, ...fields } = one;
+      return { ...cutDeep(fields, cut), answer: cutDeep(answer, answers) };
+    }),
+  };
+}
+
 /** The journal target: the claim's journal (LoopDeps.journal, behind the runner's fence). Its records are kept as the run
  *  wrote them, as a runner's own loop keeps them (every read that shows one cuts it as it is served, and the run's
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: (text: string) => string, cap?: PageCap) {
+function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Redact, cap?: PageCap) {
   let staged: unknown;
   return async (method: string, args: unknown[]): Promise<unknown> => {
     switch (method) {
@@ -690,7 +709,7 @@ function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: (text: str
       }
       case "stage":
         try {
-          journal.stage(cutDeep(args[0] as never, cut));
+          journal.stage(stagedCut(args[0], cut) as never);
         } catch (error) {
           staged = error;
         }

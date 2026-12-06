@@ -124,7 +124,7 @@ export function requestCut(redact: Redact): (text: string) => string {
     if (values.length === 0 || text.length < shortest) return text;
     const known = kept.get(text);
     if (known !== undefined) return known;
-    const out = cutOf(text, values, left);
+    const out = cutOf(text, values, left, Math.max(PIECE_MIN, Math.min(BINARY_PIECE_MIN, shortest)));
     if (text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
       kept.set(text, out);
       keptChars += text.length;
@@ -141,13 +141,14 @@ export function requestCut(redact: Redact): (text: string) => string {
 /** `text` as requestCut sends it, over `values` and their whole-text matcher `left`: "[redacted]" whole when it holds
  *  more percent escapes than PERCENT_CAP (read before anything else, so a text of millions is never read), when a held
  *  value stands in it after its in-place cuts, when a decoding of it holds one (decodedReads, each read with `left`),
- *  or when its decodings come to more than READ_BUDGET characters; else its in-place cut. */
-function cutOf(text: string, values: readonly string[], left: (text: string) => boolean): string {
+ *  or when its decodings come to more than READ_BUDGET characters; else its in-place cut. `binaryMin`: the shortest
+ *  printable run read from decoded binary bytes (decodedReads). */
+function cutOf(text: string, values: readonly string[], left: (text: string) => boolean, binaryMin: number): string {
   if (escapesOver(text, PERCENT_CAP)) return "[redacted]";
   const spans = merged(heldSpans(text, values));
   const cut = spans.length ? cutAt(text, spans) : text;
   if (left(cut)) return "[redacted]";
-  const reads = decodedReads(cut);
+  const reads = decodedReads(cut, READ_BUDGET, binaryMin);
   return reads === undefined || reads.some(left) ? "[redacted]" : cut;
 }
 
@@ -158,7 +159,12 @@ export const PERCENT_CAP = 262_144;
 export const READ_BUDGET = 1_000_000;
 /** The shortest piece of decoded text read: a held value is MIN_SECRET characters or more in every form. */
 const PIECE_MIN = MIN_SECRET;
-/** The shortest run of printable ASCII read from decoded binary bytes: random bytes (an image's) seldom hold one. */
+/** The shortest run of printable ASCII read from decoded binary bytes when every form of every held value is this long or
+ *  longer: random bytes (an image's) seldom hold one. When a held value has a shorter form (one of 8 to 15 characters as
+ *  written, its 12-character base64), requestCut reads from that form's length, never below PIECE_MIN: a run shorter
+ *  than every form holds none, and its decodings are shorter still, so no form between unprintable bytes goes unread.
+ *  Random bytes then give ~110,000 characters of 8-byte runs from a 5 MiB image's 4 alignments, about a second of
+ *  matching on top of the image's ~3 s cut; held values whose forms are all 16 or longer cost nothing more. */
 const BINARY_PIECE_MIN = 16;
 /** The shortest run a base64 or base64url decoder reads (12 characters: 9 bytes). */
 const BASE64_MIN = 12;
@@ -215,8 +221,9 @@ function percentDecoded(text: string): string | undefined {
 /** Each run of `text` a base64 or base64url decoder reads (BASE64_MIN characters or more; a run wrapped onto lines, as
  *  MIME and PEM write one, is one run), decoded at each of its 4 alignments, since a run glued to a path or a word
  *  (`/files/<base64>`, `Bearer<base64>`) starts off its own; of each decoding, its text alone (readable). Undefined when
- *  `text` holds no run. Found by a scan, not a regular expression, so a run of any length (an image's) is read. */
-function base64Decoded(text: string): string | undefined {
+ *  `text` holds no run. Found by a scan, not a regular expression, so a run of any length (an image's) is read.
+ *  `binaryMin`: the shortest printable run read from decoded binary bytes (readable). */
+function base64Decoded(text: string, binaryMin: number): string | undefined {
   const out: string[] = [];
   const { length } = text;
   let at = 0;
@@ -237,7 +244,7 @@ function base64Decoded(text: string): string | undefined {
     if (end - at >= BASE64_MIN) {
       const run = wrapped ? text.slice(at, end).replace(/[\r\n]/g, "") : text.slice(at, end);
       for (let offset = 0; offset < 4; offset++) {
-        const piece = readable(Buffer.from(offset ? run.slice(offset) : run, "base64"));
+        const piece = readable(Buffer.from(offset ? run.slice(offset) : run, "base64"), binaryMin);
         if (piece) out.push(piece);
       }
     }
@@ -248,10 +255,10 @@ function base64Decoded(text: string): string | undefined {
 
 /** The text of decoded `bytes`. Text (UTF-8 throughout) is itself, cut at each control character (tab and line
  *  breaks aside) into pieces of PIECE_MIN characters or more; binary bytes (an image's, compressed, so read as random)
- *  give only their runs of printable ASCII of BINARY_PIECE_MIN bytes or more (a PNG's text chunk, a PDF's strings).
- *  One piece to a line. */
-function readable(bytes: Buffer): string {
-  return isUtf8(bytes) ? piecesOf(bytes.toString("utf8")) : asciiRuns(bytes, BINARY_PIECE_MIN);
+ *  give only their runs of printable ASCII of `binaryMin` bytes or more (a PNG's text chunk, a PDF's strings). One
+ *  piece to a line. */
+function readable(bytes: Buffer, binaryMin: number): string {
+  return isUtf8(bytes) ? piecesOf(bytes.toString("utf8")) : asciiRuns(bytes, binaryMin);
 }
 
 /** Each run of `min` or more printable ASCII bytes of `bytes` (tab and line breaks among them), one to a line. */
@@ -285,15 +292,17 @@ function piecesOf(text: string): string {
  *  runs decoded at each alignment (base64Decoded), each of those decoded the same way in turn (`%256E` read as `%6E`,
  *  then `n`; base64 of `%6E...` read as `%6E...`; base64 of base64), until nothing new comes back. `text` itself is not
  *  among them. Undefined when they come to more than `budget` characters: a text that costs more to read than that is
- *  not read. Each decoding is shorter than what it was read from, or a few alignments of it, so the reads end. */
-export function decodedReads(text: string, budget = READ_BUDGET): string[] | undefined {
+ *  not read. Each decoding is shorter than what it was read from, or a few alignments of it, so the reads end.
+ *  `binaryMin`: the shortest run of printable ASCII read from decoded binary bytes (requestCut: the shortest form of its
+ *  held values, at most BINARY_PIECE_MIN). */
+export function decodedReads(text: string, budget = READ_BUDGET, binaryMin = BINARY_PIECE_MIN): string[] | undefined {
   const seen = new Set<string>([text]);
   let spent = 0;
   let level = [text];
   while (level.length > 0) {
     const next: string[] = [];
     for (const read of level) {
-      for (const decoded of [percentDecoded(read), base64Decoded(read)]) {
+      for (const decoded of [percentDecoded(read), base64Decoded(read, binaryMin)]) {
         if (decoded === undefined || seen.has(decoded)) continue;
         spent += decoded.length;
         if (spent > budget) return undefined;

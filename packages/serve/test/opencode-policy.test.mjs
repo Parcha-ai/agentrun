@@ -189,12 +189,12 @@ test("the reasoning and the content an OpenCode stream shows, as the policy read
 /** A request through OpenCode's proxy whose provider streams `stream` and holds it open until the person stops, once all
  *  of it has reached the harness; what the proxy booked, and what a cap of `cap` at `perMillion` dollars a million output
  *  tokens, holding the request at `held` tokens, counts of it and says of the next request. */
-async function openCodeStop(t, { stream, body, perMillion, cap, held }) {
+async function openCodeStop(t, { stream, body, perMillion, cap, held, rate }) {
   const reports = [];
   let reported;
   const done = new Promise((resolve) => (reported = resolve));
   const p = await startModelProxy({
-    policy: openCodePolicy({ model: body.model, tools: toolsOf(body) }), model: body.model, origin: "https://provider.invalid", credential: () => "provider-secret", price: (_model, u) => (u.input + u.output + u.cacheRead) / 1e6, log: () => {},
+    policy: { ...openCodePolicy({ model: body.model, tools: toolsOf(body) }), ...(rate ? { outputTokensPerSecondMost: () => rate } : {}) }, model: body.model, origin: "https://provider.invalid", credential: () => "provider-secret", price: (_model, u) => (u.input + u.output + u.cacheRead) / 1e6, log: () => {},
     hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (u) => { reports.push(u); reported(); } },
     fetch: async (_url, init) => new Response(new ReadableStream({
       start(c) { c.enqueue(new TextEncoder().encode(stream)); init.signal.addEventListener("abort", () => c.error(new Error("aborted")), { once: true }); },
@@ -252,7 +252,8 @@ test("an OpenCode request whose hidden reasoning (a short summary) came before 8
   const stream = event("response.created", { response: { id: "resp_1" } }) + event("response.reasoning_summary_text.delta", { item_id: "rs_1", delta: summary })
     + Array.from({ length: 8 }, (_, i) => event("response.output_text.delta", { item_id: "msg_1", delta: text.slice(i * 1_000, (i + 1) * 1_000) })).join("");
   const body = { ...RECORDED_HIGH, reasoning: { effort: "medium", summary: "auto" } };
-  const run = await openCodeStop(t, { stream, body, perMillion: 10, cap: 1, held: 32_000 });
+  // A speed no model reaches: its stop comes at once, and the budget its summary left counts whole.
+  const run = await openCodeStop(t, { stream, body, perMillion: 10, cap: 1, held: 32_000, rate: 1e12 });
   const [s, x] = [Buffer.byteLength(summary), Buffer.byteLength(text)];
   // All it showed, and medium's 8,192-token budget less the summary's bytes.
   assert.deepEqual(

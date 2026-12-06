@@ -79,8 +79,8 @@ export interface AnthropicPolicyOptions {
   model: string;
   smallModel?: string;
   /** The most output tokens a second the session's models stream (ProviderPolicy.outputTokensPerSecondMost). Default,
-   *  read from each request's model: CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST for a Claude model, none for another. A
-   *  figure: that one for every request; null: none. */
+   *  read from each request's model: CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST for a Claude model, none for another (the
+   *  proxy's own figure for any model). A figure: that one for every request; null: none of the policy's own. */
   outputTokensPerSecondMost?: number | null;
   /** The session's own tool names (`spec.tools`): every other tool definition is dropped. */
   tools: readonly string[];
@@ -525,8 +525,9 @@ export const CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
 const isClaudeModel = (model: string): boolean => /(^|\/)claude-/i.test(model);
 
 export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy {
-  // Each request's model's speed: a Claude model's, unless the caller states one for the session (null: none, the whole
-  // budget counted). Read from the body's model, so a small model that is not Claude's is told none.
+  // Each request's model's speed: a Claude model's, unless the caller states one for the session (null: none of the
+  // policy's own, so the proxy's figure for any model). Read from the body's model, so a small model that is not Claude's
+  // is told none.
   const stated = options.outputTokensPerSecondMost;
   const rateOf = (body: Record<string, unknown>): number | undefined => {
     if (stated !== undefined) return stated ?? undefined;
