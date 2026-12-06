@@ -76,6 +76,17 @@ function cliOf(env, seen) {
   }, { beside });
 }
 
+test("API commands identify the CLI and preserve an explicit User-Agent", async (t) => {
+  const { env } = scratch(t);
+  const { base, requests } = await listener(t);
+  const target = { ...env, AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: "fixture-token" };
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+
+  assert.equal((await run(target, ["agents", "list"])).code, 0);
+  assert.equal((await run(target, ["api", "GET", "/agents", "--header", "User-Agent: custom-cli/1"])).code, 0);
+  assert.deepEqual(requests.map((request) => request.headers["user-agent"]), [`agentrun-cli/${version}`, "custom-cli/1"]);
+});
+
 test("CLI capture API commands resolve their documented noun and verb through the public bin", async (t) => {
   const { env } = scratch(t);
   const server = await listener(t, () => [200, "application/json", '{"received":true}']);
