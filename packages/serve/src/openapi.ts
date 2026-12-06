@@ -1564,6 +1564,18 @@ const AGENT_ARCHIL_VIEW = closed({
 const COMPUTER_MARK = { "x-agentrun-serve": "computer/1" };
 /** attach/1: a person's own computer paired with this server (computer-attach.ts). */
 const ATTACH_MARK = { "x-agentrun-serve": "attach/1" };
+const WORKSPACE_DISK_VIEW = closed({
+  on: { type: "boolean", description: "Whether this server is in Archil mode (Mode 2). Off, no workspace has a disk here." },
+  workspace_disk: {
+    oneOf: [closed({
+      disk_id: { type: "string", pattern: "^dsk-[0-9a-f]{16}$" },
+      pending: { type: "boolean", description: "Made, and not yet read available at Archil: POST again to wait for it." },
+      folders: { type: "array", items: { type: "string" }, description: "The folders at the disk's root: `wt/` (a folder per pane, each written by its own pane alone), `repos/` (the server's bare mirrors), `desk/` (what every agent of the workspace reads) and `agents/` (a folder per agent, with its AGENTS.md)." },
+      desk: { type: "string", description: "The workspace's instructions file, from the disk's root: `desk/AGENTS.md`." },
+    }), { type: "null" }],
+    description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
+  },
+});
 const ARCHIL_MARK = { "x-agentrun-serve": "archil/1" };
 const PROVIDER_PARAM = { name: "provider", in: "path", required: true, description: "The provider's id (GET /computers lists them).", schema: { type: "string", minLength: 1 } };
 /** computer/1: a run's live computer kind, one live view family for every kind (GET /runs/{run_id}/computer). */
@@ -3199,6 +3211,24 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "testWorkspaceArchil", tags: ["local"], summary: "Test the Archil account key at its region's control plane",
       description: "One listing of the account's disks at the region's control plane, with the saved account key. ok, or why in plain words: Archil is off, the key is not saved, Archil refused it, or Archil was not reached. Never a key.",
       responses: { "200": json(ACCOUNT_TEST, "The test's answer."), ...errors(401, 429, 500) },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk": {
+    get: {
+      operationId: "getWorkspaceDisk", tags: ["agents"], summary: "EXPERIMENTAL: the workspace's own Archil disk, once it is made",
+      description: "In Archil mode a workspace may have one disk of its own, which every pane of the workspace mounts whole (each pane writes its own `wt/<pane>` folder alone). The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
+      responses: { "200": json(WORKSPACE_DISK_VIEW, "The workspace's disk, or none yet."), ...errors(401, 429, 500) },
+      ...ARCHIL_MARK,
+    },
+    post: {
+      operationId: "ensureWorkspaceDisk", tags: ["agents"], summary: "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again",
+      description: "Makes the request's workspace's disk when it has none (named `agentrun-<server id>-w-<workspace>`, idempotent by that name, in the account key's region), waits until Archil reads it available, and lays it out: `wt/`, `repos/`, `desk/` with `desk/AGENTS.md`, and `agents/<agent>/AGENTS.md` for each of the workspace's unarchived agents. Asked again, it makes nothing that is there: a folder is kept, and an instruction file people edited is never replaced, so it also lays out the folders of agents made since. `made`: this call made the disk. `created`: the instruction files this call wrote. 412 precondition_failed in Mode 1 or at the Archil plan's disk limit; 424 upstream_failed when Archil refuses or is not reached (ask again: what is there is kept).",
+      responses: {
+        "200": json({ ...WORKSPACE_DISK_VIEW, required: [...WORKSPACE_DISK_VIEW.required, "made", "created"], properties: { ...WORKSPACE_DISK_VIEW.properties, made: { type: "boolean" }, created: { type: "array", items: { type: "string" } } } }, "The workspace's disk, laid out."),
+        ...errors(401, 412, 429, 500, 503),
+        "424": { description: "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
       ...ARCHIL_MARK,
     },
   },
