@@ -15,7 +15,8 @@
  * - `lost`: anything that can have been billed and says no cost (a transport error once it left, a cut answer, a
  *   gateway's 504 or 524, an answer after an attempt that was lost, which can have been billed twice, a crash): the hold;
  * - `stopped`: our abort, its client gone part way (a person's cancel or stop, the run's cap): what streamed (its input,
- *   its content, and the part of a hidden reasoning budget that did not stream), priced by the path (`stoppedPrice`),
+ *   its content, and, only when none of its content streamed, the part of a hidden reasoning budget its model can have
+ *   reasoned in the time it was open), priced by the path (`stoppedPrice`),
  *   never past the hold. That figure is the request's cost, an estimate (turnCostOf): the provider bills a request it was
  *   streaming when the stop cut it, and its usage never comes. At the hold (no price for what streamed, or one that
  *   reached it) it is `atMost`: the most it can have cost.

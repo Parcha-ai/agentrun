@@ -337,6 +337,10 @@ export interface HeldRedact extends Redact {
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
   dropCarried(runId: string): void;
+  /** What this redactor is made of, for a cut made in a worker (run-cut-pool.ts) that makes the same redactor again from
+   *  them: its base's values (undefined when the base does not know them) and the values held since. Raw secrets, as
+   *  heldValues: a function's answer, never a field, and the function is not enumerable. */
+  readonly layers?: () => { readonly base: readonly string[] | undefined; readonly held: readonly string[] };
 }
 
 const isHeld = (redact: Redact): redact is HeldRedact => typeof (redact as Partial<HeldRedact>).hold === "function";
@@ -377,15 +381,7 @@ export function heldRedactor(base: Redact): HeldRedact {
   cut.carried = (runId) => {
     const run = carried.get(runId);
     if (!run) return undefined;
-    if (!run.cut) {
-      const values = secretRedactor([...run.values]);
-      const inPlace = requestCut(values);
-      const ends = endsCut(values.heldValues?.() ?? []);
-      run.cut = withHeldValues((text) => {
-        const once = inPlace(text);
-        return once === "[redacted]" ? once : ends(once);
-      }, () => values.heldValues?.() ?? []);
-    }
+    run.cut ??= carriedCutOf([...run.values]);
     return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
@@ -393,7 +389,28 @@ export function heldRedactor(base: Redact): HeldRedact {
   const known = base.heldValues;
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);
   withOffered(cut, () => [...new Set([...(base.offered?.() ?? []), ...offered])]);
+  Object.defineProperty(cut, "layers", { value: () => ({ base: known ? [...known()] : undefined, held: [...held] }), enumerable: false });
   return cut;
+}
+
+/** The redactor heldRedactor makes over a base of `base`'s values with `held` held: the same cut, made again from its
+ *  layers (HeldRedact.layers) where the first one cannot be handed (a worker thread, run-cut-pool.ts). */
+export function heldRedactorOf(base: readonly string[], held: readonly string[]): HeldRedact {
+  const made = heldRedactor(secretRedactor(base));
+  made.hold(held);
+  return made;
+}
+
+/** The cut of what a run carried (HeldRedact.carried) over `values`: each in each form found in place put as "[redacted]"
+ *  (requestCut), then a head or tail of the text that is a piece of one (endsCut). */
+export function carriedCutOf(values: readonly string[]): Redact {
+  const base = secretRedactor(values);
+  const inPlace = requestCut(base);
+  const ends = endsCut(base.heldValues?.() ?? []);
+  return withHeldValues((text) => {
+    const once = inPlace(text);
+    return once === "[redacted]" ? once : ends(once);
+  }, () => base.heldValues?.() ?? []);
 }
 
 /** The shortest piece of a carried value endsCut cuts: MIN_SECRET, the shortest whole value any redactor cuts. A shorter
@@ -594,4 +611,81 @@ export function holdClaimed(redact: HeldRedact, env: NodeJS.ProcessEnv): void {
   mustSeed(redact);
   // A ChatGPT plan's tokens, each one as the claim reads or renews it.
   planOf(env)?.watch((tokens) => redact.hold(tokens));
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** A stage from the run's process as the runner writes it: what each take answers (a computer call's answer, read once
+ *  by its route: Store.answerOf) cut in place (requestCut: each value `cut` holds, in every form, put as "[redacted]",
+ *  the rest byte for byte, so a screen shot's or a file's base64 comes back whole); the rest of it cut by `cut`, as
+ *  before. A `cut` that does not know its values cuts the answers with itself, whole (requestCut). `answersCut`: the cut
+ *  of the answers made already (a worker's, run-cut-pool.ts), in place of the one made here from `cut`. */
+export function stagedCut(staged: unknown, cut: Redact, answersCut?: Redact): unknown {
+  if (!isRecord(staged) || !Array.isArray(staged.take) || !staged.take.some((one) => isRecord(one) && one.answer !== undefined)) return cutDeep(staged, cut);
+  const answers = answersCut ?? answersCutOf(cut);
+  const { take, ...rest } = staged;
+  return {
+    ...cutDeep(rest, cut),
+    take: take.map((one: unknown) => {
+      if (!isRecord(one) || one.answer === undefined) return cutDeep(one, cut);
+      const { answer, ...fields } = one;
+      return { ...cutDeep(fields, cut), answer: cutDeep(answer, answers) };
+    }),
+  };
+}
+
+/** The cut stagedCut gives a take's answer: `cut` in place (requestCut), knowing `cut`'s values; `cut` itself when it
+ *  knows none. */
+export function answersCutOf(cut: Redact): Redact {
+  if (!cut.heldValues) return cut;
+  const inPlace = requestCut(cut);
+  return withHeldValues((text) => inPlace(text), cut.heldValues);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A head of a long text, cut on the runner's event loop. The runner shows a bounded head of what a run hands it (a log
+// line, an error, a run's summary, a span's name or content, a live view's ids) and cuts no more of it than it shows: a
+// whole cut of a text of megabytes holds the loop for seconds, and with it the renewals of every claim the runner holds.
+
+/** The most characters of a run's text the runner shows as a head (headCut): a log line, an error, a run's summary. */
+export const SHOWN_HEAD_CHARS = 16_384;
+
+/** What stands where the runner shows no more of a text: its size, in UTF-8 bytes, never any of its words. */
+export const leftOutNote = (bytes: number): string => `[${bytes} bytes in all; the rest is not shown]`;
+
+/** The UTF-8 bytes of `text`, counted without encoding it. */
+export const bytesOf = (text: string): number => Buffer.byteLength(text, "utf8");
+
+/** The widest form a value of `values` takes in text (key-refusal.ts redactedLive's tail: 6 times its length, plus 16):
+ *  a value that starts in a stretch of text ends within this many characters past it, in every form a cut finds. */
+export const widestForm = (values: readonly string[]): number => 6 * values.reduce((most, value) => Math.max(most, value.length), 0) + 16;
+
+/** The most characters past a shown head's bound that a secret found by its shape alone, with no value held for it
+ *  (redact/match.ts SECRET_SHAPES: a key by its prefix and fixed length, a JWT, a URL's password), needs read for its
+ *  shape to be found: a fixed-length key whole, a JWT's first two parts and a head of its third, a URL's password to its
+ *  "@". A shape that starts before the bound and ends past the read is not found, and a head of it would show. A private
+ *  key block needs none of it: one with no END line in reach is cut through its body's lines. */
+export const SHAPE_REACH = 8_192;
+
+/** `text` cut by `cut`, read no further than `keep` characters and the wider of SHAPE_REACH and the widest form of a
+ *  value `cut` holds past them. Text within `keep` and that widest form: as `cut` makes it, whole. Longer: what the cut
+ *  makes of the read, as far as it comes from text before `keep`, then leftOutNote. Every value that starts before `keep`
+ *  ends inside the read, so it is found whole and cut, and so is every secret found by its shape alone (SHAPE_REACH);
+ *  and each "[redacted]" put in moves what follows by at most two characters right (a value is MIN_SECRET long at
+ *  least) or left by what it took, so the output's first `keep - shift` characters come from text before `keep` (the
+ *  rule redactedLive keeps a streamed tail back by). A `cut` that does not know its values (no heldValues) cuts text of
+ *  at most `keep` characters and shows only leftOutNote for a longer one: with no widest form known, no head of it is
+ *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. */
+export function headCut(cut: Redact, text: string, keep: number): string {
+  const values = cut.heldValues?.();
+  if (values === undefined) return text.length <= keep ? cut(text) : leftOutNote(bytesOf(text));
+  const widest = widestForm(values);
+  if (text.length <= keep + widest) return cut(text);
+  const read = text.slice(0, keep + Math.max(widest, SHAPE_REACH));
+  const out = cut(read);
+  const shift = read.length - out.length + 2 * (out.split("[redacted]").length - 1);
+  let shown = Math.max(0, Math.min(out.length, keep - shift));
+  // Never half of a character written as a surrogate pair.
+  if (shown > 0 && shown < out.length && (out.charCodeAt(shown - 1) & 0xfc00) === 0xd800) shown -= 1;
+  return `${out.slice(0, shown)}${leftOutNote(bytesOf(text))}`;
 }
