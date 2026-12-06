@@ -189,6 +189,12 @@ test("the keys the runner opens a claim's browser on: the run's own over the run
   assert.deepEqual(await planeBrowserKeys(deps({}), browsing, "run-1"), { BROWSERBASE_API_KEY: CARRIED, BROWSERBASE_PROJECT_ID: SAVED.BROWSERBASE_PROJECT_ID, KERNEL_API_KEY: SAVED.KERNEL_API_KEY }, "the run's own key, the rest saved");
   assert.deepEqual(await planeBrowserKeys(deps({ ...RUNNER }), browsing, "run-1"), { BROWSERBASE_API_KEY: CARRIED, BROWSERBASE_PROJECT_ID: RUNNER.BROWSERBASE_PROJECT_ID, KERNEL_API_KEY: RUNNER.KERNEL_API_KEY }, "the runner's own over the saved ones");
   assert.deepEqual(await planeBrowserKeys(deps({ ...RUNNER }), { kind: "agentic", body: { tools: ["read"] } }, "run-1"), {}, "a revision with no browser opens none");
+  // OpenBase, a self-hosted vendor: its key and its server's URL reach the plane as the other vendors' keys do.
+  const OPENBASE = { OPENBASE_API_KEY: "openbase-runner-key", OPENBASE_BASE_URL: "https://openbase.example" };
+  const read = await planeBrowserKeys(deps({ ...OPENBASE }), browsing, "run-1");
+  assert.deepEqual([read.OPENBASE_API_KEY, read.OPENBASE_BASE_URL], [OPENBASE.OPENBASE_API_KEY, OPENBASE.OPENBASE_BASE_URL], "OpenBase's key and URL are read for a claim that binds the browser");
+  const { planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
+  assert.equal(planeBrowsersOn(OPENBASE, {}, { runId: "run-1" }).held.openbase, true, "the plane holds OpenBase on them");
 });
 
 test("the browser tool, bound in a run's process with its runner holding the plane's browser, opens the vendor's browser through it and has its first sign-in made by it: its own environment holds no key", { timeout: 60_000 }, async (t) => {

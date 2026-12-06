@@ -569,7 +569,7 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   // so a run on OpenAI's model gets OpenAI's key, unless the same row is a tool key's that unlocks none of its tools.
   const onOpenaiOf = () => revision("agentic", { instructions: "Answer.", tools: [], model: "openai/gpt-6.1-sol" });
   const { TOOL_KEYS: ROWS } = await import("../dist/tool-keys.js");
-  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["firecrawl", "tool"], ["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["fal", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"], ["onepassword", "vault"]]);
+  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["firecrawl", "tool"], ["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["openbase", "tool"], ["typesafe", "tool"], ["fal", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"], ["onepassword", "vault"]]);
   // The vault row's field (1Password's token) is the server's alone: no run of any revision is handed it.
   assert.ok(!(await secretsOf(onOpenaiOf(), ROWS)).includes("OP_SERVICE_ACCOUNT_TOKEN"));
   const onOpenai = onOpenaiOf();

@@ -3024,8 +3024,8 @@ The `browser` tool runs hosted sessions, at Browserbase, at Kernel or on an Open
 picked like `web_search`'s provider: the agent's own (`definition.tool_settings.browser.provider`) over the server's
 (`PUT /settings/tools`), one of `auto` (the default), `browserbase`, `kernel`, `openbase` and `chrome`. `auto` is Browserbase where
 the server holds its keys (`BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`), else Kernel where it holds
-`KERNEL_API_KEY`, else OpenBase where it holds `OPENBASE_API_KEY` and `OPENBASE_BASE_URL` (set where the server
-starts: Settings → API Keys has no row for them yet), else unavailable, saying which keys would do. A vendor picked is that vendor alone: without its key
+`KERNEL_API_KEY`, else OpenBase where it holds `OPENBASE_API_KEY` and `OPENBASE_BASE_URL` (saved in Settings → API
+Keys, or set where the server starts), else unavailable, saying which keys would do. A vendor picked is that vendor alone: without its key
 it is unavailable, never the other one. `chrome`, a Chrome on the server's own host, is in the list but not set up on
 any server yet: it reads unavailable (`a local Chrome is not set up on this server`), and a run that would get it is
 `409`. Capabilities' `tools[]` give the browser's providers, the server's pick and what it resolves to; a run keeps the

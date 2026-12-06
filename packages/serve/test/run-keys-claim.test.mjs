@@ -84,7 +84,7 @@ test("run keys are sealed with the launch secrets and opened back; a replay's MC
 test("the keys a revision declares: each tool key field its tools read, and its template's tool keys", async () => {
   assert.deepEqual(unlockedFields(["web_search", "read"]), ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY"]);
   assert.deepEqual(unlockedFields(["monid:faux/person/enrich"]), ["MONID_API_KEY"]);
-  assert.deepEqual(unlockedFields(["browser"]).sort(), ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY"]);
+  assert.deepEqual(unlockedFields(["browser"]).sort(), ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "OPENBASE_API_KEY", "OPENBASE_BASE_URL"]);
   assert.deepEqual(unlockedFields(["read", "bash"]), []);
   assert.deepEqual(await declaredKeys({ kind: "agentic", body: { tools: ["read"] }, package: { id: "t", version: "1.0.0", sha: null, secrets: ["MONID_API_KEY", "OPENROUTER_API_KEY"] } }), ["MONID_API_KEY"], "a template's tool key, never its model key");
   assert.deepEqual(await declaredKeys({ kind: "agentic", body: { tools: ["web_search"] }, package: null }), ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY"]);

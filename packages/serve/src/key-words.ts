@@ -19,6 +19,8 @@ export const TOOL_KEY_ROWS = [
   { id: "browserbase", kind: "tool", label: "Browserbase", fields: ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"], unlocks: ["browser"] },
   // The browser's other vendor (tool-plane.ts BROWSER_KEYS): a run's browser is the one its plane picks.
   { id: "kernel", kind: "tool", label: "Kernel", fields: ["KERNEL_API_KEY"], unlocks: ["browser"] },
+  // A self-hosted browser vendor: its server's URL rides with its key (no secret, kept like BROWSERBASE_PROJECT_ID).
+  { id: "openbase", kind: "tool", label: "OpenBase", fields: ["OPENBASE_API_KEY", "OPENBASE_BASE_URL"], unlocks: ["browser"] },
   // Jev's decision provider (decisions.ts' `jev`), on TypeSafe's key: a workflow's judges, as Parallel's key unlocks its.
   { id: "typesafe", kind: "tool", label: "TypeSafe (Jev)", fields: ["TYPESAFE_API_KEY"], unlocks: ["decisions.jev"] },
   // The fal tool's own account, on a server that names no model gateway (fal-gateway.ts falRouteOf): one that names a
