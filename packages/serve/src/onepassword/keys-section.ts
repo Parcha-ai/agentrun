@@ -9,6 +9,10 @@ import { grantedTo, readGrants } from "./grants.js";
 
 export const KEYS_SECTION = "keys";
 
+/** The CLIs whose commands reach the pane's tool bridge, where `agentrun-secret` is. Codex runs its commands in its own
+ *  sandbox server, not covered yet, so a codex pane is told nothing of keys. */
+const SECRET_CLIS: ReadonlySet<SectionContext["cli"]> = new Set(["claude", "pi", "agy"]);
+
 /** The section's text for `names` (each a SECRET_NAME, sorted), at most `bytes` long (pane-instructions.ts cuts a
  *  longer body, which would cut the commands off): the commands are always kept, and the names listed as far as they
  *  fit, the rest counted and left to `agentrun-secret ls`. */
@@ -42,7 +46,7 @@ export function keysSection(settings: Pick<Settings, "get">): SectionSource {
   return {
     ids: [KEYS_SECTION],
     async sections(context: SectionContext): Promise<readonly GeneratedSection[]> {
-      if (context.cli === "codex") return [];
+      if (!SECRET_CLIS.has(context.cli)) return [];
       const names = [...grantedTo(await readGrants(settings), context.agentId).keys()].sort();
       return names.length ? [{ id: KEYS_SECTION, title: "Keys", body: keysBody(names) }] : [];
     },
