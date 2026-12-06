@@ -70,6 +70,13 @@ export { paneModel, PI_SESSION, ROLLOUT, type PaneTimes } from "./pane-drivers.j
  *  message that could reopen it; its words still say which. */
 const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: endedBy(cancel) });
 
+/** A pane's sandbox's mount check: an agent's sandbox mounts its run's folder, so it has one (only a computer held with
+ *  no agent has none, and no pane runs on one). */
+const mountCheckOf = <C>(box: { readonly check?: C }): C => {
+  if (box.check === undefined) throw new Error("this pane's sandbox holds no run folder, so the workspace can't be read through it");
+  return box.check;
+};
+
 /** How long a pane goes with nothing using it before it parks. */
 export const PANE_IDLE_MS = 30 * 60_000;
 /** How long a pane's session goes with nothing working before its turn reads ended: past the gap between a model's
@@ -346,11 +353,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
               const box = computer.computer;
-              if (!box || box.kind !== "sandbox" || !box.check) {
+              if (!box || box.kind !== "sandbox") {
                 await computer.release("ended").catch(() => undefined);
                 throw new Error(`A ${name} pane's commands run in a sandbox, and this agent's computer is none.`);
               }
-              return { box: { ...box, check: box.check }, fresh: computer.fresh === true, release: () => computer.release("ended") };
+              return { box, fresh: computer.fresh === true, release: () => computer.release("ended") };
             };
             // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom). The last one's
             // release while it runs: its mount holds the disk till it ends.
@@ -396,7 +403,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                         await release().catch(() => undefined);
                         throw new Error("the agent's sandbox is not one this claim started, so the server hands it no GitHub token");
                       }
-                      return { workspace: await ws.workspace.attach(box.computer, box.check), release };
+                      return { workspace: await ws.workspace.attach(box.computer, mountCheckOf(box)), release };
                     },
                   }
                 : {}),
@@ -491,7 +498,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               // wrote. So a push while it lives copies the git folder out through the sandbox itself, and pushes from the copy
               // here; with none live, the disk is free and the push runs as before.
               ...(launch.repo !== undefined && mode === 2
-                ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, live.check), where: "copy" as const })) }
+                ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, mountCheckOf(live)), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
               web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
