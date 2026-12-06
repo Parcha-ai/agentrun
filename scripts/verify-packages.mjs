@@ -305,7 +305,6 @@ async function packAndInspect() {
     }
     for (const name of names.filter(n => !n.endsWith('/'))) {
       const content = await readFile(join(extracted, name), 'utf8');
-      const decoded = content.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
       const scanned = endpoints.reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
       assertArchiveContent(scanned, `${manifest.name}/${name}`);
       // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
