@@ -459,10 +459,24 @@ test("a pi pane's bash asks for 1Password keys as the model wrote the command: q
     "agentrun-secret exec --keys GH_TOKEN -- true; agentrun-secret exec --keys OPS_KEY,LINEAR_API_KEY -- touch mixed",
     `${names}; echo end`,
     "agentrun-secret ls | tr '\\n' ' '",
-    // A command that prints a value: pi has its output (PR 4 cuts what a pane is shown), the journal never does.
+    // A command that prints a value, and one that keeps it in a file: pi is sent *s of its length, never the value.
     "agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN",
+    "agentrun-secret exec --keys GH_TOKEN -- sh -c 'printenv GH_TOKEN > held.txt'",
   );
-  assert.equal(printed.text.trim(), fx.values.github, "the stand-in sandbox ran it with the value");
+  const stars = "*".repeat(fx.values.github.length);
+  assert.equal(printed.text.trim(), stars, "the command's output, cut before pi got it");
+  assert.equal(readFileSync(join(folder, "held.txt"), "utf8"), `${fx.values.github}\n`, "the sandbox ran it with the value");
+  // pi's read of that file, through the bridge: cut as well.
+  plan.push({ name: "read", arguments: { path: "held.txt" } });
+  const readFrom = client.seen.length;
+  await client.send({ type: "prompt", message: "read it" });
+  await until(() => client.seen.slice(readFrom).some((m) => m.type === "agent_end"), `the read's end: ${said()}`);
+  const read = client.seen.slice(readFrom).find((m) => m.type === "tool_execution_end");
+  assert.equal(read?.isError, false, JSON.stringify(read));
+  assert.match(JSON.stringify(read.result), new RegExp(`\\*{${fx.values.github.length}}`));
+  // Nothing pi sent its client (from which a person's pi draws its screen) holds a value.
+  const toClient = JSON.stringify(client.seen);
+  for (const value of [fx.values.github, fx.values.envLinear, fx.values.envSentry]) assert.equal(toClient.includes(value), false, "no value on the screen's lines");
   assert.equal(quoted.error, true, JSON.stringify(quoted));
   assert.match(quoted.text, /agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password/);
   assert.match(heredoc.text, /agentrun-secret: OPS_KEY is not granted/);
@@ -479,14 +493,39 @@ test("a pi pane's bash asks for 1Password keys as the model wrote the command: q
   // The run's root names each grant and refusal, by name; no value is in any entry, the session's mirror included.
   const all = await until(async () => {
     const now = await entries();
-    // Mirrored past the printing command's result: its output there is the redactor's cut.
+    // Mirrored past the printing command's result: its output there is pi's, the *s.
     const mirrored = JSON.stringify(now.filter((e) => e.kind === ROLLOUT));
-    return /printenv GH_TOKEN[\s\S]*\[redacted\]/.test(mirrored) && now.filter((e) => e.kind === SECRET_AUDIT).length >= 2 ? now : undefined;
+    return mirrored.includes(stars) && now.filter((e) => e.kind === SECRET_AUDIT).length >= 2 ? now : undefined;
   }, `the grants journaled and the session mirrored past the printed value: ${said()}`);
   // A name not granted is refused before 1Password is asked, so only what was read is on the timeline: once each.
   assert.deepEqual(all.filter((e) => e.kind === SECRET_AUDIT).map((e) => [e.data.name, e.data.to, e.data.outcome]), [["GH_TOKEN", "pane", "granted"], ["LINEAR_API_KEY", "pane", "granted"]]);
   const journaled = JSON.stringify(all);
   for (const value of [fx.values.github, fx.values.envLinear, fx.values.envSentry]) assert.equal(journaled.includes(value), false, "no value in the journal");
+
+  // A dialog that holds a value (/resume offering a session a person began by pasting one) goes out masked, to a client
+  // that attaches while it is open too; the masked option a person picks is the session pi switches to.
+  const sessionTurn = async (message) => {
+    const from = client.seen.length;
+    await client.send({ type: "prompt", message });
+    await until(() => client.seen.slice(from).some((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+  };
+  await client.send({ type: "new_session" });
+  await sessionTurn(`keep ${fx.values.github} handy`);
+  const holding = (await client.send({ type: "get_state" })).data.sessionId;
+  await client.send({ type: "new_session" });
+  await sessionTurn("a third session");
+  const resumed = client.send({ type: "prompt", message: "/resume" });
+  const pick = await until(() => client.seen.find((m) => m.type === "extension_ui_request" && m.method === "select"), "the resume's pick");
+  const offered = pick.options.find((option) => option.includes(`keep ${stars} handy`));
+  assert.ok(offered, `the session holding the value is offered, masked: ${JSON.stringify(pick.options)}`);
+  const late = await rpcClient(t, handover);
+  const repeated = await until(() => late.seen.find((m) => m.type === "extension_ui_request" && m.id === pick.id), "the open pick, sent again to a client that attached since");
+  assert.deepEqual(repeated, pick, "masked for the client that attached since, as for the first");
+  late.ws.send(JSON.stringify({ type: "extension_ui_response", id: pick.id, value: offered }));
+  assert.equal((await resumed).success, true);
+  assert.equal((await client.send({ type: "get_state" })).data.sessionId, holding, "the masked pick switched to the session it named");
+  const seen = JSON.stringify([client.seen, late.seen]);
+  for (const value of [fx.values.github, fx.values.envLinear, fx.values.envSentry]) assert.equal(seen.includes(value), false, "no value on either client's lines");
 });
 
 test("a pi pane's system prompt carries the agent's own instructions, as a headless run's does; its sandbox found lost is let go, so the next tool call makes a new one, and a loss told again for the one let go drops nothing", { timeout: 180_000 }, async (t) => {

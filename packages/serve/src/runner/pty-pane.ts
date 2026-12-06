@@ -33,6 +33,7 @@ import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
+import { streamMask } from "../onepassword/screen-mask.js";
 import { PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 
@@ -214,6 +215,9 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       touch: clock.attach,
       ...(log ? { log: (line: string) => log(`${tag} ${redact(line)}`) } : {}),
       ...(opts.spawn ? { spawn: opts.spawn } : {}),
+      // A value a command of the pane was given is cut from what its viewers are shown, and from the screen kept for
+      // the next one, beside the bridge's own cut of what the CLI is sent.
+      ...(opts.secrets ? { mask: () => streamMask(() => opts.secrets!.shown()) } : {}),
     });
     stops.push(() => host.stop());
 
