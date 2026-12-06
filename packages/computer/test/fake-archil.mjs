@@ -56,7 +56,7 @@ export function mountsOf(box) {
 	}
 	// The view script's mounts: the client's at its root-only folder, bound read-only at /ws.
 	if (box.view) {
-		lines.push(`${box.view.disk}[${box.view.region}] /run/agentrun-view/disk fuse.archil rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
+		lines.push(`${box.view.disk}[${box.view.region}] /mnt/agentrun-view/disk fuse.archil rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
 		lines.push(`${box.view.disk}[${box.view.region}] /ws fuse.archil ro,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
 	}
 	return `${lines.join("\n")}\n`;
