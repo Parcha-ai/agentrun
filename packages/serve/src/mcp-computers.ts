@@ -178,7 +178,7 @@ function decoded(value: Json): Json {
 function callResult(method: string, body: Json): Json {
   const refused = body.ok === false;
   const value = isObject(body.value) ? body.value : undefined;
-  // A shot whose PNG is whole in this answer (eof); a bigger one's rest is screen.read's, so it goes as text.
+  // A shot whose PNG is whole (eof): in its first answer, or made whole by wholeShot.
   if (!refused && value && method === "screen.shot" && typeof value.data === "string" && value.eof === true) {
     const shown = { ...body, value: { ...value, data: `(${value.data.length} base64 characters: the image above)` } };
     return { content: [{ type: "image", data: value.data, mimeType: "image/png" }, { type: "text", text: JSON.stringify(shown) }], structuredContent: shown };
@@ -188,6 +188,34 @@ function callResult(method: string, body: Json): Json {
   if (Buffer.byteLength(whole) <= MAX_TEXT) return ownResult(answer, refused);
   const cut = Buffer.from(whole).subarray(0, MAX_TEXT).toString("utf8");
   return { content: [{ type: "text", text: `${cut}\n\n[cut at ${MAX_TEXT >> 10} KiB of ${Buffer.byteLength(whole)} bytes: write long output to a file and read it in parts (files.read with offset and length), or run it with process.start and read it with process.read]` }], ...(refused ? { isError: true } : {}) };
+}
+
+/** The largest screen shot computers_call answers as an image, in PNG bytes (its base64 fits the endpoint's answer). */
+export const MAX_SHOT_BYTES = 3 << 20;
+
+/** A screen shot bigger than its first answer, made whole: the rest read with screen.read by its id from where the bytes
+ *  so far end, until eof; then answered as callResult answers a whole one. One over MAX_SHOT_BYTES is refused in words. */
+async function wholeShot(context: Context, runId: string, body: Json): Promise<Json> {
+  const value = body.value as Json;
+  const size = Number(value.size);
+  if (!(Number.isSafeInteger(size) && size > 0) || typeof value.data !== "string" || typeof value.id !== "string") return callResult("screen.shot", body);
+  if (size > MAX_SHOT_BYTES) return refusal(context, "screen_too_big", `the screen shot is ${size} bytes, over the ${MAX_SHOT_BYTES >> 20} MiB an answer here carries: ask for part of the screen (screen.shot {region: [x, y, w, h]})`, { size, width: value.width ?? null, height: value.height ?? null });
+  const parts = [Buffer.from(value.data, "base64")];
+  let have = parts[0].length;
+  for (let eof = false; !eof; ) {
+    if (have >= size) break;
+    const answer = await context.call({ method: "POST", path: `/runs/${id(runId)}/computer/call`, body: { method: "screen.read", params: { id: value.id, offset: have } } });
+    if (answer.status >= 400 || answer.tooBig) return resultOf(answer);
+    const read = json(answer);
+    if (read.ok === false || !isObject(read.value) || typeof read.value.data !== "string") return ownResult(read, true);
+    const part = Buffer.from(read.value.data, "base64");
+    if (part.length === 0 && read.value.eof !== true) return refusal(context, "screen_read_stalled", `screen.read answered no bytes at offset ${have} of ${size}`);
+    parts.push(part);
+    have += part.length;
+    eof = read.value.eof === true;
+  }
+  if (have !== size) return refusal(context, "screen_read_short", `the screen shot read ${have} bytes of the ${size} it said it has`);
+  return callResult("screen.shot", { ...body, value: { ...value, data: Buffer.concat(parts).toString("base64"), eof: true } });
 }
 
 /** The computer tools, over the server's providers and table (`deps`). */
@@ -249,13 +277,15 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
           }
           const left = await letGo(context, runId, pollMs);
           tried.push({ provider, run_id: runId, outcome: up.outcome, ...(up.code ? { code: up.code } : {}), ...(up.reason ? { reason: up.reason } : {}), left });
+          // A run not seen to end may still bring a computer up: no other provider is tried while it might.
+          if (left !== "nothing") return refusal(context, "computer_cleanup_unconfirmed", `${provider} did not start a ${kind} computer and its run ${runId} was not seen to end (${left}), so no other provider was tried: release it with computers_release, or read computers_list`, { id: runId, tried });
         }
         return refusal(context, "computer_unavailable", `no provider started a ${kind} computer: ${tried.map((one) => `${String(one.provider)} (${String(one.outcome)})`).join("; ")}`, { tried });
       },
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/runs/{id}/computer/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs} (its stdout and stderr as text when they are UTF-8); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends the computer one protocol call (POST /v2/runs/{id}/computer/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs} (its stdout and stderr as text when they are UTF-8); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -270,7 +300,9 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
         if (args.params !== undefined && !isObject(args.params)) throw new ArgumentError("params", "wrong_type", "params is an object");
         const answer = await context.call({ method: "POST", path: `/runs/${id(runId)}/computer/call`, body: { method, ...(args.params === undefined ? {} : { params: args.params }) } });
         if (answer.status >= 400 || answer.tooBig) return resultOf(answer);
-        return callResult(method, json(answer));
+        const body = json(answer);
+        if (method === "screen.shot" && body.ok !== false && isObject(body.value) && body.value.eof === false) return wholeShot(context, runId, body);
+        return callResult(method, body);
       },
     },
     {

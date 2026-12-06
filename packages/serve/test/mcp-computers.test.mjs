@@ -265,6 +265,55 @@ test("computers_start: a start that fails for any reason before the computer is 
   assert.ok(!server.calls.some((one) => one.endsWith("/cancel")), "a run already ended is not cancelled");
 });
 
+test("computers_start: a run whose end could not be read stops the fallback: no other provider is tried, and the error names the run", async () => {
+  const server = scripted({ "faux-dial": [STARTING], "faux-desktop": [WAITING] });
+  let reads = 0;
+  const context = { ...server.context, call: async (request) => {
+    // run-1's first read (not up yet) answers; every read after it, the cleanup's, fails.
+    if (request.method === "GET" && request.path === "/runs/run-1" && reads++ > 0) return { status: 503, headers: {}, bytes: Buffer.from(JSON.stringify({ error: { code: "unavailable", message: "the store is not answering" } })), tooBig: false };
+    return server.context.call(request);
+  } };
+  const result = await startTool({ pollMs: 5, startMs: 20 }).run({ kind: "desktop" }, context);
+  assert.equal(result.isError, true, JSON.stringify(result));
+  const { error } = result.structuredContent;
+  assert.equal(error.code, "computer_cleanup_unconfirmed", JSON.stringify(error));
+  assert.equal(error.details.id, "run-1");
+  assert.deepEqual(error.details.tried.map((one) => [one.provider, one.left]), [["faux-dial", "the store is not answering"]]);
+  assert.equal(server.calls.filter((one) => one === "POST /runs").length, 1, `one run made, no other provider tried: ${JSON.stringify(server.calls)}`);
+});
+
+/** computers_call over a fake computer whose screen.shot is `bytes` in chunks of `chunk` (screen.read by offset). */
+function shotServer(bytes, chunk) {
+  const reads = [];
+  const answer = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const call = async ({ path, body }) => {
+    assert.equal(path, "/runs/run-1/computer/call");
+    if (body.method === "screen.shot") return answer({ ok: true, value: { id: "shot-1", size: bytes.length, data: bytes.subarray(0, chunk).toString("base64"), eof: bytes.length <= chunk, width: 2, height: 1, scale: 1 } });
+    assert.equal(body.method, "screen.read");
+    reads.push(body.params.offset);
+    const part = bytes.subarray(body.params.offset, body.params.offset + chunk);
+    return answer({ ok: true, value: { data: part.toString("base64"), eof: body.params.offset + chunk >= bytes.length } });
+  };
+  return { reads, context: { call, origin: "http://serve.test", version: "0", requestId: "req_test" } };
+}
+const callTool = () => computerTools({ providers: () => fauxComputers().kinds.PROVIDERS, table: tableNow(), now: () => new Date() }).find((tool) => tool.name === "computers_call");
+
+test("computers_call: a screen shot bigger than its first answer is read whole with screen.read and answered as one image; one over the limit is refused in words", async () => {
+  const bytes = Buffer.from(Array.from({ length: 10 }, (_, i) => i + 1));
+  const server = shotServer(bytes, 4);
+  const shot = await callTool().run({ id: "run-1", method: "screen.shot" }, server.context);
+  assert.deepEqual(shot.content[0], { type: "image", data: bytes.toString("base64"), mimeType: "image/png" }, JSON.stringify(shot));
+  assert.deepEqual(server.reads, [4, 8], "the rest read from where the bytes so far end");
+  assert.equal(shot.structuredContent.value.eof, true);
+
+  const { MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
+  const big = shotServer(Buffer.alloc(MAX_SHOT_BYTES + 1), 512 * 1024);
+  const refused = await callTool().run({ id: "run-1", method: "screen.shot" }, big.context);
+  assert.equal(refused.isError, true);
+  assert.equal(refused.structuredContent.error.code, "screen_too_big", JSON.stringify(refused.structuredContent));
+  assert.deepEqual(big.reads, [], "nothing more is read of one too big");
+});
+
 test("on a server with no model key: computers_start holds a Docker sandbox (the inline held run needs no model), and computers_release lets it go", { timeout: 120_000 }, async (t) => {
   const KEYLESS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_API_KEY", "AGENT_MODEL_GATEWAY_IDS", "AGENTRUN_SERVE_DEFAULT_MODEL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "PARALLEL_API_KEY", "AGENTRUN_BOXES", ...MODEL_KEYS.map((row) => row.field)];
   const bin = join(await scratch(t), "bin");
