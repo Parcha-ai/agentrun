@@ -11,7 +11,7 @@ export type Call = { method: "GET" | "POST" | "PUT"; path: string; query?: Json;
 /** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
 export type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
 export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; origin: string; version: string; requestId: string };
-export type Tool = { name: string; title: string; description: string; inputSchema: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json> };
+export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json> };
 
 /** An argument the tool cannot take: answered as the routes answer a body they refuse (422, by field). */
 export class ArgumentError extends Error {
