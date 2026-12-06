@@ -87,8 +87,10 @@ async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string): Prom
   return undefined;
 }
 
-/** How long a pane's start waits for one folder's instructions on the workspace disk (instructionLayers). */
-export const LAYER_MS = 5_000;
+/** How long a pane's start waits for one folder's instructions on the workspace disk (instructionLayers): long enough
+ *  for a cold disk's first reads (a key minted, the gateway reached: seconds, twice where a folder has no AGENTS.md), so
+ *  only a disk that does not answer leaves them out. pane-loop.ts reads them beside the pane's own setup. */
+export const LAYER_MS = 30_000;
 
 /** The instruction layers people write on a workspace disk, read at a pane's claim: the workspace's desk/AGENTS.md and
  *  agent `agentId`'s agents/<agent>/AGENTS.md (each CLAUDE.md where there is no AGENTS.md). A layer that can't be read,
@@ -109,6 +111,10 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
       clearTimeout(timer);
     }
   };
-  const [workspace, agent] = await Promise.all([read("desk"), read(agentFolderKey(agentId))]);
+  const own = agentFolderKey(agentId);
+  const [workspace, agent] = await Promise.all([read("desk"), read(own)]);
+  // Said at every pane's start, found or not, so a pane that starts without them shows why in the server's log.
+  const said = (folder: string, text: string | undefined) => `${folder}/ ${text === undefined ? "none" : `${Buffer.byteLength(text)} bytes`}`;
+  log(`the instructions on the workspace disk at this pane's start: ${said("desk", workspace)}, ${said(own, agent)}`);
   return { ...(workspace !== undefined ? { workspace } : {}), ...(agent !== undefined ? { agent } : {}) };
 }
