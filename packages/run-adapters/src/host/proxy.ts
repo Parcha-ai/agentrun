@@ -976,6 +976,13 @@ const eventClose = (sentEnd: string): string =>
  *  it. */
 export type ProviderHeard = () => void;
 
+/** Called by a host's route (ModelProxyOptions.fetch), given it on the request's init as `costUnknown`, when the error
+ *  answer it returns (a status that is not ok) stands for a request whose cost it cannot say: a provider that may have
+ *  run and billed it, then failed in a way the route answers its client as an error whole (a request not streamed). The
+ *  proxy books that answer as one that ended in its error, at an unknown cost, never a provider's error status at
+ *  nothing. A network fetch never calls it. */
+export type ProviderCostUnknown = () => void;
+
 /** A header a host may not set on forwarded requests: the credential's, the transport's, and the provider's protocol. */
 const RESERVED_HEADER = /^(?:authorization|proxy-authorization|x-api-key|host|content-length|content-type|transfer-encoding|connection|cookie|anthropic-.*)$/i;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
@@ -2059,6 +2066,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const heard: ProviderHeard = () => {
       if (stallRuns && !stalled) waitProvider();
     };
+    /** That the host's route said its error answer's cost is unknown (ProviderCostUnknown). */
+    let costUnknownSaid = false;
+    const costUnknown: ProviderCostUnknown = () => {
+      costUnknownSaid = true;
+    };
     /** The last characters the client was written: whether it stands between two events, for the stall's own event. */
     let sentEnd = "";
     /** Set once the provider's content-filter stop was told: the answer is read on to its end for its usage, though the
@@ -2199,7 +2211,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
       waitProvider();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard } as RequestInit);
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, costUnknown } as RequestInit);
       waitProvider();
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
@@ -2474,7 +2486,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A provider's error answer was not a paid response: it costs nothing. But a gateway's 504 or 524 says only that
       // the gateway gave up: the provider was still at work, and bills it.
       usage = { input: 0, output: 0, cacheRead: 0 };
-      if (!isGatewayTimeout(began?.status ?? 0)) {
+      // An error answer the host's route said may have been billed (ProviderCostUnknown): an answer that ended in its
+      // error, at an unknown cost, in its words.
+      if (costUnknownSaid) erredIn = wordsOf(providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`).words ?? "");
+      if (!isGatewayTimeout(began?.status ?? 0) && !costUnknownSaid) {
         usd = 0;
         own = true;
         // What the provider said, told to the host (providerError): from the body as it was read, whole or its ends.
@@ -2574,7 +2589,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
         : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + Math.max(0, hiddenTokens - sentOf.bytes("reasoning")) }
         : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
-        : !seen.ok ? (isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
+        : !seen.ok ? (isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : costUnknownSaid ? { end: "answered", usd: null, label: "error", reason: erredIn ?? "" } : { end: "nothing", label: "status" })
         : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
         : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filteredTold ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }) };
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
