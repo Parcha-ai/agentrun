@@ -810,6 +810,12 @@ The prices this server meters computer time and browser time at, with where each
 
 Route: `GET /settings/prices`.
 
+### `agentrun local get-secret-grants`
+
+The keys granted to agents' panes from 1Password: names and references, never a value.
+
+Route: `GET /settings/secret-grants`.
+
 ### `agentrun local get-suggestion SUGGESTION_ID`
 
 One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it.

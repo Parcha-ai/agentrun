@@ -23,6 +23,7 @@
 // `jailed` names, write its home, its working folder and the private folder, and connect to the session's ports alone.
 // Where the host can't give the jail, the CLI runs without it. Either way its environment is the names its setup gives
 // alone: the terminal host adds nothing of the runner's.
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
@@ -45,6 +46,8 @@ const TERMINAL_ENV = { TERM: "xterm-256color", COLORTERM: "truecolor" } as const
 /** What a PTY pane's session takes whatever its CLI: where it runs, its sandbox, its model and its hand-over. */
 export type PtyPaneCommon = {
   readonly runId: string;
+  /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
+  readonly secrets?: PaneSecrets;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool needs one and the session has none.
    *  `lost` is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the
    *  next tool makes a new one. */
@@ -178,7 +181,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       return made;
     }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, say);
     stops.push(() => box.drop("the session stopped"));
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}) });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}) });
     stops.push(() => bridge.close());
     const { startPaneMcp } = await import("./pane-mcp.js");
     const files = await startPaneMcp({ sandbox: { env: bridge.env, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.bash ? { bash: true } : {}) }, journal: async () => undefined, redact, ...(say ? { log: say } : {}) });
