@@ -28,6 +28,7 @@ import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
+import { composePaneInstructions, generatedSections } from "./pane-instructions.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
@@ -114,6 +115,12 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 /** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
  *  open at its hold itself. */
 const PAID_SETTLE_MS = 10_000;
+
+/** The run's workspace as a section source is told it: none where the run and its agent have none. */
+async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{ workspace?: string }> {
+  const workspace = await store.runs.workspace(runId);
+  return typeof workspace === "string" ? { workspace } : {};
+}
 
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
@@ -677,8 +684,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
               redact,
               log: paneLog,
-              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository.
-              instructions: [typeof body.instructions === "string" ? body.instructions.trim() : "", repoNote.note].filter(Boolean).join("\n\n"),
+              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository,
+              // then the sections the runner's sources generate for this claim (pane-instructions.ts).
+              instructions: composePaneInstructions({
+                agent: typeof body.instructions === "string" ? body.instructions : "",
+                repoNote: repoNote.note,
+                generated: await generatedSections(
+                  host.instructionSections ?? [],
+                  { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },
+                  paneLog,
+                ),
+              }),
             };
             // A pane MCP tool call may push or check out a branch (CHECKOUT_MS each way), so it gets their time and some.
             const mcpTimeoutSec = Math.ceil(CHECKOUT_MS / 1000) * 2 + 30;
