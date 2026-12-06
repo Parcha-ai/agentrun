@@ -4,10 +4,10 @@
 // count, a file name, a duration, another service's status) is no refused key, and the error is left as it is.
 import { DEFAULT_HARNESS } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
-import { cutSecrets, endsInScheme, foldsHeld, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
+import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
+import { holds, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -162,15 +162,17 @@ export function redactedAnswer(text: string, secrets: readonly string[]): string
  *  never splits a URL (it is cut at whitespace, after a quote, or in a run of numbers), so a piece shows as the whole
  *  text would. Only the head the reader is shown is read: pieces stop once they show more than `shown` characters, and
  *  the pass also reads the text where they stopped (peek), so a value or a shape the stop split is seen whole. Every
- *  character returned was read; the caller cuts it to `shown`. So no redaction pass reads more than a piece, however long
- *  the result or its head. */
+ *  character returned was read; the caller cuts it to `shown`. A bounded result also checks property names using the
+ *  whole text's joins, with the part after the display stop covered. */
 export function redactedCall(text: string, secrets: readonly string[], shown: number, show: (piece: string) => string = (piece) => piece): string {
   if (!text) return text;
-  const { out, seen, short } = inPieces(text, secrets, shown, show);
+  const { out, seen, short, readTo } = inPieces(text, secrets, shown, show);
   // A read that stopped on what it read, before what it shows reached `shown`, ends as a cut does ("...", timeline/util.ts
   // cut), so a reader (the link check) knows it is not whole.
   const result = short ? `${out}...` : out;
-  return heldIn(seen, secrets, result) ? "[redacted]" : result;
+  if (heldIn(seen, secrets, result)) return "[redacted]";
+  if (readTo < text.length && holds(text, heldNeedles(secrets), { cuts: [[readTo, text.length]], propertyNamesOnly: true })) return "[redacted]";
+  return result;
 }
 
 /** Whether redactSecrets withholds `text` whole: it holds a held value or a secret shape no cut in place takes (split by
@@ -214,7 +216,7 @@ type Read = { text: string; cuts: readonly Span[] };
  *  value or a shape the cut split. With `enough`, no piece is read once the pieces show more than `enough` characters,
  *  and the text where they stopped, `hold` characters the matcher sees of it (peek), goes to the pass the same way.
  *  Each piece is redacted, then shown as `show` makes it: `out` is what the pieces show, the pass reads them unshown. */
-function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean } {
+function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number } {
   const hold = 6 * secrets.reduce((most, value) => Math.max(most, value.length), 0) + 16;
   const fold = foldsHeld(secrets);
   const out: string[] = [];
@@ -295,7 +297,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
   const [shows, cutShapes] = [out.join(""), shapes.join("")];
   // Each of the three joins read once.
   scanned.chars += raw.length + shows.length + cutShapes.length;
-  return { out: shows, seen: { raw, cuts, shapes: cutShapes, unread }, short: from < text.length && shown <= enough };
+  return { out: shows, seen: { raw, cuts, shapes: cutShapes, unread }, short: from < text.length && shown <= enough, readTo: from };
 }
 
 /** text from `from` on, each run of whitespace in it written short (collapsed), as far as `count` characters every view

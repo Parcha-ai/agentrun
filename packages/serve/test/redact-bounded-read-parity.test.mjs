@@ -20,3 +20,10 @@ test("a bounded call result still shows ordinary nested JSON with short keys", (
 
   assert.match(redactedCall(report, ["unrelated-sample-value"], 200), /Report complete/);
 });
+
+test("a bounded call result still shows its preview when a held name is wholly outside it", () => {
+  const body = JSON.stringify({ note: "Report complete. ".repeat(800), "report-category": "daily" });
+  const report = JSON.stringify({ data: body });
+
+  assert.match(redactedCall(report, ["report-category"], 200), /Report complete/);
+});
