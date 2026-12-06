@@ -301,7 +301,8 @@ async function yieldedExecEnd(gate, resume = true) {
   const ends = [];
   const shown = [];
   const ownCalls = { opened: async () => {}, nestedIn() {}, ended: async (exec, output, failed) => void (ends.push({ exec, failed }), shown.push(output)) };
-  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+  const hostSaid = [];
+  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1, hostFailed: (text) => hostSaid.push(text) });
   const wait = { callId: 'call_wait_1', name: 'wait', type: 'function_call', arguments: JSON.stringify({ cell_id: '1' }) };
   const line = (payload) => JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload });
   const before = [
@@ -314,8 +315,51 @@ async function yieldedExecEnd(gate, resume = true) {
   await mode.recoverItems(items, [wait], before, since, resume);
   listen(line({ type: 'function_call_output', call_id: wait.callId, output: items[0].output }));
   await pause(10);
-  return { ran, ends, shown, output: items[0].output };
+  return { ran, ends, shown, hostSaid, output: items[0].output };
 }
+
+/** A cut-off exec (not yielded) whose recovered output a resume built, read live as it reaches the rollout, and then an exec
+ *  of the same turn that Codex answered with no script status: what the turn is told of the code-mode host. */
+async function cutExecThenHeaderless() {
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
+  await first.submit({ id: 's1', kind: 'prompt', text: 'Add them.' });
+  await placeSubmissions(first, [first.pending()[0]]);
+  const since = openTurn(first.state()).since;
+  const next = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
+  const journal = { append() {}, flush: async () => {}, read: async () => [] };
+  let listen;
+  const hostSaid = [];
+  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1, hostFailed: (text) => hostSaid.push(text) });
+  const line = (payload) => JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload });
+  const cut = line({ type: 'custom_tool_call', name: 'exec', input: 'await tools.mcp_fake__add({a:2,b:3})', call_id: EXEC });
+  listen(cut);
+  const items = [{ type: 'custom_tool_call_output', call_id: EXEC, output: '' }];
+  await mode.recoverItems(items, [{ callId: EXEC, name: 'exec', type: 'custom_tool_call' }], [cut], since, true);
+  listen(line({ type: 'custom_tool_call_output', call_id: EXEC, output: items[0].output }));
+  const recoveredSaid = [...hostSaid];
+  listen(line({ type: 'custom_tool_call', name: 'exec', input: 'text("hi")', call_id: 'call_exec_2' }));
+  listen(line({ type: 'custom_tool_call_output', call_id: 'call_exec_2', output: 'exec runtime is unavailable' }));
+  await pause(10);
+  return { output: items[0].output, recoveredSaid, hostSaid };
+}
+
+// The output a resume builds for a cut-off exec (recoverItems) has no script status header: it is the adapter's, not the
+// host's, so it must not fail the turn as a host that ran no script does (code-mode.ts answeredHere). Another exec of the same
+// turn that Codex answers with no header still does.
+test("a cut-off exec's recovered output, which carries no script status, does not fail the turn; a later exec answered with none does", async () => {
+  const { output, recoveredSaid, hostSaid } = await cutExecThenHeaderless();
+  assert.doesNotMatch(output, /^Script (completed|failed|terminated)/, 'the recovered output has no header of its own');
+  assert.deepEqual(recoveredSaid, [], 'the recovered output is not a host that ran no script');
+  assert.equal(hostSaid.length, 1, hostSaid.join(' | '));
+  assert.match(hostSaid[0], /no script status: exec runtime is unavailable/);
+});
+
+test("a yielded exec's pending wait that a resume answered does not fail the turn: its recovered output is the adapter's", async () => {
+  const { hostSaid, output } = await yieldedExecEnd(async () => 'allow');
+  assert.doesNotMatch(output, /^Script (completed|failed|terminated)/);
+  assert.deepEqual(hostSaid, []);
+});
 
 test("a yielded exec whose pending wait a resume answered with its parked call refused ends failed on the host's record", async () => {
   const { ran, ends, output } = await yieldedExecEnd(async () => ({ deny: 'Denied: not now.' }));

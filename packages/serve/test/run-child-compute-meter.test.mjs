@@ -128,7 +128,7 @@ async function meteredBeforeBuild(t) {
   const clock = { at: 1_000_000 };
   const ticks = [];
   const lines = [];
-  const meter = computeMeter({ env: given.compute.env, ledger: given.compute.ledger, now: () => clock.at, every: (tick) => (ticks.push(tick), () => {}), log: (line) => void lines.push(line) });
+  const meter = computeMeter({ env: given.compute.env, ledger: given.compute.ledger, runId: "run-9", now: () => clock.at, every: (tick) => (ticks.push(tick), () => {}), log: (line) => void lines.push(line) });
   const stretch = async (ms) => {
     clock.at += ms;
     for (const tick of ticks) tick();
@@ -174,6 +174,7 @@ test("a computer let go while the run's spec is built, the build then failing: n
   const unbooked = lines.filter((line) => line.includes("event=compute_spend_unbooked"));
   assert.equal(unbooked.length, 2, `one line per priced resource: ${JSON.stringify(lines)}`);
   for (const tag of ["vcpu", "memory"]) assert.ok(unbooked.some((line) => line.includes(`60 s of daytona sb-5's ${tag} time was not booked`) && line.includes("the image build failed")), `${tag}'s unbooked time said, with the spec's failure: ${JSON.stringify(unbooked)}`);
+  assert.ok(unbooked.every((line) => / event=compute_spend_unbooked run=run-9 said=/.test(line)), `each line names its run: ${JSON.stringify(unbooked)}`);
 });
 
 test("the runner's side of the ledger takes only what reads as one: a process that hands none, or a malformed one, gets no meter", () => {

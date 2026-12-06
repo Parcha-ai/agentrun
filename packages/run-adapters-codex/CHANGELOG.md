@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.82 (2026-12-02)
+
+**Breaking:**
+
+- The default OpenAI model is gpt-6.1-terra: on OpenAI's key, on OpenRouter's (for pi, codex and opencode), on a ChatGPT plan that lists it, and as the Codex adapter's own default. It was gpt-6.1-sol, and the Codex adapter's was openai/gpt-6-luna. The OpenAI models offered to pick are gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol and gpt-6-luna, in that order. A host that relied on the OpenAI default names its model to keep it (`AGENT_MODEL=openai/gpt-6.1-sol`, or the revision's `model`). <!-- changes/openai-default-gpt-6-1-terra.md -->
+
+## 0.1.0-beta.81 (2026-12-01)
+
+- A code-mode script that `codex-code-mode-host` did not run to its end ends its turn failed instead of completed, and a host that goes quiet on a script no longer holds the turn open without end. Codex answers an `exec` in its own words, with no script status, when the host is off, did not start, answered outside its protocol, or died with the script in it, and it ended the turn completed; and it waited on a host that took the script and went quiet for as long as the host stayed up. The adapter now counts an `exec` (or the `wait` on its cell) as run only when its output's first text starts with one of Codex's script status headers (`SCRIPT_STATUS`), or with Codex's answer to an `exec` the model wrote wrong (`EXEC_MISTAKES`: no script, or a bad first-line pragma, which Codex answers before it asks the host and the model can put right). Any other answer stops the turn and fails it, naming `codex-code-mode-host` and Codex's words, whether or not a nested call of the script ran first. A host that leaves an `exec` or `wait` unanswered for a minute past the yield the script asked for (Codex's default when it names none), with no nested call of it running, fails the turn the same way. Both lists are checked against the pinned binary. <!-- changes/codex-code-mode-host-down.md -->
+- The loopback model proxy can now check who sends the session's key, not only the key (`ModelProxyOptions.peers`, Linux). Before, any process of the same user could read the key from the harness's environment and use the session's model credential. Now every process that holds the client's socket must be one the host named with `ModelProxy.admitProcess`: the exact process, pinned by its pid and start time, never one of its children and never the host itself. A connection with no holder, or one that is gone, is refused. The check only logs by default: each connection it would refuse is logged once as `would_refuse`, with the session, the reason and the holders' pids, never a key. Setting `AGENTRUN_MODEL_PROXY_PEER_CHECK=enforce` refuses them with a 403. The key is still required either way. The Codex and Claude Agent local machines, OpenCode and Goose turn the check on and name the process they spawn. A socket of another user is refused, unless that user is the one the host says the session runs as (`peers.runUid`), which is admitted on the key alone. A host whose `/proc` can't be read: under `enforce` on Linux the proxy refuses to start (`PROC_UNREADABLE`); otherwise it logs once that the check is off and admits on the key alone. <!-- changes/model-proxy-peer-check.md -->
+  - `ModelProxy` has a new method, `admitProcess(pid)`. A host that implements `ModelProxy` itself adds it.
+  - `AcpProxy`'s result may carry `admit(pid)`. The ACP harness calls it with the agent's pid once the agent is spawned.
+  - `@parcha/agentrun-kernel/host` exports `PEER_CHECK_ENV` and `peerModeOf(env)`.
+
 ## 0.1.0-beta.80 (2026-12-01)
 
 **Breaking:**

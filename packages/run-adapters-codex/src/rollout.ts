@@ -33,6 +33,8 @@ export interface ThreadRecord {
   threadId: string;
   /** The rollout file, relative to `CODEX_HOME` (`sessions/…/rollout-…-<threadId>.jsonl`). */
   path: string;
+  /** The `withdrawable` digests the thread was started with (SessionSpec.withdrawable), when its session had any. */
+  withdrawable?: string[];
 }
 
 /** One rollout line, parsed. */

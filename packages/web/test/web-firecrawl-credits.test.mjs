@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { FIRECRAWL_PDF_PAGES_IN_TIME, FIRECRAWL_SCRAPE_TIMEOUT_MS, firecrawlScrapeBody, firecrawlSearchBody, firecrawlSettingsProblems } from "../dist/providers/firecrawl.js";
 import { KEYED_MAX_BYTES } from "../dist/providers/keyed.js";
 import { network } from "./fixtures/fake-network.mjs";
@@ -25,27 +25,23 @@ const page = (metadata, markdown = "Page text.") => json({ success: true, data: 
 const results = (creditsUsed, rows = [{ url: "https://a.example/", title: "A", markdown: "A's text." }]) => json({ success: true, data: { web: rows }, ...(creditsUsed === undefined ? {} : { creditsUsed }) });
 
 /** A Web on a fake Firecrawl answering `answer(path, body)`, behind a cap that books as serve's paidRequest does: a
- *  2xx, a 408 or a 5xx at what Pay's `charged` says, never above the hold; another 4xx at $0; a send that throws at
- *  the hold. */
+ *  2xx, a 408 or a 5xx at what its send says it cost (settledUsd), never above the hold; another 4xx at $0; a send
+ *  that throws at the hold. */
 function firecrawlWeb(answer, settings) {
   const sent = [];
   const booked = [];
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const pay = async (fee, send, charged, settled) => {
-    let response;
+  const pay = async (fee, send) => {
+    let sent;
     try {
-      response = await send();
+      sent = await send(fee.usd);
     } catch (error) {
       booked.push({ name: fee.name, hold: fee.usd, usd: fee.usd });
       throw error;
     }
-    const said = charged?.();
-    const billed = (response.status >= 200 && response.status < 300) || response.status === 408 || response.status >= 500;
-    const usd = !billed ? 0 : typeof said === "number" && Number.isFinite(said) && said >= 0 ? Math.min(said, fee.usd) : fee.usd;
-    booked.push({ name: fee.name, hold: fee.usd, usd });
-    settled?.(true);
-    return response;
+    booked.push({ name: fee.name, hold: fee.usd, usd: web.settledUsd(sent, fee.usd) });
+    return web.settledCharge(sent, fee.usd);
   };
   const send = async (url, init) => {
     const body = JSON.parse(init.body);
@@ -81,7 +77,7 @@ test("the scrape hold: the PDF pages asked, the 200 Firecrawl's timeout reads un
   assert.equal(web.firecrawlFeeOf("/v2/scrape", { ...firecrawlScrapeBody(PUBLIC, { pdfMaxPages: 100 }), formats: ["markdown", { type: "json", prompt: "p" }] }).usd, credits(104));
 });
 
-test("a body asking for a proxy other than basic, or leaving it to Firecrawl, has no price here and is never sent", () => {
+test("a body asking for a proxy other than basic, or leaving it to Firecrawl, has no price here", () => {
   for (const proxy of ["enhanced", "auto", "stealth", undefined]) {
     const scrape = { ...firecrawlScrapeBody(PUBLIC), proxy };
     if (proxy === undefined) delete scrape.proxy;

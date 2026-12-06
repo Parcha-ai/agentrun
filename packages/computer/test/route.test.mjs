@@ -1,0 +1,170 @@
+// The router's choice of a computer (route.ts), over fake providers made the way Settings' own are (defineProvider,
+// entryOf) and a table of made-up measurements: which providers are offered for a request, by the rules Settings offers
+// them by, the order they are tried in, fast or cheap, the caller's region first and the unmeasured last, and why each
+// one dropped was dropped. No vendor, no clock, no environment.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { defineProvider, entryOf, PROVIDERS } from "../dist/index.js";
+import { routeComputer } from "../dist/route.js";
+
+const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"] };
+const DESKTOP = { kind: "desktop", groups: ["screen", "input.pointer", "input.keys"] };
+const KEEPS = { keepsState: true, resume: false };
+
+/** A fake provider entry: id, and its configurations; everything else as a provider with no keys declares it. */
+const entry = (id, capabilities, more = {}) =>
+	entryOf(defineProvider({ id, label: id.toUpperCase(), keys: [], metered: true, mounts: [], network: ["none"], capabilities, load: async () => ({}), ...more }));
+
+const NOW = new Date("2026-12-05T12:00:00Z");
+const OPTIONS = { now: NOW, maxAgeDays: 7 };
+const PASSED = "2026-12-03T00:00:00Z";
+const row = (provider, more = {}) => ({ provider, kind: "sandbox", measuredFrom: "us-east", measuredAt: "2026-12-04T00:00:00Z", bootMs: 1000, rttMs: 50, conformancePassedAt: PASSED, ...more });
+const everyone = (providers) => ({ providers, ready: () => undefined });
+const ids = (picks) => picks.map((pick) => pick.provider);
+const reasons = (skipped) => Object.fromEntries(skipped.map((skip) => [skip.provider, skip.reason]));
+
+test("a provider that serves no such kind is skipped with why; its unserved words where it has them", () => {
+	const providers = [entry("box", [SANDBOX]), entry("screen", [DESKTOP]), entry("nodesk", [SANDBOX], { unserved: { desktop: "its window manager can't start" } })];
+	const table = [row("box", { kind: "desktop" }), row("screen", { kind: "desktop" }), row("nodesk", { kind: "desktop" })];
+	const { picks, skipped } = routeComputer({ kind: "desktop", prefer: "fast" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(ids(picks), ["screen"]);
+	assert.deepEqual(reasons(skipped), {
+		box: "BOX: kind desktop is a desktop machine, not a linux one; kind desktop needs groups screen, input.pointer, input.keys, which the provider does not declare",
+		nodesk: "NODESK gives no desktop computer: its window manager can't start",
+	});
+	const none = routeComputer({ kind: "none", prefer: "fast" }, everyone(providers), [], OPTIONS);
+	assert.deepEqual(none.picks, []);
+	assert.equal(none.skipped.length, 3);
+	assert.match(none.skipped[0].reason, /kind none is no computer/);
+});
+
+test("a GPU is had from a sandbox that declares that type and count, as checkGpu reads it", () => {
+	const providers = [entry("plain", [SANDBOX]), entry("small", [{ ...SANDBOX, gpu: { types: ["T4"], max: 1 } }]), entry("big", [{ ...SANDBOX, gpu: { types: ["T4", "A100"], max: 8 } }])];
+	const table = [row("plain"), row("small"), row("big")];
+	const t4 = routeComputer({ kind: "sandbox", gpu: { type: "T4", count: 1 }, prefer: "fast" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(ids(t4.picks), ["big", "small"]);
+	assert.match(reasons(t4.skipped).plain, /^PLAIN: this provider offers no GPU/);
+	const four = routeComputer({ kind: "sandbox", gpu: { type: "A100", count: 4 }, prefer: "fast" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(ids(four.picks), ["big"]);
+	assert.match(reasons(four.skipped).small, /gpu.type "A100" is not one this provider offers: T4/);
+	const desk = routeComputer({ kind: "desktop", gpu: { type: "T4", count: 1 }, prefer: "fast" }, everyone([entry("screen", [DESKTOP])]), [], OPTIONS);
+	assert.deepEqual(desk.picks, []);
+	assert.deepEqual(desk.skipped, [{ provider: "screen", reason: "only a sandbox computer takes a gpu, not a desktop one" }]);
+});
+
+test("a kept computer is had where the kind's default configuration declares persistence", () => {
+	const providers = [
+		entry("fresh", [SANDBOX]),
+		entry("keeps", [{ ...SANDBOX, persistence: KEEPS }]),
+		// Its kept configuration is not the one a setting naming no image gets: Settings refuses persistent on it.
+		entry("elsewhere", [{ ...SANDBOX, image: "plain" }, { ...SANDBOX, image: "kept", persistence: KEEPS }], { defaultImage: { sandbox: "plain" } }),
+	];
+	const table = [row("fresh"), row("keeps"), row("elsewhere")];
+	const kept = routeComputer({ kind: "sandbox", persistent: true, prefer: "fast" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(ids(kept.picks), ["keeps"]);
+	assert.deepEqual(reasons(kept.skipped), {
+		fresh: "FRESH's default sandbox keeps no computer for an agent between runs: it declares no persistence",
+		elsewhere: "ELSEWHERE's default sandbox keeps no computer for an agent between runs: it declares no persistence",
+	});
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", persistent: false, prefer: "fast" }, everyone(providers), table, OPTIONS).picks), ["elsewhere", "fresh", "keeps"]);
+});
+
+test("ready's refusal skips a provider in the caller's words; a kind refusal is said before it", () => {
+	const providers = [entry("a", [SANDBOX]), entry("b", [SANDBOX]), entry("screen", [DESKTOP])];
+	const asked = [];
+	const ready = (id) => (asked.push(id), id === "b" ? "B needs B_API_KEY saved" : id === "screen" ? "never said" : undefined);
+	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "fast" }, { providers, ready }, [row("a"), row("b")], OPTIONS);
+	assert.deepEqual(ids(picks), ["a"]);
+	assert.deepEqual(reasons(skipped).b, "B needs B_API_KEY saved");
+	assert.match(reasons(skipped).screen, /^SCREEN: kind sandbox is a linux machine/);
+	assert.deepEqual(asked, ["a", "b"]);
+});
+
+test("a measured provider needs a conformance pass within maxAgeDays; the latest of its rows counts", () => {
+	const providers = [entry("fresh", [SANDBOX]), entry("stale", [SANDBOX]), entry("never", [SANDBOX]), entry("edge", [SANDBOX]), entry("mixed", [SANDBOX])];
+	const table = [
+		row("fresh"),
+		row("stale", { conformancePassedAt: "2026-11-20T00:00:00Z" }),
+		row("never", { conformancePassedAt: undefined }),
+		row("edge", { conformancePassedAt: "2026-11-28T12:00:00Z" }),
+		row("mixed", { conformancePassedAt: "2026-10-01T00:00:00Z", measuredFrom: "eu-west" }),
+		row("mixed", { conformancePassedAt: "2026-12-01T00:00:00Z" }),
+	];
+	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(ids(picks), ["edge", "fresh", "mixed"]);
+	assert.deepEqual(reasons(skipped), {
+		stale: "its sandbox last passed conformance on 2026-11-20T00:00:00Z, 15 days ago, more than 7",
+		never: "its sandbox has no conformance pass on record",
+	});
+	// A pass on another kind's row is no pass for this one.
+	const other = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone([entry("x", [SANDBOX, DESKTOP])]), [row("x", { conformancePassedAt: undefined }), row("x", { kind: "desktop" })], OPTIONS);
+	assert.deepEqual(reasons(other.skipped), { x: "its sandbox has no conformance pass on record" });
+});
+
+test("fast ranks by boot then round trip; cheap by price, an unknown price after every known, then boot", () => {
+	const providers = ["quick", "near", "cheap", "dear", "unpriced"].map((id) => entry(id, [SANDBOX]));
+	const table = [
+		// Of one boot time, the lesser round trip first, though its id sorts after.
+		row("quick", { bootMs: 300, rttMs: 10, usdPerHour: 0.5 }),
+		row("near", { bootMs: 300, rttMs: 90, usdPerHour: 0.2 }),
+		row("cheap", { bootMs: 2000, rttMs: 5, usdPerHour: 0.05 }),
+		row("dear", { bootMs: 800, rttMs: 20, usdPerHour: 0.2 }),
+		row("unpriced", { bootMs: 100, rttMs: 1 }),
+	];
+	const fast = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(ids(fast.picks), ["unpriced", "quick", "near", "dear", "cheap"]);
+	const cheap = routeComputer({ kind: "sandbox", prefer: "cheap" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(ids(cheap.picks), ["cheap", "near", "dear", "quick", "unpriced"]);
+});
+
+test("each pick carries the row it ranked by: the numbers, where and when they were measured", () => {
+	const table = [row("a", { bootMs: 720, rttMs: 16, usdPerHour: 0.1, measuredFrom: "us-east", measuredAt: "2026-12-04T09:00:00Z" })];
+	const { picks } = routeComputer({ kind: "sandbox", prefer: "fast", region: "us-east" }, everyone([entry("a", [SANDBOX])]), table, OPTIONS);
+	assert.deepEqual(picks, [{ provider: "a", unmeasured: false, inRegion: true, why: table[0] }]);
+});
+
+test("rows from the request's region rank first, then the rest; of a provider's rows, its region's, else its latest", () => {
+	const providers = ["local", "far", "both"].map((id) => entry(id, [SANDBOX]));
+	const table = [
+		row("local", { bootMs: 900, measuredFrom: "eu-west" }),
+		row("far", { bootMs: 100, measuredFrom: "us-east" }),
+		row("both", { bootMs: 50, measuredFrom: "us-east", measuredAt: "2026-12-04T00:00:00Z" }),
+		row("both", { bootMs: 700, measuredFrom: "eu-west", measuredAt: "2026-12-01T00:00:00Z" }),
+		row("both", { bootMs: 40, measuredFrom: "ap-south", measuredAt: "2026-12-05T00:00:00Z" }),
+	];
+	const eu = routeComputer({ kind: "sandbox", prefer: "fast", region: "eu-west" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(eu.picks.map((pick) => [pick.provider, pick.inRegion, pick.why.bootMs]), [["both", true, 700], ["local", true, 900], ["far", false, 100]]);
+	// No region asked, or one nothing was measured from: every provider by its latest row, all one group.
+	for (const region of [undefined, "sa-east"]) {
+		const any = routeComputer({ kind: "sandbox", prefer: "fast", region }, everyone(providers), table, OPTIONS);
+		assert.deepEqual(any.picks.map((pick) => [pick.provider, pick.inRegion, pick.why.measuredFrom]), [["both", false, "ap-south"], ["far", false, "us-east"], ["local", false, "eu-west"]]);
+	}
+});
+
+test("a provider with no row is picked last, unmeasured, after even a slow measured one", () => {
+	const providers = ["zeta", "slow", "alpha"].map((id) => entry(id, [SANDBOX]));
+	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "cheap", region: "us-east" }, everyone(providers), [row("slow", { bootMs: 60_000, measuredFrom: "eu-west" })], OPTIONS);
+	assert.deepEqual(picks, [{ provider: "slow", unmeasured: false, inRegion: false, why: row("slow", { bootMs: 60_000, measuredFrom: "eu-west" }) }, { provider: "alpha", unmeasured: true }, { provider: "zeta", unmeasured: true }]);
+	assert.deepEqual(skipped, []);
+});
+
+test("ties break by provider id, whatever order the providers and the table come in", () => {
+	const names = ["delta", "alpha", "charlie", "bravo"];
+	const table = names.map((id) => row(id));
+	const orders = [names, [...names].reverse(), ["charlie", "alpha", "delta", "bravo"]];
+	for (const order of orders) {
+		for (const prefer of ["fast", "cheap"]) {
+			const { picks } = routeComputer({ kind: "sandbox", prefer }, everyone(order.map((id) => entry(id, [SANDBOX]))), [...table].reverse(), OPTIONS);
+			assert.deepEqual(ids(picks), ["alpha", "bravo", "charlie", "delta"], `${prefer} ${order}`);
+		}
+	}
+});
+
+test("over the real providers: each one is picked or skipped with a reason, and a browser is never a sandbox", () => {
+	const { picks, skipped } = routeComputer({ kind: "browser", prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
+	assert.equal(picks.length + skipped.length, PROVIDERS.length);
+	const browsers = PROVIDERS.filter((one) => one.kinds.includes("browser")).map((one) => one.id).sort();
+	assert.deepEqual(ids(picks), browsers);
+	assert.ok(picks.every((pick) => pick.unmeasured));
+	assert.ok(skipped.every((skip) => typeof skip.reason === "string" && skip.reason.length > 0));
+});

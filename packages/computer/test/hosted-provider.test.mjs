@@ -10,7 +10,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { checkLifetime, computerNameFor as nameOf, pullTar, readFile } from "../dist/index.js";
+import { gzipSync } from "node:zlib";
+import { checkLifetime, computerNameFor as nameOf, pullTar, readFile, sweep } from "../dist/index.js";
 import { TREE_COPY_BYTES } from "../dist/hosted/download.js";
 import { HostError } from "../dist/host.js";
 import { MAX_READ_BYTES } from "../dist/surface/index.js";
@@ -32,7 +33,6 @@ const H100 = { type: "H100", count: 1 };
 /** The fake's descriptor with one H100, as Daytona's offers. */
 const WITH_GPU = { descriptor: gpuDescriptor({ types: ["H100"], max: 1 }) };
 const HOUR = 3_600_000;
-const ACCEPTED_NOTE = "network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443";
 const INSTALLER_NOTE = "the daemon was installed by root (uid 0), as root";
 const dir = mkdtempSync(join(tmpdir(), "computer-hosted-"));
 const DAEMON_PATH = join(dir, "computerd");
@@ -166,7 +166,8 @@ test("create names the computer from its request id, makes the machine with the 
 	const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "claim-1#3" }));
 	assert.equal(ref.name, `computer-${createHash("sha256").update("claim-1#3").digest("hex").slice(0, 12)}`);
 	assert.equal(ref.name, nameOf("claim-1#3"));
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE]);
+	// Network none's accepted addresses are its tripwire's, after create answers (hosted-network-none.test.mjs).
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE]);
 	const m = only(fake);
 	const { request } = m;
 	assert.equal(request.name, ref.name);
@@ -180,12 +181,15 @@ test("create names the computer from its request id, makes the machine with the 
 	assert.equal(request.labels["agentrun.computer.image"], "img");
 	assert.ok(Date.parse(request.labels[DEADLINE]) > Date.now());
 	assert.deepEqual(m.daemon.bytes, DAEMON_BYTES);
-	assert.equal(m.daemon.atomic, false, "a child daemon is installed in place");
+	assert.equal(m.daemon.atomic, true, "a child daemon is moved into place only once it reads the upload's sha256");
+	assert.equal(m.daemon.sha256, createHash("sha256").update(DAEMON_BYTES).digest("hex"));
+	assert.equal(m.daemon.marker, undefined, "no marker: a child has no entrypoint waiting on one");
 	assert.equal(m.init.user, "2510:2510");
 	assert.equal(m.init.display, ":0");
 	assert.equal(m.init.max, request.labels[MAX]);
 	const runs = runsOf(fake, m.id);
-	assert.deepEqual(runs.slice(0, 4), ["run install", "run sockets", "run start", "run stdio"], "the daemon installed, /tmp's session buses closed, init started detached, then the bridge");
+	assert.deepEqual(runs.slice(0, 2), ["run boot", "run stdio"], "after the upload, one command that installs the daemon, closes /tmp's session buses and starts init detached; then the bridge");
+	assert.ok(!runs.includes("run install") && !runs.includes("run start"), "no install or start of its own");
 	assert.ok(runs.includes("daemon process.start"), "the X server started through the daemon");
 	assert.ok(runs.includes("daemon exec.run"), "the probe ran");
 	assert.deepEqual(fake.uploads.map(({ through }) => through), ["upload"], "the daemon went in through the host's file API");
@@ -196,22 +200,71 @@ test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed t
 	const { provider, fake } = setup({}, { sockets });
 	assert.equal(fake.host.facts.vendorSockets, undefined, "no host fact names them");
 	const ref = made(await create(provider));
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx", ACCEPTED_NOTE]);
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx"]);
 	const runs = runsOf(fake, only(fake).id);
-	assert.deepEqual(runs.slice(0, 4), ["run install", "run sockets", "run start", "run stdio"], "closed after the install, before init starts");
+	assert.deepEqual(runs.slice(0, 2), ["run boot", "run stdio"], "closed after the install, in the one command that installs the daemon and starts init: no command of their own");
+	assert.ok(!runs.includes("run sockets"), "no sockets command of its own");
 	assert.deepEqual(hostedCommands().sockets?.slice(4), ["/tmp/dbus-*"], "each pattern one argument");
+	assert.deepEqual(hostedCommands().start.slice(4, 7), ["1", "/tmp/dbus-*", hostedCommands().log[4]], "start: the patterns' count, each pattern one argument, then init's log");
+	assert.deepEqual(hostedCommands().boot?.slice(13, 16), ["1", "/tmp/dbus-*", hostedCommands().log[4]], "boot: install's nine arguments, then start's");
 	const none = setup();
-	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "none found: nothing said");
-	assert.ok(runsOf(none.fake, only(none.fake).id).includes("run sockets"), "run all the same");
+	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE], "none found: nothing said");
 	const failing = setup({}, { sockets, socketsFail: "/tmp/dbus-Y8OW6E3FDx" });
 	const refused = await create(failing.provider);
 	assert.equal(refused.error?.code, "refused");
-	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): closed \/tmp\/dbus-AAAAAAAAAA\nfailed \/tmp\/dbus-Y8OW6E3FDx/);
-	assert.ok(!failing.fake.events.some(({ what }) => what === "run start"), "init never started");
+	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): closed \/tmp\/dbus-AAAAAAAAAA\nfailed \/tmp\/dbus-Y8OW6E3FDx$/);
+	assert.doesNotMatch(refused.error.message, /init was not started|starting the daemon|installer|sha256/, "the buses' words alone");
+	assert.equal(only(failing.fake).init, undefined, "init never started");
 	await nothingLeft(failing.fake, "a computer whose session buses would not close");
 	const pid1 = setup({}, { facts: USER_FACTS, sockets });
 	made(await create(pid1.provider));
-	assert.ok(!runsOf(pid1.fake, only(pid1.fake).id).includes("run sockets"), "a pid1 host's init is its main process: no sockets script");
+	const pid1Runs = runsOf(pid1.fake, only(pid1.fake).id);
+	assert.ok(!pid1Runs.includes("run sockets") && !pid1Runs.includes("run start") && !pid1Runs.includes("run boot"), "a pid1 host's init is its main process: no sockets script, no start");
+});
+
+test("a child's one command after the upload fails in each step's own words: the checksum, the install, the session buses, init's start; a command that never ends, a machine gone under it; init never starts and nothing is left", async () => {
+	const BOOT = /installing the daemon, closing the session buses in \/tmp and starting it in computer-[0-9a-f]{12}/;
+	const words = async (fakeOptions, what) => {
+		const { provider, fake } = setup({}, fakeOptions);
+		const failed = await create(provider);
+		assert.equal(failed.error?.code, "refused", `${what}: ${failed.error?.message}`);
+		assert.deepEqual(runsOf(fake, only(fake).id).filter((run) => run.startsWith("run ")), ["run boot"], `${what}: one command, and nothing after it`);
+		assert.equal(only(fake).init, undefined, `${what}: init never started`);
+		assert.doesNotMatch(failed.error.message, /the daemon was not installed, so init was not started|init was not started: a session bus/, `${what}: the command's marker line is not in the words`);
+		await nothingLeft(fake, what);
+		return failed.error.message;
+	};
+
+	const sum = createHash("sha256").update(DAEMON_BYTES).digest("hex");
+	const checksum = await words({ sha: "lie" }, "a daemon that reads another sha256");
+	assert.match(checksum, new RegExp(`it did not match its spec: daemon: uploaded sha256 ${sum}, the binary written reads back ${"0".repeat(64)}, so it was not moved into place`));
+	assert.doesNotMatch(checksum, /installing the daemon failed|session buses|starting the daemon/, "the checksum's words alone");
+
+	const install = await words({ install: 5 }, "an install that fails");
+	assert.match(install, /installing the daemon failed \(exit 5\): installing the daemon at \/\S+ failed$/);
+	assert.doesNotMatch(install, /uploaded sha256|session buses|starting the daemon/, "the install's words alone");
+
+	const buses = await words({ sockets: ["/tmp/dbus-Y8OW6E3FDx"], socketsFail: "/tmp/dbus-Y8OW6E3FDx" }, "a bus that will not close");
+	assert.match(buses, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): failed \/tmp\/dbus-Y8OW6E3FDx$/);
+	assert.doesNotMatch(buses, /installer|sha256|installing|starting the daemon/, "the buses' words alone");
+
+	const start = await words({ startFails: "sudo: a password is required\n" }, "a start that fails");
+	assert.match(start, /starting the daemon failed \(exit 1\): sudo: a password is required$/);
+	assert.doesNotMatch(start, /session buses|installer|sha256|installing/, "the start's words alone");
+
+	const hung = setup({ timeouts: { ...TIMEOUTS, execMs: 200 } }, { hang: "boot" });
+	const late = await create(hung.provider);
+	assert.equal(late.error?.code, "timeout", late.error?.message);
+	assert.match(late.error.message, new RegExp(`${BOOT.source} did not end within 0\\.2 s`));
+	await nothingLeft(hung.fake, "a command that never ended");
+
+	let lost;
+	const vanished = setup({}, { onStep: (name, m) => (name === "exec boot" && m ? ((m.deleted = true), (lost = m.id)) : undefined) });
+	const gone = await create(vanished.provider);
+	assert.ok(lost, "the machine went under the command");
+	assert.equal(gone.ok, false);
+	assert.match(gone.error.message, new RegExp(`${BOOT.source} failed: NotFound: machine ${lost} not found`));
+	await nothingLeft(vanished.fake, "a machine gone under the command");
 });
 
 test("the sockets script, run by sh: each socket a pattern names loses others' access (owner and group keep theirs), a link or a file is left alone, and it says each", () => {
@@ -248,9 +301,9 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	const paths = ["/usr/local", "/usr/bin/envd"];
 	const { provider, fake } = setup({}, { facts: { rootOnly: paths } });
 	const ref = made(await create(provider));
-	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 5), ["run root-only", "run install", "run sockets", "run start", "run stdio"], "first, before the install and init");
+	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 3), ["run root-only", "run boot", "run stdio"], "first, before the install and init");
 	assert.deepEqual(fake.uploads.map(({ rootOnly }) => rootOnly), [paths], "made root's alone before the daemon's upload");
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "nothing said");
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE], "nothing said");
 	assert.deepEqual(hostedCommands({ rootOnly: paths }).rootOnly.slice(4), paths, "each path one argument");
 	const pid1 = setup({}, { facts: { ...USER_FACTS, rootOnly: paths } });
 	made(await create(pid1.provider));
@@ -264,7 +317,7 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	assert.equal(refused.error?.code, "refused");
 	assert.match(refused.error.message, /making system paths root's alone failed \(exit 5\): \/usr\/local\/x is not root's alone/);
 	assert.deepEqual(failing.fake.uploads, [], "no daemon went in");
-	assert.ok(!failing.fake.events.some(({ what }) => what === "run install" || what === "run start"), "nothing installed or started");
+	assert.ok(!failing.fake.events.some(({ what }) => what === "run install" || what === "run start" || what === "run boot"), "nothing installed or started");
 	await nothingLeft(failing.fake, "a computer whose system paths would not close");
 });
 
@@ -320,9 +373,148 @@ test("start, run by sh under umask 022: init's log is root's alone, 0600", () =>
 		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
 		const log = join(root, "init.log");
 		const [, , script, name] = hostedCommands().start;
-		const ran = spawnSync("sh", ["-c", 'umask 022; exec sh -c "$@"', "sh", script, name, log, "true"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+		const ran = spawnSync("sh", ["-c", 'umask 022; exec sh -c "$@"', "sh", script, name, "1", `${root}/absent-*`, log, "true"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
 		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
 		assert.equal(statSync(log).mode & 0o777, 0o600);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("start, run by sh: one command closes the session buses its patterns name, then starts init detached; a bus that will not close starts nothing, and says so", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-start-buses-"));
+	try {
+		// Not root here: start reaches root through sudo -n, which this stand-in runs as it is.
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+		const bus = join(root, "dbus-Y8OW6E3FDx");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", bus]);
+		const other = join(root, "agentrun.sock");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", other]);
+		// init stands in as a program that writes its words to the log start gives it, then a file once it ran.
+		const started = join(root, "init-ran");
+		const init = join(root, "init");
+		writeFileSync(init, `#!/bin/sh\necho "init $*"\n: > ${quote(started)}\n`, { mode: 0o755 });
+		const log = join(root, "init.log");
+		const [, , script, name] = hostedCommands().start;
+		const run = (path) => {
+			for (const open of [bus, other]) chmodSync(open, 0o777);
+			rmSync(started, { force: true });
+			rmSync(log, { force: true });
+			return spawnSync("sh", ["-c", script, name, "2", `${root}/dbus-*`, `${root}/absent-*`, log, init, "--deadline", "t"], { env: { PATH: `${path}:${process.env.PATH}` }, encoding: "utf8" });
+		};
+		const ran = run(bin);
+		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+		assert.equal(ran.stdout, `closed ${bus}\n`, "the bus closed, said once; start writes nothing else of its own");
+		assert.equal(statSync(bus).mode & 0o777, 0o770, "others lose read, write and search");
+		assert.equal(statSync(other).mode & 0o777, 0o777, "a socket no pattern names is left alone");
+		for (let i = 0; i < 200 && !existsSync(started); i++) execFileSync("sleep", ["0.01"]);
+		assert.ok(existsSync(started), "init ran, detached");
+		assert.equal(readFileSync(log, "utf8"), "init --deadline t\n", "its words to the log");
+
+		// A chmod that fails: the bus is said failed, then why init was not started, and it never runs.
+		const failing = join(root, "failing");
+		mkdirSync(failing);
+		writeFileSync(join(failing, "chmod"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		const shut = run(`${failing}:${bin}`);
+		assert.equal(shut.status, 1, shut.stdout + shut.stderr);
+		assert.equal(shut.stdout, `failed ${bus}\ninit was not started: a session bus in /tmp was not closed\n`);
+		execFileSync("sleep", ["0.1"]);
+		assert.ok(!existsSync(started), "init never ran");
+		assert.ok(!existsSync(log), "no log: start never ran");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a child's boot, run by sh: one command installs the daemon (moved into place once it reads the upload's sha256), closes the session buses, then starts init; a checksum, an install or a bus that fails starts nothing, and each says so in its own words", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-boot-"));
+	try {
+		// Stand-ins for what needs root here, as the pid1 install's test has them: id says root, ls says root's alone,
+		// install copies. chmod is the system's, but for a bus's o-rwx when the bus is to fail.
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		const stub = (name, body) => {
+			writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+			chmodSync(join(bin, name), 0o755);
+		};
+		const chmod = execFileSync("sh", ["-c", "command -v chmod"], { encoding: "utf8" }).trim();
+		stub("id", 'case "$1" in -u) echo 0 ;; -un) echo root ;; *) echo "uid=0(root)" ;; esac');
+		stub("ls", 'for x; do :; done; echo "drwxr-xr-x 2 0 0 4096 Jan 1 00:00 $x"');
+		stub("chown", "exit 0");
+		stub("chmod", `[ "$1" = o-rwx ] && [ -e "$BOOT_BUS_FAILS" ] && exit 1; exec ${quote(chmod)} "$@"`);
+		const bus = join(root, "dbus-Y8OW6E3FDx");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", bus]);
+		const started = join(root, "init-ran");
+		const init = join(root, "init");
+		writeFileSync(init, `#!/bin/sh\necho "init $*"\n: > ${quote(started)}\n`, { mode: 0o755 });
+		const daemon = join(root, "opt", "agentrun", "computerd");
+		const log = join(root, "init.log");
+		const right = createHash("sha256").update(DAEMON_BYTES).digest("hex");
+		const busFails = join(root, "bus-fails");
+		// The upload is the daemon's gzip: boot's install unpacks it.
+		const packed = gzipSync(DAEMON_BYTES);
+		const run = (sha256, { chmodBus = true, staged = packed } = {}) => {
+			const staging = join(root, "staged");
+			writeFileSync(staging, staged);
+			chmodSync(bus, 0o777);
+			for (const path of [started, log, daemon, busFails]) rmSync(path, { force: true });
+			if (!chmodBus) writeFileSync(busFails, "");
+			const words = [...hostedCommands({ staging, sha256, sockets: [`${root}/dbus-*`] }).boot];
+			// The daemon's path, its home and socket directory, here; then start's: one pattern, the log, init.
+			words[5] = daemon;
+			words[6] = join(root, "work");
+			words[7] = join(root, "run");
+			assert.deepEqual(words.slice(8, 13), ["1", sha256, "", "", ""], "atomic, the sha256 to read, no marker, no synced folder");
+			const argv = [...words.slice(0, 13), "1", `${root}/dbus-*`, log, init, "--deadline", "t"];
+			const ran = spawnSync(argv[0], argv.slice(1), { env: { PATH: `${bin}:${process.env.PATH}`, BOOT_BUS_FAILS: busFails }, encoding: "utf8" });
+			return { code: ran.status, out: ran.stdout };
+		};
+		const waitFor = (path) => {
+			for (let i = 0; i < 200 && !existsSync(path); i++) execFileSync("sleep", ["0.01"]);
+		};
+
+		const good = run(right);
+		assert.equal(good.code, 0, good.out);
+		assert.equal(good.out, `installer 0 root\nsha256 ${right}\nclosed ${bus}\n`, "who installed it and what it reads, then the bus closed");
+		assert.deepEqual(readFileSync(daemon), DAEMON_BYTES, "the daemon in place");
+		assert.throws(() => readFileSync(`${daemon}.part`), /ENOENT/);
+		assert.equal(statSync(bus).mode & 0o777, 0o770, "the bus closed to others");
+		waitFor(started);
+		assert.ok(existsSync(started), "init ran, detached");
+		assert.equal(readFileSync(log, "utf8"), "init --deadline t\n");
+
+		const never = (what) => {
+			execFileSync("sleep", ["0.1"]);
+			assert.ok(!existsSync(started), `${what}: init never ran`);
+			assert.ok(!existsSync(log), `${what}: no log`);
+		};
+		const wrong = run("0".repeat(64));
+		assert.equal(wrong.code, 7, wrong.out);
+		assert.equal(wrong.out, `sha256 ${right}\nthe daemon written to ${daemon}.part reads sha256 ${right}, not ${"0".repeat(64)}, so it is not moved into place\nthe daemon was not installed, so init was not started\n`);
+		assert.throws(() => readFileSync(daemon), /ENOENT/, "nothing at the daemon's path");
+		assert.equal(statSync(bus).mode & 0o777, 0o777, "the buses not reached");
+		never("a checksum that does not match");
+
+		// A gzip cut short (its trailer gone), or bytes that are no gzip: the unpack fails, in an install's words, and
+		// nothing is left at the daemon's path or beside it.
+		for (const [what, staged] of [
+			["a truncated gzip", packed.subarray(0, packed.length - 8)],
+			["bytes that are no gzip", DAEMON_BYTES],
+		]) {
+			const failed = run(right, { staged });
+			assert.equal(failed.code, 5, `${what}: ${failed.out}`);
+			assert.equal(failed.out, `installing the daemon at ${daemon} failed\nthe daemon was not installed, so init was not started\n`, what);
+			assert.throws(() => readFileSync(daemon), /ENOENT/, `${what}: nothing at the daemon's path`);
+			assert.throws(() => readFileSync(`${daemon}.part`), /ENOENT/, `${what}: nothing half unpacked beside it`);
+			never(what);
+		}
+
+		const shut = run(right, { chmodBus: false });
+		assert.equal(shut.code, 1, shut.out);
+		assert.equal(shut.out, `installer 0 root\nsha256 ${right}\nfailed ${bus}\ninit was not started: a session bus in /tmp was not closed\n`);
+		never("a bus that will not close");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -423,69 +615,283 @@ test("a retried create, and another instance's create of the same request, answe
 	assert.equal(fake.machines.size, 1, "one machine");
 });
 
-test("create waits while the machine starts, and until the listing shows it twice", async () => {
-	const { provider, fake } = setup({}, { starting: 3, unlisted: 2 });
+/** Resolves once the host's listing has gone quietMs with no call: create's background listing check has ended. */
+async function listingQuiet(fake, quietMs = 60) {
+	const lists = () => fake.calls.filter(([name]) => name === "list").length;
+	for (let before = -1; before !== lists(); ) {
+		before = lists();
+		await new Promise((done) => setTimeout(done, quietMs));
+	}
+}
+
+/** onNote, the listing check's notes it is told (network none's tripwire says its own), and a promise of the first. */
+function noted() {
+	const notes = [];
+	let first;
+	const told = new Promise((done) => (first = done));
+	const onNote = (note) => {
+		if (!note.note.startsWith("the listing by the labels")) return;
+		notes.push(note);
+		first(note);
+	};
+	return { notes, told, onNote };
+}
+
+test("create waits while the machine starts, and answers before the listing shows it; the listing is checked after, beside the caller's first call", async () => {
+	const { provider, fake } = setup({}, { starting: 3, unlisted: 3 });
+	const listsBefore = () => fake.calls.filter(([name]) => name === "list").length;
 	made(await create(provider));
 	const m = only(fake);
 	assert.equal(m.state, "running");
-	assert.ok(fake.calls.filter(([name]) => name === "list").length >= 4, "the listing by name first, then until it showed the machine twice");
+	// The name's listing, then the convergence reads before and after the machine's checks, none of them showing it yet;
+	// the check's first poll is asked as create answers.
+	assert.ok(listsBefore() <= 4, `create answered with no listing of its own past the convergence reads (${listsBefore()})`);
+	await listingQuiet(fake);
+	assert.ok(listsBefore() >= 5, "the background check polled until the listing showed it twice");
+	assert.equal(m.deleted, false);
 });
 
-test("create's listing wait needs two consecutive polls that show the machine: one shown, then not, starts over", async () => {
-	// The first listing after the vendor's answer is the convergence read; the wait's own polls follow, shown or not in turn.
+// The bar: a sandbox boots in milliseconds. create used to wait until the listing showed the new computer on two polls
+// at least listedStableMs (1 s) apart: a second or more on every start, the listing's alone.
+test("create answers before the vendor's listing shows the new computer: with a listing that never shows it, the create takes none of listedStableMs or listedMs, and list() shows the computer at once, read by its id", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const fake = fakeHost();
+	const host = { ...fake.host, list: async () => [] };
+	const { notes, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 15_000, listedStableMs: 1_000 }, onNote });
+	const began = Date.now();
+	let answer;
+	create(provider, { ...SPEC, labels: { team: "a" } }).then((result) => (answer = result));
+	while (answer === undefined && Date.now() < began + 30_000) {
+		for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
+		t.mock.timers.tick(10);
+	}
+	const took = Date.now() - began;
+	t.mock.timers.reset();
+	const ref = made(answer);
+	assert.ok(took < 1_000, `create answered ${took} ms in on the held clock: no wait on the listing`);
+	assert.deepEqual(notes, [], "no note: the check is listedMs from its end");
+	assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id }, state }) => [id, state]), [[ref.id, "running"]], "list() reads the computer the listing leaves out by its id");
+	assert.deepEqual(made(await provider.list({ team: "b" })), [], "only where it carries the labels asked");
+	made(await provider.release(ref, "delete"));
+	assert.deepEqual(made(await provider.list({})), [], "released: list() no longer reads it");
+});
+
+test("create's background listing check needs two consecutive polls that show the machine: one shown, then not, starts over", async () => {
+	// The first listing after the vendor's answer is the convergence read; the check's own polls follow, shown or not in turn.
 	const { provider, fake } = setup({}, { flaps: [true, true, false, true, false, true, true] });
 	made(await create(provider));
-	assert.deepEqual(only(fake).flaps, [], "the wait went on past a lone poll that showed it, until two in a row did");
+	await listingQuiet(fake);
+	assert.deepEqual(only(fake).flaps, [], "the check went on past a lone poll that showed it, until two in a row did");
 });
 
-test("create's listing wait holds a stability window: the polls that show the machine span at least listedStableMs", async () => {
+test("create's background listing check holds a stability window: the polls that show the machine span at least listedStableMs", async () => {
 	const { provider, fake } = setup({ timeouts: { ...TIMEOUTS, listedStableMs: 60 } });
+	// Each listing's answer, timed: the check's first poll answers after create does, and its last 60 ms or more after that.
+	const listing = fake.host.list;
+	let answeredAt = 0;
+	fake.host.list = async (labels, ctx) => {
+		const listed = await listing(labels, ctx);
+		answeredAt = Date.now();
+		return listed;
+	};
 	made(await create(provider));
-	const lists = fake.calls.filter(([name]) => name === "list").length;
-	// The name's listing, the convergence read before and after, and polls 5 ms apart until 60 ms passed: well over two.
-	assert.ok(lists >= 6, `the wait polled on until the window passed (${lists} listings)`);
+	const createdAt = Date.now();
+	await listingQuiet(fake, 200);
+	// Timed by the clock, never by a count of polls: on a loaded machine two polls 5 ms apart may land 60 ms apart.
+	assert.ok(answeredAt - createdAt >= 55,`the check polled on until the window passed (its last listing ${answeredAt - createdAt} ms after create answered)`);
 	assert.throws(() => setup({ timeouts: { ...TIMEOUTS, listedStableMs: -1 } }), /timeouts\.listedStableMs must be a whole number of ms 0 or more/);
 });
 
-test("create's listing wait backs off from 150 ms to the host's pollMs: a vendor that lists a machine 10 s late costs a handful of listings", async (t) => {
+test("create's background listing check backs off from 150 ms to the host's pollMs: a vendor that lists a machine 10 s late costs a handful of listings", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
 	const fake = fakeHost();
 	const listedAt = Date.now() + 10_000;
 	let lists = 0;
 	// The vendor's listing leaves every machine out for its first 10 s.
 	const host = { ...fake.host, list: async (labels, ctx) => (++lists, Date.now() < listedAt ? [] : fake.host.list(labels, ctx)) };
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 2_000, listedMs: 30_000, listedStableMs: 1_000 } });
+	const { notes, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 2_000, listedMs: 30_000, listedStableMs: 1_000 }, onNote });
 	let answer;
 	create(provider).then((result) => (answer = result));
-	while (answer === undefined && Date.now() < listedAt + 30_000) {
+	while (Date.now() < listedAt + 5_000) {
 		for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
 		t.mock.timers.tick(10);
 	}
-	const waited = Date.now() - listedAt + 10_000;
 	t.mock.timers.reset();
 	made(answer);
-	// Two reads around the vendor's create, then the wait's, 150, 300, 600, 1200 and 2000 ms apart: eight to the 10 s
+	// Three reads around the vendor's create, then the check's, 150, 300, 600, 1200 and 2000 ms apart: eight to the 10 s
 	// mark and two that show it, 13 in all. At 150 ms flat, 78.
-	assert.ok(lists <= 14,`the wait backed off to pollMs (${lists} listings in ${waited / 1000} s)`);
+	assert.ok(lists <= 14, `the check backed off to pollMs (${lists} listings in 15 s)`);
+	assert.deepEqual(notes, [], "a listing that showed it within listedMs says nothing");
 });
 
 // A vendor's listing may trail its create past listedMs: Daytona's GET /sandbox is eventually consistent (an index the
 // API never writes itself), and on a hosted deployment it left new sandboxes unlisted for 15 s, each started,
 // dialed and checked from inside, and each deleted for it ("the computer was not listed within 15 s of its creation").
-test("a computer the listing never shows within listedMs, which a read by its id finds running with its labels, is kept and answered, with a note naming the labels, the machine and the wait", async () => {
+test("a computer the listing never shows within listedMs, which a read by its id finds running with its labels, is kept, with a note on onNote naming the labels, the machine and the wait", async () => {
 	const fake = fakeHost();
 	let lists = 0;
 	const host = { ...fake.host, list: async () => (++lists, []) };
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
+	const { notes, told, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 }, onNote });
 	const ref = made(await create(provider));
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE], "create answered before the check, with no note of the listing's");
+	const said = await told;
 	const m = only(fake);
 	assert.equal(m.deleted, false, "the machine create started and checked is not deleted for a listing that trails it");
 	assert.equal(ref.id, m.id);
 	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
-	const note = ref.notes?.find((line) => line.startsWith("the listing by the labels"));
-	assert.ok(note, `a note says the listing trailed: ${JSON.stringify(ref.notes)}`);
-	assert.match(note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${ref.name} did not show ${ref.name} \\(machine ${ref.id}\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it running with its labels, so it is kept`));
-	assert.ok(lists >= 3, `the wait polled the listing (${lists})`);
+	assert.equal(said.computer, ref.name);
+	assert.match(said.note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${ref.name} did not show ${ref.name} \\(machine ${ref.id}\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it running with its labels, so it is kept`));
+	assert.ok(lists >= 5, `the check polled the listing (${lists})`);
+	assert.equal(notes.length, 1);
+	assert.deepEqual(made(await provider.list({})).map(({ ref: { id } }) => id), [ref.id], "list() still reads it by its id");
+});
+
+test("a sweep by labels finds and deletes a computer the vendor's listing never showed, read by its id", async () => {
+	const fake = fakeHost({ facts: { lifetime: "janitor" } });
+	const host = { ...fake.host, list: async () => [] };
+	const { notes, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 2_000 }, onNote });
+	const ref = made(await create(provider, { ...SPEC, labels: { team: "a" } }));
+	const swept = made(await sweep(provider, { labels: { team: "a" }, now: new Date(Date.now() + 2 * HOUR) }));
+	assert.deepEqual(swept, { deleted: [ref.name], kept: 0 }, "the sweep's listing found it by its id, past its deadline");
+	assert.equal(only(fake).deleted, true);
+	assert.deepEqual(made(await sweep(provider, { labels: { team: "a" }, now: new Date(Date.now() + 2 * HOUR) })), { deleted: [], kept: 0 }, "once deleted, no sweep finds it");
+	assert.deepEqual(notes, [], "the release stopped the check: no note");
+});
+
+test("a computer the listing never shows within listedMs, which a read by its id finds not running, is deleted by the background check, with a note naming the labels, the machine and the wait; its request answers that it ended", async () => {
+	const fake = fakeHost();
+	let stopped = false;
+	const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return stopped && got && !got.deleted ? { ...got, state: "stopped" } : got; } };
+	const { notes, told, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 }, onNote });
+	const ref = made(await provider.create(SPEC, { requestId: "unlisted-stopped" }));
+	assert.equal(only(fake).deleted, false, "create answered before the check");
+	stopped = true;
+	const said = await told;
+	assert.equal(only(fake).deleted, true, "the check deleted it before it said so");
+	assert.equal(said.computer, ref.name);
+	assert.match(said.note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${ref.name} did not show ${ref.name} \\(machine ${ref.id}\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it stopped, so it was deleted$`));
+	assert.equal(notes.length, 1);
+	const again = await provider.create(SPEC, { requestId: "unlisted-stopped" });
+	assert.equal(again.error?.code, "exists", "a retry never answers the deleted computer, nor makes a second");
+	assert.match(again.error.message, /was made for this request and has ended/);
+	assert.equal(fake.machines.size, 1);
+});
+
+test("a read by its id that fails at listedMs keeps the computer, with a note: a vendor's passing error never deletes a computer in use", async () => {
+	const fake = fakeHost();
+	let failing = false;
+	const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { if (failing) throw new HostError("vendor", "503 from the vendor"); return fake.host.get(id, ctx); } };
+	const { told, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+	const ref = made(await create(provider));
+	failing = true;
+	const said = await told;
+	failing = false;
+	assert.match(said.note, new RegExp(`did not show ${ref.name} .*; a read by its id failed \\(.*503 from the vendor\\), so it is kept`));
+	assert.equal(only(fake).deleted, false);
+	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
+	made(await provider.release(ref, "delete"));
+});
+
+test("a computer whose delete at listedMs fails stays kept by its id: list() still reads it, a sweep deletes it once the vendor's delete answers, and a later read that finds it gone lets it go", async () => {
+	for (const [what, after] of [
+		["swept", "sweep"],
+		["gone out of band", "gone"],
+	]) {
+		const fake = fakeHost({ facts: { lifetime: "janitor" } });
+		let stopped = false;
+		let refusing = false;
+		const host = {
+			...fake.host,
+			list: async () => [],
+			get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return stopped && got && !got.deleted ? { ...got, state: "stopped" } : got; },
+			delete: async (id, ctx) => { if (refusing) throw new HostError("vendor", "503 from the vendor"); return fake.host.delete(id, ctx); },
+		};
+		const { told, onNote } = noted();
+		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+		const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "unlisted-undeleted" }));
+		[stopped, refusing] = [true, true];
+		const said = await told;
+		assert.match(said.note, /a read by its id finds it stopped, so it could not be deleted \(.*503 from the vendor.*\); it ends at its deadline$/, what);
+		assert.equal(only(fake).deleted, false, what);
+		assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id }, state }) => [id, state]), [[ref.id, "stopped"]], `${what}: list() still reads it by its id while the listing leaves it out`);
+		refusing = false;
+		if (after === "sweep") {
+			assert.deepEqual(made(await sweep(provider, { labels: { team: "a" }, now: new Date(Date.now() + 2 * HOUR) })), { deleted: [ref.name], kept: 0 }, `${what}: the sweep found it by its id and deleted it`);
+			assert.equal(only(fake).deleted, true, what);
+		} else await fake.host.delete(ref.id, { timeoutMs: 1_000 });
+		const reads = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: once gone, list() shows nothing`);
+		const before = reads();
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], what);
+		assert.equal(reads(), before, `${what}: and reads it by its id no more`);
+	}
+});
+
+test("a computer the listing shows late, within listedMs, is left alone: no note and no delete; from then on list() goes by the listing alone", async () => {
+	const { notes, onNote } = noted();
+	// Left out of the name's listing, both convergence reads and the check's first five polls.
+	const { provider, fake } = setup({ onNote }, { unlisted: 8 });
+	const ref = made(await create(provider));
+	await listingQuiet(fake);
+	assert.ok(fake.calls.filter(([name]) => name === "list").length >= 10, "the check polled until it showed");
+	assert.deepEqual(notes, []);
+	assert.equal(only(fake).deleted, false);
+	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
+	assert.deepEqual(made(await provider.list({})).map(({ ref: { id } }) => id), [ref.id]);
+	// The entry went once the listing showed it: a listing that leaves it out now is read as it is, with no read by its id,
+	// so a provider holds no entry past its computer's listing.
+	fake.host.list = async () => [];
+	const gets = fake.calls.filter(([name]) => name === "get").length;
+	assert.deepEqual(made(await provider.list({})), []);
+	assert.equal(fake.calls.filter(([name]) => name === "get").length, gets, "no read by its id");
+});
+
+// The check must never hold a process open past the computer it checks: a script that creates and releases, or whose
+// create's signal ends, exits at once, though the vendor's listing never shows the computer and listedMs is a minute.
+// The check's pauses grow to pollMs (1 s here), so a pause it was not stopped in, and that held the process, is a timer
+// still there. Create's signal does not stop the check (hosted-create-beside.test.mjs): its pauses hold nothing open.
+test("create's background listing check stops when its computer is released, and runs on past create's signal holding no timer: the process exits", () => {
+	const script = `
+		import { HostedProvider } from ${JSON.stringify(new URL("../dist/hosted/provider.js", import.meta.url).href)};
+		import { fakeHost } from ${JSON.stringify(new URL("./fake-host.mjs", import.meta.url).href)};
+		const timeouts = ${JSON.stringify({ ...TIMEOUTS, pollMs: 1_000, goneMs: 10_000, listedMs: 60_000, listedStableMs: 1_000 })};
+		const notes = [];
+		const onNote = (n) => n.note.startsWith("the listing by the labels") && notes.push(n);
+		const provider = (fake) => new HostedProvider({ ...fake.host, list: async () => [] }, { daemonPath: ${JSON.stringify(DAEMON_PATH)}, timeouts, onNote });
+		const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === "Timeout").length;
+		const spec = { image: "img", lifetimeMs: 600000, network: "open" };
+		const fake = fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} });
+		const released = provider(fake);
+		const one = await released.create(spec, { requestId: "released" });
+		if (!one.ok) throw new Error(one.error.message);
+		// The vendor ended it already, so release answers at its first read, with no wait of its own: well inside the
+		// check's pause, which only the stop ends then.
+		await fake.host.delete(one.value.id, { timeoutMs: 1000 });
+		await new Promise((done) => setImmediate(done));
+		const two = await released.release(one.value, "delete");
+		if (!two.ok) throw new Error(two.error.message);
+		const afterRelease = timers();
+		const ending = new AbortController();
+		const aborted = await provider(fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} })).create(spec, { requestId: "aborted", signal: ending.signal });
+		if (!aborted.ok) throw new Error(aborted.error.message);
+		await new Promise((done) => setImmediate(done));
+		ending.abort();
+		await new Promise((done) => setImmediate(done));
+		console.log(JSON.stringify({ afterRelease, afterAbort: timers(), notes }));
+	`;
+	const began = Date.now();
+	const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 20_000, env: { ...process.env, AGENTRUN_TELEMETRY: "0" } });
+	const took = Date.now() - began;
+	assert.equal(ran.signal, null, `the process exited by itself, not at the 20 s kill: ${ran.stderr}`);
+	assert.equal(ran.status, 0, ran.stderr);
+	assert.deepEqual(JSON.parse(ran.stdout.trim().split("\n").at(-1)), { afterRelease: 0, afterAbort: 0, notes: [] }, "no timer left the moment release answers or the signal aborts, nothing said");
+	assert.ok(took < 10_000, `it exited ${took} ms in, well inside listedMs`);
 });
 
 test("a retry of the request whose computer create kept unlisted finds that computer by its id while the listing still leaves it out, and never asks the vendor for a second; once released, a retry answers that it ended", async () => {
@@ -519,17 +925,69 @@ test("a retry whose read of the computer create kept unlisted fails answers that
 	assert.equal(made(await provider.create(SPEC, { requestId: "kept-read-fails" })).id, first.id, "the entry stayed: a retry that reads it answers it");
 });
 
-test("a computer the listing never shows within listedMs, which a read by its id finds not running, fails create as a timeout naming the labels, the machine, the polls and the wait, and is deleted", async () => {
+test("a retry whose one listing shows the computer create kept unlisted keeps it kept: only the background check's full window lets it go, so a listing that leaves it out again still finds it", async () => {
 	const fake = fakeHost();
-	let lists = 0;
-	// The name's listing and the convergence read come first; from the wait's own polls on, the vendor reads it stopped.
-	const host = { ...fake.host, list: async () => (++lists, []), get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return lists > 2 && got ? { ...got, state: "stopped" } : got; } };
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
-	const failed = await create(provider);
-	assert.equal(failed.ok, false);
-	assert.equal(failed.error.code, "timeout");
-	assert.match(failed.error.message, new RegExp(`the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=computer-[0-9a-f]{12} did not show computer-[0-9a-f]{12} \\(machine [^)]+\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it stopped`));
-	assert.equal(only(fake).deleted, true, "a computer that is not running is deleted, as before");
+	let shown = false;
+	const host = { ...fake.host, list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []) };
+	// listedStableMs past the retry: the check cannot settle while the listing shows it for the retry alone.
+	// goneMs past pollMs: release's wait for the delete reads at pollMs too.
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, goneMs: 30_000, listedMs: 30_000, listedStableMs: 1_000 } });
+	const first = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" }));
+	shown = true;
+	assert.equal(made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" })).id, first.id, "the retry's listing shows it");
+	shown = false;
+	assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id } }) => id), [first.id], "the listing leaves it out again, and list() still reads it by its id");
+	assert.equal(made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" })).id, first.id, "and so does a retry");
+	assert.equal(fake.creates(), 1, "one vendor create");
+	made(await provider.release(first, "delete"));
+});
+
+test("list() lets go of a computer create kept unlisted once a read by its id finds it gone or under another name: it is not shown, and never read again", async () => {
+	for (const [what, after] of [
+		["deleted out of band", async (fake, id) => void (await fake.host.delete(id, { timeoutMs: 1_000 }))],
+		["its id now another computer's", async (fake, id) => void (fake.machines.get(id).labels[NAME] = nameOf("someone-else"))],
+	]) {
+		const fake = fakeHost();
+		const host = { ...fake.host, list: async () => [] };
+		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, listedMs: 30_000 } });
+		const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-then-gone" }));
+		await after(fake, ref.id);
+		const reads = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
+		const before = reads();
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: list() shows nothing`);
+		assert.equal(reads(), before + 1, `${what}: list() read it by its id once`);
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: nor the next list()`);
+		assert.equal(reads(), before + 1, `${what}: which no longer reads it`);
+	}
+});
+
+test("an onNote that throws is no failure of the listing's check: no unhandled rejection, whether the computer is kept or deleted", async () => {
+	const rejections = [];
+	const onRejection = (reason) => rejections.push(reason);
+	process.on("unhandledRejection", onRejection);
+	try {
+		for (const [what, state, deleted] of [["kept", "running", false], ["deleted", "stopped", true]]) {
+			const fake = fakeHost();
+			let at = false;
+			const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return at && got && !got.deleted ? { ...got, state } : got; } };
+			let threw;
+			const thrown = new Promise((done) => (threw = done));
+			const onNote = (note) => {
+				if (!note.note.startsWith("the listing by the labels")) return;
+				threw(note);
+				throw new Error("the caller's onNote broke");
+			};
+			const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+			made(await create(provider));
+			at = true;
+			await thrown;
+			await new Promise((done) => setTimeout(done, 50));
+			assert.deepEqual(rejections, [], `${what}: no unhandled rejection`);
+			assert.equal(only(fake).deleted, deleted, `${what}: the check did as it would with an onNote that answers`);
+		}
+	} finally {
+		process.off("unhandledRejection", onRejection);
+	}
 });
 
 test("idempotent create: a retry of one request returns the computer the first made, and never makes a second", async () => {
@@ -617,6 +1075,79 @@ test("two provider instances racing one request each make a machine; both conver
 		assert.deepEqual(listed.map((m) => m.id), [kept.id], `${what}: and is no longer listed`);
 		assert.ok(kept.init !== undefined, `${what}: the one kept was brought up`);
 	}
+});
+
+// create no longer waits for the listing, so two instances' creates of one request can both answer before the vendor
+// lists either machine, each its own. The listing's check after them holds convergence's rule: once the listing shows
+// both, the oldest is kept, and the other is deleted, its request ended, and that said on its instance's onNote.
+test("two provider instances racing one request while the vendor's listing trails both creates: each answers its own machine, and once the listing shows both, the background check keeps the oldest and deletes the other, with a note", async () => {
+	for (const [what, born, keptIndex] of [
+		["by creation time: the machine made second is the older", (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000), 1],
+		["with no creation time: the lowest id", () => undefined, 0],
+	]) {
+		const fake = fakeHost({ create: "hold", born });
+		let shown = false;
+		const host = { ...fake.host, list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []) };
+		const timeouts = { ...TIMEOUTS, pollMs: 20, listedMs: 5_000, listedStableMs: 50 };
+		const sides = [noted(), noted()];
+		const [one, two] = sides.map(({ onNote }) => new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts, onNote }));
+		const pending = [one.create(SPEC, { requestId: "late-both" }), two.create(SPEC, { requestId: "late-both" })];
+		for (let i = 0; i < 100 && fake.creates() < 2; i++) await new Promise((done) => setImmediate(done));
+		assert.equal(fake.creates(), 2, `${what}: both instances called the vendor's create`);
+		await fake.release();
+		const answers = (await Promise.all(pending)).map(made);
+		const machines = [...fake.machines.values()];
+		assert.notEqual(answers[0].id, answers[1].id, `${what}: neither listing showed the other's machine, so each answered its own`);
+		const kept = machines[keptIndex];
+		const loser = answers.findIndex(({ id }) => id !== kept.id);
+		shown = true;
+		const said = await Promise.race([sides[loser].told, new Promise((done) => setTimeout(() => done(undefined), 3_000))]);
+		await listingQuiet(fake);
+		assert.deepEqual(fake.live().map((m) => m.id), [kept.id], `${what}: exactly one machine survives, the oldest`);
+		assert.ok(said !== undefined, `${what}: the deleted computer's instance said so on onNote`);
+		assert.equal(said.computer, answers[loser].name);
+		assert.match(said.note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${said.computer} shows ${kept.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${said.computer} \\(machine ${answers[loser].id}\\) was deleted$`));
+		assert.equal(sides[loser].notes.length, 1, `${what}: one note`);
+		assert.deepEqual(sides[1 - loser].notes, [], `${what}: the instance whose machine was kept says nothing`);
+		const retry = await [one, two][loser].create(SPEC, { requestId: "late-both" });
+		assert.equal(retry.error?.code, "exists", `${what}: the deleted computer's request ended on its instance, as at listedMs`);
+		assert.equal(made(await [one, two][1 - loser].create(SPEC, { requestId: "late-both" })).id, kept.id, `${what}: the kept one answers its instance's retry`);
+		assert.equal(fake.creates(), 2, `${what}: no third machine`);
+	}
+});
+
+test("a listing check whose settling of a request's two machines fails polls on, never ending with both listed, and settles them once the vendor's delete answers", async () => {
+	const fake = fakeHost({ create: "hold", born: (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000) });
+	let shown = false;
+	let refusing = true;
+	let refused = 0;
+	const host = {
+		...fake.host,
+		list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []),
+		delete: async (id, ctx) => {
+			if (refusing) throw (refused++, new HostError("vendor", "503 from the vendor"));
+			return fake.host.delete(id, ctx);
+		},
+	};
+	const timeouts = { ...TIMEOUTS, pollMs: 20, listedMs: 10_000, listedStableMs: 50 };
+	const sides = [noted(), noted()];
+	const [one, two] = sides.map(({ onNote }) => new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts, onNote }));
+	const pending = [one.create(SPEC, { requestId: "late-refused" }), two.create(SPEC, { requestId: "late-refused" })];
+	for (let i = 0; i < 100 && fake.creates() < 2; i++) await new Promise((done) => setImmediate(done));
+	await fake.release();
+	const answers = (await Promise.all(pending)).map(made);
+	const kept = [...fake.machines.values()][1];
+	const loser = answers.findIndex(({ id }) => id !== kept.id);
+	shown = true;
+	// Long past the window two polls that show a computer need (50 ms), with every delete refused.
+	const began = Date.now();
+	while (refused < 6 || Date.now() - began < 400) await new Promise((done) => setTimeout(done, 20));
+	assert.equal(fake.live().length, 2, "nothing was deleted while the vendor refused");
+	refusing = false;
+	const said = await Promise.race([sides[loser].told, new Promise((done) => setTimeout(() => done(undefined), 3_000))]);
+	await listingQuiet(fake);
+	assert.deepEqual(fake.live().map((m) => m.id), [kept.id], "once the delete answers, the oldest alone is left");
+	assert.match(said?.note ?? "", new RegExp(`shows ${kept.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${answers[loser].name} \\(machine ${answers[loser].id}\\) was deleted$`));
 });
 
 test("two provider instances racing one request with different epochs, on a host that looks a name up whole (facts.labels.named, as Render's names carry the run and epoch): convergence lists by the request's name alone, so each sees the other's machine; one is kept, and the other create is refused as exists", async () => {
@@ -832,7 +1363,6 @@ test("nothing left behind: a failure or an abort at any step after the machine e
 		["an X server that dies", { display: "dies" }, /X server/],
 		["a machine the vendor reads gone, failed in its words", { failed: "the image could not be pulled" }, /Fakehost could not start computer-[0-9a-f]{12}: the image could not be pulled/],
 		["a daemon's network holding more than its loopback", { box: { interfaces: ["lo", "eth0"] } }, /daemon network/],
-		["a probe target that answers", { box: { reached: ["1.1.1.1:443"] } }, /1\.1\.1\.1:443/],
 		["a daemon of another uid", { box: { status: { Uid: "0\t0\t0\t0" } } }, /daemon user/],
 	];
 	for (const [what, fakeOptions, words] of cases) {
@@ -843,7 +1373,7 @@ test("nothing left behind: a failure or an abort at any step after the machine e
 		assert.match(failed.error.message, /was deleted/, what);
 		await nothingLeft(fake, what);
 	}
-	for (const step of ["get", "upload", "exec install", "exec start", "exec stdio", "hello", "exec.run", "list"]) {
+	for (const step of ["get", "upload", "exec boot", "exec stdio", "hello", "exec.run", "list"]) {
 		const controller = new AbortController();
 		let seen = 0;
 		const { provider, fake } = setup({}, { onStep: (name) => (name === step && ++seen === (step === "list" ? 2 : 1) ? controller.abort() : undefined) });
@@ -857,14 +1387,14 @@ test("a process whose kill never settles holds up nothing: an aborted install st
 	const controller = new AbortController();
 	const { provider, fake } = setup(
 		{ timeouts: { ...TIMEOUTS, execMs: 200 } },
-		// The install never ends, and its kill never answers (a vendor's remote kill that stalls); the abort comes once
-		// the install is running.
-		{ hang: "install", killHangs: true, onStep: (name) => (name === "exec install" ? setImmediate(() => controller.abort()) : undefined) },
+		// The command that installs the daemon never ends, and its kill never answers (a vendor's remote kill that
+		// stalls); the abort comes once it is running.
+		{ hang: "boot", killHangs: true, onStep: (name) => (name === "exec boot" ? setImmediate(() => controller.abort()) : undefined) },
 	);
 	const aborted = await create(provider, SPEC, { signal: controller.signal });
 	assert.equal(aborted.error?.code, "aborted", aborted.error?.message);
 	const m = only(fake);
-	assert.ok(runsOf(fake, m.id).includes("kill install"), "the install was killed");
+	assert.ok(runsOf(fake, m.id).includes("kill boot"), "the install was killed");
 	assert.equal(m.deleted, true, "and the machine deleted all the same");
 });
 
@@ -1114,7 +1644,8 @@ test("a read past one chunk on a host with download: the first chunk through the
 	const [staged] = fake.stages;
 	assert.deepEqual([staged.uid, staged.gid, staged.path], ["2510", "2510", "/work/big.bin"], "copied as the daemon's user, read from its /proc/self/status");
 	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
-	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.equal(staged.max, BIG.length + 1, "the copy is held to the size the daemon read and one byte, so a file that grew shows");
+	assert.deepEqual(fake.downloads.map(({ path, maxBytes }) => [path, maxBytes]), [[staged.copy, BIG.length]], "the copy came through download, held to the size the daemon read");
 	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
 	const small = made(await readFile(connection.client, "/work/small.txt"));
 	assert.equal(Buffer.from(small).toString(), "small\n");
@@ -1132,6 +1663,8 @@ test("a read past one chunk stays the daemon's, chunk by chunk, where the host h
 		["no download", {}, 0, 0],
 		["the copy fails", { download: true, stage: "fail" }, 1, 0],
 		["the copy is short", { download: true, stage: "short" }, 1, 1],
+		// The file grew after the daemon read its size: the copy stops one byte past it, and its download is refused.
+		["the file grew", { download: true, stage: "long" }, 1, 0],
 	]) {
 		const { provider, fake } = setup({}, fakeOptions);
 		const ref = made(await create(provider));
@@ -1267,7 +1800,7 @@ test("a tar.pull on a host with download: begun by the daemon, its tar made as t
 	const [staged] = fake.treeStages;
 	assert.deepEqual([staged.uid, staged.gid, staged.path, staged.blocks], ["2510", "2510", "/work/tree", TREE_COPY_BYTES / 512], "made as the daemon's user, within the copy's bound");
 	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
-	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.deepEqual(fake.downloads.map(({ path, maxBytes }) => [path, maxBytes]), [[staged.copy, TREE_COPY_BYTES]], "the copy came through download, held to the tar's bound");
 	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
 	const begun = fake.requests.slice(before).find((r) => r.method === "tar.pull.begin");
 	assert.ok(fake.requests.slice(before).some((r) => r.method === "tar.pull.end" && r.params.id === "pull-1"), "the daemon's pull is ended");
@@ -1317,6 +1850,79 @@ test("a tar.pull stays the daemon's, from its first byte, where the host has no 
 		assert.equal(fake.treeStages.length, stages, `${what}: copies tried`);
 		assert.deepEqual(fake.downloads, [], `${what}: nothing downloaded`);
 		assert.deepEqual(await copiesLeft(m), [], `${what}: no copy left`);
+		await connection.close();
+	}
+});
+
+/** onNote, and the notes it is told of a copy that failed (download.ts's). */
+function copyNoted() {
+	const notes = [];
+	return { notes, onNote: (note) => (/not a downloaded copy/.test(note.note) ? notes.push(note) : undefined) };
+}
+
+test("a copy whose download the vendor refuses (Daytona's 403 on a copy its toolbox's user can't open) is said once per connection on onNote, in the step's and the vendor's words, and every read and pull is still answered through the daemon", async () => {
+	const { notes, onNote } = copyNoted();
+	const fake = fakeHost({ download: true });
+	const refusal = (path) => `403 {"message":"open ${path}: permission denied","source":"DAYTONA_DAEMON","code":"FILE_ACCESS_DENIED"}`;
+	const host = {
+		...fake.host,
+		download: async (id, path, ctx, maxBytes) => {
+			if (path.startsWith("/run/agentrun-read/")) throw new HostError("vendor", refusal(path));
+			return fake.host.download(id, path, ctx, maxBytes);
+		},
+	};
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, onNote });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	m.files.set("/work/big.bin", BIG);
+	treeIn(m);
+	const connection = made(await provider.connect(ref));
+	const before = fake.requests.length;
+	for (const time of ["first", "second"]) {
+		const read = made(await readFile(connection.client, "/work/big.bin"));
+		assert.equal(Buffer.compare(Buffer.from(read), BIG), 0, `${time} read: every byte, in order`);
+	}
+	assert.deepEqual(daemonReads(fake, "/work/big.bin", before), [0, CHUNK, 2 * CHUNK, 3 * CHUNK, 0, CHUNK, 2 * CHUNK, 3 * CHUNK], "every chunk through the bridge");
+	const tar = made(await pullTar(connection.client, "/work/tree"));
+	assert.equal(Buffer.compare(Buffer.from(tar), tarOfPath(m, "/work/tree")), 0, "the daemon's tar, whole");
+	assert.equal(fake.stages.length, 2, "each read tried its copy");
+	assert.equal(fake.treeStages.length, 1, "the pull tried its copy");
+	assert.equal(notes.length, 1, `said once for the connection: ${JSON.stringify(notes)}`);
+	const [{ computer, note }] = notes;
+	assert.equal(computer, ref.name);
+	assert.match(note, /downloading the copy of \/work\/big\.bin failed/, "the step");
+	assert.match(note, /permission denied.*FILE_ACCESS_DENIED/, "the vendor's words");
+	assert.deepEqual(await copiesLeft(m), [], "no copy left");
+	await connection.close();
+	// Another connection says it again, once.
+	const next = made(await provider.connect(ref));
+	made(await readFile(next.client, "/work/big.bin"));
+	made(await readFile(next.client, "/work/big.bin"));
+	assert.equal(notes.length, 2, "once per connection");
+	await next.close();
+});
+
+test("a copy the stage refuses, or whose download is not the size the daemon read, is said on onNote in the script's words or the sizes; a copy that comes whole says nothing", async () => {
+	for (const [what, fakeOptions, words] of [
+		["the copy fails", { stage: "fail" }, /copying \/work\/big\.bin as the daemon's user exited 1: cat: \/work\/big\.bin: Permission denied/],
+		["the copy is short", { stage: "short" }, new RegExp(`the copy of /work/big\\.bin came ${BIG.length - 1} bytes long, where the daemon read ${BIG.length}`)],
+		["the tar fails", { treeStage: "fail" }, /making the tar of \/work\/tree as the daemon's user exited 1: find: '\/work\/tree': Permission denied/],
+		["it works", {}, undefined],
+	]) {
+		const { notes, onNote } = copyNoted();
+		const { provider, fake } = setup({ onNote }, { download: true, ...fakeOptions });
+		const ref = made(await create(provider));
+		const m = only(fake);
+		m.files.set("/work/big.bin", BIG);
+		treeIn(m);
+		const connection = made(await provider.connect(ref));
+		assert.equal(Buffer.compare(Buffer.from(made(await readFile(connection.client, "/work/big.bin"))), BIG), 0, `${what}: the read`);
+		assert.equal(Buffer.compare(Buffer.from(made(await pullTar(connection.client, "/work/tree"))), tarOfPath(m, "/work/tree")), 0, `${what}: the pull`);
+		if (words === undefined) assert.deepEqual(notes, [], `${what}: nothing said`);
+		else {
+			assert.equal(notes.length, 1, `${what}: said once: ${JSON.stringify(notes)}`);
+			assert.match(notes[0].note, words, what);
+		}
 		await connection.close();
 	}
 });
@@ -1387,7 +1993,8 @@ test("the copies pulls hold at once stay within one copy's bound: a pull read on
 
 test("a tar.pull ended before its first read, or the connection closed while its copy downloads, leaves nothing open and no copy behind", async () => {
 	const held = deferred();
-	const { provider, fake } = setup({}, { download: true, onStep: (step) => (step === "download" ? held.promise : undefined) });
+	const { notes, onNote } = copyNoted();
+	const { provider, fake } = setup({ onNote }, { download: true, onStep: (step) => (step === "download" ? held.promise : undefined) });
 	const ref = made(await create(provider));
 	const m = only(fake);
 	treeIn(m);
@@ -1402,11 +2009,14 @@ test("a tar.pull ended before its first read, or the connection closed while its
 	held.resolve();
 	assert.equal((await reading).ok, false, "the read waiting on the copy is the closed client's");
 	assert.deepEqual(await copiesLeft(m), [], "no copy left in the machine");
+	assert.deepEqual(notes, [], "a copy let go did not fail: nothing is said");
 });
 
 test("connect to a machine the vendor reads as gone (past its deadline or released, still being deleted) answers gone, not refused; releasing it again stays ok", async () => {
 	const { provider, fake } = setup();
 	const ref = made(await create(provider));
+	// The first connect takes create's own connection (hosted-first-connect.test.mjs); the one after reads the machine.
+	await made(await provider.connect(ref)).close();
 	only(fake).state = "gone";
 	const connected = await provider.connect(ref);
 	assert.equal(connected.error?.code, "gone");
@@ -1670,7 +2280,7 @@ test("create under open: the machine is asked for egress, carries the form in a 
 	assert.equal(m.request.egress, true, "the machine gets the vendor's egress, for the proxy");
 	assert.equal(m.request.labels[NETWORK_LABEL], "open");
 	assert.equal(m.init.network, "open", "init starts the proxy for open");
-	const start = fake.events.find(({ machine, what }) => machine === m.id && what === "run start");
+	const start = fake.events.find(({ machine, what }) => machine === m.id && what === "run boot");
 	assert.ok(start, "a child host's start");
 	assert.ok(policyReads(fake) >= 1, "the policy beside the proxy's socket is read back");
 	const probe = fake.requests.find(({ method, params }) => method === "exec.run" && params.argv[1] === "probe" && params.argv.includes("--connect"));
@@ -1743,8 +2353,9 @@ test("create under none, with every form declared, is as before: no egress, no n
 	assert.equal(m.init.network, "", "no proxy");
 	assert.equal(policyReads(fake), 0);
 	const probe = fake.requests.find(({ method, params }) => method === "exec.run" && params.argv[1] === "probe" && params.argv.includes("--connect"));
-	assert.ok(!probe.params.argv.includes(RELAY), "the probe tries the configured targets alone");
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE]);
+	assert.ok(!probe.params.argv.includes(RELAY), "the tripwire's probe tries the configured targets alone");
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE]);
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
 	assert.equal(made(await provider.network(ref)), "none");
 });
 
@@ -1908,14 +2519,19 @@ const MOUNT = { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-ea
 const ARCHIL_SPEC = { image: "agentrun-archil", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: MOUNT };
 const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
 
-test("Archil: install, then preflight, mount with the token on stdin alone, and serve, as root, before init starts; the mount read back; list reports it", async () => {
+test("Archil: install, then preflight, mount with the token on stdin alone, and serve, as root, before init starts; the mount read back; list reports it; the install marked on its own", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] } });
-	const ref = made(await create(provider, ARCHIL_SPEC));
+	const marks = [];
+	const ref = made(await create(provider, ARCHIL_SPEC, { mark: (step) => marks.push(step) }));
 	const m = only(fake);
 	assert.equal(m.request.egress, true, "egress: the vendor's network is root's, to reach Archil");
 	const runs = runsOf(fake, m.id);
 	const at = (what) => runs.indexOf(what);
+	for (const what of ["run install", "run preflight", "run mount", "run serve", "run start"]) assert.ok(runs.includes(what), `${what}: ${runs.join(", ")}`);
+	assert.ok(!runs.includes("run boot"), "the install stays a command of its own: the folder is mounted between it and init's start");
 	assert.ok(at("run install") < at("run preflight") && at("run preflight") < at("run mount") && at("run mount") < at("run serve") && at("run serve") < at("run start"), runs.join(", "));
+	const step = (name) => marks.indexOf(name);
+	assert.ok(step("upload") >= 0 && step("upload") < step("install") && step("install") < step("mount") && step("mount") < step("init"), `computer.vendor.install, then the mount, then init: ${marks.join(", ")}`);
 	const mount = fake.rootRuns.find(({ verb }) => verb === "mount");
 	assert.equal(mount.stdin.trim(), TOKEN, "the token on stdin");
 	noToken(mount.argv, "the mount's argv");
@@ -1937,6 +2553,16 @@ test("Archil: the mount's label records the folder's agent alone, since agentrun
 	const attached = made(await provider.attach({ id: ref.id }));
 	assert.equal(attached.spec.mount.folder, MOUNT.folder);
 	noToken(attached.spec.mount, "the attached spec's mount");
+});
+
+test("a stopped machine holding a run's folder, on a host that does not park by pause, is refused by attach, never gone: stopped can be paused or asleep there", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	only(fake).state = "stopped";
+	const read = await provider.attach({ id: ref.id });
+	assert.equal(read.ok, false);
+	assert.equal(read.error.code, "refused");
+	assert.match(read.error.message, /is stopped, so its mount cannot be read back from inside/);
 });
 
 /** The adapter's own labels at their longest: a name of its making, and a deadline and its cap as ISO times. */
@@ -2131,7 +2757,8 @@ test("Archil: a failed root step refuses in words that never hold the token, ini
 
 test("Archil: release lets the folder go (the final sync, then checkin as root), then deletes; a failed checkin still deletes, and says so through onNote", async () => {
 	const notes = [];
-	const { provider, fake } = setup({ onNote: (note) => notes.push(note) }, { box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
+	// Nothing accepted: network none's tripwire says nothing on onNote either.
+	const { provider, fake } = setup({ onNote: (note) => notes.push(note) }, { box: { reached: [], accepted: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	assert.equal((await provider.release(ref, "delete")).ok, true);
 	const verbs = fake.rootRuns.map(({ verb }) => verb);
@@ -2312,12 +2939,12 @@ test("the pid1 install, run by sh, moves the daemon into place only once it read
 		stub("id", 'case "$1" in -u) echo 0 ;; -un) echo root ;; *) echo "uid=0(root)" ;; esac');
 		stub("ls", 'for x; do :; done; echo "drwxr-xr-x 2 0 0 4096 Jan 1 00:00 $x"');
 		stub("chown", "exit 0");
-		stub("install", 'for x; do s=$t; t=$x; done; cp "$s" "$t"');
 		const env = { PATH: `${bin}:${process.env.PATH}` };
 		const daemon = join(root, "opt", "agentrun", "computerd");
 		const run = (sha256) => {
 			const staging = join(root, "staged");
-			writeFileSync(staging, DAEMON_BYTES);
+			// The upload is the daemon's gzip: install unpacks it, then holds what it unpacked to the sha256.
+			writeFileSync(staging, gzipSync(DAEMON_BYTES));
 			const words = [...hostedCommands({ staging, atomic: true, sha256, nonce: "this-create" }).install];
 			// The daemon's path, its home and socket directory, here instead of /opt/agentrun, /work and /run/agentrun.
 			words[5] = daemon;
@@ -2594,8 +3221,7 @@ test("exec takes no stdin flag: the adapter ends a process's stdin at once where
 	};
 	made(await create(provider));
 	assert.ok(ended.some(([kind, wrote]) => kind === "run upload" && wrote), "the upload's stdin ends after its bytes");
-	assert.ok(ended.some(([kind, wrote]) => kind === "run install" && !wrote), "the install, given no stdin, has it ended at once");
-	assert.ok(ended.some(([kind, wrote]) => kind === "run start" && !wrote), "so has init's start");
+	assert.ok(ended.some(([kind, wrote]) => kind === "run boot" && !wrote), "the install and init's start, given no stdin, have it ended at once");
 });
 
 test("a command given no input never waits on its stdin's close: a vendor whose close never answers still creates", async () => {
@@ -2612,6 +3238,8 @@ test("the adapter reads AbortError and TimeoutError by name; a host with no erro
 	for (const [name, code] of [["TimeoutError", "timeout"], ["AbortError", "aborted"], ["Whatever", "vendor"]]) {
 		const { provider, fake } = setup();
 		const ref = made(await create(provider));
+		// The first connect takes create's own connection (hosted-first-connect.test.mjs); the one after reads the machine.
+		await made(await provider.connect(ref)).close();
 		delete fake.host.errorCode;
 		fake.host.get = async () => {
 			throw Object.assign(new Error("boom"), { name });

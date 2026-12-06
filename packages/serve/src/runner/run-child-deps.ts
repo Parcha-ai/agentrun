@@ -9,13 +9,14 @@ import type { Claim, Journal } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
 import { remoteSaveSlots } from "./save-slots.js";
-import { runEnv } from "./main.js";
+import { runEnv } from "./run-env.js";
 import { heldHands, type ComputerHold, type HoldAsk, type HoldEvent, type HoldState } from "../workspace/computer-hold.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
-import type { AdapterSpecDeps } from "./adapter-run-spec.js";
+import type { AdapterSpecDeps, ClaimRead } from "./adapter-run-spec.js";
 import type { Store } from "../store/store.js";
 import { postedTracing } from "../otel/tracer.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import type { HostVerdict } from "../learning-judge.js";
 
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
  *  abort and the options of the runner's own deps. */
@@ -34,6 +35,9 @@ export interface ChildInit {
   readonly composioMcpOrigin?: string;
   /** The runner traces its runs: this run's trace is posted to it (tracer.ts postedTracing). */
   readonly traced?: true;
+  /** The runner keeps its runs' content on their traces (otel/content.ts): this run's loop gives it, and its posts carry
+   *  it. Only the runner reads the variable that opts in; no run is handed it. */
+  readonly content?: true;
   /** The runner's bound on the claim's tool hosts' release (LoopDeps.releaseBoundMs), when it sets one. */
   readonly releaseBoundMs?: number;
   /** The runner's margin on that release and its cut's booking (LoopDeps.releaseMarginMs), when it sets one. */
@@ -43,6 +47,10 @@ export interface ChildInit {
   /** The runner found that its server serves its owner alone (serves-others.ts, from its AdapterSpecDeps.serverFacts).
    *  Absent, this process counts it as serving others (claude-skill-args.ts KNOWS_NOTHING). */
   readonly servesOwner?: true;
+  /** What its runner read of the claim's run at the claim, after its seed was read again (learning-reseed.ts): its launch's
+   *  body (not its sealed bytes), its row and its revision, each as the process's own read of it would answer. The
+   *  dispatch's launch read, its loop's choice and its spec take them from here (AdapterSpecDeps.claimRead). */
+  readonly read?: ClaimRead & { readonly launchBody: unknown };
 }
 
 /** The person's hold on the claim's computer (computer-hold.ts), as the run's loop reads it here: the runner's hold, where
@@ -150,6 +158,8 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onStarting === "function" ? { onStarting: given.onStarting as HeldComputerAsk["onStarting"] } : {}),
       ...(typeof given.onConnected === "function" ? { onConnected: given.onConnected as HeldComputerAsk["onConnected"] } : {}),
       ...(typeof given.onComputerNote === "function" ? { onComputerNote: given.onComputerNote as HeldComputerAsk["onComputerNote"] } : {}),
+      ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
+      ...(given.startNow === true ? { startNow: true as const } : {}),
     };
     return await computerHere((await held.computer(ask)) as ClaimComputer);
   }) as unknown as AdapterSpecDeps["computerForClaim"];
@@ -161,22 +171,34 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     sealKey: undefined,
     routeOf,
     log: (line) => channel.post("runner", "log", [line]),
+    // What its provider said of the server's own model key: told to its runner, which keeps it (run-child-host.ts keyHeard).
+    keyHeardFor: () => (key, heard) => channel.post("runner", "keyHeard", [key, heard]),
     computerForClaim,
     computerDeps: {} as AdapterSpecDeps["computerDeps"],
     installForClaim: heldInstall as AdapterSpecDeps["installForClaim"],
     // web_save's download slots are the runner's, shared by all its runs (save-slots.ts).
     saveSlots: remoteSaveSlots(channel),
+    // A checked tool call is put to the host by the runner (run-child-host.ts checkedCallOf): the rows its ask reads and
+    // writes are the server's, which this process may not read. A channel that fails leaves the call unchecked, unrun.
+    toolCheck: (question) =>
+      (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
+    // And what the run is about to be given of what its agent learned (run-child-host.ts servedAskOf): a channel that fails
+    // withholds it all.
+    servedCheck: (question) =>
+      (channel.call("runner", "servedCheck", [{ items: question.items }]) as Promise<HostVerdict | undefined>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
     ...(init.plane ? { claimedPlane: init.plane } : {}),
+    ...(init.read ? { claimRead: { run: init.read.run, revision: init.read.revision } } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),
     ...(init.githubWeb ? { githubWeb: init.githubWeb } : {}),
     ...(init.githubMcpOrigin ? { githubMcpOrigin: init.githubMcpOrigin } : {}),
     ...(init.composioMcpOrigin ? { composioMcpOrigin: init.composioMcpOrigin } : {}),
     ...(init.mcpLoopback ? { mcpLoopback: true, mcpOwn: init.mcpOwn ?? [] } : {}),
     // Whom its server serves, as its runner found (ChildInit.servesOwner): no fact (servesOthers answers false for none)
-    // where it serves its owner alone; else a runner apart that knows nothing, serving others.
-    serverFacts: () => (init.servesOwner ? {} : KNOWS_NOTHING),
+    // where it serves its owner alone, which only `true` says (the init comes over a channel: a garbled value is no
+    // answer); else a runner apart that knows nothing, serving others.
+    serverFacts: () => (init.servesOwner === true ? {} : KNOWS_NOTHING),
     // The run's trace, posted to the runner, which exports it: never one of this process's own (no OTLP setting reaches
     // it, and nothing here flushes).
-    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => channel.post("trace", method, args)) : undefined),
+    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => channel.post("trace", method, args), init.content === true) : undefined),
   };
 }

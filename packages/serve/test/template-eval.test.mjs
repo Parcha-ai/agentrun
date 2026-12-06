@@ -4,7 +4,7 @@
 // shipped package's cases are read and their fakes served here too, so a broken case fails CI, never the paid run.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -48,7 +48,8 @@ const graderOf = (run, file) => run.graders.find((g) => g.grader === file);
 
 test("every shipped package's cases load, and each case's fake MCP servers serve their fixtures", { timeout: 120_000 }, async () => {
   const packages = readPackages(TEMPLATES_DIR);
-  assert.deepEqual(packages.map((p) => p.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
+  const folders = readdirSync(TEMPLATES_DIR, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync(join(TEMPLATES_DIR, d.name, "agent.md"))).map((d) => d.name);
+  assert.deepEqual(packages.map((p) => p.name).sort(), folders.sort(), "every package folder reads");
   for (const p of packages) {
     const { cases } = readCases(join(TEMPLATES_DIR, p.name));
     assert.deepEqual(cases.map((c) => c.name), p.evals, `${p.name}: every case reads`);
@@ -338,13 +339,15 @@ test("a $pattern that backtracks without end stops at its limit: the tool_used g
 });
 
 test("a $pattern test waits for its own job's answer: a notify that comes late, after the next test started, never answers that test", async (t) => {
-  // dist/pattern-bound.js loads ./pattern-worker.js beside itself: a copy of it beside the late-notify stand-in runs the
-  // real caller against a worker that wakes it early on every job after its first.
+  // dist/pattern-bound.js loads dist/pattern-worker.js from its package root (serveFile): a copy of it and serve-file.js in
+  // a package whose dist/pattern-worker.js is the late-notify stand-in runs the real caller against a worker that wakes it
+  // early on every job after its first.
   const dir = await scratch(t);
-  writeFileSync(join(dir, "package.json"), '{"type": "module"}\n');
-  cpSync(new URL("../dist/pattern-bound.js", import.meta.url), join(dir, "pattern-bound.js"));
-  cpSync(new URL("./fixtures/pattern-worker-late-notify.mjs", import.meta.url), join(dir, "pattern-worker.js"));
-  const { testPattern } = await import(pathToFileURL(join(dir, "pattern-bound.js")).href);
+  // Named as this package: serveFile finds its root as the nearest package.json that is @parcha/agentrun-serve's.
+  writeFileSync(join(dir, "package.json"), '{"name": "@parcha/agentrun-serve", "type": "module"}\n');
+  for (const file of ["pattern-bound.js", "serve-file.js"]) cpSync(new URL(`../dist/${file}`, import.meta.url), join(dir, "dist", file));
+  cpSync(new URL("./fixtures/pattern-worker-late-notify.mjs", import.meta.url), join(dir, "dist", "pattern-worker.js"));
+  const { testPattern } = await import(pathToFileURL(join(dir, "dist", "pattern-bound.js")).href);
   for (const [source, text, matched] of [["a+", "aaa", true], ["b+", "aaa", false], ["inputs/.*", "inputs/message.md", true], ["src/.*", "inputs/message.md", false]]) {
     const started = Date.now();
     assert.equal(testPattern(source, text), matched, `${source} on ${text}: the job's own answer, after the early wake-up`);
@@ -646,7 +649,7 @@ test("a grader's prompt stays under its cap: the longest results lose their midd
   assert.ok(graderInput(grader, "task", faked).includes(`1. mcp__crm__lookup: ${JSON.stringify(mcp(1).arguments)}`));
 });
 
-test("a grader's prompt cut for room keeps every url a web call answered: snippets and page text give way first, url lists last, and the list says so", () => {
+test("a grader's prompt cut for room keeps every url a web call answered: snippets and other results give way first, a fetched page's text next, url lists last, and the list says so", () => {
   const grader = { file: "g.md", type: "llm", rubric: "Pass only if every item it reports has a link that appears in its search or fetch results." };
   const hits = (q) => Array.from({ length: 10 }, (_, i) => ({ url: `https://vendor.example/${q}/story-${i + 1}`, title: `Story ${i + 1}`, snippet: `Story ${i + 1}: ${"the team closed its books faster ".repeat(94)}`, published: "2026-11-01" }));
   const search = (q) => ({ tool: "web_search", name: "web_search", arguments: { query: q }, status: "success", result: `${JSON.stringify({ provider: "parallel", query: q, results: hits(q) })}\nCite the URL of each result you rely on.` });
@@ -657,7 +660,9 @@ test("a grader's prompt cut for room keeps every url a web call answered: snippe
   const prompt = graderInput(grader, "task", run, 20_000);
   assert.ok(prompt.length <= 20_000, String(prompt.length));
   const calls = prompt.slice(prompt.indexOf("<tool-calls untrusted>"));
-  assert.match(calls, /^<tool-calls untrusted>\n\(Cut to keep this prompt under its cap: each long result keeps its head and tail, its middle cut where marked; a web_search keeps every result's url, title and date, and a web_fetch its url and title, their snippets and page text cut\.\)\n/);
+  assert.match(calls, /^<tool-calls untrusted>\n\(Cut to keep this prompt under its cap: each long result keeps its head and tail, its middle cut where marked; a web_search keeps every result's url, title and date, its snippets cut; a web_fetch keeps its whole page\.\)\n/);
+  // The page is a source the grader checks claims against: its text stays whole while the snippets and the log give way.
+  assert.ok(calls.includes(JSON.stringify(page.text)), "the fetched page's text is whole");
   for (const q of ["a", "b"]) for (let i = 1; i <= 10; i++) assert.ok(calls.includes(`"url":"https://vendor.example/${q}/story-${i}","title":"Story ${i}"`), `${q} ${i}`);
   assert.ok(calls.includes(`"url":"${page.url}","status":200,"title":"${page.title}"`));
   assert.match(calls, /4\. bash \{"command":"cat notes\.md"\} -> success: HEAD-a+ \[\.\.\. \d+ characters cut \.\.\.\] a+-TAIL/);
@@ -1329,7 +1334,8 @@ test("an answer that is one JSON object and nothing else is its json block: for 
 });
 
 test("the output check agrees with ajv on the shipped packages' output schemas", () => {
-  for (const p of readPackages(TEMPLATES_DIR)) {
+  // A workflow package's answer is its workflow's output, which the DSL checks: the agentic packages' schemas here.
+  for (const p of readPackages(TEMPLATES_DIR).filter((one) => !one.workflow)) {
     // One ajv per package: two packages may answer in one schema (code-review and code-review-composio share its $id).
     const check = new Ajv2020({ strict: false, allErrors: true, validateFormats: false }).compile(p.outputSchema);
     for (const value of [{}, [], null, "x", { findings: [] }]) {
@@ -1346,6 +1352,11 @@ test("no case carries a schema grader: a package's output schema is held by the 
   assert.deepEqual(outputVerdict(pkg, { output: null, final_answer: "x", output_error: "the answer has no fenced json block" }), { grader: "output", type: "output", cost_usd: null, pass: false, reason: "the answer misses answer.schema.json: the answer has no fenced json block" });
   assert.equal(outputVerdict({ ...pkg, output: undefined, outputSchema: undefined }, { output: null }), undefined, "a package with no output schema has no output check");
   for (const p of readPackages(TEMPLATES_DIR)) {
+    // A workflow package's answer is its workflow's output: the workflow declares its schema, and it has no eval cases.
+    if (p.workflow) {
+      assert.ok(p.workflow.output?.schemaId && p.workflow.schemas?.[p.workflow.output.schemaId], `${p.name}'s workflow declares its output schema`);
+      continue;
+    }
     assert.ok(p.output, `${p.name} declares its output schema`);
     for (const one of readCases(join(TEMPLATES_DIR, p.name)).cases) assert.ok(!one.graders.some((g) => g.type === "schema"), `${p.name}/${one.name}`);
   }

@@ -392,3 +392,30 @@ test("migration run_launch_census_settle settles each \"pending\" 0027 left as t
     await c.end();
   }
 });
+
+test("the census walk lets the event loop run between files: a timer set as it starts fires before it ends, though every read answers at once (a cached or in-memory workspace)", async (t) => {
+  const files = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`src/f${i}.txt`, `${"line of text\n".repeat(2000)}key=${KEY}\n`]));
+  const { workspace } = await folder(t, files);
+  // Every read answered from memory, at once: only a yield of the walk's own lets a timer run (the claim's renew, the
+  // runner's ticks) before the count ends.
+  const held = new Map(Object.entries(files).map(([path, text]) => [path, Buffer.from(text)]));
+  let reads = 0;
+  let firedAt;
+  const quick = new Proxy(workspace, {
+    get(target, property) {
+      if (property === "read") {
+        return (path, range) => {
+          if (reads++ === 0) setTimeout(() => (firedAt = reads), 0);
+          const bytes = held.get(path);
+          return Promise.resolve(range ? bytes.subarray(range.offset, range.offset + range.length) : bytes);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const census = await censusOf(quick, [KEY], SEAL);
+  assert.equal(Object.keys(census.files).length, 300, "every file counted");
+  assert.equal(reads, 300);
+  assert.ok(firedAt !== undefined && firedAt < 300, `the timer ran inside the walk, not after it (fired at read ${firedAt} of 300)`);
+});

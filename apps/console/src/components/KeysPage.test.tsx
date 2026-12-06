@@ -279,6 +279,17 @@ describe("KeysPage", () => {
     expect(page.input("MONID_API_KEY").value).toBe("");
   });
 
+  it("lists 1Password's connection under Vaults, after the keys, and says no run is handed it", async () => {
+    const vault = servedKey({ id: "onepassword", kind: "vault", label: "1Password", fields: [field("OP_SERVICE_ACCOUNT_TOKEN", null)], unlocks: [], harnesses: [], check: null } as KeyIn);
+    const base = view({});
+    const page = await open(server([{ ...base, keys: [...base.keys, vault] }]).v2);
+    expect([...page.host.querySelectorAll("h2")].map((h) => h.textContent)).toEqual(["Tool keys", "Vaults"]);
+    const row = page.row("1Password");
+    expect(row.closest("section")?.getAttribute("aria-label")).toBe("Vaults");
+    expect(row.textContent).toContain("Service account: no run is handed it; runs get only the values granted to them");
+    expect(row.textContent).not.toContain("Unlocks");
+  });
+
   it("lists a model provider's key under Model keys, before the tools' keys, and saves it through its own route; with none, the one section keeps its name", async () => {
     const plain = view({});
     const anthropic: ToolKey = servedKey({ id: "anthropic", kind: "model", label: "Anthropic", fields: [field("ANTHROPIC_API_KEY", null)], unlocks: [], harnesses: ["pi", "claude-agent"], check: null });

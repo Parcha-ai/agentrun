@@ -1,16 +1,16 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useEffect, useState } from "react";
 import { AgentEditor } from "@/components/AgentEditor";
-import { WorkflowEditor } from "@/components/WorkflowEditor";
+import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { RunDetail } from "@/components/RunDetail";
-import { RunGraphView } from "@/components/RunGraphView";
+import { RunGraphView } from "@/workflow-ui/components/RunGraphView";
 import { Shell } from "@/components/Shell";
 import { editorCaps, messageFeatures } from "@/fixtures";
-import { BATCH_DURATION, BATCH_MID, batchDoneRun, batchMidRun, batchPausedRun, batchRunAt, fixtureFileUrl, juryRun, kybRun } from "@/demo/dwf/runs";
+import { BATCH_DURATION, BATCH_MID, batchDoneRun, batchMidRun, batchPausedRun, batchRunAt, fixtureFile, juryRun, kybRun } from "@/demo/dwf/runs";
 import { batchWorkflow, kybWorkflow } from "@/demo/dwf/workflows";
 import type { Agent } from "@/lib/agentForm";
 import { SERVED_AGENT } from "@/test/agent";
-import type { RunGraph, Selection } from "@/lib/runGraph";
+import type { RunGraph, Selection } from "@/workflow-ui/lib/runGraph";
 import type { Run } from "@/lib/v2";
 
 // The decision-workflow views over the C4 fixtures (src/demo/dwf): synthetic runs, invented companies.
@@ -28,7 +28,7 @@ const runOf = (g: RunGraph, title: string): Run => ({ sha: null, updated_at: "20
 const page = (g: RunGraph, title: string, agent: string, initial: Selection = null) => (
   <Shell active="runs">
     <RunDetail run={runOf(g, title)} agentName={agent} messages={messageFeatures} harnessSteers={false} rows={[]} files={[]}
-      graphView={<RunGraphView data={g} fileUrl={fixtureFileUrl} initial={initial} actions={{ onPause: () => {}, onResume: () => {} }} />} />
+      graphView={<RunGraphView data={g} readFile={fixtureFile} initial={initial} actions={{ onPause: () => {}, onResume: () => {} }} />} />
   </Shell>
 );
 
@@ -61,7 +61,7 @@ function LiveBatch() {
   return (
     <Shell active="runs">
       <RunDetail run={runOf(g, "20 certificates, March intake")} agentName="CoI batch review" messages={messageFeatures} harnessSteers={false} rows={[]} files={[]}
-        graphView={<RunGraphView data={g} fileUrl={fixtureFileUrl} actions={{ onPause: () => setPaused(true), onResume: () => setPaused(false) }} />} />
+        graphView={<RunGraphView data={g} readFile={fixtureFile} actions={{ onPause: () => setPaused(true), onResume: () => setPaused(false) }} />} />
     </Shell>
   );
 }

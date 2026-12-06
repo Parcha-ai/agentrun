@@ -1,6 +1,6 @@
 import { graphDiff, workflowGraph, type WorkflowGraph } from "@dsl/graph";
-import { drawnNodeCount, type GraphMarks, nodesWord } from "@/lib/wfGraph";
-import { metaOf } from "@/lib/runGraph";
+import { drawnNodeCount, type GraphMarks, nodesWord } from "@/workflow-ui/lib/wfGraph";
+import { metaOf } from "@/workflow-ui/lib/runGraph";
 import type { WorkflowRevision } from "@/lib/v2";
 
 // A learned workflow's replay: each revision of its workflow.json (GET /agents/{id}/learning/workflows/{name}/revisions)

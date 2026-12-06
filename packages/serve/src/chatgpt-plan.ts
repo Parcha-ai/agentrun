@@ -34,7 +34,7 @@ export const PLAN_ORIGIN = "https://api.openai.com";
 /** The models listed when OpenAI's list can't be read at sign-in. */
 export const PLAN_FALLBACK_MODELS: readonly string[] = Object.freeze(["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
 /** The model a run on the plan gets when it names none. */
-export const PLAN_DEFAULT_MODEL = "gpt-6.1-sol";
+export const PLAN_DEFAULT_MODEL = "gpt-6.1-terra";
 
 const OPENID_CONFIGURATION = "https://auth.openai.com/.well-known/openid-configuration";
 const DIRECT_SCOPE = "chatgpt.tokens.use.direct";
@@ -290,7 +290,7 @@ export function stopRenewals(store: ChatGPTPlanDeps["store"], ms = RENEWAL_DRAIN
   const ended = Promise.allSettled([...of.flights]).then(() => true);
   return Promise.race([ended, new Promise<false>((done) => (timer = setTimeout(() => done(false), ms)))])
     .then((drained) => {
-      if (!drained && of.flights.size > 0) log({ chatgpt: "renewal_drain_cut", out: String(of.flights.size) });
+      if (!drained && of.flights.size > 0) log({ chatgpt: "renewal_drain_cut", out: String(of.flights.size), level: "warn" });
     })
     .finally(() => clearTimeout(timer));
 }
@@ -722,7 +722,7 @@ export class ChatGPTPlan implements PlanReader {
       this.#changeOwed = true;
       if (again) return;
       const code = (error as { code?: unknown })?.code;
-      this.#deps.log?.({ chatgpt: "changed_failed", reason: tag(typeof code === "string" ? code : (error as Error)?.name) || "error" });
+      this.#deps.log?.({ chatgpt: "changed_failed", reason: tag(typeof code === "string" ? code : (error as Error)?.name) || "error", level: "error" });
     }
   }
 
@@ -908,7 +908,7 @@ export class ChatGPTPlan implements PlanReader {
       // left live and saved nowhere. Any other fault (busy, a deadline): the row read back says how it ended.
       if (error instanceof StoreClosed) {
         // Said before the revocation, which a process's exit may cut short: never a pair lost with no line.
-        this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", write: "refused" });
+        this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", write: "refused", level: "error" });
         await this.revoke(renewed.credential);
         throw new PlanUnavailable(RENEW_LATER);
       }
@@ -937,7 +937,7 @@ export class ChatGPTPlan implements PlanReader {
    *  its end, never given back with the old pair as if the write had failed. */
   private async readBack(leased: Uint8Array, renewed: Row, fault: unknown, from: number): Promise<Uint8Array | undefined> {
     const unknown = (error: unknown): never => {
-      this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", write: "unknown", reason: faultClass(error) });
+      this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", write: "unknown", reason: faultClass(error), level: "error" });
       throw new PlanUnavailable(RENEW_LATER);
     };
     let now: { row: Row; bytes: Uint8Array } | undefined;
@@ -954,7 +954,7 @@ export class ChatGPTPlan implements PlanReader {
     } catch (error) {
       if (!(error instanceof StoreClosed)) return unknown(error);
       if (!rolledBack(fault)) return unknown(fault);
-      this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", write: "refused" });
+      this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", write: "refused", level: "error" });
       await this.revoke(renewed.credential);
       throw new PlanUnavailable(RENEW_LATER);
     }
@@ -985,7 +985,7 @@ export class ChatGPTPlan implements PlanReader {
         if (!transientRead(error) || !fits(READ_BACK_WAIT_MS)) throw error;
         await sleep(READ_BACK_WAIT_MS);
         if (!fits(0)) throw error;
-        this.#deps.log?.({ chatgpt: "read_back_retry", fault: faultClass(error), try: String(tried + 1) });
+        this.#deps.log?.({ chatgpt: "read_back_retry", fault: faultClass(error), try: String(tried + 1), level: "warn" });
       }
     }
   }
@@ -1019,18 +1019,18 @@ export class ChatGPTPlan implements PlanReader {
         now = await this.readSealed();
       } catch (error) {
         // The store closed or faulted: the pair is carried nowhere, said by its fault's class.
-        this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", carry: "store", fault: faultClass(error) });
+        this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", carry: "store", fault: faultClass(error), level: "error" });
         return;
       }
       if (!now) {
         // Signed out meanwhile: no row to carry it in (the sign-out says OpenAI's word is not the whole answer).
-        this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", carry: "signed_out" });
+        this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", carry: "signed_out", level: "warn" });
         return;
       }
       if (now.row.lease && now.row.lease.until > (await this.storeNow())) {
         // Past the bound, or its store stopping (a wait here would outlast the stop's drain).
         if (this.now() > giveUp || this.stopping()) {
-          this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", carry: this.stopping() ? "stopping" : "lease_held" });
+          this.#deps.log?.({ chatgpt: "renewed_pair_unsaved", carry: this.stopping() ? "stopping" : "lease_held", level: "warn" });
           return;
         }
         await sleep(LEASE_WAIT_MS);

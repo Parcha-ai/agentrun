@@ -9,7 +9,8 @@
 // package folder) is export.mjs's, share (a run's bundle published to a share host with --to, or shown with --dry-run)
 // and share delete are share.mjs's, and deploy (an agent's package sent to another AgentRun, with its lock, rollback and
 // delete) is deploy.mjs's, and race start and race show (one task on 2 to 4 harness and model lanes, as the console's
-// New race form starts one) are race.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
+// New race form starts one) are race.mjs's, and slack bridge (the Slack bridge, agentrun-slack, run against this
+// AgentRun) is slack.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
@@ -79,7 +80,8 @@ const HELP = () => {
     "device code when the server offers one; agentrun login --to URL (or cloud) signs in with a device code when the",
     "server offers one, else reads the token from stdin; agentrun logout removes it. agentrun login --share URL keeps a",
     "share host's token in its own entry of the same file, which agentrun share --to and share delete alone read.",
-    "Keys and other secrets are set in the console, signed in: the token can't write one, so no command does.",
+    "Keys and other secrets are set in the console, signed in: the token can't write one, so no API command does;",
+    "npx @parcha/agentrun secrets connect 1password is the server's own command on its host, the token on stdin.",
     "Output: the response's JSON on stdout, a file's bytes as they are; an error's on stderr. Exit codes: 0 ok, 1 the",
     "server refused, 2 bad usage (a bad base URL among it), 3 the server cannot be reached, 4 no token, the token was",
     "refused, or the config file, the server's record or its token file was refused, 5 the server does not offer the",
@@ -769,7 +771,8 @@ async function local(entry, argv, env, io) {
   const args = positionals.slice(entry.command.length);
   const count = entry.pathParams.length;
   // An entry whose arguments a flag can stand in for (`harness install --recipe FILE`) takes none too; its run checks.
-  if (args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
+  // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
+  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
   const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER };
   return entry.run({ values, args, env, io, cli });
 }

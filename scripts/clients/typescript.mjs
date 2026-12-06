@@ -7,6 +7,7 @@
 // the table. The types are emitted here from each schema's
 // structure: the document's schemas use type, enum, const, properties, items, additionalProperties, oneOf, anyOf and
 // allOf, nothing a few lines can't write.
+import { offered } from './offered.mjs';
 const IDENT = /^[A-Za-z_$][\w$]*$/;
 const JSON_TYPE = /^application\/(?:[\w.+-]+\+)?json$/;
 // Headers the runtime sets itself, as the CLI does.
@@ -87,7 +88,7 @@ function typesOf() {
 
 /** Each offered operation's method: its group (none for a one-word command), its name, and what the runtime needs. */
 function methodsOf(ops, map, commandOf) {
-  return ops.filter((op) => !op.unsupported && map.omit[op.operationId] === undefined).map((op) => {
+  return ops.filter((op) => offered(op, map)).map((op) => {
     const command = commandOf(op, map);
     const [group, name] = command.length === 1 ? [null, camel(command[0])] : [camel(command[0]), camel(command.slice(1).join('-'))];
     return { op, command, group, name };

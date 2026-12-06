@@ -3,14 +3,17 @@ import { describe, expect, it } from "vitest";
 // The console's sources use the design system's names and no value of their own (docs/console-design-system.md). Each
 // rule below is one sentence of the guide; a line that breaks one is named with what to write instead. An exception is
 // listed in ALLOWED with its reason, and an entry that no longer matches anything fails too.
-const sources = import.meta.glob("./**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+// The workflow views, from @parcha/agentrun-workflow-ui's sources, read as workflow-ui/<path>.
+const views = import.meta.glob("../../../packages/workflow-ui/src/**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+const sources = { ...import.meta.glob("./**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>, ...Object.fromEntries(Object.entries(views).map(([path, text]) => [path.replace("../../../packages/workflow-ui/src/", "./workflow-ui/"), text])) };
 const files = Object.entries(sources)
   .filter(([path]) => !/\.test\.tsx?$/.test(path) && !path.startsWith("./fixtures/") && !path.startsWith("./design/") && path !== "./lib/api.generated.ts")
   .map(([path, text]) => ({ path: path.slice(2), lines: text.split("\n") }));
 
 /** `tag`: the rule reads a whole opening tag of these elements, however many lines it is written on, as one line. */
 type Rule = { id: string; says: string; fix: string; find: RegExp; unless?: RegExp; skip?: (path: string) => boolean; tag?: boolean; near?: number };
-const outsideUi = (path: string) => path.startsWith("components/ui/");
+// Where a control is built by hand: the console's primitives, and the workflow views' own (workflow-ui/ui/).
+const outsideUi = (path: string) => path.startsWith("components/ui/") || path.startsWith("workflow-ui/ui/");
 const PALETTE = "slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
 const RULES: Rule[] = [
   { id: "literal-colour", says: "A colour is a token, never a hex, rgb() or hsl() value.", fix: "a token class (bg-card, text-muted-foreground, border-border-strong); see the guide's colour table",
@@ -51,10 +54,13 @@ const RULES: Rule[] = [
 const ALLOWED: { rule: string; file: string; has: string; why: string }[] = [
   { rule: "rounded", file: "components/ui/button.tsx", has: "!rounded-action", why: "Every action button uses the shared action radius, including links and menu triggers." },
   { rule: "rounded", file: "components/ui/nav-item.tsx", has: "!rounded-action", why: "The active sidebar item uses the shared action radius around its tint; other surfaces stay square." },
-  { rule: "palette-colour", file: "components/NodeDrawer.tsx", has: "bg-white", why: "A page of a document is shown on paper white in both themes, as the document is." },
+  { rule: "rounded", file: "workflow-ui/ui/button.tsx", has: "!rounded-action", why: "The workflow views' own action button, on the same shared action radius as the console's." },
+  { rule: "palette-colour", file: "workflow-ui/components/NodeDrawer.tsx", has: "bg-white", why: "A page of a document is shown on paper white in both themes, as the document is." },
   { rule: "focus-removed", file: "components/ui/field.tsx", has: "bareFieldClass", why: "A bare control sits in a fieldBoxClass box, which draws the ring while the control has the focus." },
+  { rule: "focus-removed", file: "workflow-ui/ui/field.tsx", has: "bareFieldClass", why: "The console's bare text class, for the workflow views' own field: a bare control sits in a box its caller draws." },
   { rule: "focus-removed", file: "components/ui/menu.tsx", has: "shadow-float outline-none", why: "An open menu holds the focus itself and shows it on the active item (data-[focus]:bg-accent)." },
   { rule: "focus-removed", file: "components/ui/picker.tsx", has: "shadow-float outline-none", why: "An open list holds the focus itself and shows it on the active option (data-[focus]:bg-accent)." },
+  { rule: "focus-removed", file: "workflow-ui/ui/picker.tsx", has: "shadow-float outline-none", why: "The workflow views' copy of the console's picker: its open list shows the focus on the active option, as the console's does." },
   { rule: "shadow", file: "lib/learningBill.ts", has: 'row.source === "shadow"', why: "An audit ledger row's source, the API's word for an audit's shadow run, not a class." },
   { rule: "shadow", file: "demo/world.ts", has: 'source: "shadow"', why: "An audit ledger row's source in demo mode's sample reads, the API's word for an audit's shadow run, not a class." },
   { rule: "shadow", file: "lib/learningTab.fixture.ts", has: 'source: "shadow"', why: "An audit ledger row's source in the tab's invented reads, the API's word for an audit's shadow run, not a class." },

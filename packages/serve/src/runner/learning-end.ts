@@ -12,8 +12,10 @@
 //   - whether the job gave nothing new (onlyLearnedWorkflows over its timeline): a run whose only tool work was its
 //     learned workflows, each answering;
 //   - each compile draft's checks (checkDraftOf): the workflow checks, its dry run, the secret and hidden-character
-//     refusals, against the commit the run started from (a revision's against the commit its text was read at);
-//   - the round's one merge (commitDirect): a passing draft and the owner's line, committed by the run;
+//     refusals, against the commit the run started from (a revision's against the commit its text was read at); on an
+//     API-only server the host's judge last (learning-judge.ts);
+//   - the round's one merge (commitDirect): a passing draft and the owner's line, committed by the run, the line left
+//     out where the host's judge refuses corrections.md with it;
 //   - what the run must never learn (the server's serverSecrets as far as the runner reads them): every secret the server
 //     keeps sealed (store-secrets.ts storeSecrets), the runner's secrets, the keys its claim handed it, and the sign-in
 //     pointers its row says it was handed, read back from the store (handed-values.ts handedValuesOf). A run whose
@@ -26,7 +28,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type EntryLike, isMessageRow, type TimelineEvent } from "../timeline/index.js";
 import { shownMessage } from "../timeline/timeline.js";
 import type { AgentLearning } from "../learn/rows.js";
-import { correctionRefused, learningCommit, type LearningChange, type LearningCommitResult } from "../learn/commit.js";
+import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult } from "../learn/commit.js";
+import { type LearningJudge, learningJudgeOf, type LearningQuestion, type ServedCheck, servedCheckOf } from "../learning-judge.js";
 import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Problem, unstorable } from "../learn/index.js";
 import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
@@ -36,7 +39,8 @@ import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from 
 import { loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
-import { type DraftDecisions, draftDecisionProviders, draftDryRun, draftFiles, draftMcpTools, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
+import { draftDryRunApart } from "../learn/dry-run-apart.js";
+import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, frontMatter, held as heldReadme, isHeld, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { handedValuesOf } from "../handed-values.js";
 import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
@@ -48,6 +52,8 @@ import { type CorrectionApplies, said, seedStopped } from "../learning-words.js"
 import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
 import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
+import type { RateOf } from "@parcha/agentrun-kernel";
+import { rateOfLimits } from "../run-limits.js";
 import { shadowRunId } from "../learn/audit.js";
 import { keyedBesideOf, noteLearningDeadline } from "../learning-work.js";
 import { getMcpServer } from "../mcp-store.js";
@@ -64,6 +70,7 @@ import { sdkDraftTools, type SdkWorkflowTool } from "../sdk/workflows.js";
 import { runnerSecrets } from "./redact.js";
 import { mcpNameOf } from "../tool-names.js";
 import { held, heldEndOfRun } from "./held.js";
+import { revisionWithheld, withheldWorkflowsOf } from "./learning-served.js";
 
 /** What the step reads: the run's store (its agent's learning among it), the data directory (the server's tool settings
  *  a draft's tools are read with), the runner's environment (the host's secrets a draft or
@@ -88,6 +95,29 @@ export interface LearningEndDeps {
   readonly decisionProviders?: () => Promise<{ readonly providers: Readonly<Record<string, unknown>>; readonly default: string } | undefined>;
   /** The runner's log: what the compile turn left out for holding a secret, by name and count, never a value. */
   readonly log?: (line: string) => void;
+  /** The host's judge of what the run keeps (learning-judge.ts): asked last, of a draft every other check passed and of
+   *  corrections.md as the merge would save it. Default: the server's, as its row in the store says (learningJudgeOf). */
+  readonly judge?: LearningJudge;
+  /** The host's check of what a run's model is shown of what its agent learned (learning-judge.ts servedCheckOf): asked
+   *  about main's held revision before the revise turn carries it (compileAskOf). Default: the server's, as its row in
+   *  the store says. */
+  readonly served?: ServedCheck;
+}
+
+/** The host's judge of `question`, as the problems it refuses the learned text at `path` with: none when it keeps it or
+ *  the server judges nothing; one `host_refused`, or `host_unjudged` (no answer, none in time, no hook), which keeps
+ *  nothing either. Never a strike or a stop of the run: what it refuses is left out, and the run stands. */
+async function judgedProblems(deps: Pick<LearningEndDeps, "store" | "data" | "judge" | "log">, question: LearningQuestion, path: string): Promise<Problem[]> {
+  const judge = deps.judge ?? learningJudgeOf(deps.store.settings, deps.data);
+  const verdict = await judge(question).catch(() => ({ unjudged: "the ask failed" }));
+  if (!verdict || "keep" in verdict) return [];
+  const what = question.kind === "learning_correction" ? "its correction" : `workflow ${question.workflow.name}`;
+  if ("refused" in verdict) {
+    deps.log?.(`learning: run ${question.run_id}: the host refused ${what}${verdict.category ? ` (${verdict.category})` : ""}; it is not kept`);
+    return [{ rule: "host_refused", path, detail: `the host refused ${what}${verdict.category ? ` (${verdict.category})` : ""}` }];
+  }
+  deps.log?.(`learning: run ${question.run_id}: the host did not judge ${what} (${verdict.unjudged}); it is not kept`);
+  return [{ rule: "host_unjudged", path, detail: `the host could not check ${what}: ${verdict.unjudged}` }];
 }
 
 /** The end-of-run step for a run launched with `launch`: undefined when its launch records no learning start (a run that
@@ -121,7 +151,8 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       const costUsd = booked.atMost > 0 ? null : booked.usd;
       if (launch.maxCostUsd === undefined) return { learns: true, costUsd };
       const capUsd = capNowOf(launch.maxCostUsd, entries)!;
-      const spentUsd = await capSpendOf(deps.store, runId, entries);
+      // On a run with rates, the cap and its spend are both the host's dollars.
+      const spentUsd = await capSpendOf(deps.store, runId, entries, rateOfLimits(launch.limits));
       return { learns: true, costUsd, capUsd, spentUsd, capReached: spentUsd !== null && spentUsd >= capUsd };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
@@ -137,7 +168,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     correctionRefused: async ({ text, refuse }) => correctionRefused(text, refuse),
     // A run with no workflow binding (an SDK run's `noWorkflows`) compiles nothing.
     ...(start.noWorkflows ? {} : {
-      compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
+      compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.caller !== undefined ? { caller: launch.caller } : {}), ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
       compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, input),
       // A connected agent's run is offered its workflows at its start (sdk/runs.ts), which no correction holds: unsaid.
       ...(launch.sdk ? {} : { correctionApplies: ({ agentId, refuse, compiled }: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, launch, refuse, ...(compiled ? { compiled } : {}) }) }),
@@ -160,10 +191,12 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     // A draft is checked against the seed the run was laid from (its conflict base: the merge refuses a file main changed
     // since); a workflow the compile turn revised from main's text (`revised`) against the commit its first ask read it
     // at (kept with that ask, so a restart that replays its answer never reads main again).
-    checkDraft: ({ runId, agentId, draft, refuse, revised }) => checkDraftOf(deps, { runId, agentId, seed, draft, refuse, ...(revised ? { revised } : {}) }),
+    checkDraft: ({ runId, agentId, draft, refuse, revised }) => checkDraftOf(deps, { runId, agentId, round, seed, draft, refuse, ...(revised ? { revised } : {}) }),
     commit: async ({ runId, agentId, round: at, draft, correction, refuse }) => {
       const reason = draft ? `Compiled the job as workflow ${draft.name}${correction !== undefined ? ", with its owner's correction" : ""}.` : "Its owner's correction.";
-      const done = await commitDirect({ learning: learningOf(deps.store, agentId), log: deps.log ?? (() => undefined) }, {
+      // corrections.md as the merge would save it, the host's to judge (judgedProblems) on each try of the save.
+      const judge: CorrectionJudge = ({ line, file }) => judgedProblems(deps, { kind: "learning_correction", agent_id: agentId, run_id: runId, round: at, correction: { line, file } }, CORRECTIONS_FILE);
+      const done = await commitDirect({ learning: learningOf(deps.store, agentId), log: deps.log ?? (() => undefined), judge }, {
         runId, round: at, reason, seed, ...(mustHold ? { mustHold } : {}), files: draft ? draft.files.map((file) => ({ ...file })) : [],
         ...(draft?.held?.length ? { held: [...draft.held] } : {}), ...(draft?.bases ? { bases: draft.bases } : {}),
         ...(correction !== undefined ? { correction, refuseValues: refuse } : {}),
@@ -231,17 +264,22 @@ export async function shadowBesideOf(store: Pick<Store, "runs">, runId: string):
 
 /** What run `runId`'s cap leaves its audit's shadow run at its end (runner/audit.ts startAudit): the cap it is held to now
  *  (capNowOf: its newest raise's, else `launchCapUsd`), less what it spent under it (capSpendOf over `entries`, its
- *  journal: its job, its follow-ups, its compile turns). Null when that spend is unknown. */
-export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[]): Promise<number | null> {
+ *  journal: its job, its follow-ups, its compile turns). Null when that spend is unknown. On a run with rates
+ *  (`rateOf`), the cap and its spend are the host's dollars, and what is left is given as the child's own cap, which
+ *  carries no rates: its providers' dollars at the highest rate, as the run's cap counts what its learning work spends
+ *  beside it (capSpendOf), so the child never spends past what the run's cap left. */
+export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number | null> {
   const capUsd = capNowOf(launchCapUsd, entries)!;
-  const spent = await capSpendOf(store, runId, entries);
-  return spent === null ? null : capUsd - spent;
+  const spent = await capSpendOf(store, runId, entries, rateOf);
+  if (spent === null) return null;
+  return rateOf ? (capUsd - spent) / rateOf(undefined) : capUsd - spent;
 }
 
 /** What run `runId`'s cap leaves at its end (auditRoomOf over its journal read now): what a check on its own key shares
- *  among its replay runs (runner/promotion.ts keyedCapOf). Null when its spend is unknown. */
-export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number): Promise<number | null> {
-  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT));
+ *  among its replay runs (runner/promotion.ts keyedCapOf), in their dollars on a run with rates. Null when its spend is
+ *  unknown. */
+export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf): Promise<number | null> {
+  return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
 }
 
 /** What capped run `runId` has spent under its cap, as every gate of the run reads it: its sessions' booking as the kernel
@@ -255,11 +293,13 @@ export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: num
  *  unknown (a held figure is the cap's, never a charge). Only a request held at no figure (none is, under a cap) leaves
  *  the spend itself unknown: then nothing more is sent under the cap, and the words say the spend is unknown, as the
  *  kernel's unknownSpend refusal does, never "no room". */
-export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[]): Promise<number | null> {
-  const spent = bookedCapSpend(entries);
+export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId: string, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number | null> {
+  // On a run with rates, the host's dollars: its sessions at their providers' rates, and its learning work, whose cost
+  // names no provider, at the highest (the kernel's ratedSessions reads what was spent beside a run the same way).
+  const spent = bookedCapSpend(entries, rateOf);
   if (spent === null) return null;
   const beside = await childrenBesideOf(store, runId);
-  return beside === null ? null : spent + beside;
+  return beside === null ? null : spent + (rateOf ? beside * rateOf(undefined) : beside);
 }
 
 /**
@@ -269,8 +309,8 @@ export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId:
  * would take corrections.md past its cap, is refused (past the cap beside a draft, it is left out alone and the draft
  * merges). Any failure is logged by its reason alone.
  */
-export async function commitDirect(deps: { readonly learning: AgentLearning; readonly log: (line: string) => void }, change: LearningChange): Promise<LearningCommitResult> {
-  const done = await learningCommit(deps.learning, change);
+export async function commitDirect(deps: { readonly learning: AgentLearning; readonly log: (line: string) => void; readonly judge?: CorrectionJudge }, change: LearningChange): Promise<LearningCommitResult> {
+  const done = await learningCommit(deps.learning, change, deps.judge ? { judge: deps.judge } : {});
   if (!done.ok) deps.log(`learning: run ${change.runId}: its merge could not be written (${done.reason})`);
   return done;
 }
@@ -414,11 +454,13 @@ async function heldOf(store: Pick<Store, "mcp" | "runs">, runId: string, json: s
  * at). In order: its example, the run's own input, refused for anything that must never be stored; the static checks
  * (check.ts checkDraft: the DSL's validation, caps, the secret and hidden-character refusals, a file a person retired or
  * holds for their OK); then its dry run (workflow-draft.ts draftDryRun: every model and tool answer synthesized, nothing
- * sent, paid or run) and the checks again with it. Its errors, each naming its file; else what is committed: the files
+ * sent, paid or run; in a worker thread held to a deadline and a heap, learn/dry-run-apart.ts) and the checks again
+ * with it; last, on an API-only server, the host's judge (judgedProblems), whose refusal is `final`. Its errors, each
+ * naming its file; else what is committed: the files
  * whole, the README held when a step calls an unpriced tool, the revision's base, and the workflow.json's digest. A
  * draft that is the very text the commit holds passes nothing and keeps nothing.
  */
-export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string; agentId: string; seed: string; draft: { name: string; text: string }; refuse: readonly string[]; revised?: { readonly workflow: string; readonly base: string } }): Promise<DraftChecked<DraftCommit>> {
+export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string; agentId: string; round?: number; seed: string; draft: { name: string; text: string }; refuse: readonly string[]; revised?: { readonly workflow: string; readonly base: string } }): Promise<DraftChecked<DraftCommit>> {
   const { name } = input.draft;
   const { json, readme, example } = draftFiles(name, input.draft.text);
   const jsonPath = `${WORKFLOWS_DIR}/${name}/workflow.json`;
@@ -453,7 +495,8 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
   });
   const checked = async (text: string): Promise<Problem[]> => {
     const statics = check(text);
-    return statics.length ? statics : check(text, { [jsonPath]: await draftDryRun(dsl, text, example, outputSchema) });
+    // Off this thread (learn/dry-run-apart.ts): the draft and its example are the run's, and a runner holds other runs.
+    return statics.length ? statics : check(text, { [jsonPath]: await draftDryRunApart(text, example, outputSchema) });
   };
   const problems = await checked(json);
   if (problems.length) return refused(problems);
@@ -473,10 +516,18 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
     else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${[...new Set(again.map((problem) => problem.rule))].join(", ")})`);
   }
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
-  const files = [{ path: jsonPath, text }, { path: readmePath, text: readme }];
+  // Held for its owner's OK when a step calls an unpriced tool: its README carries `status: pending` as committed
+  // (learn/commit.ts), so the host judges that text.
+  const pending = await heldOf(deps.store, input.runId, text, manifest);
+  const committed = pending && !isHeld(readme) ? heldReadme(readme) : readme;
+  // Last, the host's judge of the draft as it would be committed: one it refuses, or could not judge, is never committed,
+  // and no attempt follows (`final`), so the compile model is never asked to write around it.
+  const judged = await judgedProblems(deps, { kind: "learning_workflow", agent_id: input.agentId, run_id: input.runId, round: input.round ?? 1, workflow: { name, workflow: text, readme: committed, description: frontMatter(committed)?.get("description") ?? "" } }, jsonPath);
+  if (judged.length) return { ...refused(judged), final: true };
+  const files = [{ path: jsonPath, text }, { path: readmePath, text: committed }];
   return {
     errors: [],
-    kept: { name, files, ...((await heldOf(deps.store, input.runId, text, manifest)) ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
+    kept: { name, files, ...(pending ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
     digest: workflowDigest({ workflow: text }),
   };
 }
@@ -702,8 +753,14 @@ export async function correctionAppliesOf(deps: Pick<LearningEndDeps, "store">, 
  *  start reserves a check). Every compile carries the correction its round takes (`correction`, a grade's words, say:
  *  checked already) as their next line, since no session was laid with it. Undefined when it compiles nothing, or when
  *  the folder can't be read. */
-export async function compileAskOf(deps: LearningEndDeps, input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round?: number; input?: unknown; sdkTask?: string; seedWorkflows?: number; corrections?: string; correction?: string }): Promise<CompileAsk | undefined> {
-  const { agentId } = input;
+export async function compileAskOf(deps: LearningEndDeps, input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round?: number; input?: unknown; caller?: string; sdkTask?: string; seedWorkflows?: number; corrections?: string; correction?: string }): Promise<CompileAsk | undefined> {
+  const { agentId, caller } = input;
+  // Every run it reads is one started for the same caller as this one (run-caller.ts): its traces, the runs it counts
+  // and the disagreements a revise is told. A run no caller started reads none, and compiles nothing.
+  if (caller === undefined) {
+    deps.log?.(`learning: run ${input.runId}: no workflow is compiled: the run names no caller, so no earlier run is its own`);
+    return undefined;
+  }
   // A revision is asked only of a workflow its promotion holds, once per hold. The workflows whose newest revision other
   // than their champion (learn/promote.ts championOf: it serves while that one is held) is held: the run's own may be one.
   const records: PromotionRecord[] = await promotionsOf(deps.store.learning, agentId).catch(() => []);
@@ -714,12 +771,12 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   // The agent's latest runs, newest first: those after the ending one in the list started before it, and after its
   // learning's reset (sinceReset): a run before the reset is never a compile's trace. None on a named disk: it learns
   // nothing (learn/learning-of.ts).
-  const listed = await deps.store.runs.list({ agentId, disk: null, limit: Math.max(200, 2 * compileAfter) });
+  const listed = await deps.store.runs.list({ agentId, disk: null, caller, limit: Math.max(200, 2 * compileAfter) });
   const at = listed.findIndex((run) => run.id === input.runId);
   const since = await sinceReset(deps.store, agentId);
   const earlier = (at < 0 ? listed : listed.slice(at + 1)).filter((run) => run.agentId === agentId && since(run));
   const done = earlier.filter(completedRun);
-  const own = await lastOwnRuns(deps.store, agentId, compileAfter, input.runId);
+  const own = await lastOwnRuns(deps.store, agentId, compileAfter, input.runId, caller);
   // Due on the agent's own completed runs, the ending one counted.
   const ending = input.outcome === "completed" ? 1 : 0;
   const dueWith = (workflows: number) => compileDue({ completed: ending === 1, runs: own.length + ending, workflows, compileAfter });
@@ -750,6 +807,17 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   // First by what the run started from (the workflows it was offered): a run not due by them opens no folder, unless one
   // of its workflows is held. Main is read below for the turn itself, and decides again.
   if (!heldNames.size && (stopped || !dueWith(input.seedWorkflows ?? 0))) return undefined;
+  // A workflow the launch hook's host withheld from this run, at any of its claims (runner/learning-served.ts, read back
+  // from the run's learningLaid entries, which its runner reads as the run's own process wrote them), is never asked its
+  // revise here: its text would reach the run's model at its end. When the entries can't be read, nothing is asked.
+  let withheld: ReadonlySet<string> = new Set();
+  if (heldNames.size) {
+    try {
+      withheld = withheldWorkflowsOf(await runEntries(deps.store, input.runId, BACKGROUND_CONTEXT));
+    } catch {
+      return undefined;
+    }
+  }
   const dsl = await import("@parcha/agentrun-dsl");
   // Every text the turn is told passes the check a run's start makes (learning.ts holdsSecret, as chooseWorkflows reads a
   // learned workflow) over what the run must never learn (`refuse`): one that holds a secret is left out whole, never sent
@@ -759,7 +827,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   const leftOut = { workflows: new Set<string>(), traces: 0, input: false };
   const learning = learningOf(deps.store, input.agentId);
   // `main`: the save the read is at, which `current` was read from.
-  let read: { workflows: number; current?: string; held?: PromotionRecord; main?: string };
+  let read: { workflows: number; current?: string; description?: string; held?: PromotionRecord; main?: string };
   try {
     const readFrom = async ({ view, text: textAt }: LearningRead) => {
       const workflows = (view?.workflows ?? []).filter(({ status }) => status === "active" || status === "pending");
@@ -771,6 +839,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
         return undefined;
       };
       let current: string | undefined;
+      let description: string | undefined;
       let held: PromotionRecord | undefined;
       if (heldNames.size) {
         // The one held active workflow that fits the run's input (revisedFor: the one workflow-first would serve; an SDK
@@ -779,9 +848,9 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
         for (const one of workflows) if (one.status === "active" && heldNames.has(one.name)) { const text = await textOf(one.name); if (text !== undefined) active.push({ name: one.name, workflow: text }); }
         const fitting = revisedFor(active, input, dsl.resolveSchemaForWorkflow as never);
         const record = fitting ? promotionOf(records, fitting.name, fitting.digest) : undefined;
-        if (fitting && record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting.name, record))) [held, current] = [record, fitting.workflow];
+        if (fitting && !withheld.has(fitting.name) && record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting.name, record))) [held, current, description] = [record, fitting.workflow, workflows.find((one) => one.name === fitting.name)?.description ?? ""];
       }
-      return { workflows: workflows.length, ...(current !== undefined ? { current } : {}), ...(held ? { held } : {}), ...(view?.main ? { main: view.main } : {}) };
+      return { workflows: workflows.length, ...(current !== undefined ? { current, description } : {}), ...(held ? { held } : {}), ...(view?.main ? { main: view.main } : {}) };
     };
     // A round that merged already (a crash between its save and its end): the newest save holds its own merge, so the
     // turn is decided again as that merge read it (the save before it), and the replayed answer lands on the merge it
@@ -815,12 +884,22 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     const from = restarted.has(read.held.workflow) ? stops.get(read.held.workflow)!.at : read.held.at;
     if ((await reviseAskedOf(deps.store, agentId, records, read.held, from)) !== false) return sayLeftOut(), undefined;
     const { workflow, digest, reason, check, audit } = read.held;
-    // A check's or an audit's disagreements are the agent's own inputs and answers: cut of the run's secrets as a trace is
-    // (traceFrom).
+    // A check's or an audit's disagreements are the agent's own inputs and answers: only those of runs started for this
+    // run's caller (sameCallerRuns; the held revision serves every caller, and its check or audit may have read another's),
+    // each cut of the run's secrets as a trace is (traceFrom).
+    // An audit's row is by the run its workflow served (`served`; `run` is its shadow).
+    const mine = await sameCallerRuns(deps.store, caller, [...(check?.disagreements ?? []).map((one) => one.run), ...(audit?.disagreements ?? []).map((one) => one.served)]);
     const cut = (text: string) => redactSecrets(text, input.refuse, Number.POSITIVE_INFINITY);
-    const checked = check ? { ...check, ...(check.disagreements ? { disagreements: check.disagreements.map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), ...(one.draft !== undefined ? { draft: cut(one.draft) } : {}), ...(one.escalated !== undefined ? { escalated: cut(one.escalated) } : {}) })) } : {}) } : undefined;
-    const audited = audit ? { ...audit, disagreements: audit.disagreements.map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), draft: one.draft === null ? null : cut(one.draft) })) } : undefined;
-    held = { workflow, digest, reason, ...(checked ? { check: checked } : {}), ...(audited ? { audit: audited } : {}) };
+    const checked = check ? { ...check, ...(check.disagreements ? { disagreements: check.disagreements.filter((one) => mine.has(one.run)).map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), ...(one.draft !== undefined ? { draft: cut(one.draft) } : {}), ...(one.escalated !== undefined ? { escalated: cut(one.escalated) } : {}) })) } : {}) } : undefined;
+    const audited = audit ? { ...audit, disagreements: audit.disagreements.filter((one) => mine.has(one.served)).map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), draft: one.draft === null ? null : cut(one.draft) })) } : undefined;
+    // Main's held text is what the turn shows the run's model, and no claim of the run asked the launch hook's host about it
+    // (a claim asks about what the run's tool runs: a champion's text in its place, nothing for a workflow with no
+    // champion). It is put to the host first (runner/learning-served.ts revisionWithheld): not kept, or the run's row
+    // unread, its revise is not asked, as for a workflow a claim withheld. A server whose host judges nothing asks nothing.
+    const run = await deps.store.runs.get(input.runId).catch(() => undefined);
+    const why = run ? await revisionWithheld(deps.served ?? servedCheckOf(deps.store.settings, deps.data), { agentId, runId: input.runId, labels: run.labels ?? {} }, { name: workflow, description: read.description ?? "", workflow: read.current! }) : "unjudged";
+    if (why === undefined) held = { workflow, digest, reason, ...(checked ? { check: checked } : {}), ...(audited ? { audit: audited } : {}) };
+    else deps.log?.(`learning: run ${input.runId}: workflow \`${shown.name(workflow)}\` is not asked its revise: the launch hook's host did not keep its held text (${why})`);
   }
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), undefined;
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
@@ -857,6 +936,14 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     return undefined;
   }
   return ask;
+}
+
+/** Of runs `ids`, those whose launch names `caller` (run-caller.ts): what a compile may be told of a check's or an audit's
+ *  rows. A run whose launch can't be read is none of them. */
+async function sameCallerRuns(store: Pick<Store, "runs">, caller: string, ids: readonly string[]): Promise<Set<string>> {
+  const unique = [...new Set(ids)];
+  const callers = await Promise.all(unique.map((id) => store.runs.launch(id).then((one) => readLaunchBody(one?.body)?.caller, () => undefined)));
+  return new Set(unique.filter((_, at) => callers[at] === caller));
 }
 
 /** The tools a workflow draft may name: the revision's own, as its run's gate reads them with the server's settings

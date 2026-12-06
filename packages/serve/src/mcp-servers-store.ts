@@ -35,6 +35,7 @@ import { droppedWords, mcpGrantNameProblem, mcpToolName } from "./tool-names.js"
 import { type McpCredential, type McpCredentialMark, type Mcp, type McpOauth, type McpOwnersMark, type McpServerRow, type Settings, type Store } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
 import { MCP_ALLOW_LOOPBACK_ENV, restartToAllow } from "./start-switches.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** Stamped on each account row checkAccount writes: the row was read for the server's Composio user alone. A row without
  *  it predates that filter and is never shown. */
@@ -692,7 +693,7 @@ export class McpServersOverStore {
    *  Its toolkit, as a save's, is written for the server the sign-in saves. */
   async oauthStart(name: string, body: Record<string, unknown>): Promise<{ authorization_url: string }> {
     nameOf(name);
-    const issues = unknownFields(body, ["url", "scopes", "client_id", "client_secret", "toolkit"]);
+    const issues = unknownFields(body, BODY_FIELDS.startMcpOAuth);
     const current = await this.store.mcp.server(name);
     // Its URL as every read shows it (shownUrl), sent back unchanged: the saved one, but over a server the token saved,
     // whose address the token chose (givenUrl): the owner's sign-in names it whole.
@@ -1045,8 +1046,8 @@ function grantProblemsOf(env: NodeJS.ProcessEnv, server: string, tool: McpTool):
   const schema = tool.input_schema;
   if (!named && isObject(schema)) {
     for (const harness of HARNESSES) {
-      const dropped = harnessOf(env, harness)?.facts?.schemaProblems?.(`mcp__${server}__${tool.name}`, schema)[0];
-      if (dropped) problems[harness] = droppedWords(mcpToolName(server, tool.name), harness, dropped);
+      const dropped = harnessOf(env, harness)?.facts?.schemaProblems?.(`mcp__${server}__${tool.name}`, schema) ?? [];
+      if (dropped.length) problems[harness] = droppedWords(mcpToolName(server, tool.name), harness, dropped);
     }
   }
   return Object.keys(problems).length ? { grant_problems: problems } : {};

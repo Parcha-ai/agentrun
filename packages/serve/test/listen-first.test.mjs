@@ -92,6 +92,12 @@ test("until the server is ready, it answers warming: health says so, the API ans
   assert.equal(refused.error.code, "unavailable");
   assert.equal(refused.error.retryable, true);
   assert.match(refused.error.message, /starting/);
+  assert.equal(refused.error.request_id, api.headers.get("x-request-id"), "the error names the id in the header");
+  // A caller's own X-Request-Id (a proxy's UUID) is the warming answer's id too (requestIdOf).
+  const proxied = await fetch(`${url}/v2/agents`, { headers: { authorization: "Bearer not-a-key", "x-request-id": "408d2884-5612-4a2a-9ef6-82375df909c7" } });
+  assert.equal(proxied.status, 503);
+  assert.equal(proxied.headers.get("x-request-id"), "408d2884-5612-4a2a-9ef6-82375df909c7");
+  assert.equal((await proxied.json()).error.request_id, "408d2884-5612-4a2a-9ef6-82375df909c7");
 
   const page = await fetch(`${url}/`, { headers: { accept: "text/html" } });
   assert.equal(page.status, 503);

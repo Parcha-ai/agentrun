@@ -19,7 +19,10 @@ runs not yet relaunched) and one 15 seconds later (`run.working.working.*`: the 
 
 `capabilities.json`'s `tools` and `harnesses` are later recordings than the rest of that file (2026-11-03, a server on
 the faux model with no keys): the console reads a tool only as the object serve sends, and a harness's default model only
-from its `default_model`, and the first recording had bare tool names and no `default_model`.
+from its `default_model`, and the first recording had bare tool names and no `default_model`. Since 2026-12-04 its
+`workflows.node_tools` is web_fetch and web_search, and `tools[].nodes` is false for read, write, edit and browser, as
+today's server sends them: a workflow's model node takes only the tools the runner binds for it, and `node_tools` is
+the tools whose `nodes` is true (lib/agentForm.test.ts holds the two equal).
 
 `timeline.legacy.completed` is one pi run's timeline (`GET /v2/runs/{id}/timeline`), recorded by its timeline projector:
 a call row then its result row, the run settled. The run reads a missing file, reads three, searches and fetches the web, fails
@@ -49,6 +52,11 @@ on a harness the server does not run (409 `agent_not_runnable`).
 - a wrong password (401), then the right one.
 
 `run.escalated.*` are one workflow run that escalated, recorded from a server with live decision models during a QA pass rather than from the dev kit: a judge found the evidence did not support the claim, and the run completed with `review` (`needs_evidence`, its node and its reason). They are its run (`GET /v2/runs/{id}`) and its graph (`GET /v2/runs/{id}/graph`), the bodies as the server answered.
+
+`run.deciding.*` are one workflow run with a decision in flight, recorded on 2026-12-04 from a server on the dev kit's faux
+decision provider holding the second of two map items' decision (as `packages/serve/test/in-flight-decision.test.mjs` holds
+it): its run, its timeline page (whose `in_flight` names the decision `decision`, at its `execution_path`) and its graph,
+read while the decision was held. The runner's id in the run's `claim` and its `console_url` are placeholders.
 
 No password is recorded: a request that sent one lists only its field names (`body_fields`), and the session value is a placeholder.
 

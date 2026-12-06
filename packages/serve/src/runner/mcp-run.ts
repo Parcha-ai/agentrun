@@ -10,7 +10,8 @@
 //   record, the run's one ledger for a priced call.
 // - a command row handed to the running loop makes the credentials fresh again (`fresh`, on the same pin) before its
 //   next model request; the loop calls `release` when its pass ends, the claim is lost or its signal aborts.
-// The gateway holds no gate here (the loop's is the run's one gate) and keeps the rest as it is: the meta refusal, the
+// The gateway holds no gate here (the loop's is the run's one gate; a run in a process of its own is held to the same
+// settings again by its runner before each call, heldMcpOf's `check`) and keeps the rest as it is: the meta refusal, the
 // unopened refusal, the URL check per call, the scrub of each call's credentials held only while that call is out, prices
 // on the run's one ledger and the not-metered booking on the run's root.
 import { type HeldRedact, mustHold } from "./redact.js";
@@ -19,7 +20,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
 import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
-import { falBills, meterNamed, publicMedia } from "../fal-price.js";
+import { runnerWait } from "../fetch-budget.js";
+import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
 import { fetchOptions } from "../web-run.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
@@ -38,6 +40,7 @@ import { registryListing } from "../mcp-pin-first.js";
 import type { GithubAppAccess, GithubTimer } from "./mcp-github.js";
 import type { GithubAppStore } from "./github-app.js";
 import { type HeldMcp, type HeldMcpTool, heldOrThrow } from "./held.js";
+import type { HeldCallCheck } from "./held-mcp-gate.js";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { filedBy } from "../filed-tool.js";
 
@@ -129,6 +132,10 @@ export interface ClaimMcp {
    *  a pin in any layer to (tool-gate.ts pinRefusal). Undefined for a listing with no `properties` object, and for any
    *  other tool. */
   argumentsOf(name: string): ReadonlySet<string> | undefined;
+  /** A pinned tool's input schema as the run's pin holds it (and offers it to the model), by its catalog name: what a call a
+   *  tool quota checks has its encoded bytes found by (tool-quotas.ts checkedArguments). Undefined for any other tool; a
+   *  claim with none finds no bytes, and a large call is refused unchecked. */
+  schemaOf?(name: string): unknown;
   /** What an asked call of a pinned tool costs on its card (main's: its price, else "not metered"; a monid endpoint priced
    *  by usage, "priced by usage", never read from monid before the person answers); undefined otherwise. */
   priceOf(name: string): ApprovalPrice | undefined;
@@ -250,6 +257,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         return "refused" in at ? { refused: at.refused } : { send: dialAt(network, at.address, options.fetch ?? fetch) as typeof fetch };
       },
       beforeCall: step.beforeCall,
+      // Each call counted, as it leaves, on the per-host budget the run's web_fetch reads count on in this process
+      // (fetch-budget.ts): the claim's run, and its workspace's or fetch group's runs together, read from the store once.
+      admit: runnerWait(options.claim.runId, () => options.store.runs.fetchScope(options.claim.runId)),
       work: options.work,
       // fal's submission keys are scoped to the run (fal-price.ts falKeys): the same on every claim of it, so a retry after
       // a resume still dedupes.
@@ -260,7 +270,12 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       capped: options.capped !== false,
       ...(options.toolSettings !== undefined ? { filed: filedBy(options.toolSettings) } : {}),
       redact,
-      ...(media ? { media: publicMedia(async () => (media.web ? fakeSaveOptions(media.web) : fetchOptions(media.env, FAUX_ENV)), media.slots) } : {}),
+      // A job's input media is read, and a copy of it too large for fal's upload_file to take as data is PUT to fal's
+      // storage, through the one public-host guard.
+      ...(media ? (() => {
+        const guard = async () => (media.web ? fakeSaveOptions(media.web) : fetchOptions(media.env, FAUX_ENV));
+        return { media: publicMedia(guard, media.slots), upload: publicMediaUpload(guard) };
+      })() : {}),
     });
   } catch (error) {
     held.abort();
@@ -268,6 +283,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   }
   const catalog = new Map<string, string>();
   const declared = new Map<string, ReadonlySet<string>>();
+  const schemas = new Map<string, unknown>();
   const tools: HostTool[] = [];
   // A server the run was handed no credential for: the gateway refuses every call of it unsent, in those words, until a
   // message hands one. Its tools are still listed here; mcpWhereHeld leaves them out where that is safe.
@@ -280,6 +296,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       catalog.set(wire, name);
       const properties = (tool.inputSchema as { properties?: unknown } | undefined)?.properties;
       if (typeof properties === "object" && properties !== null && !Array.isArray(properties)) declared.set(name, new Set(Object.keys(properties)));
+      schemas.set(name, tool.inputSchema);
       tools.push({
         name: wire,
         description: tool.description || tool.title || `${tool.name}, a tool of the MCP server ${server}.`,
@@ -287,7 +304,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         // Never sent twice: a call a crash cut off is answered interrupted, never run again.
         replay: "never",
         call: async (args, context) => {
-          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId });
+          // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
+          const sending = (context as { sending?: () => Promise<string | undefined> }).sending;
+          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },
       });
@@ -298,6 +317,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     unconnected,
     catalogOf: (tool) => catalog.get(tool),
     argumentsOf: (name) => declared.get(name),
+    schemaOf: (name) => schemas.get(name),
     priceOf(name) {
       const parsed = mcpNameOf(name);
       const pinned = parsed && Object.hasOwn(pin, parsed.server) ? pin[parsed.server] : undefined;
@@ -317,8 +337,11 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
 }
 
 /** A claim's MCP as the runner hands it to the run's own process (held.ts HeldMcp): what the gate reads of each tool,
- *  read now, and each call made here, its answer and its error cut by `cut` (the runner's redactor) before they cross. */
-export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string): HeldMcp {
+ *  read now, and each call made here, its answer and its error cut by `cut` (the runner's redactor) before they cross.
+ *  `check`: the run's tool settings as the runner holds them (held-mcp-gate.ts), asked before each call; a call it
+ *  refuses is answered in its words, unsent, and one it lets go on a person's approval spends that approval as it
+ *  leaves. */
+export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: HeldCallCheck): HeldMcp {
   return {
     tools: mcp.tools.map((tool): HeldMcpTool => {
       const catalog = mcp.catalogOf(tool.name) ?? tool.name;
@@ -335,7 +358,12 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string): HeldMcp
         ...(effect !== undefined ? { effect } : {}),
         call: async (args, context) => {
           try {
-            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) } as never);
+            const checked = check ? await check({ catalog, args: args ?? {}, ...(context.callId ? { callId: context.callId } : {}) }) : undefined;
+            if (checked && "refused" in checked) return { text: cut(checked.refused), isError: true as const };
+            // A person's approval is spent only as the call leaves (`sending`): a call the gateway refuses before that
+            // (its price past the cap, its credential, its address) keeps it.
+            const sending = checked && "spend" in checked ? checked.spend : undefined;
+            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(sending ? { sending } : {}) } as never);
             return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}) };
           } catch (error) {
             throw Object.assign(new Error(cut(error instanceof Error ? error.message : String(error))), { name: error instanceof Error ? error.name : "Error" });
@@ -368,6 +396,7 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
       const declared = byCatalog.get(name)?.arguments;
       return declared ? new Set(declared) : undefined;
     },
+    schemaOf: (name) => byCatalog.get(name)?.inputSchema,
     priceOf: (name) => byCatalog.get(name)?.price,
     effectOf: (name) => byCatalog.get(name)?.effect,
     fresh: () => held.fresh(),

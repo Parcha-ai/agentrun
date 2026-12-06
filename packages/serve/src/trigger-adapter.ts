@@ -4,6 +4,7 @@
 // adapter file and one line there.
 import type { InputIssue } from "./errors.js";
 import type { SettingsSpec } from "./sealed-settings-store.js";
+import type { GivenSecret } from "./trigger-signatures.js";
 import { unknownFields } from "./validate.js";
 
 type Json = Record<string, unknown>;
@@ -44,6 +45,11 @@ export type TriggerAdapter = {
   /** What it keeps sealed (sealed-settings-store.ts), for the server or for each trigger: a field it mints (a signing secret)
    *  is made at a trigger's create and at a rotation, shown once, and goes with the trigger. */
   settings?: SettingsSpec;
+  /** When a trigger of `source` keeps a secret its sender made and showed the person (Sandbar Stream's) instead of one
+   *  this server mints: who the sender is and what its secrets start with. Then none is made at its create or after, the
+   *  person gives it (PUT /triggers/{id}/secret with `{secret}`), it is sealed as a minted one is and never answered, and
+   *  every request is refused until it is given. Default (undefined): it mints. */
+  givenSecret?(source: Source): GivenSecret | undefined;
   /** Its shapes as a create's error names them: `{kind: "..."}` with its fields. */
   describe: string;
   /** When it fires, for the OpenAPI document's source description. */
@@ -85,6 +91,10 @@ export type TriggerAdapter = {
   /** Whether each firing of a trigger of `source` starts its own run, its last run active or not (a webhook that takes
    *  only the events it names). Default false: a firing while the last run is active is skipped. */
   concurrent?(source: Source): boolean;
+  /** Whether every event of a trigger of `source` names a conversation (PushEvent.conversation): the conversation's first
+   *  event starts its run, and each later one is a message to that run. Such a trigger starts runs (a start_run target)
+   *  and is concurrent across its conversations. Default false. */
+  conversation?(source: Source): boolean;
   /** For a clock source that polls (the email and feed triggers): what it finds when its time comes, read from outside the server.
    *  The engine fires each event it returns through the path a pushed event takes (`takes`, `concurrent`,
    *  max_active_runs, the day-kept keys, a run per event), records no `missed` row for a time it was not there for, and
@@ -132,7 +142,8 @@ export type Push = {
   handshake?(headers: Headers, body: Buffer, ctx: PushContext): { status: number; body: Json } | undefined | Promise<{ status: number; body: Json } | undefined>;
   /** The events the request holds, none or more: none is a request this source takes nothing from (answered 200, and
    *  said). `ignored`: a request `source` does not take (its trigger's own filter), with why: answered 200
-   *  `{ok: "ignored"}`, and said. */
+   *  `{ok: "ignored"}`, and said. Throws an ApiError (422 input_invalid, naming the field) for a verified request whose
+   *  body its trigger's source refuses (a conversation trigger's body that names no conversation). */
   parse(headers: Headers, body: Buffer, source?: Source): PushEvent[] | PushIgnored;
 };
 /** A verified request its trigger's source does not take: why (`ignored`), the event it was, when it names one, and its
@@ -151,7 +162,10 @@ export type PushContext = {
  *  one firing); `text`, what its run is given; `scope`, for a source whose settings are the server's, where it happened
  *  (a channel, a repository), matched to each trigger's scopeOf; `attrs`, what else the source says of it; `event` and
  *  `body`, its event's name and its parsed body, which a source's takes reads (never kept). */
-export type PushEvent = { key: string; text: string; scope?: string; attrs?: Record<string, string>; event?: string; body?: unknown };
+export type PushEvent = { key: string; text: string; scope?: string; attrs?: Record<string, string>; event?: string; body?: unknown; conversation?: EventConversation };
+/** The conversation an event of a conversation trigger is in (TriggerAdapter.conversation): `key`, the sender's own for
+ *  its thread; `opens`, whether it may start a run when the conversation has none (else it reaches nothing then). */
+export type EventConversation = { key: string; opens: boolean };
 /** A closed object's JSON Schema: its fields, each by its own schema, and the ones it always holds. */
 export type ObjectSchema = { type: "object"; additionalProperties: false; required: string[]; properties: Record<string, Json> };
 

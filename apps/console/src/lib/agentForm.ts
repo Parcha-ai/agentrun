@@ -107,10 +107,11 @@ export const DEFAULT_INSTRUCTIONS = "You are a helpful agent. Do the task you're
 
 /** The body that creates an agent: its first revision, with what the form names and any custom skill files. A starter choice
  *  (Decision, Workflow) makes a workflow agent from that starter (Decision's on the server's decision provider), with no
- *  instructions, harness, thinking, model or tools: a workflow revision keeps none of those beside its workflow. */
-export function createBody(f: { name: string; description: string; instructions: string; harness: string; tools: string[]; approvals?: Approvals; thinking?: string; model?: string; learning?: LearningSetting; decisionProvider?: string; tool_settings?: ToolSettings; computer?: Computer; max_cost_usd?: number; skillFiles?: Record<string, string> }): { definition: Definition; skills?: Record<string, string> } {
-  if (isStarter(f.harness)) {
-    return { definition: { version: 1, name: f.name, ...(f.description.trim() ? { description: f.description } : {}), workflow: STARTERS[f.harness]!(f.decisionProvider), skills: skillNames(f.skillFiles ?? {}), tools: [] }, ...(f.skillFiles !== undefined ? { skills: f.skillFiles } : {}) };
+ *  instructions, harness, thinking, model or tools: a workflow revision keeps none of those beside its workflow.
+ *  `workflow`: a workflow of the caller's own (one pasted, or a starter already named) in place of the starter's. */
+export function createBody(f: { name: string; description: string; instructions: string; harness: string; tools: string[]; approvals?: Approvals; thinking?: string; model?: string; learning?: LearningSetting; decisionProvider?: string; tool_settings?: ToolSettings; computer?: Computer; max_cost_usd?: number; skillFiles?: Record<string, string>; workflow?: unknown }): { definition: Definition; skills?: Record<string, string> } {
+  if (f.workflow !== undefined || isStarter(f.harness)) {
+    return { definition: { version: 1, name: f.name, ...(f.description.trim() ? { description: f.description } : {}), workflow: f.workflow !== undefined ? f.workflow : STARTERS[f.harness]!(f.decisionProvider), skills: skillNames(f.skillFiles ?? {}), tools: [] }, ...(f.skillFiles !== undefined ? { skills: f.skillFiles } : {}) };
   }
   return {
     definition: {
@@ -283,6 +284,14 @@ export function saveError(e: ClientError): SaveProblem {
   if (e.status === 412 || e.code === "precondition_failed") return { kind: "conflict", message: e.message };
   if (e.status === 422 && e.fields?.length) return { kind: "invalid", message: e.message, fields: Object.fromEntries(e.fields.map((f) => [f.field, f.message])) };
   return { kind: "other", message: e.message };
+}
+
+/** A refused save's issues in the workflow: each 422 field under definition.workflow at its path, else the refusal's
+ *  message for a workflow agent. */
+export function workflowIssues(problem: SaveProblem | null, workflow: boolean): { path: string; message: string }[] | null {
+  if (problem?.kind !== "invalid") return null;
+  const mine = Object.entries(problem.fields).filter(([f]) => f === "definition.workflow" || f.startsWith("definition.workflow/")).map(([f, message]) => ({ path: f.slice("definition.workflow".length), message }));
+  return mine.length ? mine : workflow ? [{ path: "", message: problem.message }] : null;
 }
 
 /** What a refused learning write means for the Learning tab (corrections.md, or a workflow draft's approve, retire or

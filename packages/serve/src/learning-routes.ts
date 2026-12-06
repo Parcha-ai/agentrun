@@ -20,11 +20,13 @@ import { ApiError, invalid } from "./errors.js";
 import type { ServingState } from "./learn/promote.js";
 import { type ItemStatus, detailShown, filesView, type Learning, reasonShown, type Shown } from "./learning.js";
 import type { Impact } from "./learning-run.js";
-import { isObject } from "./validate.js";
+import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 import { launchOf } from "./handed-values.js";
 import { learningStartOf } from "./run-launch.js";
 import { type LearnedUse, runLearningEnd } from "./store-reads/learning.js";
 import type { Store } from "./store/store.js";
+import type { Withheld } from "./runner/learning-served.js";
 
 /** The agent view's first page of its log, and the most a page holds. */
 const LOG_PAGE = 20;
@@ -305,7 +307,7 @@ export async function textBody(req: IncomingMessage, max: number): Promise<strin
     throw new ApiError("bad_request", "the body is not JSON");
   }
   if (!isObject(value)) throw new ApiError("bad_request", "the body is not a JSON object");
-  const issues = Object.keys(value).filter((key) => key !== "text").map((key) => ({ field: key, reason: "not_allowed", message: `The body keeps no field ${key}.` }));
+  const issues = unknownFields(value, BODY_FIELDS.putLearningCorrections);
   // A lone surrogate is no text: UTF-8 would carry it as U+FFFD, a text other than the one sent.
   if (typeof value.text !== "string" || /\p{Cs}/u.test(value.text)) issues.push({ field: "text", reason: value.text === undefined ? "missing" : "wrong_type", message: "text is the file's whole text" });
   if (issues.length) throw invalid(issues);
@@ -383,7 +385,7 @@ export async function changeWorkflow(rows: Rows, agentId: string, raw: string, i
 
 /** GET /runs/{id}/learning's body, from the run's learning as it reads now, the seed it started from and whether it
  *  settled: the one shape, read from the one store (store-reads/learning.ts runLearningOverStore). */
-export function runLearningBody(input: { readonly id: string; readonly learning: Learning; readonly seed: string | null; readonly seedFailed?: string | null; readonly seedWaited?: string | null; readonly learnedChars?: number; readonly settled: boolean; readonly used?: LearnedUse }, shown: Shown, secrets: readonly string[]) {
+export function runLearningBody(input: { readonly id: string; readonly learning: Learning; readonly seed: string | null; readonly seedFailed?: string | null; readonly seedWaited?: string | null; readonly learnedChars?: number; readonly settled: boolean; readonly used?: LearnedUse; readonly withheld?: readonly Withheld[] }, shown: Shown, secrets: readonly string[]) {
   const { learning } = input;
   const { state, reason, at, problems, merged } = learning;
   return {
@@ -403,6 +405,9 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     // How its first claim's wait on its agent's open rounds ended (runner/learning-reseed.ts), when it waited.
     seed_waited: input.seedWaited ?? null,
     learned_chars: input.learnedChars ?? 0,
+    // What the launch hook's host did not keep of what the run would have been given (runner/learning-served.ts): its
+    // corrections, or a learned workflow by name (cut as every other learning name is), each with why.
+    withheld: (input.withheld ?? []).map(({ item, why }) => ({ item: item.startsWith("workflow:") ? `workflow:${shown.name(item.slice("workflow:".length))}` : item, why })),
     merged: merged ?? null,
     // Each cut of the host's secrets (printable), then as every served text is (`shown`: no loopback address).
     problems: (problems ?? []).map((problem) => printable(problem, secrets)).map(({ rule, path, detail }) => ({ rule: shown.text(rule) as typeof rule, ...(path === undefined ? {} : { path: shown.text(path) }), detail: shown.text(detail) })),

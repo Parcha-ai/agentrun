@@ -8,8 +8,9 @@ import { heldNumber, redactedAnswer } from "../key-refusal.js";
 import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
-import { hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
+import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
+import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
 
 /** Text with every secret value the redactor holds cut out. `heldValues()`, when the redactor knows them: every value it
@@ -123,7 +124,7 @@ export function requestCut(redact: Redact): (text: string) => string {
     if (values.length === 0 || text.length < shortest) return text;
     const known = kept.get(text);
     if (known !== undefined) return known;
-    const out = cutOf(text, values, left);
+    const out = cutOf(text, values, left, Math.max(PIECE_MIN, Math.min(BINARY_PIECE_MIN, shortest)));
     if (text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
       kept.set(text, out);
       keptChars += text.length;
@@ -140,13 +141,14 @@ export function requestCut(redact: Redact): (text: string) => string {
 /** `text` as requestCut sends it, over `values` and their whole-text matcher `left`: "[redacted]" whole when it holds
  *  more percent escapes than PERCENT_CAP (read before anything else, so a text of millions is never read), when a held
  *  value stands in it after its in-place cuts, when a decoding of it holds one (decodedReads, each read with `left`),
- *  or when its decodings come to more than READ_BUDGET characters; else its in-place cut. */
-function cutOf(text: string, values: readonly string[], left: (text: string) => boolean): string {
+ *  or when its decodings come to more than READ_BUDGET characters; else its in-place cut. `binaryMin`: the shortest
+ *  printable run read from decoded binary bytes (decodedReads). */
+function cutOf(text: string, values: readonly string[], left: (text: string) => boolean, binaryMin: number): string {
   if (escapesOver(text, PERCENT_CAP)) return "[redacted]";
   const spans = merged(heldSpans(text, values));
   const cut = spans.length ? cutAt(text, spans) : text;
   if (left(cut)) return "[redacted]";
-  const reads = decodedReads(cut);
+  const reads = decodedReads(cut, READ_BUDGET, binaryMin);
   return reads === undefined || reads.some(left) ? "[redacted]" : cut;
 }
 
@@ -157,7 +159,12 @@ export const PERCENT_CAP = 262_144;
 export const READ_BUDGET = 1_000_000;
 /** The shortest piece of decoded text read: a held value is MIN_SECRET characters or more in every form. */
 const PIECE_MIN = MIN_SECRET;
-/** The shortest run of printable ASCII read from decoded binary bytes: random bytes (an image's) seldom hold one. */
+/** The shortest run of printable ASCII read from decoded binary bytes when every form of every held value is this long or
+ *  longer: random bytes (an image's) seldom hold one. When a held value has a shorter form (one of 8 to 15 characters as
+ *  written, its 12-character base64), requestCut reads from that form's length, never below PIECE_MIN: a run shorter
+ *  than every form holds none, and its decodings are shorter still, so no form between unprintable bytes goes unread.
+ *  Random bytes then give ~110,000 characters of 8-byte runs from a 5 MiB image's 4 alignments, about a second of
+ *  matching on top of the image's ~3 s cut; held values whose forms are all 16 or longer cost nothing more. */
 const BINARY_PIECE_MIN = 16;
 /** The shortest run a base64 or base64url decoder reads (12 characters: 9 bytes). */
 const BASE64_MIN = 12;
@@ -214,8 +221,9 @@ function percentDecoded(text: string): string | undefined {
 /** Each run of `text` a base64 or base64url decoder reads (BASE64_MIN characters or more; a run wrapped onto lines, as
  *  MIME and PEM write one, is one run), decoded at each of its 4 alignments, since a run glued to a path or a word
  *  (`/files/<base64>`, `Bearer<base64>`) starts off its own; of each decoding, its text alone (readable). Undefined when
- *  `text` holds no run. Found by a scan, not a regular expression, so a run of any length (an image's) is read. */
-function base64Decoded(text: string): string | undefined {
+ *  `text` holds no run. Found by a scan, not a regular expression, so a run of any length (an image's) is read.
+ *  `binaryMin`: the shortest printable run read from decoded binary bytes (readable). */
+function base64Decoded(text: string, binaryMin: number): string | undefined {
   const out: string[] = [];
   const { length } = text;
   let at = 0;
@@ -236,7 +244,7 @@ function base64Decoded(text: string): string | undefined {
     if (end - at >= BASE64_MIN) {
       const run = wrapped ? text.slice(at, end).replace(/[\r\n]/g, "") : text.slice(at, end);
       for (let offset = 0; offset < 4; offset++) {
-        const piece = readable(Buffer.from(offset ? run.slice(offset) : run, "base64"));
+        const piece = readable(Buffer.from(offset ? run.slice(offset) : run, "base64"), binaryMin);
         if (piece) out.push(piece);
       }
     }
@@ -247,10 +255,10 @@ function base64Decoded(text: string): string | undefined {
 
 /** The text of decoded `bytes`. Text (UTF-8 throughout) is itself, cut at each control character (tab and line
  *  breaks aside) into pieces of PIECE_MIN characters or more; binary bytes (an image's, compressed, so read as random)
- *  give only their runs of printable ASCII of BINARY_PIECE_MIN bytes or more (a PNG's text chunk, a PDF's strings).
- *  One piece to a line. */
-function readable(bytes: Buffer): string {
-  return isUtf8(bytes) ? piecesOf(bytes.toString("utf8")) : asciiRuns(bytes, BINARY_PIECE_MIN);
+ *  give only their runs of printable ASCII of `binaryMin` bytes or more (a PNG's text chunk, a PDF's strings). One
+ *  piece to a line. */
+function readable(bytes: Buffer, binaryMin: number): string {
+  return isUtf8(bytes) ? piecesOf(bytes.toString("utf8")) : asciiRuns(bytes, binaryMin);
 }
 
 /** Each run of `min` or more printable ASCII bytes of `bytes` (tab and line breaks among them), one to a line. */
@@ -284,15 +292,17 @@ function piecesOf(text: string): string {
  *  runs decoded at each alignment (base64Decoded), each of those decoded the same way in turn (`%256E` read as `%6E`,
  *  then `n`; base64 of `%6E...` read as `%6E...`; base64 of base64), until nothing new comes back. `text` itself is not
  *  among them. Undefined when they come to more than `budget` characters: a text that costs more to read than that is
- *  not read. Each decoding is shorter than what it was read from, or a few alignments of it, so the reads end. */
-export function decodedReads(text: string, budget = READ_BUDGET): string[] | undefined {
+ *  not read. Each decoding is shorter than what it was read from, or a few alignments of it, so the reads end.
+ *  `binaryMin`: the shortest run of printable ASCII read from decoded binary bytes (requestCut: the shortest form of its
+ *  held values, at most BINARY_PIECE_MIN). */
+export function decodedReads(text: string, budget = READ_BUDGET, binaryMin = BINARY_PIECE_MIN): string[] | undefined {
   const seen = new Set<string>([text]);
   let spent = 0;
   let level = [text];
   while (level.length > 0) {
     const next: string[] = [];
     for (const read of level) {
-      for (const decoded of [percentDecoded(read), base64Decoded(read)]) {
+      for (const decoded of [percentDecoded(read), base64Decoded(read, binaryMin)]) {
         if (decoded === undefined || seen.has(decoded)) continue;
         spent += decoded.length;
         if (spent > budget) return undefined;
@@ -318,7 +328,11 @@ export interface HeldRedact extends Redact {
   /** Hold `values`, and cut them from run `runId`'s journal as it is written too (runner.ts): the run's own tool keys
    *  (run-keys.ts), erased at its turn's end, so no read after it could cut them. */
   carry(runId: string, values: readonly string[]): void;
-  /** The cut of what run `runId` carried (`carry`), or undefined while it carried none. */
+  /** The cut of what run `runId` carried (`carry`), or undefined while it carried none. It cuts in place (requestCut):
+   *  each carried value, in each form found in place, put as "[redacted]", and the rest of the text as it came; and a
+   *  text's head or tail that is a piece of one (endsCut), as a value split across two texts leaves it. What it
+   *  cuts is the run's journal as written, which holds a harness's own state too (a CLI's mirrored rollout, a record kept
+   *  as pieces named by its text's sha256): text that holds no carried value must reach the store as it came. */
   carried(runId: string): Redact | undefined;
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
@@ -363,7 +377,16 @@ export function heldRedactor(base: Redact): HeldRedact {
   cut.carried = (runId) => {
     const run = carried.get(runId);
     if (!run) return undefined;
-    return (run.cut ??= secretRedactor([...run.values]));
+    if (!run.cut) {
+      const values = secretRedactor([...run.values]);
+      const inPlace = requestCut(values);
+      const ends = endsCut(values.heldValues?.() ?? []);
+      run.cut = withHeldValues((text) => {
+        const once = inPlace(text);
+        return once === "[redacted]" ? once : ends(once);
+      }, () => values.heldValues?.() ?? []);
+    }
+    return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.
@@ -371,6 +394,157 @@ export function heldRedactor(base: Redact): HeldRedact {
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);
   withOffered(cut, () => [...new Set([...(base.offered?.() ?? []), ...offered])]);
   return cut;
+}
+
+/** The shortest piece of a carried value endsCut cuts: MIN_SECRET, the shortest whole value any redactor cuts. A shorter
+ *  head of a key is mostly its vendor's fixed prefix (`sk-`, `tvly-`), which prose and code name as text; from this
+ *  length on a head reaches into the key's own characters (`sk-proj-` is the one common 8-character head, cut at a
+ *  text's very end only). A piece of fewer characters is left: the rest of the value, in the next text, is as long or
+ *  longer and is cut there. */
+export const FRAGMENT_MIN = MIN_SECRET;
+
+/** The cut of a value split across two texts (two strings of a record, two records, a stream's deltas): `text` with its
+ *  tail put as "[redacted]" where it is the head of a value of `values` (as written, or percent-encoded) of FRAGMENT_MIN
+ *  characters or more, and its head where it is such a tail. A whole value is the in-place cut's; this reads a text's two
+ *  ends alone, so text inside it is never touched. A text it cuts ends and starts with "[redacted]", which no value's
+ *  piece is, so a second pass changes nothing. */
+function endsCut(values: readonly string[]): (text: string) => string {
+  const forms = [...new Set(values.flatMap((value) => [value, encodeURIComponent(value)]))].filter((form) => form.length > FRAGMENT_MIN);
+  if (!forms.length) return (text) => text;
+  return (text) => {
+    if (text.length < FRAGMENT_MIN) return text;
+    const last = text.charCodeAt(text.length - 1);
+    const first = text.charCodeAt(0);
+    let head = 0;
+    let tail = 0;
+    for (const form of forms) {
+      for (let n = Math.min(form.length - 1, text.length); n >= FRAGMENT_MIN && n > tail; n--) {
+        if (form.charCodeAt(n - 1) === last && text.endsWith(form.slice(0, n))) tail = n;
+      }
+      for (let n = Math.min(form.length - 1, text.length); n >= FRAGMENT_MIN && n > head; n--) {
+        if (form.charCodeAt(form.length - n) === first && text.startsWith(form.slice(form.length - n))) head = n;
+      }
+    }
+    if (!head && !tail) return text;
+    if (head + tail >= text.length) return "[redacted]";
+    return `${head ? "[redacted]" : ""}${text.slice(head, text.length - tail)}${tail ? "[redacted]" : ""}`;
+  };
+}
+
+/** A native journal's record kept as pieces (run-adapters' blobs.ts): one piece of the text of `hash`. */
+type BlobPiece = { hash: string; piece: number; count: number; text: string };
+const isBlobPiece = (one: unknown): one is { kind: string; data: BlobPiece } => {
+  if (one === null || typeof one !== "object" || (one as { kind?: unknown }).kind !== BLOB_RECORD) return false;
+  const data = (one as { data?: Partial<BlobPiece> }).data;
+  return typeof data?.hash === "string" && typeof data.text === "string" && Number.isInteger(data.piece) && Number.isInteger(data.count);
+};
+
+/** `value` with each blob piece's text put through `text` (its data copied); every other part as it is. */
+function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown {
+  if (isBlobPiece(value)) return { ...value, data: { ...value.data, text: text(value.data) } };
+  if (Array.isArray(value)) return value.map((one) => mapPieces(one, text));
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapPieces(one, text)]));
+}
+
+/** What the runner writes of a commit of run's journal that carries keys (runner.ts carriedOut): cutDeep with `cut`, names
+ *  too, except that the pieces of each blob in it (a native journal's record over its inline limit, all its pieces in
+ *  one commit) are cut as the one record they hold, never piece by piece: their text joined, read as the JSON it is, cut
+ *  with cutDeep as the journal cuts a record before it names it (carriedRecordCut). A value split across two pieces is
+ *  then found whole, and a piece's end is no text's end (endsCut reads a text's ends). Where that cut changes nothing,
+ *  the pieces are written as they came, so their name still holds; where it changes the record, its cut text is written
+ *  in the same number of pieces, which no longer join to the name (the read then fails in words that say so) and hold no
+ *  carried value. A blob whose pieces are not all in the commit, or whose text is not JSON, is cut piece by piece. */
+export function cutCarriedWrites<T>(given: T, cut: Redact): T {
+  const groups = new Map<string, Map<number, string>>();
+  mapPieces(given, (piece) => {
+    const layout = `${piece.hash}/${piece.count}`;
+    const parts = groups.get(layout) ?? new Map<number, string>();
+    parts.set(piece.piece, piece.text);
+    groups.set(layout, parts);
+    return piece.text;
+  });
+  if (!groups.size) return cutDeep(given, cut, true);
+  const written = new Map<string, string[]>();
+  for (const [layout, parts] of groups) {
+    const count = Number(layout.slice(layout.lastIndexOf("/") + 1));
+    if (parts.size !== count || ![...parts.keys()].every((at) => at >= 0 && at < count)) continue;
+    const text = Array.from({ length: count }, (_, at) => parts.get(at)!).join("");
+    let record: unknown;
+    try {
+      record = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    const again = JSON.stringify(cutDeep(record, cut, true));
+    if (again === text) {
+      written.set(layout, Array.from({ length: count }, (_, at) => parts.get(at)!));
+      continue;
+    }
+    const size = Math.max(1, Math.ceil(again.length / count));
+    written.set(layout, Array.from({ length: count }, (_, at) => again.slice(at * size, (at + 1) * size)));
+  }
+  // The pieces read whole are left out of the deep cut (put as "", which every cut keeps), then put back as written.
+  const kept = (piece: BlobPiece) => written.get(`${piece.hash}/${piece.count}`)?.[piece.piece];
+  const deep = cutDeep(mapPieces(given, (piece) => (kept(piece) === undefined ? piece.text : "")), cut, true);
+  return mapPieces(deep, (piece) => kept(piece) ?? piece.text) as T;
+}
+
+/** Each held redactor's runs that carry a name their process was not handed (carryNamed): no record of theirs is cut
+ *  short of it, so none is written. */
+const unhanded = new WeakMap<object, Map<string, readonly string[]>>();
+
+/** The cut of a record's data a native journal on run `runId`'s sessions makes before it names and writes the record
+ *  (SessionWriter.cut): the runner's own cut of the run's journal (runner.ts carriedOut, cutDeep with names) over what
+ *  the run carries, read at each record, so a value carried after the session opened is cut too. The runner cuts the
+ *  commit again as it writes it, and that cut finds nothing in text this one already cut, so a record kept as pieces is
+ *  stored as the text its name was made from. Undefined while the run carries nothing: its records are written as they
+ *  come. */
+export function carriedRecordCut(redact: Pick<HeldRedact, "carried">, runId: string): (data: unknown) => unknown {
+  return (data) => {
+    const missing = unhanded.get(redact)?.get(runId);
+    if (missing?.length) throw new Error(`run ${runId} carries ${missing.join(", ")}, which its process was not handed, so its journal cannot be cut of ${missing.length === 1 ? "it" : "them"}: nothing more is written`);
+    const carried = redact.carried(runId);
+    return carried ? cutDeep(data, carried, true) : data;
+  };
+}
+
+/** The variable a run's own process is told the names of the run's carried keys in (comma-separated): their values
+ *  come to it with the claim's other keys (run-child-host.ts handedKeys), never on this variable. */
+export const CARRIED_NAMES_ENV = "AGENTRUN_CARRIED_KEYS";
+
+/** The names among `handed` (a run's own process's keys, by name) whose values run `runId` carries in `redact`: what
+ *  its runner tells the process on CARRIED_NAMES_ENV. */
+export function carriedNamesOf(redact: Pick<HeldRedact, "carried">, runId: string, handed: readonly (readonly [string, string])[]): string[] {
+  const values = new Set(redact.carried(runId)?.heldValues?.() ?? []);
+  return handed.flatMap(([name, value]) => (values.has(value) ? [name] : []));
+}
+
+/** In a run's own process: carry into `redact`, for run `runId`, the value of each name CARRIED_NAMES_ENV lists in `env`,
+ *  read with `valueOf` (default handedSecret: the keys handed over the process's pipe, which secrets.ts takes off its
+ *  environment at import, so the environment never holds them), so the native journals of the run's sessions cut them
+ *  before they name a record (carriedRecordCut), as its runner cuts them from every commit. The variable is taken off
+ *  `env`. A name with no value fails closed: every record the run's native journals would write is refused
+ *  (carriedRecordCut), never written uncut. Returns the names it found no value for. */
+export function carryNamed(redact: Pick<HeldRedact, "carry">, runId: string, env: NodeJS.ProcessEnv, valueOf: (name: string) => string | undefined = handedSecret): string[] {
+  const names = (env[CARRIED_NAMES_ENV] ?? "").split(",").filter(Boolean);
+  delete env[CARRIED_NAMES_ENV];
+  const values = names.flatMap((name) => {
+    const value = valueOf(name);
+    return value ? [value] : [];
+  });
+  const missing = names.filter((name) => !valueOf(name));
+  if (missing.length) unhanded.set(redact, new Map([...(unhanded.get(redact) ?? []), [runId, missing]]));
+  if (values.length) redact.carry(runId, values);
+  return missing;
+}
+
+/** A run's own process's redactor (run-child.ts): every secret the process holds, and the run's carried keys carried
+ *  (carryNamed, from the keys handed over its pipe). `unhanded`: the carried names it was not handed, which refuse every
+ *  native journal write of the run. */
+export function runProcessRedactor(runId: string, env: NodeJS.ProcessEnv = process.env): { redact: HeldRedact; unhanded: string[] } {
+  const redact = heldRedactor(processSecretRedactor());
+  return { redact, unhanded: carryNamed(redact, runId, env) };
 }
 
 /** Every string inside `value` cut by `cut`: what the run's process writes, as the runner's redactor would cut it in a

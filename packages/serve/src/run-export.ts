@@ -6,7 +6,10 @@
 // Every string the bundle carries from the run is cut by the scrubber (secret-cut.ts scrub, cut mode) with the run's held
 // values, and again holding what a dump it cut printed (dumpedValues); object keys are structure and are not cut. The
 // document is then read back: a count-mode scrub of its own bytes that finds a value no restore declared fails the export
-// closed. So does any scrub that answers `{ok:false}` or throws: `ExportFailed`, which the route answers 500 with no body.
+// closed. So does any scrub that answers `{ok:false}` or throws: `ExportFailed`, which the route answers 500 with no body,
+// its log line naming what threw by its class (never its words). A scrub past its time budget is the run's size, the same
+// every time: 413 export_too_large, as a bundle over its cap is. The server makes the bundle in its export worker
+// (export-pool.ts exportOffLoop), never on its own event loop: `bundleOf` is the work, on plain data alone.
 //
 // A cut record carries where the cut is (an RFC 6901 pointer, the span in the cut string), its rule, kind, whether it may
 // be restored and its shape, and an id made of the run, the pointer, the rule and its ordinal there: never of the value.
@@ -15,7 +18,7 @@
 import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { ApiError } from "./errors.js";
-import { type Cut, SCRUB_RULES, scrub, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
+import { type Cut, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
@@ -79,15 +82,34 @@ export interface ExportInput {
   readonly version: string;
   readonly scrub?: CutScrub;
   readonly caps?: Partial<ExportCaps>;
+  /** Each scrub's time budget, in ms (secret-cut.ts SCRUB_BUDGET_MS when not given): a test's. */
+  readonly budgetMs?: number;
 }
+
+/** What `bundleOf` makes the bundle of: the input with its files read (filesOf), plain data alone, so a worker can take it.
+ *  `scrub`, a function, is a test's and stays on the thread that holds it. */
+export type BundleInput = Omit<ExportInput, "files" | "filesTruncated" | "filesUncounted"> & { readonly listed: Listed };
+/** The files the caps let through, as text, and every other one in `omitted`. */
+export type Listed = { readonly carried: readonly { path: string; content: string }[]; readonly omitted: readonly Omitted[] };
 
 /** The export failed closed: a scrub answered `{ok:false}` or threw, or the read-back found a value. No bundle. */
 export class ExportFailed extends Error {
+  /** Why, in this module's words (and what threw, by its class). */
+  readonly why: string;
   constructor(why: string) {
     super(`the export failed closed: ${why}`);
     this.name = "ExportFailed";
+    this.why = why;
   }
 }
+
+/** A scrub past its time budget: this run is too large to export, and it would be the next time too. */
+const overBudget = (): ApiError =>
+  new ApiError("export_too_large", `This run's bundle takes the scrubber longer than its time budget (${SCRUB_BUDGET_MS / 1000} s a scrub) to cut and read back; nothing of it is sent, so it does not export.`);
+
+/** `why` and what threw (secret-cut.ts scrubFailure) as the export's failure: export_too_large for a scrub past its
+ *  budget, else ExportFailed. */
+const failedOn = (why: string, error: unknown): Error => (error instanceof ScrubOverBudget ? overBudget() : new ExportFailed(`${why} (${scrubFailure(error)})`));
 
 const RESTORE_ID = /^c_[0-9a-f]{16}$/;
 /** The most ids one `restore=` may name. */
@@ -150,7 +172,7 @@ function textOf(bytes: Uint8Array): string | undefined {
 
 /** The files the caps let through, path-sorted, as text; every other one in `omitted` with why. A file over a cap is never
  *  read; one read is read no further than its cap. */
-async function filesOf(files: readonly ExportFile[], truncated: boolean, uncounted: boolean, caps: ExportCaps): Promise<{ carried: { path: string; content: string }[]; omitted: Omitted[] }> {
+export async function filesOf(files: readonly ExportFile[], truncated: boolean, uncounted: boolean, caps: ExportCaps): Promise<{ carried: { path: string; content: string }[]; omitted: Omitted[] }> {
   const carried: { path: string; content: string }[] = [];
   const omitted: Omitted[] = [];
   if (uncounted) return { carried, omitted: [{ what: "files", why: "uncounted" }, { what: "recordings", why: "never" }] };
@@ -207,17 +229,44 @@ function dumpedValues(dumped: readonly string[]): string[] {
   return [...values];
 }
 
+/** The two Timeline sentences that name a runner (runner/adapter-loop.ts claimedByEntry, timeline.ts's RUN_RESUMED row).
+ *  A runner's name is its machine's hostname, its process id and a nonce (runner/runner.ts runnerName), and a laptop's
+ *  hostname often names its owner, which no scrub rule reads as personal: a share says a runner ran the run, and its build,
+ *  never which runner. The owner's own Timeline keeps the name. */
+const RUNNER_NAMED: readonly (readonly [RegExp, string])[] = [
+  [/^Run by runner [^]* \(agentrun ([^()]*)\)$/, "Run by a runner (agentrun $1)"],
+  [/^Resumed after its runner \([^]*\) was lost$/, "Resumed after its runner was lost"],
+];
+
+function rowsShared(rows: readonly unknown[]): unknown[] {
+  return rows.map((row) => {
+    if (row === null || typeof row !== "object" || Array.isArray(row)) return row;
+    const { kind, summary } = row as Record<string, unknown>;
+    if (kind !== "phase" || typeof summary !== "string") return row;
+    const named = RUNNER_NAMED.find(([pattern]) => pattern.test(summary));
+    return named === undefined ? row : { ...row, summary: summary.replace(named[0], named[1]) };
+  });
+}
+
 /** The bundle of one ended run: its body (canonical JSON, byte-identical for the same run) and its sha256. Throws
  *  ExportFailed when any scrub fails or the read-back finds a value, ApiError 400 for a restore id it can't honour, and
  *  ApiError 413 for a document over its cap. */
 export async function exportBundle(input: ExportInput): Promise<{ body: string; sha256: string }> {
+  const { files, filesTruncated, filesUncounted, ...rest } = input;
+  const listed = await filesOf(files, filesTruncated, filesUncounted === true, { ...EXPORT_CAPS, ...input.caps });
+  return bundleOf({ ...rest, listed });
+}
+
+/** exportBundle's work once its files are read: every scrub, the digest and the read-back. */
+export async function bundleOf(input: BundleInput): Promise<{ body: string; sha256: string }> {
   const caps: ExportCaps = { ...EXPORT_CAPS, ...input.caps };
-  const cutPass: CutScrub = input.scrub ?? ((text, opts) => scrub(text, opts));
+  const limits: ScrubLimits = input.budgetMs === undefined ? {} : { budgetMs: input.budgetMs };
+  const cutPass: CutScrub = input.scrub ?? ((text, opts) => scrubWith(SCRUB_RULES, text, opts, limits));
   const restore = new Set(input.restore);
   // Each file's path and text as the served cut read shows them (listRunFiles' `name` under cut=run, cutRunFile's text),
   // before the scrubber reads them: a held value the scrubber's own reading misses (wrapped over line breaks, re-encoded)
   // is withheld there. A census-cut run carries no file at all (filesOf), so no census applies here.
-  const listed = await filesOf(input.files, input.filesTruncated, input.filesUncounted === true, caps);
+  const { listed } = input;
   // One pass cuts every string the bundle carries with the run's held values and `more`. A dump's cut (an env listing, a
   // .env file's text) drops its output whole by its command, so the values it held are known only once it fires: each
   // NAME=value it printed, and the bare value where the name is a key's (dumpedValues). Those values said again elsewhere
@@ -247,7 +296,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
     const parts: Record<string, unknown> = {
       agent: { name: input.agent.name, kind },
       run: runOf(input.view),
-      rows: input.rows,
+      rows: rowsShared(input.rows),
       graph: graphOf(input.graph),
       files: carried.map((file) => ({ path: file.path, content: file.content })),
       omitted,
@@ -269,12 +318,13 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
       let result: ScrubResult;
       try {
         const said = outside?.get(at);
-        const heldHere = said === undefined ? held : [...input.held, ...(await saidOutside(said, more))];
+        const heldHere = said === undefined ? held : [...input.held, ...(await saidOutside(said, more, limits))];
         result = await cutPass(text, { mode: "cut", held: heldHere, keep, ...(context?.path !== undefined ? { path: context.path } : {}), ...(context?.command !== undefined ? { command: context.command, commandFacts: factsOf(context, context.command) } : {}), ...(context?.flattened ? { flattened: true } : {}) });
-      } catch {
-        throw new ExportFailed("a scrub threw");
+      } catch (error) {
+        throw failedOn("a scrub threw", error);
       }
-      if (!result.ok) throw new ExportFailed("a scrub failed");
+      // A test's stand-in may answer no `why`.
+      if (!result.ok) throw result.overBudget ? overBudget() : new ExportFailed(result.why ? `a scrub failed (${result.why})` : "a scrub failed");
       // The dumps the scrubber found, whatever kind names the cut each falls in: a held value printed in a listing names
       // its cut held (ruling C), and its other assignments are still dumped values to hold.
       const { dumps } = result;
@@ -423,7 +473,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
   const sha256 = createHash("sha256").update(stable(doc)).digest("hex");
   const body = stable({ ...doc, sha256 });
   if (Buffer.byteLength(body) > caps.documentBytes) throw new ApiError("export_too_large", `This run's bundle is over ${caps.documentBytes} bytes; nothing of it is cut short, so it does not export.`);
-  await readBack(restored.length ? stable(maskedOf(doc, restored)) : body, holding);
+  await readBack(restored.length ? stable(maskedOf(doc, restored)) : body, holding, limits);
   return { body, sha256 };
 }
 
@@ -454,8 +504,8 @@ function maskedOf(doc: Record<string, unknown>, restored: readonly RestoredRecor
 /** Which of `values` a string says in `pieces` (its text between its dumps, each read on its own), found as the
  *  read-back finds a value: the scrubber's count holding it, so a value said split by a blank, or written in an escape,
  *  is said. A piece that holds none of them is read once. */
-async function saidOutside(pieces: readonly string[], values: readonly string[]): Promise<string[]> {
-  const heldIn = async (text: string, held: readonly string[]) => (await scrub(text, { mode: "count", held })).cuts.some((cut) => cut.kind === "held");
+async function saidOutside(pieces: readonly string[], values: readonly string[], limits: ScrubLimits): Promise<string[]> {
+  const heldIn = async (text: string, held: readonly string[]) => (await scrubWith(SCRUB_RULES, text, { mode: "count", held }, limits)).cuts.some((cut) => cut.kind === "held");
   const said = new Set<string>();
   for (const piece of pieces) {
     if (!(await heldIn(piece, values))) continue;
@@ -466,12 +516,12 @@ async function saidOutside(pieces: readonly string[], values: readonly string[])
 
 /** The bundle read back as a host reads it: the scrubber's count over its whole text, each restored value masked again
  *  (maskedOf). Any find fails the export: the cut pass left a value. */
-async function readBack(body: string, held: readonly string[]): Promise<void> {
+async function readBack(body: string, held: readonly string[], limits: ScrubLimits): Promise<void> {
   let found: Cut[];
   try {
-    found = (await scrub(body, { mode: "count", held })).cuts;
-  } catch {
-    throw new ExportFailed("its read-back threw");
+    found = (await scrubWith(SCRUB_RULES, body, { mode: "count", held }, limits)).cuts;
+  } catch (error) {
+    throw failedOn("its read-back threw", error);
   }
   if (found.length) throw new ExportFailed("its read-back found a value the cut pass left");
 }
@@ -500,7 +550,7 @@ export interface ExportReads {
 /** Run `runId`'s bundle, gathered: its view, rows, graph (a workflow's) and files, then its cut set, read last (the cut
  *  only grows, so the last read holds every value an earlier read cut by). 409 run_not_final while it is not settled, 403
  *  while it is withheld (before anything else of it is read, and again if its cut can't be read at the end). */
-export async function runExport(runId: string, reads: ExportReads, options: Pick<ExportInput, "restore" | "version" | "scrub" | "caps">): Promise<{ body: string; sha256: string }> {
+export async function runExport(runId: string, reads: ExportReads, options: Pick<ExportInput, "restore" | "version" | "scrub" | "caps"> & { make?: (input: ExportInput) => Promise<{ body: string; sha256: string }> }): Promise<{ body: string; sha256: string }> {
   const view = await reads.view();
   if (!view) throw new ApiError("not_found", `There is no run ${runId}.`);
   // Settled: terminal, its end in the store, and nothing more of it in flight (its view's poll_after_ms is 0).
@@ -513,5 +563,7 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   const name = (typeof view.agent_id === "string" ? await reads.agentName(view.agent_id) : undefined) ?? "";
   const cut = await reads.cut();
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  return exportBundle({ runId, agent: { name }, view, rows, contexts, graph, files, filesTruncated: truncated, filesUncounted: cut.censusDigest !== undefined, held: cut.values, ...options });
+  // `make`: the server's export worker (export-pool.ts exportOffLoop); exportBundle on this thread where none is given.
+  const { make = exportBundle, ...rest } = options;
+  return make({ runId, agent: { name }, view, rows, contexts, graph, files, filesTruncated: truncated, filesUncounted: cut.censusDigest !== undefined, held: cut.values, ...rest });
 }

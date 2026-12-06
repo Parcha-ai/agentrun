@@ -1,0 +1,312 @@
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1, a run started with `pane: "agy"`, pane-loop.ts): a pane's live agy
+// (Antigravity's CLI), for a person's terminal (`agentrun agy`) to attach to through the server (agent-attach.ts).
+//
+// As Claude Code's (claude-attach.ts), agy's terminal UI is the CLI: the pinned build the agy harness pins (AGY_PIN, its
+// sha256 checked), whole on the runner, under a pseudo-terminal of the pane's terminal host (pty-host.ts), its parts a PTY
+// pane's (pty-pane.ts). Each conversation is a terminal of the host, its CLI process.
+//
+// Three places, as every pane: the loop (agy) here; every command and file in the agent's sandbox, never here; the web
+// and the run's MCP tools on the server. agy runs a custom agent of the session's own (`pane`, in its working directory's
+// .agents/agents/pane.md) with agy's default prompt sections and built-in tools excluded (`excludeDefaultComponents`):
+// it offers the model none of its own tools that read or run anything here. Its tools are MCP servers', each tool
+// declared to the model up front (`tools.<name>.eager`, as `mcp_<server>_<tool>`): the session's own file server
+// (pty-pane.ts SANDBOX_MCP; pane-mcp.ts: pi's read, write and edit, and bash, each run in the sandbox through the session's
+// tool bridge), the pane's `agentrun` server (the server's web_search and web_fetch, push_branch, open_pull_request), and
+// each of the agent's own MCP servers the pane serves (its granted tools, behind the pane's token). Each server is named
+// twice: in agy's own MCP config in its home (.gemini/config/mcp_config.json), which agy connects at its start, and in
+// the agent file, whose entry of the same name declares its tools eager. agy's terminal UI connects an agent file's own
+// servers only when the first message is sent, and that turn's tools are fixed before they answer: the first turn of
+// every agy process would offer none. Both files hold the claim's tokens (0600), sent as each request's bearer token.
+//
+// Its model requests go through the run's model proxy, under agy's Gemini policy (the ACP package's geminiPolicy): only
+// those two servers' tools are offered, function calling is off when none is left, and the side models agy names (its
+// title model, which its tool rater also takes its first look on, and the rater's own) are sent on the session's own
+// model and booked on the run. agy holds the proxy's key, never a provider's. Every other request it would make (updates, telemetry) is pointed at a closed port. Its `!` lines run in
+// $SHELL: the pane's sandbox shell (pane-sh.ts), so they run in the sandbox, never here.
+//
+// It never runs in the pane's jail (AGY_UNJAILED): its terminal UI starts only with its language server, which listens on
+// a loopback port, and the jail takes no listening socket. It runs as the runner's user then, its environment the names
+// set here alone (pty-pane.ts), with none of the runner's.
+//
+// Its working directory on the runner is a folder of the run's own (`cwd`, the same at every claim of the run: agy keys
+// its last conversation by it), private to this user (0700). The agent file there and the MCP config in agy's home are
+// written at the start and removed at the stop. The sandbox gets a link at that path to /workspace before each command,
+// so a path under it names the same files there.
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import { AGY_CLI } from "../attach-clis.js";
+import { claudeBinOf, linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
+import { BOX_CWD } from "./codex-attach.js";
+import { installOf, portOf } from "./pane-jail.js";
+import type { PtyAsk, PtyProgram } from "./pty-host.js";
+import { type PtyPane, type PtyPaneCommon, type PtyPaneJailed, runnerMachineNote } from "./pty-pane.js";
+
+/** The custom agent the pane's agy runs (`--agent`). */
+export const AGY_PANE_AGENT = "pane";
+
+/** The level agy runs each model at: its model ids are `<model>-<level>` (the ACP package's AGY_LEVEL). */
+export const AGY_PANE_LEVEL = "high";
+
+/** agy's settings folder in its home. */
+export const AGY_SETTINGS_DIR = join(".gemini", "antigravity-cli");
+
+/** agy's own MCP config in its home. */
+export const AGY_MCP_CONFIG = join(".gemini", "config", "mcp_config.json");
+
+/** A conversation's id as agy names it (its conversations/<id>.db): what a resume may name. */
+const CONVERSATION_ID = /^[A-Za-z0-9-]{1,100}$/;
+
+/** A port nothing listens on: agy's own requests off this machine (updates, telemetry) go to it and fail at once. */
+const NOWHERE = "http://127.0.0.1:9";
+
+export type AgyAttachOptions = PtyPaneCommon & {
+  /** agy's home (HOME): its conversations under .gemini/antigravity-cli, kept by the caller. Its settings are written fresh
+   *  here. Never removed here. */
+  readonly home: string;
+  /** agy's working directory on the runner: a folder of the run's own, made here (0700) when missing. */
+  readonly cwd: string;
+  /** The run's effort (low, medium, high): agy's. */
+  readonly effort?: string;
+  /** What the model is told (the agent's repository, as found or made). */
+  readonly instructions?: string;
+  /** The pane's MCP server (pane-mcp.ts), and the agent's own MCP servers it serves behind the same token, each under its
+   *  name (PaneMcp.servers): the tools the agent was granted. */
+  readonly mcp?: AgyMcp;
+  readonly path?: string;
+  /** The pinned agy binary (the driver's prepare: harness-agy.ts, checked). */
+  readonly binary: string;
+  /** For tests: the policy (else agy's Gemini policy with the pane's tools). */
+  readonly policy?: ProviderPolicy;
+};
+
+export type AgyAttach = PtyPane;
+
+/** What agy reads beside its install where the pane's jail would hold: the system's programs and libraries (it is a
+ *  dynamically linked binary, and its sandbox shell is a POSIX shell script), never /etc or a home. */
+const AGY_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
+
+/** Why agy never runs in the pane's jail: it starts no terminal UI without its language server, which it starts by
+ *  resolving localhost and listening on a loopback port, and the jail takes no listening socket (pane.go). It runs
+ *  without the jail then, saying so (pty-pane.ts ptyIsolation), with the same scrubbed environment. */
+export const AGY_UNJAILED = "agy's language server listens on loopback, and the pane jail takes no listening socket";
+
+/** What the pane's jail would let agy reach (its install, the system's programs and libraries, node, the sandbox
+ *  shell's program (claudeBinOf) and its script's folder; its home and its working directory to write; the pane's MCP
+ *  server's port), and why it runs without it (AGY_UNJAILED). Its version answers with no /proc, so it never asks for it. */
+export function agyJailed(opts: Pick<AgyAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp">): PtyPaneJailed {
+  return {
+    probe: opts.binary,
+    path: opts.path ?? "/usr/bin:/bin",
+    read: [installOf(opts.binary), ...AGY_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
+    unjailed: AGY_UNJAILED,
+    write: [opts.home, opts.cwd],
+    ...(opts.mcp ? { connect: [portOf(opts.mcp.url)] } : {}),
+  };
+}
+
+/** A word for a POSIX shell: in single quotes, each one in it closed, escaped and opened again. */
+const shellWord = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
+
+/** A YAML scalar: a JSON string, which YAML reads as the same string. */
+const scalar = (text: string) => JSON.stringify(text);
+
+/** An MCP server as the agent file names it: its URL, its bearer token, its tools declared up front, its time limit. */
+export type AgyServer = { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number };
+
+/** The pane's MCP server as agy is given it, with the agent's own servers it serves (pane-drivers.ts claudeMcpOf). */
+export type AgyMcp = { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] };
+
+/** What agy is told in its agent file: a coding agent at a terminal; its working directory on the runner is the agent's
+ *  workspace, the same files at /workspace in the sandbox, its tools the sandbox's and the server's; the system it was
+ *  told of is the runner's (runnerMachineNote); then the agent's words. */
+export function agyTold(cwd: string, sandboxName: string, mcp: { readonly name?: string; readonly servers?: readonly { readonly name: string }[] } | undefined, instructions?: string): string {
+  return [
+    "You are a coding agent in a terminal, working on the agent's workspace with the person at the keyboard.",
+    `Your working directory, ${cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${cwd}). Use the ${sandboxName} tools for files and commands; the ${mcp?.name ?? "agentrun"} tools search and fetch the web, and push a branch or open a pull request.${mcp?.servers?.length ? ` The agent's own tools are on ${mcp.servers.map((server) => server.name).join(", ")}.` : ""}`,
+    runnerMachineNote("agy"),
+    ...(instructions ? [instructions] : []),
+  ].join("\n\n");
+}
+
+/** Every MCP server agy connects, in its MCP config and its agent file: the session's file server on its own token, the
+ *  pane's server, and each of the agent's own servers on the pane's token (each served at its own URL), with its time
+ *  limit. */
+export function agyServersOf(files: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[] }, mcp: AgyMcp | undefined): AgyServer[] {
+  const limit = mcp?.timeoutSec ? { timeoutSec: mcp.timeoutSec } : {};
+  return [
+    { name: files.name, url: files.url, token: files.token, tools: files.tools },
+    ...(mcp ? [{ name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, ...limit }] : []),
+    ...(mcp?.servers ?? []).map((server) => ({ name: server.name, url: server.url, token: mcp!.token, tools: server.tools, ...limit })),
+  ];
+}
+
+/** The tools agy's Gemini policy lets the model be offered, by server: the session's file server's, the pane's and each
+ *  of the agent's own servers' (its granted tools). */
+export function agyPolicyServers(filesName: string, filesTools: readonly string[], mcp: AgyMcp | undefined): Record<string, readonly string[]> {
+  return { [filesName]: filesTools, ...(mcp ? { [mcp.name]: mcp.tools } : {}), ...Object.fromEntries((mcp?.servers ?? []).map((server) => [server.name, server.tools])) };
+}
+
+/** The custom agent's file: agy's defaults excluded, the servers of agy's own MCP config inherited (agyMcpConfig: these
+ *  same servers, connected at agy's start), each of their tools eager, and `body` its whole prompt. */
+export function agyAgentFile(servers: readonly AgyServer[], body: string): string {
+  const lines = [
+    "---",
+    `name: ${AGY_PANE_AGENT}`,
+    "description: An AgentRun pane's agent; its every tool runs in the agent's sandbox or on the AgentRun server.",
+    "mainAgent: true",
+    "excludeDefaultComponents: true",
+    "inheritMcp: true",
+    "mcpServers:",
+  ];
+  for (const server of servers) {
+    lines.push(`  - name: ${scalar(server.name)}`, `    url: ${scalar(server.url)}`, "    headers:", `      Authorization: ${scalar(`Bearer ${server.token}`)}`);
+    if (server.timeoutSec) lines.push(`    timeoutSeconds: ${server.timeoutSec}`);
+    if (server.tools.length) {
+      lines.push("    tools:");
+      for (const tool of server.tools) lines.push(`      ${scalar(tool)}:`, "        eager: true");
+    }
+  }
+  lines.push("---", `# ${AGY_PANE_AGENT}`, body.trim(), "");
+  return lines.join("\n");
+}
+
+/** agy's own MCP config (its home's .gemini/config/mcp_config.json): the servers agy connects at its start. */
+export function agyMcpConfig(servers: readonly AgyServer[]): string {
+  const mcpServers = Object.fromEntries(servers.map((server) => [server.name, { serverUrl: server.url, headers: { Authorization: `Bearer ${server.token}` } }]));
+  return JSON.stringify({ mcpServers }, null, 2);
+}
+
+/** agy's settings: Gemini's API (the proxy), the working directory trusted, its tool calls run without asking (each runs in
+ *  the sandbox or on the server). */
+export async function agyHomeFiles(home: string, cwd: string): Promise<void> {
+  const dir = join(home, AGY_SETTINGS_DIR);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const settings = { modelProvider: "gemini", trustedWorkspaces: [cwd], toolPermission: "always-proceed" };
+  await writeFile(join(dir, "settings.json"), JSON.stringify(settings, null, 2), { mode: 0o600 });
+  // Its first-run screens (a sign-in, a colour scheme) are a desktop's: the pane's model is the run's, its look the person's
+  // terminal's.
+  await mkdir(join(dir, "cache"), { recursive: true, mode: 0o700 });
+  const onboarded = { consumerOnboardingComplete: true, enterpriseOnboardingComplete: true, onboardingComplete: true };
+  await writeFile(join(dir, "cache", "onboarding.json"), JSON.stringify(onboarded, null, 2), { mode: 0o600 });
+}
+
+/** The conversation agy last had in `cwd` (its cache/last_conversations.json, keyed by working directory), when its
+ *  conversation file is there. */
+export async function agyLastConversation(home: string, cwd: string): Promise<string | undefined> {
+  const dir = join(home, AGY_SETTINGS_DIR);
+  try {
+    const lasts = JSON.parse(await readFile(join(dir, "cache", "last_conversations.json"), "utf8")) as Record<string, unknown>;
+    // The folder as agy saved it, else the run's folder under another runner's data (a parked run woken on a runner with
+    // its own --data): the same run's folder by its last segment, the run's id (pane-drivers.ts agyCwd). The home is the
+    // run's alone, restored from its journal, so no other run's folder is in it.
+    const moved = Object.keys(lasts).find((saved) => saved !== cwd && basename(saved) === basename(cwd));
+    const last = lasts[cwd] ?? (moved === undefined ? undefined : lasts[moved]);
+    if (typeof last !== "string" || !CONVERSATION_ID.test(last)) return undefined;
+    await stat(join(dir, "conversations", `${last}.db`));
+    return last;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The words agy's flags take for each ask: `--conversation ID` resumes one, and goes on with `last` (agyLastConversation)
+ *  when the ask is to continue; none when there is no last. agy has no flag for its picker: a pick opens a new
+ *  conversation, where its `/resume` command lists the others. */
+export function agyResumeArgs(ask: PtyAsk, last?: string): string[] {
+  if (ask.resume && CONVERSATION_ID.test(ask.resume)) return ["--conversation", ask.resume];
+  if (ask.continue && last && CONVERSATION_ID.test(last)) return ["--conversation", last];
+  return [];
+}
+
+/** Starts the pane's agy on a PTY pane (pty-pane.ts): its parts up, then agy's home, its agent file and the program each
+ *  terminal runs. No terminal runs until a person attaches; no sandbox is made until a tool needs one. A failure at any
+ *  step leaves nothing running and throws. */
+export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach> {
+  await mkdir(opts.cwd, { recursive: true, mode: 0o700 });
+  // agy's `!` lines run in $SHELL (`$SHELL -c <line>`): the sandbox's shell (pane-sh.ts), never the runner's. Its
+  // program sits in claudeBinOf's folder, as Claude's does: beneath no folder the CLI may write, so it still runs the day
+  // agy runs jailed (a jail never executes beneath a write path). Made before the pane starts, since a jail's probe opens
+  // every path it is given. Not secret (two paths); gone with the claim's folder.
+  const bin = claudeBinOf(opts.dir);
+  if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The sandbox shell's folder ${bin} is beneath one the CLI may write.`);
+  await mkdir(bin, { recursive: true, mode: 0o755 });
+  const shell = join(bin, "pane-sh");
+  await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
+  const agentFile = join(opts.cwd, ".agents", "agents", `${AGY_PANE_AGENT}.md`);
+  const mcpConfig = join(opts.home, AGY_MCP_CONFIG);
+  const link = linkScript(opts.cwd);
+  const { startPtyPane, SANDBOX_MCP } = await import("./pty-pane.js");
+  const acp = await import("@parcha/agentrun-harness-acp");
+  // A reply the person cuts off (Esc) is one agy drops from its conversation: the proxy keeps it and puts it back.
+  const replies = acp.interruptedReplies();
+  const pane = await startPtyPane({
+    ...opts,
+    route: { ...opts.route, fetch: replies.fetch(opts.route.fetch) },
+    cli: AGY_CLI,
+    tag: "agy-attach",
+    cwd: opts.cwd,
+    bash: true,
+    jailed: agyJailed(opts),
+    ...(link ? { command: (command: string) => `${link}${command}` } : {}),
+    policy: (sandboxTools) =>
+      opts.policy ??
+      acp.geminiPolicy({
+        model: opts.route.model,
+        tools: [],
+        servers: agyPolicyServers(SANDBOX_MCP, sandboxTools, opts.mcp),
+        // Its side models, sent on the session's model and booked: its tool rater takes its first look at each tool call on
+        // AGY_SIDE_MODEL (its title model too) and escalates to AGY_RATER_MODEL. Refused, every tool call waits on the
+        // rater and the turn stalls.
+        sideModels: [acp.AGY_SIDE_MODEL, acp.AGY_RATER_MODEL],
+        replies,
+        ...(opts.route.provider.auth === "x-api-key" ? { auth: "x-goog-api-key" as const } : {}),
+      }),
+    configure: async ({ bridge, sandbox, proxy }) => {
+      await agyHomeFiles(opts.home, opts.cwd);
+      const told = agyTold(opts.cwd, sandbox.name, opts.mcp, opts.instructions);
+      const servers = agyServersOf(sandbox, opts.mcp);
+      await mkdir(join(opts.cwd, ".agents", "agents"), { recursive: true, mode: 0o700 });
+      await writeFile(agentFile, agyAgentFile(servers, told), { mode: 0o600 });
+      await mkdir(join(opts.home, ".gemini", "config"), { recursive: true, mode: 0o700 });
+      await writeFile(mcpConfig, agyMcpConfig(servers), { mode: 0o600 });
+
+      const env: Record<string, string> = {
+        PATH: opts.path ?? "/usr/bin:/bin",
+        HOME: opts.home,
+        LANG: "C.UTF-8",
+        SHELL: shell,
+        // Its own temporary files on the runner: the claim's private folder, never the runner's /tmp.
+        TMPDIR: opts.dir,
+        [RUNNER_CWD_ENV]: opts.cwd,
+        ...bridge.env,
+        GEMINI_API_KEY: proxy.key,
+        GOOGLE_GEMINI_BASE_URL: proxy.url,
+        // agy reads only "true" here: "1" leaves its updater on, which replaces its own binary in place.
+        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+        HTTPS_PROXY: NOWHERE,
+        HTTP_PROXY: NOWHERE,
+        NO_PROXY: "127.0.0.1,localhost",
+      };
+      const base = ["--model", `${opts.route.model}-${AGY_PANE_LEVEL}`, ...(opts.effort ? ["--effort", opts.effort] : [])];
+      return async (ask: PtyAsk): Promise<PtyProgram> => {
+        const last = ask.continue ? await agyLastConversation(opts.home, opts.cwd) : undefined;
+        const resume = agyResumeArgs(ask, last);
+        // A resumed conversation keeps the agent it began with: agy ignores --agent there and prints a warning above its
+        // first screen saying so.
+        return { file: opts.binary, args: [...(resume.length ? [] : ["--agent", AGY_PANE_AGENT]), ...base, ...resume], cwd: opts.cwd, env };
+      };
+    },
+  });
+  return {
+    ...pane,
+    host: pane.host,
+    ended: pane.ended,
+    // The agent file and the MCP config hold this claim's tokens: gone with the session.
+    stop: async () => {
+      await pane.stop();
+      await rm(agentFile, { force: true }).catch(() => undefined);
+      await rm(mcpConfig, { force: true }).catch(() => undefined);
+    },
+  };
+}

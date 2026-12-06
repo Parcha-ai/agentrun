@@ -209,9 +209,26 @@ export function containerSigns(root = "/"): string | undefined {
 export function egressVolumeArgs(name: string, user: string, deadline: string, labels: Record<string, string> = {}): string[] {
 	const [uid, gid] = user.split(":");
 	const args = ["volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", `o=size=1m,uid=${uid},gid=${gid},mode=0700`];
-	args.push("--label", `${EGRESS_LABEL}=${name}`, "--label", `${DEADLINE_LABEL}=${deadline}`);
-	for (const [key, value] of Object.entries(labels)) args.push("--label", `${key}=${value}`);
+	for (const [key, value] of Object.entries(egressVolumeLabels(name, deadline, labels))) args.push("--label", `${key}=${value}`);
 	return [...args, egressNameOf(name)];
+}
+
+/** The labels of computer `name`'s egress volume: its name (EGRESS_LABEL), its deadline and the given labels. */
+export function egressVolumeLabels(name: string, deadline: string, labels: Record<string, string> = {}): Record<string, string> {
+	return { [EGRESS_LABEL]: name, [DEADLINE_LABEL]: deadline, ...labels };
+}
+
+/**
+ * The computer's `--mount` of its egress volume, read-only. It carries the volume's labels as volume-labels, which
+ * Docker puts on the volume only when the run makes it: a docker run that lands after its create was cut off and its
+ * proxy and volume removed. That volume then carries the egress and run labels, so every delete and sweep that looks
+ * for the proxy's volume finds it, and one that failed is asked again. Docker reads a --mount as CSV, so a field
+ * holding a quote, a comma or a line break is quoted.
+ */
+export function egressMountArg(name: string, deadline: string, labels: Record<string, string> = {}): string {
+	const csv = (field: string) => (/[",\r\n]/.test(field) ? `"${field.replaceAll('"', '""')}"` : field);
+	const volumeLabels = Object.entries(egressVolumeLabels(name, deadline, labels)).map(([key, value]) => `volume-label=${key}=${value}`);
+	return ["type=volume", `src=${egressNameOf(name)}`, `dst=${EGRESS_MOUNT}`, "readonly", ...volumeLabels].map(csv).join(",");
 }
 
 export interface EgressRun {

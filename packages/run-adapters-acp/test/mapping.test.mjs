@@ -208,11 +208,17 @@ test("the proxy hook is given the session's booking, its tools' names and a halt
     return { env: { FAKE_PROXY_URL: 'http://127.0.0.1:1' }, close: async () => void (closed += 1) };
   };
   const tools = [tool('lookup', () => 'found'), tool('note', () => 'noted')];
-  const { session, io } = await openSession(t, recipe, { tools, options: { proxy } });
+  const booked = [];
+  const models = { beforeRequest: async (request) => (booked.push(['asked', request.turn]), { turn: request.turn }), afterRequest: async (usage, ticket) => void booked.push(['booked', ticket?.turn, usage.output]) };
+  const { session } = await openSession(t, recipe, { tools, models, options: { proxy } });
   await session.send('go');
   await until(() => fakeEvents(recipe).some((e) => e.type === 'prompt'), 'the prompt to reach the agent');
   assert.equal(asked.length, 1);
-  assert.equal(asked[0].models, io.models, "the runner's booking: the proxy asks it before each paid request and books each");
+  // The runner's booking: the proxy asks it before each paid request and books each on it (the adapter keeps the cap's
+  // cut of the turn's answer request as it passes, keptCapCuts).
+  const ticket = await asked[0].models.beforeRequest({ model: 'm', turn: 7 });
+  await asked[0].models.afterRequest({ input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, ticket);
+  assert.deepEqual(booked, [['asked', 7], ['booked', 7, 2]], "the runner's booking: the proxy asks it before each paid request and books each");
   assert.deepEqual(asked[0].tools, ['lookup', 'note']);
   assert.ok(fakeEvents(recipe).find((e) => e.type === 'start').env.includes('FAKE_PROXY_URL'));
   // What the proxy sees end the turn (a provider's content filter) ends the drive with its reason.

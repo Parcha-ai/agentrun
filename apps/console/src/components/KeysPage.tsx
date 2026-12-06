@@ -32,12 +32,25 @@ function checkLine(label: string, check: ToolKeyCheck | null | undefined): strin
   return `Not checked: ${check.reason}${check.at ? ` · ${when(check.at)}` : ""}`;
 }
 
+/** What a run's request last heard the key's provider say of it (`run_refusal`): the provider's words and when (its
+ *  status where it said no words: a 401 with no body), and what to do. A check costs nothing, so it cannot see an
+ *  account's credit, and it is made only when a key is saved: this is how a key the check accepted reads once its
+ *  account runs dry or the key is revoked. Null when no run has heard one. */
+function refusalLine(label: string, refusal: ToolKey["run_refusal"] | undefined): { said: string; todo: string } | null {
+  if (!refusal) return null;
+  const heard = `${label} refused a run's request on this key · ${when(refusal.at)}`;
+  return {
+    said: refusal.words.trim() ? `${heard}: ${refusal.words}` : `${heard}, with status ${refusal.status} and no message.`,
+    todo: refusal.kind === "no_credit" ? "Its account is out of credit: add credit, or replace the key." : "The key itself was refused: replace it.",
+  };
+}
+
 /** A saved field that no longer opens, said at its row. */
 const UNREADABLE = "can't be opened: paste it again";
 
 /** The keys page's groups, in order: the model providers' keys, then the tools'. `label` is the heading here, and how
  *  words elsewhere name the group ("Settings → Model keys"). */
-export const KEY_GROUPS = [{ kind: "model", label: "Model keys" }, { kind: "tool", label: "Tool keys" }] as const;
+export const KEY_GROUPS = [{ kind: "model", label: "Model keys" }, { kind: "tool", label: "Tool keys" }, { kind: "vault", label: "Vaults" }] as const;
 
 /** The word on a model key, said wherever the console asks for one: an OpenRouter key runs every model, Jev included. */
 export const KEY_ADVICE = "We recommend an OpenRouter key with a dollar cap and an expiration date. Do not share this key with anyone.";
@@ -77,7 +90,9 @@ export function KeysPage({ v2, onChange, writable, whyNot = "sign_in", plan, har
   const reenter = view.reenter;
   // The model providers' keys first, then the tools': a group with no key listed is left out, and a lone group needs no
   // heading.
-  const groups = KEY_GROUPS.map((g) => ({ ...g, keys: view.keys.filter((k) => (k.kind === "model") === (g.kind === "model")) })).filter((g) => g.keys.length);
+  // A server older than the vault row names no `vault` kind: each row goes in its own kind's group, and an unknown kind in Tool keys.
+  const groupOf = (kind: string) => (KEY_GROUPS.some((g) => g.kind === kind) ? kind : "tool");
+  const groups = KEY_GROUPS.map((g) => ({ ...g, keys: view.keys.filter((k) => groupOf(k.kind) === g.kind) })).filter((g) => g.keys.length);
   const row = (k: ToolKey) => (
     <KeyRow key={k.id} tool={k} writable={writable} again={!!reenter && k.fields.some((f) => f.stored_unreadable || reenter.fields.includes(f.name))}
       open={open?.id === k.id ? open.mode : null} problem={problem?.id === k.id ? problem : null}
@@ -155,6 +170,7 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
   // The fields this page may set: any not set in the environment, which wins.
   const own = k.fields.filter((f) => secretOf(f)?.source !== "env");
   const setCount = k.secrets.filter((s) => s.set).length;
+  const refusal = refusalLine(k.label, k.run_refusal);
   return (
     <li ref={row} className="border-b p-4 last:border-b-0">
       <div className="flex flex-wrap items-start gap-3">
@@ -166,12 +182,18 @@ function KeyRow({ tool: k, writable, again, open, problem, onOpen, onSave, onRem
             {again && <Chip tone="warning">enter again</Chip>}
           </p>
           <p className="mt-1.5 font-mono text-small text-muted-foreground">
-            {k.kind === "model" ? "Model provider" : `Unlocks ${k.unlocks.join(", ")}`}
+            {k.kind === "model" ? "Model provider" : k.kind === "vault" ? "Service account: no run is handed it; runs get only the values granted to them" : `Unlocks ${k.unlocks.join(", ")}`}
             {/* A key no harness reads (one only a decision provider uses) names no harnesses, not an empty list. */}
             {k.harnesses.length > 0 && <> · {k.harnesses.length === 1 ? "Harness" : "Harnesses"} {k.harnesses.map((h, i) => <span key={h}>{i ? ", " : ""}<HarnessName harness={h} /></span>)}{k.harnesses.length === 1 && " only"}</>}
           </p>
           {keyHelp(k.id)?.note && <p className="mt-1.5 text-small text-muted-foreground">{keyHelp(k.id)!.note}</p>}
           {checkLine(k.label, k.check) && <p className={`mt-1.5 text-small ${k.check?.state === "accepted" ? "text-success-text" : "text-muted-foreground"}`}>{checkLine(k.label, k.check)}</p>}
+          {refusal && k.run_refusal && (
+            <p role="status" className="mt-1.5 text-small text-warning-text">
+              {refusal.said} {refusal.todo}{" "}
+              <a href={`#/runs/${encodeURIComponent(k.run_refusal.run_id)}`} className="underline underline-offset-2">Open the run</a>
+            </p>
+          )}
           {/* Paste and Replace open the key's form (a key's fields go together); Remove asks to remove what is saved here.
               None while a form or a confirm is open. */}
           <ul className="mt-3 space-y-1.5">

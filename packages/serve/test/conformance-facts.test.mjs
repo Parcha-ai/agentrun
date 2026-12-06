@@ -19,8 +19,8 @@ test("steer false and rerunsStarted false rule out their cases, each with why", 
 });
 
 test("recoversCutAnswers rules out one output-limit case: above 0 the cut final answer, 0 the run going on from a cut", () => {
-  assert.deepEqual(Object.keys(factsRuleOut({ id: "a-cli", steer: true, recoversCutAnswers: 3 })), ["length-ends-failed"]);
-  assert.match(factsRuleOut({ id: "a-cli", steer: true, recoversCutAnswers: 3 })["length-ends-failed"], /up to 3 times in one turn/);
+  assert.deepEqual(Object.keys(factsRuleOut({ id: "a-cli", steer: true, recoversCutAnswers: 3 })), ["length-ends-completed"]);
+  assert.match(factsRuleOut({ id: "a-cli", steer: true, recoversCutAnswers: 3 })["length-ends-completed"], /up to 3 times in one turn/);
   assert.deepEqual(Object.keys(factsRuleOut({ id: "a-cli", steer: true, recoversCutAnswers: 0 })), ["length-mid-run"]);
 });
 
@@ -30,14 +30,23 @@ test("a harness that steers and reruns a started call has nothing ruled out", ()
 });
 test("claude-agent's own facts rule out the six cases: it steers mid-turn, so its steer cases run; its CLI resumes a cut answer itself, so a single cut never ends its run; it defers MCP tools behind its own tool search, so the host's tools_search and tools_call are not offered", () => {
   assert.equal(claudeFacts.steer, true);
-  assert.deepEqual(Object.keys(factsRuleOut(claudeFacts)).sort(), ["fault-restarts-bounded", "length-ends-failed", "meta-call-deny", "meta-call-park", "meta-search", "replay-safe-rerun"]);
+  assert.deepEqual(Object.keys(factsRuleOut(claudeFacts)).sort(), ["fault-restarts-bounded", "length-ends-completed", "meta-call-deny", "meta-call-park", "meta-search", "replay-safe-rerun"]);
   assert.match(factsRuleOut(claudeFacts)["meta-search"], /ownToolSearch/);
-  assert.match(factsRuleOut(claudeFacts)["length-ends-failed"], /up to 3 times in one turn/);
+  assert.match(factsRuleOut(claudeFacts)["length-ends-completed"], /up to 3 times in one turn/);
 });
 
 test("codex's own facts rule out the nine cases: it takes no message mid-turn; a cut ends its turn, so no later step of the turn follows one; it runs scripts in its own code mode, so the host's codemode is not offered", () => {
   assert.deepEqual(Object.keys(factsRuleOut(codexFacts)).sort(), ["fault-restarts-bounded", "length-mid-run", "meta-codemode-crash", "meta-codemode-park", "meta-codemode-stop", "replay-safe-rerun", "steer-mid-turn", "steer-origin", "steer-placed-crash"]);
   assert.match(factsRuleOut(codexFacts)["meta-codemode-park"], /ownCodemode/);
+});
+
+test("codex on a model it runs no code mode for (its adapter's ownCodemode false) runs the host's codemode cases: only its other six stay ruled out", async () => {
+  const { codexRunsCodeMode } = await import("@parcha/agentrun-harness-codex");
+  const { codexSubject, MODEL } = await import("./conformance-codex.mjs");
+  assert.equal(codexRunsCodeMode(MODEL), false, "the suite's Codex model is one Codex runs no code mode for");
+  assert.equal(codexSubject.ownCodemode, false, "the subject says so, from its adapter's answer for its model");
+  assert.deepEqual(Object.keys(factsRuleOut(codexFacts, codexSubject.ownCodemode)).sort(), ["fault-restarts-bounded", "length-mid-run", "replay-safe-rerun", "steer-mid-turn", "steer-origin", "steer-placed-crash"]);
+  assert.match(factsRuleOut(codexFacts, true)["meta-codemode-park"], /its own code mode on this model/);
 });
 
 test("a loop with no host tools over its tools skips their cases, saying so", () => {

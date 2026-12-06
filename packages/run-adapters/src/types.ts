@@ -41,6 +41,16 @@ export const HOST_RESULT_MAX_CHARS = 120_000;
 export const CONTENT_FILTERED = "content_filter: the model provider stopped this answer";
 
 /**
+ * The error codes a provider refuses an answer with on its safety policies, read the same way as a content-filter stop
+ * (CONTENT_FILTERED): OpenAI's `cyber_policy` and `bio_policy` (the two Codex 0.164's own client reads), on a Responses
+ * stream that ends `response.failed` (`response.error.code`) or on a 400's body (`error.code`). The provider's words with
+ * them tell the reader to apply for an access program of the provider's, so a run never ends in them. Every reader uses
+ * this list: a harness's model proxy (host/responses-end.ts) and a host that reads a run's end (agentrun-serve's
+ * content-filter.ts, from pi-ai's `<code>: <message>`).
+ */
+export const PROVIDER_REFUSAL_CODES: readonly string[] = Object.freeze(["cyber_policy", "bio_policy"]);
+
+/**
  * What a run on a person's ChatGPT plan ends with once the plan's limit is reached (its 429): the plan's own limit, never
  * the run's spend cap, so nothing here can raise it and nothing tries again. A harness's model proxy answers its client
  * these words (`ProviderPolicy.finalError`) and the harness halts the turn with them; a host shows them as they are.
@@ -154,6 +164,11 @@ export interface SessionWriter {
    *  effect's start and before the effect runs. A writer whose appends are durable already resolves at once. A wrapper
    *  passes it on (serialWriter): a writer without one is refused at the first effect that needs it. */
   sync(): Promise<void>;
+  /** The cut of a record's data before a native journal on this session names and writes it (NativeJournal): each string
+   *  in it as the store will keep it. A writer whose store cuts what it is handed (a run's own tool keys, cut from every
+   *  write of its journal) hands the same cut here, so a record kept as pieces is named by the text the store holds and
+   *  reads back under that name. Absent: records are written as they come. */
+  cut?(data: unknown): unknown;
 }
 
 /** What one session is. */
@@ -163,6 +178,16 @@ export interface SessionSpec {
   label: string;
   executionPath?: string;
   system: string[];
+  /** `system` may lose text from one claim to the next. A learning run's learned text is the case: the launch hook's host
+   *  judges it at each claim. A harness that would resend an earlier launch's system prompt on a resume sends this
+   *  claim's instead (claude-agent's `systemSnapshot: false`). */
+  systemEachClaim?: boolean;
+  /** Digests of the parts of `system` that a later claim may withdraw: what a learning run is given of its learned
+   *  corrections, which the launch hook's host judges at each claim. Absent when nothing in `system` can be withdrawn.
+   *  Some harnesses keep the system text a thread started with in the thread itself: Codex, and an ACP agent with no
+   *  system prompt of its own. Such a harness records these digests when it starts a thread, and starts a new thread
+   *  (`withdrawnSince`) when one of them is missing from this list. */
+  withdrawable?: readonly string[];
   /** Exactly these tools (a run's remote MCP tools among them, as host tools); the harness's own stay off. */
   tools: HostTool[];
   context: "fresh" | "fork";
@@ -180,16 +205,30 @@ export interface SessionSpec {
 }
 
 /** A paid model request, as the session is about to send it. */
+/** A harness's output share (a model proxy's ProviderPolicy.outputShare): how many of a turn's requests on its session's
+ *  model it may have in flight at once (`inFlight`), the least output each is sent with so a turn can still finish
+ *  (`least`), and the most (`most`: its own clamp, which stands for its model's ceiling where the host lists a lower
+ *  one). The cap asks each such request for its share of what the run has left (kernel/cap port.ts sharedOutput). */
+export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number };
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
    *  plus what the provider adds), undefined when it was not measured. */
   inputTokensMax?: number;
+  /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the model proxy's
+   *  `cachedAfter`): an expectation, never a bound. Absent: none expected. */
+  inputTokensCached?: number;
+  /** When that cache is no longer expected warm, in ms since the epoch (the earlier answer's read and CACHE_WARM_MS): a
+   *  host that admits the request later (a wait for room) prices it uncached from then. Absent: no expiry. */
+  inputTokensCachedUntil?: number;
   /** The most output tokens the request asks for, when its body says (the proxy's policy reads it). */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
    *  provider takes when it thinks (the proxy's policy says). Absent: 1,024. */
   outputTokensLeast?: number;
+  /** Its harness's output share (OutputShare), on a request on the session's own model. Absent: none. */
+  outputShare?: OutputShare;
   /** What it charges beside its tokens (a decision's per-request and per-image prices), in USD: held with them. */
   feeUsd?: number;
   /** A paid tool call, no model request (a web search's request, a monid call): held at `feeUsd` alone by the cap's tool
@@ -211,10 +250,12 @@ export interface ModelRequest {
    *  cost after its calls, Codex starts a call with its response open), so the call never waits on it (runBooking).
    *  Not written on its record. `reported`: what it is settled at is the provider's own figure for the call (its answer
    *  says what it charged), not a price this server set; written on its record, so a read of the booking can say how a
-   *  charge's figure was reached. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
+   *  charge's figure was reached. `on_model_key`: it was sent on the run's own model key (a fal job through the model
+   *  gateway on model_key), whose gateway bills that key for it: written on its record, so the run's usage marks its line
+   *  and leaves it out of the paid tools' figure. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
    *  that does not fit is held at what the cap has left when that holds the least (its admission's fitUsd says what was
    *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; least?: { usd: number; basis: string } };
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;
@@ -263,8 +304,12 @@ export interface ModelUsage {
   /** A request a crash cut off: it left, and no answer came back to this run. Its tokens are unknown (0 here) and its
    *  price is null; the provider may have billed it. */
   cut?: boolean;
-  /** A cut request its host held a figure for: booked at that hold (runner.ts CUT_AT_HOLD), the most it can have cost. */
+  /** A cut request its host held a figure for: booked at that hold (runner.ts CUT_AT_HOLD), the most it can have cost.
+   *  Also a request our side stopped part way and booked at its hold (runner.ts STOPPED_RULE, `atMost`). */
   atMostUsd?: number;
+  /** A request our side stopped part way, told with its end: the figure it was booked at by what streamed (runner.ts
+   *  STOPPED_RULE), its cost, an estimate below its hold. */
+  stoppedBookedUsd?: number;
   /** A paid step's hold given back unused (a workflow call node's, its effect never sent the paid request it held for):
    *  nothing was sent and nothing charged, at usd 0. Its record says so, so no reader takes it for a $0 charge or an
    *  unpriced one. */
@@ -276,6 +321,9 @@ export interface ModelUsage {
    *  id such as LiteLLM's `x-litellm-call-id`): what joins this booking to the provider's own log. A cut request has
    *  them only if its response had begun. */
   providerIds?: Record<string, string>;
+  /** The host of the deployment the response's gateway says served the request (LiteLLM's api_base, the model proxy's
+   *  `servedHostOf`): kept on its booking so a reader can say whose money it drew. */
+  servedHost?: string;
   /** A response its client stopped part way, its cost unknown, with what of it the client was sent (the model proxy's
    *  `stoppedAfterBytes`: its content's UTF-8 bytes where the policy reads it): the host counts it by what streamed
    *  (`Admission.stoppedUsd`), never more than its hold. */
@@ -299,6 +347,8 @@ export interface ModelPort {
   afterRequest(usage: ModelUsage, ticket?: ModelTicket, ended?: Ended): Promise<void>;
   /** Records the ids a paid request's response gave it, as its headers arrive and before its answer is read. */
   responded?(ids: Record<string, string>, ticket?: ModelTicket): Promise<void>;
+  /** Told once per request, as its stream first shows the model's output (ModelProxyHooks.began): a timing mark only. */
+  began?(ticket?: ModelTicket): void;
   /** A note its host has for the session's next main-model request (the spend cap's wrap-up), taken by this call; the
    *  session's model proxy adds it to that request's body (ModelProxyHooks.note). `request`: that request as its client
    *  sent it, measured before the note is placed (NoteRequest), so the host prices it as its admission will. */
@@ -315,7 +365,7 @@ export interface ModelPort {
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by. */
-export type NoteRequest = { inputTokensMax?: number; outputTokensAsked?: number; outputTokensLeast?: number };
+export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
@@ -387,6 +437,14 @@ export interface OwnCalls {
 }
 
 /** `tool`, a tool the adapter adds of its own, made the host's (SessionIO.hostTool). */
+/** Whether a thread started with the `withdrawable` digests `started` holds text this claim withdrew (`now`, this claim's
+ *  SessionSpec.withdrawable). A session with nothing to withdraw (`now` absent) never does. A thread with no record of its
+ *  digests (started by an earlier build) may hold any of them: it does when this claim offers none. */
+export function withdrawnSince(started: readonly string[] | undefined, now: readonly string[] | undefined): boolean {
+  if (now === undefined) return false;
+  return started === undefined ? now.length === 0 : started.some((digest) => !now.includes(digest));
+}
+
 export const hostedTool = (io: Pick<SessionIO, "hostTool">, tool: HostTool): HostTool => (io.hostTool ? io.hostTool(tool) : tool);
 
 /** A call as the host's gate is asked about it. */
@@ -487,10 +545,13 @@ export interface AdapterSession {
 
 /** The API a harness's model proxy speaks: what its provider, its keys and its catalog follow from. */
 export type Wire = "anthropic-messages" | "openai-responses";
-/** What a harness's facts say its model is reached on: a Wire of the host's proxy, or `plan`: none, its model is its
+/** A wire a harness's proxy speaks: a Wire, or `gemini-generate`, Google's Gemini API
+ *  (`/v1beta/models/<model>:streamGenerateContent`), which only a harness speaks, on serve's gateway alone. */
+export type ProxyWire = Wire | "gemini-generate";
+/** What a harness's facts say its model is reached on: a ProxyWire of the host's proxy, or `plan`: none, its model is its
  *  vendor's, billed to its owner's plan on the owner's own key (Cursor), so no request of it reaches a proxy of the host's
  *  and no provider, key or catalog of the host's is its. */
-export type HarnessWire = Wire | "plan";
+export type HarnessWire = ProxyWire | "plan";
 
 /** What a harness is, as its adapter states it: the host reads these and never branches on a harness's name. They
  *  describe the harness; none renames or reshapes what its model sees, and none turns its own built-ins, sandbox or
@@ -523,7 +584,8 @@ export interface AdapterFacts {
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
   /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host offers no
-   *  `codemode` of its own beside it. Absent: the host's codemode is offered. */
+   *  `codemode` of its own beside it, on every session its adapter's `ownCodemode` does not answer false for (Codex's
+   *  runs its code mode on some models only). Absent: the host's codemode is offered. */
   readonly ownCodemode?: true;
   /** It defers a run's MCP tools behind a tool search of its own (Claude Code's ToolSearch), so the host offers no
    *  `tools_search` or `tools_call` beside it. Absent: the host's are offered when a run's catalog tools are deferred. */
@@ -584,4 +646,10 @@ export interface AgentAdapter {
   check(spec: SessionSpec): string[];
   /** Opens the session, restoring it from `io.writer` when its key has records. */
   open(spec: SessionSpec, io: SessionIO): Promise<AdapterSession>;
+  /** Whether it runs this session's scripts itself, for a harness whose facts say it has a code mode of its own
+   *  (AdapterFacts.ownCodemode) that runs on some models only (Codex's: a model its catalog marks code-mode only). True:
+   *  the host offers no codemode of its own beside it; false: the host does, as on every harness with none. The same
+   *  answer for the same spec at every claim, as a harness whose tools are fixed at start keeps them. Absent: the facts
+   *  decide alone. */
+  ownCodemode?(spec: SessionSpec): boolean;
 }

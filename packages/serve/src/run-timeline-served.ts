@@ -10,6 +10,8 @@
 // row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
 import { CALL_RESULT_CHARS, scrubUrls, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
+import { originOf } from "./timeline/origin.js";
+import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { withDecisions } from "./decision-rows.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, secretsShown } from "./learning.js";
 import { withDroppedWork, withLearning } from "./learning-run.js";
@@ -22,7 +24,7 @@ import { launchOf } from "./handed-values.js";
 import { capNowOf } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
-import { readRun } from "./store-reads/runs.js";
+import { runKindAndState } from "./store-reads/runs.js";
 import { rowCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers } from "./store-reads/journal.js";
 import { FINAL_STATES, type Store } from "./store/store.js";
 
@@ -46,6 +48,9 @@ export type ServedTimelineDeps = {
 export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
+  // The snapshot makes the reads alone (timelineReadsAhead) and commits; the rows render after it, over the reads it kept
+  // (read-ahead.ts outsideSnapshot), so no transaction is open while a long run's rows render. A read it did not make
+  // builds them again inside one snapshot, said on a read_ahead_missed line (reader=timeline).
   // They are rendered under the run's cut, which is read before the snapshot and again after it (underCut): the cut only
   // grows, so a cut that is the same after holds every value saved before the rows were read. Its whole answers are kept
   // only while no run's text was forgotten since it began (servedSince: a purge it overtook).
@@ -55,7 +60,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
     const { values } = cut;
     // Each text cut once per held value set (rowCutsOnce): a reader that follows the run cuts only what an earlier read had not.
     const { redact, holds } = rowCutsOnce(store, runId, cut, since);
-    return { values, redact, ...(await store.snapshot(async (snapshot) => {
+    return { values, redact, ...(await outsideSnapshot(store, (snapshot) => timelineReadsAhead(snapshot, runId, context), async (snapshot) => {
       // The rows a person reads: each call that waited for approval in order (held, your approval, what came of it), its
       // arguments and the person's notes through the cut (run-view.ts withApprovalRows), as main's served Timeline read them.
       // A call asked before an end in the journal reads withdrawn in that end's words; a stopped or failed run's (states no
@@ -70,8 +75,9 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       // A run that ended is read settled, as its view reads it: nothing of it is in flight, so a request it left unanswered
       // is a cost unknown, never one still running; its usage row says its cost, never what it has cost so far.
       // Over is not final: an agentic run a person stopped is final in the store but reads running in its view (readRun: its
-      // turn is over, the run can go on), and its usage row says what it has cost so far there, so here too.
-      const view = await readRun(snapshot, runId, context);
+      // turn is over, the run can go on), and its usage row says what it has cost so far there, so here too. Its kind and
+      // state alone: the rows read no spend (a running run's is its whole journal's).
+      const view = await runKindAndState(snapshot, runId);
       // And every call still waiting once a stop is asked and not yet taken, as the run's view reads it (stopAsked).
       const final = run?.state === "stopped" || run?.state === "failed" ? run.state
         : stopAsked(view, run, await snapshot.commands(runId, 0)) ? "stopped" as const : undefined;
@@ -100,14 +106,14 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       const names = new Map<string, string | undefined>();
       for (const row of own) if (row.trigger && !names.has(row.trigger.id)) names.set(row.trigger.id, (await snapshot.triggers.get(row.trigger.id))?.name);
       return { run, own, end, dropped, names };
-    })) };
+    }, readAheadSaid("timeline", runId))) };
   });
   if (!read) return [];
   const { values, redact, run, own, end, dropped, names } = read;
   // An error row reads as the run's error does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
   // words, else no held value and no loopback address. Read after the snapshot, through the server's own handles (the
   // agent's sign-ins), which the snapshot's connection would hold up.
-  const workflow = (await readRun(store, runId, context))?.kind === "workflow";
+  const workflow = (await runKindAndState(store, runId))?.kind === "workflow";
   const words = await runErrorWordsOf(deps, store, runId, { workflow });
   if (words === "unreadable") return [];
   // The run's learning row (learning-run.ts withLearning, main's row): what the end held for the owner's OK read as the run's
@@ -123,6 +129,30 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
     if (said !== undefined && said !== shown(row.text!)) return { ...row, summary: said, text: said };
     return { ...row, ...(row.summary ? { summary: shown(row.summary) } : {}), ...(said !== undefined ? { text: said } : {}) };
   });
+}
+
+/** The reads servedTimelineRows' rows are built over, made in the snapshot: the run's row and its revision (its kind and
+ *  state, no spend), its journal (read once; runTimeline and wholeAnswers read it again by the same calls, which find it
+ *  kept), its command rows, its catalog's pins (runTimeline's runCatalog), its launch, its decisions, its learning end
+ *  and learning work, and each trigger its journal names (a firing's own origin, or a marker's). Reads and their decoding
+ *  alone: no row is rendered here. */
+async function timelineReadsAhead(store: Store, runId: string, context: Context): Promise<void> {
+  const run = await store.runs.get(runId);
+  const records = await journalRecords(store.readJournal(runId), context);
+  await runKindAndState(store, runId);
+  await store.commands(runId, 0);
+  await store.mcp.pin(runId);
+  if (run) await store.agents.revision(run.revisionId);
+  await launchOf(store, runId);
+  await decisionsOverStore(store, runId, context).catch(() => null);
+  await runLearningEnd(store, runId);
+  await learningChildrenOf(store.settings, runId);
+  const triggers = new Set<string>();
+  for (const entry of records.entries) {
+    const origin = originOf((entry.data as { origin?: unknown } | undefined)?.origin);
+    if (origin?.kind === "trigger") triggers.add(origin.trigger_id);
+  }
+  for (const id of triggers) await store.triggers.get(id);
 }
 
 /** A trigger's row as served: "<label> <its name>: <its first line>", the name on its trigger too, for a trigger that has

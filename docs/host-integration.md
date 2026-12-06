@@ -26,7 +26,7 @@ Merge these entries with the application's other dependencies and overrides, the
 
 ## Admit a workflow before running it
 
-Use `inspectWorkflow` to read structure and required capabilities without running authored code. `validateWorkflow` can execute JavaScript probes. Code nodes run with process privileges, so untrusted authors require isolation supplied by your application.
+Use `inspectWorkflow` to read structure and required capabilities without running authored code. `validateWorkflow` can execute JavaScript probes. Code nodes run with process privileges, so untrusted authors require isolation supplied by your application: pass `deps.runCode`, and the interpreter hands each code node to it instead of compiling it. `transformScript(source)` gives a node's function as one script for an engine of your own: a function of one string, the JSON of `{ state, ctx }`, that answers the JSON of a `TransformOutcome`, with the same shadowed globals and the same checks as the in-process executor. It uses only the language, so it runs in an isolated engine with no host objects (`@parcha/agentrun-serve` runs it in QuickJS compiled to WebAssembly).
 
 Keep approval separate from the candidate document. A workflow cannot grant itself permission to use a tool or change its own acceptance checks. When nodes name SOP sections, supply the complete source text through `deps.sop`. Each decision must receive every section it depends on.
 

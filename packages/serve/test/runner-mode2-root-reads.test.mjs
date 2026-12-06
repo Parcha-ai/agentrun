@@ -17,9 +17,9 @@
 // host other than this machine's loopback fails the test, so none reaches Archil.
 import assert from "node:assert/strict";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -414,8 +414,9 @@ test("pi's spec in Mode 2: the cleanup of a mint never heard of removes the run'
 });
 
 // Each resource is held the moment it exists: the CLI spec makes its harness folder after the computer is made, and a
-// mkdir that fails there (a file where the folder goes) still lets the computer go and removes the credential.
-test("the CLI spec (opencode) in Mode 2: its harness folder's mkdir failing after the computer is made lets the computer go once and removes the run's mount credential once", async (t) => {
+// mkdir that fails there (under an agent folder it may not write: a file where the folder goes is swept first) still lets
+// the computer go and removes the credential.
+test("the CLI spec (opencode) in Mode 2: its harness folder's mkdir failing after the computer is made lets the computer go once and removes the run's mount credential once", { skip: process.getuid?.() === 0 && "root writes in a read-only folder" }, async (t) => {
   let released = 0;
   const made = async (_launch, _store, given) => {
     await given.workspace.mountSpec();
@@ -424,14 +425,14 @@ test("the CLI spec (opencode) in Mode 2: its harness folder's mkdir failing afte
       await given.revokeMount?.();
     } };
   };
-  // A file where the harness folder goes: the mkdir under it fails.
+  // The agent's scratch folder read-only, and empty (so the rig still removes it): the run's scratch cannot be made in it.
   const blocked = async (dir) => {
-    const scratch = scratchFolder(dir, AGENT, RUN);
-    mkdirSync(scratch, { recursive: true });
-    writeFileSync(join(scratch, "harness"), "a file, not a folder");
+    const agent = dirname(scratchFolder(dir, AGENT, RUN));
+    mkdirSync(agent, { recursive: true });
+    chmodSync(agent, 0o555);
   };
   const { error, control, outbound } = await mode2Spec(t, { harness: "opencode", build: cliRunSpecFromLaunch, computer: made, prepare: blocked, fails: true });
-  assert.match(String(error.code ?? error.message), /EEXIST|ENOTDIR/, `the mkdir's own error: ${error.message}`);
+  assert.match(String(error.code ?? error.message), /EACCES/, `the mkdir's own error: ${error.message}`);
   assert.equal(released, 1, "the computer made for the run is let go, once");
   assert.deepEqual(deletesOf(control), [`DELETE ${DISK_PATH}/users/token?identifier=tok-1`], "the credential removed, once");
   assert.deepEqual(outbound, []);

@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { defersCatalog, type GateAnswer, type GateCall } from '@parcha/agentrun-kernel';
+import { type CapCut, defersCatalog, type GateAnswer, type GateCall } from '@parcha/agentrun-kernel';
 import type { ResultBudget } from '@parcha/agentrun-kernel/process';
 import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
 import {
@@ -195,6 +195,9 @@ export interface ClaudeCodeHarnessOptions {
   /** The host's verdict on whether the catalog tools are deferred (SessionSpec.deferCatalog), which turns the CLI's own
    *  tool search on or off; absent, the tools' names decide (claudeToolSearch). */
   deferCatalog?: boolean;
+  /** The cap's cut of the turn's last answer request (ModelTicket.capCut), when the run's cap limited its output: read at
+   *  a turn whose final answer is still cut, so its end says the cap cut it, never the model. */
+  capCut?: () => CapCut | undefined;
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
@@ -259,6 +262,11 @@ export interface ClaudeCodeHarnessOptions {
   streamIdleMs?: number;
   /** Appended to Claude Code's own system prompt (the `claude_code` preset). */
   instructions?: string;
+  /** Whether a resumed session sends the system prompt the CLI recorded at the session's start (`snapshot`). Default
+   *  true. False: every launch sends its own `instructions`, and the CLI records none. A host sets it to false when the
+   *  instructions may lose text between launches, and a recorded copy must not keep sending that text. A learning run is
+   *  one: the launch hook's host judges its learned text at each claim. */
+  systemSnapshot?: boolean;
   /** The provider credential, read per model request, in the Function. Default `gatewayCredential`. */
   credential?: () => Promise<string>;
   /** The Gateway's base URL. Default `gatewayUrl()`. */
@@ -909,7 +917,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             type: 'preset',
             preset: 'claude_code',
             append: [builtinsOn ? DRIVE_NOTE : webSearch ? WEB_SEARCH_NOTE : bridge.tools.length ? TOOLS_NOTE : NO_TOOLS_NOTE, skills ? SKILLS_NOTE : undefined, options.instructions, recovered].filter(Boolean).join('\n\n'),
-            snapshot: !recovered,
+            snapshot: !recovered && options.systemSnapshot !== false,
           },
           ...(store.hasSession ? { resume: sessionId } : { sessionId }),
           ...(options.maxTurns ? { maxTurns: options.maxTurns } : {}),
@@ -1052,7 +1060,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const stopSteering = steering();
           try {
             for (;;) {
-              const end = await nextTurnEnd();
+              const ended = await nextTurnEnd();
+              const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
+              const end = capCut ? { ...ended, capCut } : ended;
               transcript.endTurn(end);
               // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
               if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });

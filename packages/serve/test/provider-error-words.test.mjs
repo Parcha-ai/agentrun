@@ -1,9 +1,9 @@
 // A person sees serve's words, never a provider's raw text. A provider's error carrying a host path, a Docker engine's
 // JSON and a key-shaped string is driven through each site class at serve's own level (loopback fakes, no Docker, no
-// network): a run's failure words at its claim, a tool result that reports its computer's loss or its new one's failed
+// network): a run's failure words at its sandbox's start (the run's first tool call that uses it), a tool result that reports its computer's loss or its new one's failed
 // start, a run's end once its sandbox is lost past the claim's bound, a read of the run's folder on its Archil disk
 // (what the agent's file tools and the console's file routes read through), and the mount of that folder that Archil's
-// control API refuses at a Mode 2 start. None of the path, the JSON or the key reaches those words; the class's one
+// control API refuses at a Mode 2 sandbox's start. None of the path, the JSON or the key reaches those words; the class's one
 // fixed sentence does; and the provider's words are on exactly one runner log line, with the run's id and the site, the
 // key cut from it.
 import assert from "node:assert/strict";
@@ -25,6 +25,10 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
+/** A log that keeps `lines`, but the claim's step marks (step-marks.ts: a step's name and length, never a provider's
+ *  words): what is read here is what the provider said. */
+const saidTo = (lines) => (line) => void (/(?:^|\s)event=step(?:\s|$)/.test(line) || lines.push(line));
+
 /** A key-shaped dummy, built here so no literal of its shape is in the source. */
 const KEY = ["ghp_", "z".repeat(36)].join("");
 /** A host path (a box's own, not a person's home: the export's machine-path check refuses those in source). */
@@ -42,6 +46,8 @@ const SENTENCE = {
   down: (p) => `${p} couldn't be reached. Try again, or pick another place in Settings.`,
   machine: (p, kind) => `${p} refused the ${kind}, or no longer has it. Try again, and a new one starts.`,
   other: (p) => `${p} answered with an error. The server log has the details.`,
+  // This server's own build missing, never the provider's doing: the provider is named by the lead the site says it in.
+  daemon: (_p, kind) => `this server has no computerd build for it (the daemon every ${kind} computer runs); the server log says how to build or reinstall it, then try again.`,
 };
 
 /** One row per class, each told by its structure alone (the computer package's code), and an unknown one: a code that
@@ -52,6 +58,7 @@ const ROWS = [
   { name: "provider down or unreachable", cls: "down", error: (lead) => ({ code: "unreachable", message: RAW(lead) }) },
   { name: "machine refused or gone", cls: "machine", error: (lead) => ({ code: "not_found", message: RAW(lead) }) },
   { name: "other (the vendor's own failure)", cls: "other", error: (lead) => ({ code: "vendor", vendor: "docker", message: RAW(lead) }) },
+  { name: "this server's computerd build missing", cls: "daemon", error: (lead) => ({ code: "no_daemon", message: RAW(lead) }) },
   { name: "unknown", cls: "other", error: (lead) => ({ code: "invalid", message: RAW(lead) }) },
 ];
 
@@ -150,9 +157,11 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     spec,
     workspace: localWorkspace(root),
     check: { readBackOf, epoch: 3 },
-    log: (line) => void record.lines.push(line),
+    log: saidTo(record.lines),
     stopRun: async (words) => void record.stopped.push(words),
     ...(recreates === undefined ? {} : { recreates }),
+    // Each start is tried once: a provider not reached tried again is workspace-computer-launch-retry.test.mjs's.
+    launchRetry: { pausesMs: [], withinMs: 0, totalMs: 0 },
   });
   return { record, run };
 }
@@ -160,17 +169,24 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
 const STAT = ["files.stat", { path: "/workspace" }];
 /** One call of the computer's inside a tool call of the run's. */
 const inCall = (client, method, params) => bookedIn({ call: "toolu_1", pause: async () => {} }, () => client.call(method, params));
+/** The claim's sandbox started as the run's first tool call that uses it starts it: what that start throws, or
+ *  undefined. The claim itself makes none. */
+const firstStart = (answer) => bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()).then(() => undefined, (thrown) => thrown);
 
 // Each error's own words begin with a marker that names the row by its number, never its class, so no row's text tells
 // the classifier its class.
 for (const [n, row] of ROWS.entries()) {
-  test(`a claim whose provider fails (${row.name}) fails the run in serve's words: the ${atCapacity(row) ? "capacity" : row.cls} sentence, no path, JSON or key; the provider's words on one runner log line`, async () => {
+  test(`a claim whose provider fails (${row.name}) at its sandbox's first start fails the run in serve's words: the ${atCapacity(row) ? "capacity" : row.cls} sentence, no path, JSON or key; the provider's words on one runner log line`, async () => {
     const { record, run } = await claim();
     const lead = `claim-row${n}`;
     record.createFails = row.error(lead);
-    const error = await run().then(() => undefined, (thrown) => thrown);
-    assert.ok(error, "the claim fails");
+    const answer = await run();
+    assert.deepEqual(record.lines, [], "the claim asked the provider for nothing");
+    const error = await firstStart(answer);
+    assert.ok(error, "the first start fails");
     assert.equal(error.code, "computer_unavailable");
+    assert.equal(record.stopped.length, 1, "the run is stopped once");
+    assert.ok(record.stopped[0].includes(error.message.replace(/^computer_unavailable: /, "")), `the run ends in the same words: ${record.stopped[0]}`);
     if (atCapacity(row)) {
       assert.equal(error.message, `computer_unavailable: Docker could not start a sandbox computer: ${CAPACITY}.`);
       capacityOnly(error.message, "the run's failure words");
@@ -230,6 +246,8 @@ test("a call outside the run's tool calls (the owner's computer channel) gets th
   const { record, run } = await claim();
   const answer = await run();
   const client = answer.computer.computer.client;
+  // Made at the run's first tool call; a call outside one before that starts nothing.
+  assert.equal((await inCall(client, ...STAT)).ok, true);
   const why = "lost-outside";
   record.lostAnswer = { code: "gone", message: RAW(why) };
   record.lost.add("c1");
@@ -244,20 +262,21 @@ test("a call outside the run's tool calls (the owner's computer channel) gets th
 test("a provider error told by its text alone (the vendor's own code) reads its class from the one table: a Docker engine not running is down", async () => {
   const { record, run } = await claim();
   record.createFails = { code: "vendor", vendor: "docker", message: `Cannot connect to the Docker daemon at unix:///tmp/wsb/x/docker.sock. Is the docker daemon running? auth ${KEY}` };
-  const error = await run().then(() => undefined, (thrown) => thrown);
+  const error = await firstStart(await run());
   assert.ok(error);
   sayOnly(error.message, "down", "Docker", "sandbox", "the run's failure words");
   assert.equal(record.lines.filter((line) => line.startsWith("run run-1 claim: down: Cannot connect to the Docker daemon")).length, 1, JSON.stringify(record.lines));
 });
 
 /** One row per class for the run's disk (Archil), each told by its structure (an HTTP status, or the disk gone), and
- *  an unknown one: no status, text that names no class. */
+ *  an unknown one: no status, text that names no class. A 5xx or a status no class names is an answer Archil gave as an
+ *  error, and its words carry the status (`words`) in place of the class's sentence. */
 const DISK_ROWS = [
   { name: "key refused", cls: "key", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(401, "Unauthorized", RAW(lead)); }) },
   { name: "quota or billing", cls: "quota", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(429, "SlowDown", RAW(lead)); }) },
-  { name: "provider down or unreachable", cls: "down", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(503, "ServiceUnavailable", RAW(lead)); }) },
+  { name: "provider down or unreachable", cls: "down", words: "Archil answered with an error (HTTP 503). Try again in a minute. The server log has its answer.", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(503, "ServiceUnavailable", RAW(lead)); }) },
   { name: "disk gone", cls: "machine", fail: (disk, lead) => (disk.gone = { region: "aws-us-east-1", words: RAW(lead) }) },
-  { name: "other", cls: "other", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(400, "InvalidRequest", RAW(lead)); }) },
+  { name: "other", cls: "other", words: "Archil answered with an error (HTTP 400). The server log has its answer.", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(400, "InvalidRequest", RAW(lead)); }) },
   { name: "unknown", cls: "other", fail: (disk, lead) => (disk.getRange = async () => { throw new Error(RAW(lead)); }) },
 ];
 
@@ -275,17 +294,43 @@ for (const [n, row] of DISK_ROWS.entries()) {
     assert.ok(error, "the read fails");
     assert.equal(error.code, "UNAVAILABLE");
     assert.ok(error.message.startsWith(`read "notes.md": `), error.message);
-    sayOnly(error.message, row.cls, "Archil", "disk", "the read's error");
+    if (row.words === undefined) sayOnly(error.message, row.cls, "Archil", "disk", "the read's error");
+    else {
+      for (const leak of LEAKS) assert.ok(!error.message.includes(leak), `no ${JSON.stringify(leak)} in ${JSON.stringify(error.message)}`);
+      assert.equal(error.message, `read "notes.md": ${row.words}`);
+    }
     loggedOnce(lines, lead, "run-1", "files", row.cls, "the read");
   });
 }
+
+test("a create its provider fails for this server's missing computerd build ends the run in those words, never as the machine refused or gone; the provider's words, with its fix, on the claim's daemon line", async () => {
+  const { record, run } = await claim();
+  const said = "no daemon binary at /tmp/wsb/x/computerd-linux-amd64: run `pnpm --filter @parcha/agentrun-computer run build:daemon`";
+  record.createFails = { code: "no_daemon", message: said };
+  const error = await firstStart(await run());
+  assert.ok(error);
+  assert.equal(error.code, "computer_unavailable");
+  assert.equal(error.message, "Docker could not start a sandbox computer: this server has no computerd build for it (the daemon every sandbox computer runs); the server log says how to build or reinstall it, then try again.");
+  assert.deepEqual(record.lines.filter((line) => line.includes("no daemon binary")), [`run run-1 claim: daemon: ${said}`]);
+});
+
+test("the daemon class is read from code no_daemon alone, never from text; CLASS_CODE says it again as no_daemon", async () => {
+  const { CLASS_CODE, providerErrorClass, providerErrorWords, providerError, reworded } = await import("../dist/workspace/provider-error-words.js");
+  assert.equal(CLASS_CODE.daemon, "no_daemon");
+  const missing = { code: "no_daemon", message: "no daemon binary at /x/computerd: reinstall @parcha/agentrun-computer" };
+  for (const error of [missing, providerError(missing), reworded(providerError(missing), "again"), { code: CLASS_CODE.daemon, message: "" }]) assert.equal(providerErrorClass(error), "daemon", JSON.stringify(error));
+  assert.deepEqual(providerErrorWords(missing, { provider: "Archil", kind: "sandbox" }), { class: "daemon", words: SENTENCE.daemon("Archil", "sandbox") });
+  // The same words under another code are that code's class: the text names none.
+  assert.equal(providerErrorClass({ ...missing, code: "not_found" }), "machine");
+  assert.equal(providerErrorClass({ message: missing.message }), "other");
+});
 
 test("serve's own refusal at the claim passes as it is, never as a provider's 'other', and logs no provider line", async () => {
   // A spec the computer can't be made with is serve's own refusal (code computer_unavailable, as computerSpecOf throws
   // one): its words stand.
   const own = Object.assign(new Error("This agent's computer needs a network: pick one in Settings → Computers."), { code: "computer_unavailable" });
   const { record, run } = await claim({ spec: () => { throw own; } });
-  const error = await run().then(() => undefined, (thrown) => thrown);
+  const error = await firstStart(await run());
   assert.ok(error);
   assert.equal(error.code, "computer_unavailable");
   assert.match(error.message, /This agent's computer needs a network: pick one in Settings → Computers\./);
@@ -334,13 +379,15 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
     };
     const lines = [];
     const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
-    const error = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),
-      log: (line) => void lines.push(line),
-    }).then(() => undefined, (thrown) => thrown);
-    assert.ok(error, "the claim fails");
+      log: saidTo(lines),
+    });
+    assert.deepEqual(lines, [], "the claim asked Archil for no mount");
+    const error = await firstStart(answer);
+    assert.ok(error, "the first start fails");
     assert.deepEqual(created, [], "no computer was made without its mount");
     assert.equal(error.code, "computer_unavailable", `the claim's own failure, not Archil's: ${error.message}`);
     assert.ok(error.message.startsWith("E2B could not start a sandbox computer: the run's folder can't be mounted in it: "), error.message);

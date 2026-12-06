@@ -1,23 +1,23 @@
 // The public-host guard, injected: web holds no fetcher of its own that could reach a private address. A refusal is told
 // from a failure by its shape alone (isRefused): the guard throws an error whose `failure.code` is "refused".
-/** The guard's resolver and fetch (a test's fake network), and a signal that ends the fetch. */
+/** The guard's resolver and fetch, a signal that ends the fetch, and a check run before a redirect is followed. */
 export type GuardOptions = {
-  /** Every address a name resolves to; default the guard's own (the system resolver). */
+  /** Every address a name resolves to; default the system resolver. */
   lookup?: (host: string) => Promise<string[]>;
   /** The fetch the guard dials through; default the guard's own. */
   fetchImpl?: (url: URL, init: Record<string, unknown>) => Promise<Response>;
   signal?: AbortSignal;
+  /** Asked with each redirect's target after the guard passes it and before it is dialled; a throw ends the fetch. */
+  beforeRedirect?: (url: string) => void | Promise<void>;
 };
-/** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer; `cut` when
- *  the body is only its first bytes, up to the cap (asked with `cut`), the rest not read. */
+/** The answer that ended the redirects; `body` only for a 2xx text answer, `cut` when only its first bytes were read. */
 export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true };
-/** The guarded fetch: `maxBytes` its byte cap (the guard's default when not given); `cut`, a body over it answered as its
- *  first bytes (`cut` on the answer) where the guard would refuse it. A guard that reads no `cut` refuses it as before. */
+/** The guarded fetch. With `cut`, a body past `maxBytes` is answered as its first bytes; a guard that predates `cut`
+ *  refuses it instead. */
 export type PublicFetch = (url: string, options: GuardOptions & { maxBytes?: number; cut?: boolean }) => Promise<PublicAnswer>;
-/** An HTML page read as text: its title, its text (markdown), its links; `truncated` with `html_chars` (the page's whole
- *  length) when its HTML was cut before it was read (HTML_READ_CHARS), `converted: "text"` when its conversion to
- *  markdown ran out of time and the text is the page's plain text. */
-export type HtmlRead = { title: string; text: string; links: string[]; converted?: "markdown" | "text"; truncated?: true; html_chars?: number };
+/** An HTML page read as markdown. `truncated` and `html_chars` mark HTML cut before reading, `converted: "text"` a
+ *  conversion that timed out, `links_truncated` a reader that stopped resolving links at its caps. */
+export type HtmlRead = { title: string; text: string; links: string[]; links_truncated?: true; converted?: "markdown" | "text"; truncated?: true; html_chars?: number };
 /** The HTML reader the direct fetch hands an HTML page to; `signal` ends the read. */
 export type HtmlReader = (html: string, url: string, options: { signal?: AbortSignal }) => Promise<HtmlRead>;
 /** The guard's check of a URL's first hop with nothing sent: resolves when the guarded fetch would dial it, throws its
@@ -26,6 +26,5 @@ export type PublicCheck = (url: string, options: Pick<GuardOptions, "lookup" | "
 /** The guarded fetch, its check, and for an HTML page its reader (none: an HTML page's body is read as plain text). */
 export type Guard = { fetch: PublicFetch; check: PublicCheck; html?: HtmlReader };
 
-/** Whether `error` is the guard's refusal (a private, loopback, link-local or intranet address, a scheme other than
- *  http(s), a redirect to one): an error whose `failure.code` is "refused". */
+/** Whether `error` is the guard's refusal of a non-public address or a non-http(s) scheme, or a redirect to one. */
 export const isRefused = (error: unknown): boolean => (error as { failure?: { code?: unknown } } | null | undefined)?.failure?.code === "refused";

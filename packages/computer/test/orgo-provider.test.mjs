@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gunzipSync } from "node:zlib";
 import { kindOf, serves, sweep } from "../dist/index.js";
 import { API, fakeOrgoApi, fakeOrgoChannel, KEY, LABELS_PATH, ORGO_AUTOCUTSELS, selectionsOf, VNC, WORKSPACE } from "./fake-orgo.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -79,6 +80,15 @@ test("Orgo: the provider takes its key and workspace as options, reads no enviro
 	assert.equal(orgo.ENV, undefined, "the library names no environment variable");
 	assert.equal(orgo.fromEnv, undefined, "every setting is an option");
 	assert.deepEqual(api.requests, [], "building a provider calls nothing");
+});
+
+test("Orgo create with no daemon at daemonPath is no_daemon, naming the file and how this checkout builds it, before Orgo is called", async () => {
+	const daemonPath = join(dir, "computerd-never-built");
+	const { api, channel, provider } = setup({ daemonPath });
+	const made = await provider.create(SPEC, newRequest());
+	assert.equal(made.ok, false);
+	assert.deepEqual([made.error.code, made.error.message], ["no_daemon", `no daemon binary at ${daemonPath}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``]);
+	assert.deepEqual([api.requests, channel.calls], [[], []], "nothing asked of Orgo");
 });
 
 test("Orgo testConnection: one read of the workspace, which makes nothing; ok with the count; a refused key is unauthorized, in words without it", async () => {
@@ -179,7 +189,7 @@ test("Orgo create: the computer in the workspace, computerd uploaded and install
 	assert.ok(created.value.notes.some((note) => /Orgo's own network listens on 5900, 8231/.test(note)), JSON.stringify(created.value.notes));
 	const upload = channel.calls[0];
 	assert.match(upload.path, /^\/tmp\/agentrun-computerd-[0-9a-f]{16}$/);
-	assert.equal(upload.size, DAEMON_BYTES.length);
+	assert.deepEqual(gunzipSync(upload.bytes), DAEMON_BYTES, "the daemon's gzip, which install unpacks");
 	const x11 = channel.calls.find((call) => call.kind === "orgo-x11");
 	assert.equal(x11.argv.at(-1), "/tmp/.X11-unix/X99", "the path socket, which init's own network namespace still reaches");
 	const init = channel.boxes.get(record.id).init;
@@ -241,7 +251,7 @@ test("Orgo create: a computer Orgo answers creating is waited for until it runs;
 	assert.equal(channel.calls.find((call) => call.op === "start").how, "session");
 });
 
-test("Orgo create: each refusal deletes the computer and says why, never with the key: an install that fails, a sha256 that differs, no X path socket, a daemon that drifts, a probe that reaches out", async () => {
+test("Orgo create: each refusal deletes the computer and says why, never with the key: an install that fails, a sha256 that differs, no X path socket, a daemon that drifts, a gate that fails (a probe that reaches out is its tripwire's: orgo-network-gate.test.mjs)", async () => {
 	for (const [channelOptions, words] of [
 		[{ install: 5 }, /installing the daemon/],
 		[{ sha: "lie" }, /sha256/],
@@ -251,9 +261,7 @@ test("Orgo create: each refusal deletes the computer and says why, never with th
 		[{ box: { status: { Seccomp: "0" } } }, /daemon seccomp: declared 2/],
 		[{ box: { interfaces: ["lo", "eth0"] } }, /daemon network: declared its own \(lo alone\), read back lo, eth0/],
 		[{ box: { raised: ["tunl0"] } }, /brought up tunl0/],
-		[{ box: { reached: ["1.1.1.1:443"] } }, /1\.1\.1\.1:443/],
-		[{ box: { reached: ["127.0.0.1:8231"] } }, /127\.0\.0\.1:8231/],
-		[{ box: { interfaces: ["lo", "eth0"] } }, /daemon network: declared its own \(lo alone\), read back lo, eth0/],
+		[{ box: { routes: null } }, /network: declared none, and the routes could not be read/],
 	]) {
 		const { provider, api } = setup({}, { channel: channelOptions });
 		const created = await provider.create(SPEC, newRequest());
@@ -424,6 +432,30 @@ test("Orgo release delete: DELETE, then waits until Orgo no longer has it; a com
 	assert.equal((await fakes.provider.release({ id: foreign.id, name: "someone-elses-desktop" }, "delete")).error.code, "invalid");
 	assert.equal((await fakes.provider.release({ id: foreign.id, name: ref.name }, "delete")).error.code, "not_found");
 	assert.equal(foreign.deleted, false);
+});
+
+// Live (12-05, a bench's five computers deleted at once, three rounds): Orgo answered 500 "Failed to delete computer"
+// to 8 of the 14 DELETEs, and each of those 8 was still running afterwards, holding the workspace's memory until the
+// next create was refused 403 for it; one DELETE each then answered 200.
+test("Orgo release delete: a DELETE Orgo answers 5xx is tried again, and the computer is deleted; one that keeps failing fails as vendor after the tries", async () => {
+	let failing = 2;
+	const flaky = setup({}, { api: { deleteRefused: () => (failing-- > 0 ? { status: 500, error: "Failed to delete computer" } : undefined) } });
+	const { ref, record } = seeded(flaky);
+	assert.deepEqual(await flaky.provider.release(ref, "delete"), { ok: true, value: undefined });
+	assert.equal(record.deleted, true);
+	assert.equal(flaky.api.routes().filter((route) => route === `DELETE /computers/${ref.id}`).length, 3, "two 500s, then the DELETE that deleted it");
+	const broken = setup({}, { api: { deleteRefused: () => ({ status: 503, error: "Service Unavailable" }) } });
+	const stuck = seeded(broken);
+	const released = await broken.provider.release(stuck.ref, "delete");
+	assert.equal(released.ok, false);
+	assert.equal(released.error.code, "vendor", released.error.message);
+	assert.equal(broken.api.routes().filter((route) => route === `DELETE /computers/${stuck.ref.id}`).length, 5, "tried a bounded number of times");
+	assert.equal(stuck.record.deleted, false);
+	// A refusal is never sent again.
+	const refusing = setup({}, { api: { deleteRefused: () => ({ status: 403, error: "Forbidden" }) } });
+	const kept = seeded(refusing);
+	assert.equal((await refusing.provider.release(kept.ref, "delete")).error.code, "denied");
+	assert.equal(refusing.api.routes().filter((route) => route === `DELETE /computers/${kept.ref.id}`).length, 1);
 });
 
 test("Orgo is janitor-ended: the janitor's sweep deletes a computer past the deadline its name carries, with nothing run inside, and keeps one before it", async () => {

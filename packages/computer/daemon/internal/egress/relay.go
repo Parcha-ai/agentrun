@@ -25,12 +25,15 @@ const dialFor = 5 * time.Second
 // acceptPause is how long the relay waits after an accept fails for another reason than its close (too many files).
 const acceptPause = 50 * time.Millisecond
 
-// Env is the proxy variables for a relay listening on address: what every program init starts is told.
+// Env is the proxy variables for a relay listening on address: what every program init starts is told. Node's own
+// fetch (Corepack's download of pnpm or yarn, a script's fetch) reads them only with NODE_USE_ENV_PROXY set (Node 24,
+// 22.21); without it, it resolves the name itself, and a computer whose way out is this relay alone resolves nothing.
 func Env(address string) map[string]string {
 	proxy := "http://" + address
 	return map[string]string{
 		"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
 		"NO_PROXY": NoProxy, "no_proxy": NoProxy,
+		"NODE_USE_ENV_PROXY": "1",
 	}
 }
 

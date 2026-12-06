@@ -1,19 +1,23 @@
 // The synced folder's delta (src/sync-folder.ts) against a real computerd: each change made in the folder by a shell
 // in the computer (a write, a move, rm -rf, chmod, a symlink, a same-ms same-size rewrite, one in a push's own tick, a
 // new tree) lands on a fake sink exactly once, through the reads it should take (files.read up to 512 KiB, a tar.pull
-// above it and for a new tree). Run on a computerd on this host in a user namespace (sync-folder.test.mjs), and in a
+// above it and for a new tree); a file past SYNC_WINDOW_BYTES reaches a sink that takes pieces in pieces, byte for byte. Run on a computerd on this host in a user namespace (sync-folder.test.mjs), and in a
 // Docker computer (docker/sync-folder.docker.test.mjs).
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { FolderSync } from "../dist/index.js";
+import { MAX_CHUNK_BYTES } from "../dist/protocol.js";
 
 const RACY_MS = 1000;
 
-/** A sink that records each call, in order, a body as its text, or its length past 64 bytes. */
-export function fakeSink() {
+/** A sink that records each call, in order, a body as its text, or its length past 64 bytes. With `pieces`, it also
+ *  takes a file in pieces (putStream), recorded with its length and hash, and `largestPiece` is the largest it was given. */
+export function fakeSink({ pieces = false } = {}) {
 	const calls = [];
 	const done = { ok: true, value: undefined };
-	return {
+	const sink = {
 		calls,
+		largestPiece: 0,
 		async put(path, body) {
 			calls.push(["put", path, body.length > 64 ? `${body.length} bytes` : Buffer.from(body).toString()]);
 			return done;
@@ -31,7 +35,33 @@ export function fakeSink() {
 			return done;
 		},
 	};
+	if (pieces) {
+		sink.putStream = async (path, size, chunks) => {
+			const hash = createHash("sha256");
+			let length = 0;
+			for await (const chunk of chunks) {
+				sink.largestPiece = Math.max(sink.largestPiece, chunk.length);
+				hash.update(chunk);
+				length += chunk.length;
+			}
+			assert.equal(length, size, path);
+			calls.push(["putStream", path, `${length} bytes`, hash.digest("hex")]);
+			return done;
+		};
+	}
+	return sink;
 }
+
+/** The sha256 of what `seq 1 n` prints. */
+const seqHash = (n) => {
+	const hash = createHash("sha256");
+	for (let from = 1; from <= n; from += 100_000) {
+		const lines = [];
+		for (let i = from; i < Math.min(from + 100_000, n + 1); i++) lines.push(i);
+		hash.update(`${lines.join("\n")}\n`);
+	}
+	return hash.digest("hex");
+};
 
 /** The client with each read of bytes it is asked for recorded, by its path under root. */
 function counting(client, root, reads) {
@@ -194,6 +224,28 @@ export const CASES = [
 		},
 	},
 	{
+		name: "a file past the window, alone and in a new tree: each by tar.pull, to a sink that takes pieces in pieces of a chunk, byte for byte; a re-read of the same bytes puts nothing",
+		pieces: true,
+		setup: "true",
+		async run(folder) {
+			// 38,888,896 and 22,888,896 bytes: both past SYNC_WINDOW_BYTES.
+			await folder.sh("seq 1 5000000 > big.txt && mkdir t && seq 1 3000000 > t/big.txt && printf s > t/small");
+			assert.deepEqual(await folder.sync(10_000), { put: 3, mkdir: 0, removed: 0, meta: false });
+			assert.deepEqual(sorted(folder.sink.calls), [
+				["put", "t/small", "s"],
+				["putStream", "big.txt", "38888896 bytes", seqHash(5_000_000)],
+				["putStream", "t/big.txt", "22888896 bytes", seqHash(3_000_000)],
+			]);
+			assert.ok(folder.sink.largestPiece <= MAX_CHUNK_BYTES, `a piece of ${folder.sink.largestPiece} bytes`);
+			assert.deepEqual(sorted(folder.reads), [
+				["tar.pull", "big.txt"],
+				["tar.pull", "t"],
+			]);
+			assert.deepEqual(await folder.sync(10_000 + RACY_MS), { put: 0, mkdir: 0, removed: 0, meta: false }, "the racy re-read finds the same bytes");
+			assert.equal(folder.sink.calls.length, 3, "each change landed once");
+		},
+	},
+	{
 		// computerd runs under umask 077 where init on the exec path does (sync-folder.test.mjs starts it so): a mode the
 		// extraction took from the umask would be recorded as the folder's own and written to the sink with the next change.
 		name: "a push under any umask: a directory the tar names gets its own mode and one only a file's path names gets 0755, so the modes recorded are the user's alone",
@@ -214,7 +266,7 @@ export const CASES = [
  * are the defaults, OUT a path outside it),
  * then a FolderSync on a fake sink with its baseline taken; sync(now) syncs at the runner's time now and answers counts.
  */
-export async function folderOf(client, base, name, setup) {
+export async function folderOf(client, base, name, setup, { pieces = false } = {}) {
 	const root = `${base}/${name}`;
 	const sh = async (script) => {
 		const ran = await client.call("exec.run", { argv: ["sh", "-c", `umask 022 && cd "$1" && ${script}`, "sh", root], env: { OUT: `${root}.out` }, timeoutMs: 30_000 });
@@ -225,7 +277,7 @@ export async function folderOf(client, base, name, setup) {
 	const made = await client.call("exec.run", { argv: ["sh", "-c", 'rm -rf "$1" && mkdir -p "$1" && chmod 0755 "$1"', "sh", root], timeoutMs: 30_000 });
 	assert.equal(made.ok && made.value.exitCode, 0, JSON.stringify(made));
 	await sh(setup);
-	const sink = fakeSink();
+	const sink = fakeSink({ pieces });
 	const reads = [];
 	let clock = 0;
 	const engine = new FolderSync(counting(client, root, reads), sink, { root, now: () => clock });

@@ -1,0 +1,1721 @@
+// A pane (runner/pane-loop.ts): a run that is a person's Codex session, its loop on the runner, its commands in a
+// sandbox made when needed. Its threads outlive each claim in the journal; it parks when nothing uses it and an attach
+// wakes it; a stop ends it.
+//
+// The integration tests run the real runner and store with a stand-in app-server (fixtures/fake-codex-app-server.mjs)
+// and a stand-in sandbox: a computer client whose processes run on this machine. Nothing is rented or downloaded.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { EventEmitter } from "node:events";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { parse as parseToml } from "smol-toml";
+import { fileURLToPath } from "node:url";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { childLoops } = await import("../dist/runner/run-child-host.js");
+const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
+const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
+const { activityClock } = await import("../dist/runner/activity-clock.js");
+const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
+const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { paidPartsOverStore, viewOverStore } = await import("../dist/store-view.js");
+const { localFolderOf } = await import("../dist/workspace/local.js");
+const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { paidRequest } = await import("../dist/paid-calls.js");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { saveToolSettings } = await import("../dist/tool-plane.js");
+const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
+const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+const { archilControlFetch } = await import("./archil-control-fake.mjs");
+
+const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_AGY_ASKS = fileURLToPath(new URL("./fixtures/fake-agy-asks.mjs", import.meta.url));
+const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
+const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
+const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
+const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url));
+const SEAL_KEY = Buffer.alloc(32, 7);
+const RUN = "run-pane";
+
+const scratch = (t, name) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+const until = async (done, what, ms = 20_000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
+test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an agent whose computer is a sandbox", () => {
+  const on = { [CODEX_TUI_FLAG]: "1" };
+  assert.deepEqual(paneIssues({}, {}), [], "no pane asked");
+  assert.deepEqual(paneIssues({ pane: "codex" }, {}).map((i) => [i.field, i.reason]), [["pane", "not_allowed"]]);
+  assert.deepEqual(paneIssues({ pane: "codex" }, on), []);
+  assert.deepEqual(paneIssues({ pane: "cursor" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  assert.deepEqual(paneIssues({ pane: "codex", hold: true }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
+  assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");
+  assert.equal(paneOf({}, "sandbox"), undefined);
+});
+
+// A pane's session works in the agent's workspace, and its one budget is its cap, which every model request is judged by:
+// what its loop never applies is refused at the start in words, never taken and ignored.
+test("a pane start refuses what a pane never applies: uploads (file_ids), budgets beside the cap (limits), cap_pricing and ceiling_usd", () => {
+  const on = { [CODEX_TUI_FLAG]: "1" };
+  const refused = (body) => paneIssues({ pane: "codex", max_cost_usd: 5, ...body }, on).map((i) => [i.field, i.reason]);
+  assert.deepEqual(refused({ file_ids: ["file_1"] }), [["file_ids", "not_an_option"]], "an upload is never put in the agent's workspace");
+  assert.deepEqual(refused({ file_ids: [] }), [], "no file asked");
+  assert.deepEqual(refused({ limits: { time_usd: 1, other_usd: 2, allowances: [{ provider: "openrouter", usd: 2 }] } }), [["limits", "not_an_option"]], "allowances");
+  assert.deepEqual(refused({ limits: { time_usd: 4, other_usd: 1, rates: { openrouter: 1.5 } } }), [["limits", "not_an_option"]], "rates");
+  assert.deepEqual(refused({ cap_pricing: "expected" }), [["cap_pricing", "not_an_option"]]);
+  assert.deepEqual(refused({ ceiling_usd: 10 }), [["ceiling_usd", "not_an_option"]]);
+  assert.deepEqual(refused({}), [], "the cap alone");
+  for (const issue of paneIssues({ pane: "codex", file_ids: ["file_1"], limits: {}, cap_pricing: "expected", ceiling_usd: 10 }, on)) assert.ok(issue.fix, `${issue.field} says what to do`);
+  assert.deepEqual(paneIssues({ file_ids: ["file_1"], limits: {}, cap_pricing: "expected" }, on), [], "a run that is no pane is not judged here");
+});
+
+test("a pane's model goes where a Codex run's goes: on OpenRouter's key alone, OpenRouter's own Responses API, priced by its catalog entry", async () => {
+  const asked = [];
+  const price = () => 0.5;
+  const model = await paneModel({ provider: "openrouter", modelId: "openai/gpt-6.1-sol" }, undefined, { OPENROUTER_API_KEY: "or-test" }, async (named) => (asked.push(named), { price }));
+  assert.equal(new URL(model.origin).hostname, "openrouter.ai", "sent to OpenRouter itself, never through a translation");
+  assert.equal(model.model, "openai/gpt-6.1-sol");
+  assert.equal(await model.credential(), "or-test");
+  assert.equal(model.fetch, undefined, "no route translation in between");
+  assert.deepEqual(asked, ["openrouter/openai/gpt-6.1-sol"]);
+  assert.equal(model.price, price);
+  await assert.rejects(paneModel({ provider: "anthropic", modelId: "claude-sonnet-5-5" }, undefined, { OPENROUTER_API_KEY: "or-test" }, async () => ({ price })), /OpenAI models/, "a model Codex does not run is refused in providerFor's words");
+});
+
+test("a Codex pane on a host that reaches OpenAI only through OpenRouter runs an OpenAI model there, priced at OpenRouter's catalog price, with no OpenAI key asked for", async (t) => {
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
+  const env = { OPENROUTER_API_KEY: "or-test", AGENTRUN_HOME: scratch(t, "pane-model-or") };
+  const asked = [];
+  const route = async (named) => (asked.push(named), routeOf(named, env, "default", PI_WIRES));
+  for (const ref of ["openai/gpt-6.1-terra", undefined]) {
+    asked.length = 0;
+    const model = await paneModel(undefined, ref, env, route);
+    assert.equal(new URL(model.origin).hostname, "openrouter.ai");
+    assert.equal(model.model, "openai/gpt-6.1-terra");
+    assert.equal(await model.credential(), "or-test");
+    assert.deepEqual(asked, ["openrouter/openai/gpt-6.1-terra"], "priced as the model OpenRouter runs");
+    assert.equal(typeof model.price, "function");
+    assert.ok(model.price("openai/gpt-6.1-terra", { input: 1e6, output: 0, cacheRead: 0, cacheWrite: 0 }) > 0, "a priced model, never $0");
+  }
+});
+
+test("threads: what was mirrored is restored as it was; a partial last line waits for its end; a path that leaves sessions/ is never read or written", async (t) => {
+  const a = scratch(t, "pane-threads-a");
+  const files = join(a, "sessions", "2026", "11", "30");
+  mkdirSync(files, { recursive: true });
+  writeFileSync(join(files, "rollout-1.jsonl"), '{"n":1}\n{"n":2}\n{"par');
+  const pieces = [];
+  const sizes = new Map();
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  await mirrorThreads(a, sizes, put);
+  assert.deepEqual(pieces.map((p) => p.data), [{ path: "2026/11/30/rollout-1.jsonl", text: '{"n":1}\n{"n":2}\n' }]);
+  await mirrorThreads(a, sizes, put);
+  assert.equal(pieces.length, 1, "nothing new: nothing mirrored");
+  appendFileSync(join(files, "rollout-1.jsonl"), 'tial":3}\n');
+  await mirrorThreads(a, sizes, put);
+  assert.deepEqual(pieces.map((p) => p.data.text), ['{"n":1}\n{"n":2}\n', '{"partial":3}\n']);
+
+  const b = scratch(t, "pane-threads-b");
+  const restored = await restoreThreads(b, [...pieces, { kind: ROLLOUT, data: { path: "../escape.jsonl", text: "x\n" } }, { kind: "other", data: { path: "o.jsonl", text: "o\n" } }]);
+  assert.equal(readFileSync(join(b, "sessions", "2026", "11", "30", "rollout-1.jsonl"), "utf8"), '{"n":1}\n{"n":2}\n{"partial":3}\n');
+  assert.deepEqual([...restored], [["2026/11/30/rollout-1.jsonl", 30]]);
+  assert.throws(() => readFileSync(join(b, "escape.jsonl")), "a path out of sessions/ is never written");
+  // A restored home mirrors only what grows past what it was given.
+  const again = [];
+  await mirrorThreads(b, restored, async (path, text) => void again.push(text));
+  assert.deepEqual(again, []);
+});
+
+test("threads: a mirror journals the files that grew oldest-written first, so the journal's last piece is the conversation written last, whatever the names", async (t) => {
+  const home = scratch(t, "pane-threads-order");
+  const files = join(home, "sessions");
+  mkdirSync(files, { recursive: true });
+  // Both grow between two mirrors; a.jsonl, first by name, is the one written last.
+  writeFileSync(join(files, "z.jsonl"), '{"z":1}\n');
+  writeFileSync(join(files, "a.jsonl"), '{"a":1}\n');
+  const now = Date.now() / 1000;
+  utimesSync(join(files, "z.jsonl"), now - 20, now - 20);
+  utimesSync(join(files, "a.jsonl"), now - 10, now - 10);
+  const order = [];
+  const sizes = new Map();
+  await mirrorThreads(home, sizes, async (path) => void order.push(path));
+  assert.deepEqual(order, ["z.jsonl", "a.jsonl"], "the one written last, last");
+  appendFileSync(join(files, "a.jsonl"), '{"a":2}\n');
+  appendFileSync(join(files, "z.jsonl"), '{"z":2}\n');
+  utimesSync(join(files, "a.jsonl"), now - 5, now - 5);
+  utimesSync(join(files, "z.jsonl"), now, now);
+  await mirrorThreads(home, sizes, async (path) => void order.push(path));
+  assert.deepEqual(order.slice(2), ["a.jsonl", "z.jsonl"], "z written last this time: z last");
+});
+
+test("threads: the mirror reads, as the runner, only regular files beneath Codex's own sessions/: a link the CLI makes there (sessions/ itself moved aside for one, a file, a folder, a hard link) mirrors nothing it names", async (t) => {
+  // The CLI writes its home (pane-jail.ts) and the runner mirrors what it finds there: whatever the CLI links in would
+  // go to the journal and come back where the CLI reads it at the next claim.
+  const outside = scratch(t, "pane-threads-runner");
+  writeFileSync(join(outside, "rollout-secret.jsonl"), '{"runner":"secret"}\n');
+  mkdirSync(join(outside, "keys"));
+  writeFileSync(join(outside, "keys", "k.jsonl"), '{"runner":"key"}\n');
+  const home = scratch(t, "pane-threads-links");
+  const sessions = join(home, "sessions");
+  mkdirSync(join(sessions, "2026"), { recursive: true });
+  writeFileSync(join(sessions, "2026", "own.jsonl"), '{"own":1}\n');
+  const mirrored = async () => {
+    const out = [];
+    await mirrorThreads(home, new Map(), async (path, text) => void out.push({ path, text }));
+    return out;
+  };
+  assert.deepEqual(await mirrored(), [{ path: "2026/own.jsonl", text: '{"own":1}\n' }], "its own thread, mirrored");
+  symlinkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "file-link.jsonl"));
+  symlinkSync(join(outside, "keys"), join(sessions, "dir-link"));
+  linkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "hard.jsonl"));
+  assert.deepEqual((await mirrored()).map((m) => m.path), ["2026/own.jsonl"], "a linked file, a linked folder and a hard link: none read");
+  // A folder on the way that is a link (what a folder swapped mid-walk is): the handle's path is not the one looked up.
+  const via = join(scratch(t, "pane-threads-via"), "home-link");
+  symlinkSync(home, via);
+  const through = [];
+  await mirrorThreads(via, new Map(), async (path) => void through.push(path));
+  assert.deepEqual(through, [], "a file reached through a link on the way: none read");
+  renameSync(sessions, join(home, "moved"));
+  symlinkSync(outside, sessions);
+  assert.deepEqual(await mirrored(), [], "sessions/ itself a link: nothing read");
+});
+
+test("threads: on a host with no /proc/self/fd (macOS) a thread file is still read, and still only the one at its own path", async (t) => {
+  const outside = scratch(t, "pane-own-runner");
+  writeFileSync(join(outside, "secret.jsonl"), '{"runner":"secret"}\n');
+  // Its real path: a Mac's TMPDIR is under /var, a link to /private/var.
+  const home = realpathSync(scratch(t, "pane-own-home"));
+  writeFileSync(join(home, "own.jsonl"), '{"own":1}\n');
+  const noProc = (at) => ownGrowth(at, 0, false);
+  assert.equal((await noProc(join(home, "own.jsonl")))?.toString("utf8"), '{"own":1}\n', "its own thread, read without /proc");
+  symlinkSync(join(outside, "secret.jsonl"), join(home, "file-link.jsonl"));
+  assert.equal(await noProc(join(home, "file-link.jsonl")), undefined, "a link: not read");
+  linkSync(join(outside, "secret.jsonl"), join(home, "hard.jsonl"));
+  assert.equal(await noProc(join(home, "hard.jsonl")), undefined, "a hard link: not read");
+  const via = join(scratch(t, "pane-own-via"), "home-link");
+  symlinkSync(home, via);
+  assert.equal(await noProc(join(via, "own.jsonl")), undefined, "a file reached through a link on the way: not read");
+});
+
+test("threads: a draining mirror (after the session stopped) reads a file to its last whole line, however far past one read it grew; a tick reads once", async (t) => {
+  const home = scratch(t, "pane-threads-drain");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // 40 lines of 512 KiB: 20 MiB, past one read's 16 MiB; then half a line, which waits for its end.
+  const line = (n) => `{"n":${String(n).padStart(4, "0")},"pad":"${"y".repeat(512 * 1024 - 22)}"}\n`;
+  const whole = Array.from({ length: 40 }, (_, n) => line(n)).join("");
+  writeFileSync(join(home, "sessions", "rollout-drain.jsonl"), `${whole}{"half":`);
+  const tick = [];
+  await mirrorThreads(home, new Map(), async (path, text) => void tick.push(text));
+  assert.equal(tick.length, 1, "a tick reads once");
+  assert.ok(tick[0].length <= 16 * 1024 * 1024 && whole.startsWith(tick[0]), "a tick takes one read's whole lines, the rest left for the next");
+  const out = [];
+  await mirrorThreads(home, new Map(), async (path, text) => void out.push(text), { drain: true });
+  assert.equal(out.join(""), whole, "every whole line in one draining mirror, the half line left");
+});
+
+test("threads: a tick mirror reads each file once, so a live CLI that keeps a line's end just past it holds no tick", async (t) => {
+  const home = scratch(t, "pane-threads-tick");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // 20 MiB with no line's end but its first byte: every read is a full one whose last line's end is its first byte.
+  const file = join(home, "sessions", "rollout-live.jsonl");
+  writeFileSync(file, `\n${"a".repeat(20 * 1024 * 1024)}`);
+  const fd = openSync(file, "r+");
+  t.after(() => closeSync(fd));
+  let puts = 0;
+  // The CLI, live: each time the mirror takes a line, one more line's end just past it, in place.
+  const put = async () => {
+    puts += 1;
+    if (puts > 3) throw new Error("a tick mirror is still reading what a live CLI keeps writing");
+    writeSync(fd, "\n", puts);
+  };
+  await mirrorThreads(home, new Map(), put);
+  assert.equal(puts, 1, "one read of the file, one line mirrored; the rest waits for the next tick");
+});
+
+test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
+  const home = scratch(t, "pane-threads-long");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // Past 16 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
+  const long = `{"a":"${"x".repeat(16 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
+  const file = join(home, "sessions", "rollout-long.jsonl");
+  writeFileSync(file, long);
+  const sizes = new Map();
+  const pieces = [];
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  for (let pass = 0; pass < 3; pass++) await mirrorThreads(home, sizes, put);
+  appendFileSync(file, '{"after":1}\n');
+  for (let pass = 0; pass < 2; pass++) await mirrorThreads(home, sizes, put);
+  assert.ok(pieces.length >= 2, "the long line went in more than one piece");
+  assert.ok(pieces.every((p) => !p.data.text.includes("\uFFFD")), "no piece cut inside a character");
+  assert.equal(pieces.map((p) => p.data.text).join(""), `${long}{"after":1}\n`, "every byte, in order, the line after it too");
+  const back = scratch(t, "pane-threads-long-back");
+  await restoreThreads(back, pieces);
+  assert.ok(readFileSync(join(back, "sessions", "rollout-long.jsonl")).equals(readFileSync(file)), "restored byte for byte");
+});
+
+test("the shared sandbox: made once for every need, let go only once nothing has worked on the clock for its idle time, each user told; a failed make is made again at the next need", async () => {
+  const clock = activityClock();
+  let makes = 0;
+  const released = [];
+  let fail = false;
+  const box = sharedBox(async () => {
+    makes += 1;
+    if (fail) throw new Error("no box");
+    const n = makes;
+    return { client: { n }, codex: "/c", release: async () => void released.push(n) };
+  }, 60, clock);
+  const told = [];
+  const [one, two] = await Promise.all([box.get(() => told.push("a")), box.get(() => told.push("b"))]);
+  assert.equal(one, two);
+  assert.equal(makes, 1);
+  clock.work.start();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.deepEqual(released, [], "kept while a request is in flight");
+  clock.work.end(Date.now());
+  await until(() => released.length === 1, "let go once idle", 2_000);
+  assert.deepEqual(told.sort(), ["a", "b"]);
+  fail = true;
+  await assert.rejects(box.get(() => {}), /no box/);
+  fail = false;
+  const three = await box.get(() => {});
+  assert.equal(three.client.n, 3, "the failed make was not kept: the next need made one");
+  await box.drop("test");
+  assert.deepEqual(released, [1, 3]);
+});
+
+test("the shared sandbox: a need that comes while the last one is still being let go waits for its release before a new one is made, so the claim never has two at once", async () => {
+  // A pane's sandboxes are one claim's, at one epoch: a create while the last still holds the folder finds it held by a
+  // computer of its own epoch, which a create never forces off, and is refused.
+  const events = [];
+  let finish;
+  let makes = 0;
+  const box = sharedBox(async () => {
+    makes += 1;
+    const n = makes;
+    events.push(`make ${n}`);
+    return {
+      client: { n },
+      codex: "/c",
+      release: () => (events.push(`release ${n} begins`), n === 1 ? new Promise((resolve) => { finish = () => (events.push("release 1 ends"), resolve()); }) : Promise.resolve()),
+    };
+  }, 60_000, activityClock());
+  await box.get(() => {});
+  const dropping = box.drop("idle");
+  await until(() => finish !== undefined, "the first release began", 2_000);
+  const next = box.get(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(events, ["make 1", "release 1 begins"], "no sandbox is made while the last is being let go");
+  finish();
+  const two = await next;
+  await dropping;
+  assert.equal(two.client.n, 2);
+  assert.deepEqual(events, ["make 1", "release 1 begins", "release 1 ends", "make 2"]);
+  await box.drop("test");
+});
+
+test("the shared sandbox: a drop for one sandbox (`only`) lets it go while it is the current one, and the next need makes a new one; for one already let go it drops nothing", async () => {
+  let makes = 0;
+  const released = [];
+  const box = sharedBox(async () => {
+    makes += 1;
+    const n = makes;
+    return { client: { n }, codex: "/c", release: async () => void released.push(n) };
+  }, 60_000, activityClock());
+  const told = [];
+  const first = await box.get(() => told.push("gone"));
+  await box.drop("lost", first);
+  assert.deepEqual(released, [1], "the lost one let go");
+  assert.deepEqual(told, ["gone"], "its user told");
+  const second = await box.get(() => {});
+  assert.equal(second.client.n, 2, "the next need made a new one");
+  await box.drop("lost again", first);
+  assert.deepEqual(released, [1], "a loss of the one already let go drops nothing");
+  assert.equal(await box.get(() => {}), second, "the new one serves on");
+  await box.drop("test");
+  assert.deepEqual(released, [1, 2]);
+});
+
+test("a push through the session's sandbox is work on its clock from before it picks where to read until it ends: the sandbox's idle time passing under a slow copy lets nothing go; once the push ends, it goes at its idle time", async () => {
+  const clock = activityClock();
+  const released = [];
+  let live;
+  const box = sharedBox(async () => {
+    live = "box 1";
+    return { client: {}, codex: "/c", release: async () => void (live = undefined, released.push(1)) };
+  }, 40, clock);
+  await box.get(() => {});
+  let copied;
+  const read = async (held) => (await new Promise((resolve) => (copied = resolve)), { workspace: held, where: "copy" });
+  const pushFrom = pushThroughBox(() => clock, () => live, () => undefined, read);
+  const pushing = pushFrom(async (from) => (await new Promise((resolve) => setTimeout(resolve, 150)), { from, releasedBeforeItEnded: [...released] }));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(released, [], "kept while the push copies the workspace through it, past its idle time");
+  copied();
+  assert.deepEqual(await pushing, { from: { workspace: "box 1", where: "copy" }, releasedBeforeItEnded: [] }, "read through the live sandbox, kept until the push ended");
+  assert.equal(clock.busy(), false, "the push's work ended with it");
+  await until(() => released.length === 1, "let go at its idle time once the push ended", 2_000);
+  await assert.rejects(pushThroughBox(() => clock, () => undefined, () => undefined, read)(async () => { throw new Error("no push"); }), /no push/);
+  assert.equal(clock.busy(), false, "a push that threw ended its work too");
+  await box.drop("test");
+});
+
+test("a push while the last sandbox is still being let go waits for that release before it picks where to read: the disk, once its mount is gone, never a push queued behind the mount", async () => {
+  const events = [];
+  let finish;
+  const going = new Promise((resolve) => (finish = () => (events.push("release ends"), resolve())));
+  const pushFrom = pushThroughBox(() => activityClock(), () => undefined, () => going, async () => assert.fail("no sandbox is live"));
+  const pushing = pushFrom(async (from) => (events.push(`push from ${from === undefined ? "the disk" : "a sandbox"}`), "pushed"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(events, [], "nothing is pushed while the release runs");
+  finish();
+  assert.equal(await pushing, "pushed");
+  assert.deepEqual(events, ["release ends", "push from the disk"]);
+});
+
+/** A WebSocket's stand-in for the bridge: frames in by emit, out into `sent`. */
+const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, sent: [], send(frame) { this.sent.push(frame); }, close() { this.readyState = 3; this.emit("close"); } });
+
+test("the bridge: Codex's resume of an exec-server that went with its sandbox is closed with no sandbox made", async () => {
+  let asked = 0;
+  const box = { get: async () => (asked += 1, assert.fail("no sandbox for a resume")), drop: async () => {} };
+  const ws = fakeSocket();
+  bridgeConnection(ws, box, new Set(), { clock: activityClock() });
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "c", resumeSessionId: "s-1" } })));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ws.readyState, 3, "closed");
+  assert.equal(asked, 0);
+});
+
+test("the bridge sends the frames that came while a write was on its way in one write, in their order, work on the clock until each request is answered", async () => {
+  // Each process.write is a round trip to the sandbox (over E2B an HTTP request to envd).
+  const writes = [];
+  let release;
+  const answered = new Promise((resolve) => (release = resolve));
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.write") {
+        writes.push(Buffer.from(params.data, "base64").toString("utf8"));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { ok: true, value: {} };
+      }
+      if (method === "process.read") return answered.then(() => ({ ok: true, value: { data: Buffer.from('{"id":1,"result":{}}\n').toString("base64"), nextOffset: 21, exited: true } }));
+      return { ok: true, value: {} };
+    },
+  };
+  const counts = { busy: 0, idle: 0 };
+  const box = { get: async () => ({ client, codex: "/opt/codex" }), drop: async () => {} };
+  const clock = { work: { start: () => void (counts.busy += 1), end: () => void (counts.idle += 1) }, attach: { start() {}, end() {} } };
+  const ws = fakeSocket();
+  bridgeConnection(ws, box, new Set(), { clock });
+  for (const frame of ['{"id":1,"method":"initialize","params":{}}', "b2", "c3", "d4"]) ws.emit("message", Buffer.from(frame));
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.equal(writes.join(""), '{"id":1,"method":"initialize","params":{}}\nb2\nc3\nd4\n', "every frame, once, in order");
+  assert.ok(writes.length <= 2, `${writes.length} writes for 4 frames sent at once`);
+  assert.deepEqual(counts, { busy: 1, idle: 0 }, "busy while its request waits");
+  release();
+  await until(() => ws.sent.length === 1, "the answer relayed", 2_000);
+  assert.deepEqual(counts, { busy: 1, idle: 1 });
+});
+
+/** A sandbox's computer client whose processes run here (process.* and exec.run as the computer protocol has them). */
+function localSandbox() {
+  const procs = new Map();
+  let next = 0;
+  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") {
+        const id = `p${++next}`;
+        made.started.push(params.argv.slice(1).join(" "));
+        const child = spawn(process.execPath, [EXEC_SERVER], { stdio: ["pipe", "pipe", "ignore"] });
+        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
+        const wakeAll = () => p.waiters.splice(0).forEach((w) => w());
+        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wakeAll()));
+        child.on("exit", () => ((p.exited = true), wakeAll()));
+        procs.set(id, p);
+        return { ok: true, value: { id } };
+      }
+      const p = procs.get(params?.id);
+      if (method === "process.write") return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
+      if (method === "process.read") {
+        if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
+        const data = p.out.subarray(params.offset);
+        return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
+      }
+      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
+      return { ok: false, error: { code: "unknown_method", method } };
+    },
+  };
+  const computerForClaim = async (_claim, _store, deps) => {
+    made.count += 1;
+    // How the pane asked for it: a sandbox not started now is made at the run's first tool call of it
+    // (computer-for-claim.ts lazyLaunch), and a pane's commands come from its Codex session, never from a tool call.
+    made.startNow.push(deps.startNow === true);
+    // The folder the sandbox mounts.
+    made.workspaces.push(localFolderOf(deps.workspace));
+    // The provider settings it was made with (Archil's region among them in Mode 2).
+    made.settings.push(deps.settings);
+    // What the claim tells when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
+    made.lost.push(deps.onLost);
+    // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
+    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+  };
+  return { computerForClaim, made };
+}
+
+/** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096 } = {}) {
+  const dir = scratch(t, "pane-run");
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+  // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
+  const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
+  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
+  await setup?.(server);
+
+  const requests = [];
+  const gw = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    // Only the Responses requests count: something else on the machine may probe a new loopback port.
+    if (req.method !== "POST" || !req.url.endsWith("/responses")) return void res.writeHead(404).end();
+    requests.push(`${req.method} ${req.url} ${body.length}`);
+    // `answer(res, n)`: the test's own answer to the n-th request instead of the whole one below (false: the whole one).
+    if (answer && answer(res, requests.length) !== false) return;
+    const events = [
+      { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+      { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gw.close(resolve)));
+  const origin = `http://127.0.0.1:${gw.address().port}`;
+  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+
+  const sandbox = localSandbox();
+  const logged = [];
+  const host = {
+    // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
+    env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin, ...hostEnv },
+    data: dir,
+    journal: (claim) => store.journal(claim),
+    store,
+    sealKey: SEAL_KEY,
+    routeOf: async () => route,
+    computerForClaim: sandbox.computerForClaim,
+    computerDeps: {},
+    log: (line) => logged.push(line),
+    paneTimes: { idleMs, mirrorMs, ...(turnSettleMs !== undefined ? { turnSettleMs } : {}) },
+    paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL },
+    ...hosted,
+  };
+  // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
+  const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  const runner = startRunner({
+    store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    // `ownProcesses`: claimed as a server's runner claims (run-child-host.ts childLoops), where each run that does not stay
+    // in its runner is a process of its own; else the pane loop alone, in this process.
+    createLoop: ownProcesses
+      ? childLoops({ deps: host, isolation: { kind: "process", why: "a test's runner" }, log: host.log })
+      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
+  });
+  t.after(() => runner.close().catch(() => {}));
+  const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
+  return { server, store, sandbox, logged, requests, entries, runner, dir };
+}
+
+test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500, turnSettleMs: 100 });
+  const said = () => logged.join("\n");
+  const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
+  // The thread's lines as mirrored, in order, whatever the mirror's batches: the stand-in's count of what it found at
+  // start, then the agentrun MCP server's tools it listed.
+  const lines = async () => (await rollouts()).map((r) => r.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  // A pane has no messages of its own (they are its session's): its status is its session's, live or parked.
+  const view = () => viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  const status = async () => {
+    const now = await view();
+    return `${now.status}/${now.state}`;
+  };
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over"));
+  // Its session's first model request is its turn; once it settles, the pane is between turns, waiting on its person.
+  await until(async () => (await status()) === "working/idle", `a live pane reads between turns once its turn ends: ${await status()}`);
+  await until(async () => (await lines()).length === 2, `its first thread lines mirrored: ${said()}`);
+  assert.deepEqual((await rollouts()).map((r) => r.path), (await rollouts()).map(() => "2026/11/30/rollout-pane.jsonl"));
+  assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "a pane with no repository is given the agentrun MCP server for its web tools alone");
+  assert.match((await lines())[1].instructions, /^Code\.\n\n.*names no repository/s, "every thread is given its agent's instructions, then what the claim made of the repository");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
+  assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
+  assert.deepEqual(sandbox.made.startNow, [true], "the pane's sandbox is started when it is asked for, never left to a tool call of the run's");
+  assert.deepEqual(sandbox.made.workspaces, [join(dir, "disk", "agents", agentDirName("agent-1"), "workspace")], "the pane mounts its agent's workspace, not its run's folder");
+  assert.notEqual(sandbox.made.workspaces[0], runFolder(dir, "agent-1", RUN));
+  assert.equal(sandbox.made.released, 1, "the park let it go");
+  assert.equal(requests.length, 1, `its model request reached the run's model: ${requests.join(" | ")} ${said()}`);
+  const parked = await server.runs.get(RUN);
+  assert.ok(parked.costUsd > 0, `the session's model request was booked: ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => e.data))} ${said()}`);
+  const kinds = (await entries()).map((e) => e.kind);
+  assert.deepEqual(kinds.filter((k) => k.startsWith("runner.")), ["runner.request", "runner.turn"]);
+  assert.equal(await status(), "input_required/idle", "a parked pane waits for its person to attach");
+  // Its cost is its booking (it has no usage row of its own: its turns are its session's), as its end's will be.
+  assert.equal((await view()).cost.usd, parked.costUsd, "a parked pane reads the cost it booked");
+
+  // An attach wakes it: a new claim, its home restored from the journal (the stand-in counts the lines it found).
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 });
+  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
+  await until(async () => (await lines()).length === 4, `the woken session's lines mirrored: ${said()}`);
+  assert.deepEqual((await lines()).slice(2).map((line) => line.seen ?? line.mcp), [2, ["web_fetch", "web_search"]], "the woken session found its thread as it was");
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now.runner === null && now;
+  }, `the stop ends the pane: ${said()}`);
+  assert.deepEqual([row.outcome, row.summary], ["cancelled", "stopped by a person"], "a pane takes no message that could reopen it: its stop ends it for good");
+  assert.equal(await status(), "cancelled/idle", "a stopped pane reads as a stopped run does");
+  assert.ok(row.costUsd > parked.costUsd, "the woken claim's request booked on the same run");
+  assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
+  const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
+  assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
+  const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(async () => (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) !== undefined, `the pane is handed over: ${said()}`);
+  assert.match(said(), /codex-attach: pane_isolation: none \(gate: a pane's CLI must signal its own processes and no other.*nothing ran\)/, said());
+  assert.notEqual((await server.runs.get(RUN)).state, "failed");
+
+  // A jail that fails for anything else (here a layer, on a host that has the tiers) fails the pane: it never runs bare.
+  const broken = join(scratch(t, "pane-broken-jail"), "jail");
+  writeFileSync(broken, `#!/bin/sh\necho "agentrun-jail: files: landlock_add_rule /opt: permission denied; nothing ran" >&2\nexit 126\n`, { mode: 0o755 });
+  const failing = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: broken } } });
+  await until(async () => (await failing.server.runs.get(RUN)).state === "failed", `the pane fails: ${failing.logged.join("\n")}`);
+  assert.match((await failing.server.runs.get(RUN)).summary, /the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule/);
+  // Said in the runner's log too, with why, not only on the run's row.
+  assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
+  assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
+
+  const jailed = await paneRun(t, {});
+  await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
+  assert.match(jailed.logged.join("\n"), /codex-attach: pane_isolation: B\b/);
+});
+
+test("a mirror whose journal write failed is tried again at the next tick: the thread's lines land once, none lost or doubled", { timeout: 120_000 }, async (t) => {
+  let failed = 0;
+  // The first write of a thread's lines refused, as a store's blip would; every other write goes through.
+  const journalOf = (real) => new Proxy(real, {
+    get(target, key) {
+      if (key === "commit") {
+        return async (batches, ...rest) => {
+          if (failed === 0 && batches.flat().some((w) => w.type === "entry" && w.value.kind === ROLLOUT)) {
+            failed += 1;
+            throw new Error("the store refused the write");
+          }
+          return target.commit(batches, ...rest);
+        };
+      }
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const { server, entries, logged } = await paneRun(t, { journalOf });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  await until(async () => (await lines()).length === 2, `the thread's lines mirrored after the failed write: ${said()}`);
+  assert.equal(failed, 1, "one write was refused");
+  assert.match(said(), /its session files could not be mirrored: the store refused the write/);
+  assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "each line once, in order");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a pane's sandbox found lost is let go, so the session's next need makes a new one rather than every command answering the loss; a loss told again for the one let go drops nothing", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged } = await paneRun(t);
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  assert.equal(typeof sandbox.made.lost[0], "function", "the pane's claim is told of a loss");
+  sandbox.made.lost[0]("the sandbox was lost");
+  await until(() => sandbox.made.released === 1, `the lost sandbox let go: ${said()}`);
+  assert.match(said(), /the sandbox goes \(it was lost: the sandbox was lost\)/);
+  sandbox.made.lost[0]("the sandbox was lost");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(sandbox.made.released, 1, "a loss told again for the one already let go drops nothing");
+  assert.equal((await server.runs.get(RUN)).state, "running", "the pane goes on");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a stop closes the session's attached clients as the run ends, with a close frame that says so: a TLS edge in between passes a frame on at once, where it may hold a bare TCP close for seconds", { timeout: 120_000 }, async (t) => {
+  const { WebSocket } = await import("ws");
+  const { server, logged } = await paneRun(t);
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  const ws = new WebSocket(`ws://127.0.0.1:${handover.port}`, { headers: { authorization: `Bearer ${handover.token}` } });
+  await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+  const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve({ code, reason: String(reason) })));
+  await sendCommand(server, RUN, { kind: "stop" });
+  assert.deepEqual(await closed, { code: 1000, reason: "the run ended" }, `told in a close frame, not dropped (1006): ${said()}`);
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a Claude Code pane on the same loop: its CLI started by a person's terminal, its conversation mirrored into the run's journal; parked, an attach wakes it and the next terminal goes on with that conversation, restored", { timeout: 120_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
+  const { server, logged, entries } = await paneRun(t, {
+    idleMs: 1_500,
+    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+    hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
+  });
+  const said = () => logged.join("\n");
+  const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
+  /** A person's terminal on the pane's hand-over until `seen` is on its screen; then Ctrl-]. */
+  const terminal = async (handover, hello, seen) => {
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    assert.equal((await done).left, "escape");
+    return found;
+  };
+
+  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+  const [, id] = await terminal(first, { pty: "new" }, /NEW (conv-\d+)/);
+  await until(async () => (await rollouts()).some((r) => r.path === `${id}.jsonl`), `its conversation mirrored: ${said()}`);
+  const mirrored = (await rollouts()).filter((r) => r.path === `${id}.jsonl`).map((r) => r.text).join("");
+  assert.deepEqual(JSON.parse(mirrored), { seen: 0, model: "claude-sonnet-5-5" }, "the conversation's file as the CLI wrote it, on the run's model");
+  assert.ok((await rollouts()).every((r) => !r.path.includes("/")), "only the working directory's conversations, at the folder's top");
+
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "claude"), undefined, "a parked pane hands over no session");
+
+  // An attach wakes it; the terminal with none named goes on with the conversation, its file restored from the journal.
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "claude", { waitMs: 30_000 });
+  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
+  const [, again, lines] = await terminal(woken, {}, /RESUMED (conv-\d+) LINES (\d+)/);
+  assert.equal(again, id, "the conversation the person had");
+  assert.equal(lines, "2", "its file restored as it was, then gone on with");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+for (const [given, bound, why] of [
+  [undefined, "32000", "none set: the pane's own bound"],
+  ["8000", "8000", "a lower one set wins"],
+  ["64000", "32000", "a higher one set is held to the pane's"],
+  ["many", "32000", "one that is no number is not read"],
+]) {
+  test(`a Claude Code pane's CLI asks for at most 32000 output tokens a request (CLAUDE_CODE_MAX_OUTPUT_TOKENS), so each request's hold on the run's cap is at most that much output: ${why}`, { timeout: 120_000 }, async (t) => {
+    const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+    const { WebSocket } = await import("ws");
+    const anthropic = { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" };
+    const { server, logged } = await paneRun(t, {
+      launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+      hosted: { routeOf: async () => anthropic, paneClaude: { binary: FAKE_CLAUDE } },
+      ...(given === undefined ? {} : { hostEnv: { CLAUDE_CODE_MAX_OUTPUT_TOKENS: given } }),
+    });
+    const said = () => logged.join("\n");
+    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+    const [, told] = await until(() => /NEW conv-\d+ OUTPUT (\S+)/.exec(screen.written), `the CLI's start on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    await done;
+    assert.equal(told, bound, `the CLI's CLAUDE_CODE_MAX_OUTPUT_TOKENS, ${given ?? "none"} set`);
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
+
+test("an agy pane on the same loop: its conversation's state (its files under agy's home, not its -shm) kept in the run's journal; parked, an attach wakes it on a home rebuilt from the journal and the next terminal goes on with that conversation", { timeout: 120_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const { PANE_STATE } = await import("../dist/runner/pane-drivers.js");
+  const { agyModels } = await import("../dist/harness-agy.js");
+  const { MODEL_PROVIDER } = await import("../dist/model.js");
+  const [model] = agyModels();
+  assert.ok(model, "the ACP package lists agy's models");
+  // The agent has an MCP server of its own (calc): the pane serves it, and agy connects it beside the session's.
+  const { revised } = await agentMcp(t);
+  const { server, logged, entries, dir } = await paneRun(t, {
+    idleMs: 1_500,
+    revised,
+    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
+    hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
+  const terminal = async (handover, hello, seen) => {
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    assert.equal((await done).left, "escape");
+    return found;
+  };
+
+  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  const [, id, servers] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP (\S+)/);
+  assert.equal(servers, ["agentrun", SANDBOX_MCP, "calc"].sort().join(","), "agy's own MCP config names the session's servers and the agent's own, which it connects at its start");
+  const kept = async () => JSON.stringify(await states());
+  await until(async () => (await kept()).includes(`conversations/${id}.db`) && (await kept()).includes(`brain/${id}/plan.md`), `its conversation's state kept: ${said()}`);
+  assert.ok(!(await kept()).includes(".db-shm"), "a database's shared memory is never kept");
+  assert.ok((await kept()).includes("last_conversations.json"), "nor is which conversation was last lost");
+
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "agy"), undefined, "a parked pane hands over no session");
+  // Each claim's home is its own, fresh (pane-loop.ts): the next one's is rebuilt from the journal alone. Its working
+  // directory goes too, as on another runner.
+  rmSync(join(dir, "pane-agy"), { recursive: true, force: true });
+
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
+  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
+  const [, again, bytes, brain] = await terminal(woken, {}, /RESUMED (\S+) BYTES (\d+) BRAIN (\w+)/);
+  assert.equal(again, id, "the conversation the person had");
+  assert.equal(bytes, "71000", "its file restored as it was, then gone on with");
+  assert.equal(brain, "yes", "its brain folder restored with it");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("an agy pane on OpenRouter (no model gateway), its model named as the start names it: each answer is booked at its price, so the run's $2 cap keeps letting it ask", { timeout: 120_000 }, async (t) => {
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  // OpenRouter, in this process: the route's translation (gemini-chat-fetch.ts) asks its chat completions here.
+  const asked = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    asked.push(JSON.parse(String(init.body)).model);
+    const chunks = [
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100 } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  // agy starts when a terminal attaches: its screen says what each turn was answered.
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  let ended;
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 }).then((r) => (ended = r));
+  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written) || ended, "both turns asked").catch((error) => assert.fail(`${error.message}: ${JSON.stringify(screen.written)} ${said()}`));
+  assert.equal(ended, undefined, `the terminal ended: ${JSON.stringify(ended)} ${JSON.stringify(screen.written)} ${said()}`);
+  input(Buffer.from([0x1d]));
+  await done;
+  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+  assert.match(screen.written, /ASKED 200 one\r/, "the first turn answered");
+  assert.match(screen.written, /ASKED AGAIN 200 one\r/, `the second turn answered, not refused for the cap: ${JSON.stringify(screen.written)}`);
+  await until(async () => (await turns()).length >= 2, `two answers booked: ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request refused for the cap");
+  const booked = await turns();
+  assert.equal(booked.length, 2, JSON.stringify(booked));
+  // Gemini 4 Neon at Google's list price, which OpenRouter bills: $3 in, $15 out per million tokens.
+  for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
+  assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
+});
+
+test("a live pane's run reads working while its turn works and between turns once it ends, for a codex pane and an agy pane", { timeout: 120_000 }, async (t) => {
+  const statusOf = async (server) => {
+    const now = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    return `${now.status}/${now.state}`;
+  };
+
+  // Codex: its session's first model request is held until the test lets it answer.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const codex = await paneRun(t, { turnSettleMs: 200, answer: (res, n) => (n === 1 ? (void held.then(() => res.writeHead(500).end()), true) : false) });
+  await until(() => readAgentAttach(codex.server, SEAL_KEY, RUN, "codex"), `the codex session handed over: ${codex.logged.join("\n")}`);
+  await until(() => codex.requests.length === 1, "its model request is in flight");
+  assert.equal(await until(async () => ((await statusOf(codex.server)) === "working/working" ? "working/working" : undefined), "working mid-turn", 5_000).catch(async () => statusOf(codex.server)), "working/working", "a codex pane mid-turn reads working");
+  release();
+  assert.equal(await until(async () => ((await statusOf(codex.server)) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf(codex.server)), "working/idle", "the turn's end reaches the run: between turns");
+});
+
+test("an agy pane's run reads working while its turn asks its model and between turns once it ends", { timeout: 120_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let asked = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    if (++asked === 1) await held;
+    const chunks = [
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 20, completion_tokens: 1, total_tokens: 21 } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const { server, logged } = await paneRun(t, {
+    turnSettleMs: 200,
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  const statusOf = async () => {
+    const now = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    return `${now.status}/${now.state}`;
+  };
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  assert.equal(await statusOf(), "working/idle", "a live pane nobody has asked anything reads between turns");
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await until(() => asked === 1, `agy asked its model: ${JSON.stringify(screen.written)} ${said()}`);
+  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "working mid-turn", 5_000).catch(async () => statusOf()), "working/working", "an agy pane mid-turn reads working");
+  release();
+  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written), `both turns answered: ${JSON.stringify(screen.written)}`);
+  assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "between turns").catch(async () => statusOf()), "working/idle", "the turn's end reaches the run: between turns");
+  input(Buffer.from([0x1d]));
+  await done;
+});
+
+test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
+  const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
+  const envs = [];
+  const { logged, entries } = await paneRun(t, { launched: { plane }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
+  assert.equal(envs.length, 1);
+  assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), plane, "the launch's plane is the web tools' env's");
+});
+
+test("a pane's web tools get the web keys saved in Settings, as a headless run's web tools do", { timeout: 120_000 }, async (t) => {
+  const envs = [];
+  const setup = async (server) => {
+    await putSealedKey(server, SEAL_KEY, "FIRECRAWL_API_KEY", "fc-saved-not-a-secret");
+    await putSealedKey(server, SEAL_KEY, "PARALLEL_API_KEY", "parallel-saved-not-a-secret");
+  };
+  const { logged, entries } = await paneRun(t, { setup, launched: { plane: { web_search: "parallel", web_fetch: "firecrawl" } }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
+  assert.equal(envs.length, 1);
+  assert.equal(envs[0].FIRECRAWL_API_KEY, "fc-saved-not-a-secret", "the Firecrawl key saved in Settings reaches web_search and web_fetch");
+  assert.equal(envs[0].PARALLEL_API_KEY, "parallel-saved-not-a-secret", "and Parallel's, where the plane hands it a tool, as a headless claim lays it");
+  assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), { web_search: "parallel", web_fetch: "firecrawl" });
+});
+
+/** A pane whose stand-in calls `tool` once through the agentrun MCP server, the server's settings `settings` and the
+ *  launch's `quotas`: what the call answered, the web stub's calls, and the call's journal records. */
+async function gatedCall(t, tool, { settings, quotas } = {}) {
+  const ran = [];
+  const stub = { web_search: async () => (ran.push("web_search"), { ok: true, text: "found" }), web_fetch: async () => (ran.push("web_fetch"), { ok: true, text: "page" }) };
+  const { server, entries, logged } = await paneRun(t, {
+    instructions: `Code. Then call ${tool}.`,
+    setup: async (store) => void (settings && (await saveToolSettings(store, settings))),
+    ...(quotas ? { launched: { tool_quotas: quotas } } : {}),
+    hosted: { paneWeb: () => stub },
+  });
+  const said = () => logged.join("\n");
+  const line = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
+  const records = (await entries()).filter((e) => e.kind === KINDS.callStart || e.kind === KINDS.callEnd).map((e) => e.data);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  return { answer: line.answer, ran, records };
+}
+
+test("a pane's web call runs when the run's settings allow it, journaled done", { timeout: 120_000 }, async (t) => {
+  const { answer, ran, records } = await gatedCall(t, "web_search");
+  assert.deepEqual(ran, ["web_search"]);
+  assert.match(answer, /found/);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "done"]);
+});
+
+/** A capped pane whose stand-in calls web_search once, the search sending one paid request per fee of `fees` (each
+ *  through paidRequest, as the web tools' providers do): each request's outcome (its charge, or the refusal's words), what
+ *  each send was told, the call's id, and the run's entries and view once the pane has stopped. */
+async function paidSearch(t, { capUsd, fees }) {
+  const outcomes = [];
+  const sent = [];
+  const stub = {
+    web_search: async () => {
+      for (const fee of fees) {
+        try {
+          outcomes.push(await paidRequest(fee, async (heldUsd) => (sent.push(heldUsd), { billed: true })));
+        } catch (error) {
+          outcomes.push({ refused: error.message });
+        }
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: { max_cost_usd: capUsd }, hosted: { paneWeb: () => stub } });
+  const said = () => logged.join("\n");
+  await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
+  const callId = (await entries()).find((e) => e.kind === KINDS.callStart)?.data.callId;
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  // The run read's cost.tools_usd (server.ts, through runCostOverStore): null while the run is at work, its paid tool
+  // spend once it has ended.
+  const parts = await paidPartsOverStore(server, RUN);
+  return { outcomes, sent, callId, entries: await entries(), parts, row: await server.runs.get(RUN) };
+}
+
+test("a pane's paid web request is admitted on the run's cap, booked on the run's ledger under its call, and shows in tools_usd once the run has ended", { timeout: 120_000 }, async (t) => {
+  const fee = parallelSearchFee(10);
+  const { outcomes, sent, callId, entries, parts, row } = await paidSearch(t, { capUsd: 5, fees: [fee] });
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].refused, undefined, `admitted, not refused: ${JSON.stringify(outcomes[0])}`);
+  assert.deepEqual(sent, [fee.usd], "sent once, at its price");
+  // Its request on the run's paid-tools ledger, under the pane's call that made it.
+  const asked = entries.filter((e) => e.kind === "runner.request" && e.data?.paid === true);
+  assert.equal(asked.length, 1, `one paid request booked: ${JSON.stringify(asked.map((e) => e.data))}`);
+  assert.equal(asked[0].data.call, callId, "booked under the call that sent it");
+  assert.equal(asked[0].data.model, `paid:${fee.name}`);
+  const key = entries.find((e) => e.kind === KINDS.sessionKey && e.data?.key === "paid-tools");
+  assert.ok(key && String(asked[0].conversationId) === String(key.data.conversation), "in the run's paid-tools session, the one tools_usd reads");
+  const tools = parts.tools_usd;
+  assert.ok(typeof tools === "number" && Math.abs(tools - fee.usd) < 1e-9, `tools_usd is the search's price once the run has ended: ${JSON.stringify(parts)}`);
+  assert.ok(typeof row.costUsd === "number" && row.costUsd >= tools - 1e-9, `the run's cost holds its tool spend: ${row.costUsd} >= ${tools}`);
+});
+
+test("a pane's paid web requests count against the run's cap: one past what the cap has left is refused in the cap's words and never sent", { timeout: 120_000 }, async (t) => {
+  const fee = { name: "Test search", by: "parallel", usd: 3, basis: "a test's price" };
+  const { outcomes, sent } = await paidSearch(t, { capUsd: 5, fees: [fee, fee] });
+  assert.equal(outcomes[0].refused, undefined, `the first fits under $5: ${JSON.stringify(outcomes[0])}`);
+  assert.equal(typeof outcomes[1].refused, "string", `the second, past what the first left, is refused: ${JSON.stringify(outcomes[1])}`);
+  assert.doesNotMatch(outcomes[1].refused, /no run to book/, "by the run's cap, not for want of a ledger");
+  assert.deepEqual(sent, [3], "the refused one was never sent");
+});
+
+/** A pane stopped while its paid search is still at its provider: the provider waits for its request's signal
+ *  (`abortable`), or never answers at all. The entries once the stop has ended the run, the run read's tool spend, the
+ *  run's row. */
+async function stoppedMidSearch(t, { abortable, capped = true }) {
+  const fee = { name: "Test search", by: "parallel", usd: 0.25, basis: "a test's price" };
+  const stub = {
+    web_search: async (_args, signal) => {
+      await paidRequest(fee, () => new Promise((_resolve, reject) => {
+        if (abortable) signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      })).catch(() => undefined);
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  const { server, entries, logged } = await paneRun(t, { instructions: "Code. Then call web_search.", launched: capped ? { max_cost_usd: 5 } : {}, hosted: { paneWeb: () => stub } });
+  const said = () => logged.join("\n");
+  await until(async () => (await entries()).some((e) => e.kind === "runner.request" && e.data?.paid === true), `the paid search sent: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`, 60_000);
+  return { fee, all: await entries(), parts: await paidPartsOverStore(server, RUN), row: await server.runs.get(RUN) };
+}
+
+for (const [abortable, capped] of [[true, true], [false, true], [false, false]]) {
+  test(`a${capped ? "" : "n uncapped"} pane stopped while its paid search is at a provider that ${abortable ? "stops when told" : "never answers"}: the search is settled at ${capped ? "its hold" : "the price it was sent at (no cap holds anything)"} before the run's end, which books it in its cost`, { timeout: 120_000 }, async (t) => {
+    const { fee, all, parts, row } = await stoppedMidSearch(t, { abortable, capped });
+    const asked = all.filter((e) => e.kind === "runner.request" && e.data?.paid === true);
+    assert.equal(asked.length, 1);
+    const settled = all.find((e) => e.kind === "runner.turn" && String(e.conversationId) === String(asked[0].conversationId) && e.data?.turn === asked[0].data.turn);
+    assert.ok(settled, `the search is settled on the run's ledger: ${JSON.stringify(all.filter((e) => String(e.conversationId) === String(asked[0].conversationId)).map((e) => [e.kind, e.data]))}`);
+    const end = all.findIndex((e) => e.kind === KINDS.end);
+    assert.ok(end > all.indexOf(settled), "settled before the run's end is written");
+    assert.ok(typeof parts.tools_usd === "number" && Math.abs(parts.tools_usd - fee.usd) < 1e-9, `at its hold, the most it may have charged: ${JSON.stringify(parts)}`);
+    assert.ok(typeof row.costUsd === "number" && row.costUsd >= fee.usd - 1e-9, `the run's stored cost is known and holds it: ${row.costUsd}`);
+  });
+}
+
+test("a pane's paid web request sent while its own model request is still out is judged beside that request and never waits on it: the request may need the search's answer to end", { timeout: 120_000 }, async (t) => {
+  // The model request's answer is held open until the test lets it go, and the stand-in calls web_search meanwhile.
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    void released.then(() => {
+      const events = [
+        { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+        { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+      ];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  };
+  const fee = { name: "Test search", by: "parallel", usd: 0.01, basis: "a test's price" };
+  const outcomes = [];
+  const stub = {
+    web_search: async () => {
+      try {
+        outcomes.push(await paidRequest(fee, async () => ({ billed: true })));
+      } catch (error) {
+        outcomes.push({ refused: error.message });
+      }
+      return { ok: true, text: "found" };
+    },
+    web_fetch: async () => ({ ok: true, text: "page" }),
+  };
+  // A cap the model request's hold takes nearly all of: the search does not fit beside it.
+  const { server, requests, logged } = await paneRun(t, { answer, instructions: "Code. Then call web_search. [fake: web call while the request is out]", launched: { max_cost_usd: 0.02 }, hosted: { paneWeb: () => stub } });
+  t.after(() => release());
+  const said = () => logged.join("\n");
+  await until(() => requests.length === 1, `the model request is out: ${said()}`);
+  // Answered by the cap while the request is still out, never left waiting for it.
+  await until(() => outcomes.length === 1, `the search is answered while its model request is out: ${said()}`, 5_000);
+  assert.equal(requests.length, 1, "the model request is still out");
+  assert.equal(typeof outcomes[0].refused, "string", `refused, as it does not fit beside the request: ${JSON.stringify(outcomes[0])}`);
+  assert.doesNotMatch(outcomes[0].refused, /no run to book/, "by the run's cap");
+  release();
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a pane's web call the server's settings deny is refused in the gate's words and never sent", { timeout: 120_000 }, async (t) => {
+  const { answer, ran, records } = await gatedCall(t, "web_fetch", { settings: { web_fetch: { permission: "deny" } } });
+  assert.deepEqual(ran, [], "the page was never read");
+  assert.match(answer, /isError/);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_fetch", "refused"]);
+  assert.match(records[1].output, /web_fetch/);
+});
+
+test("a pane's web call a setting puts to a person is refused, nothing sent: a pane's call has no one to ask", { timeout: 120_000 }, async (t) => {
+  const { ran, records } = await gatedCall(t, "web_search", { settings: { web_search: { permission: "ask" } } });
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "refused"]);
+  assert.match(records[1].output, /no one to ask/);
+});
+
+test("a pane's web call past the run's tool quota is refused in the quota's words, never sent", { timeout: 120_000 }, async (t) => {
+  const { ran, records } = await gatedCall(t, "web_search", { quotas: [{ tools: ["web_search"], most: 0 }] });
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "refused"]);
+  assert.match(records[1].output, /tool quota of at most/);
+});
+
+test("a pane of an agent with a repository: cloned into the agent's workspace at the claim, every thread told so, and Codex given the agentrun MCP server with its tools", { timeout: 120_000 }, async (t) => {
+  const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const gh = join(scratch(t, "pane-gh"), "gh");
+  const pull = pullRepo(gh, "acme/widgets");
+  git(pull.bare, "config", "uploadpack.allowFilter", "true");
+  // A public repository: this server has no GitHub App, so the clone is anonymous.
+  const site = await gitHttp(t, gh);
+  const { server, entries, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url } });
+  const said = () => logged.join("\n");
+  const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
+  assert.deepEqual(told.mcp, ["open_pull_request", "push_branch", "web_fetch", "web_search"], "Codex reached the server with the token its environment holds");
+  assert.ok(told.instructions.startsWith("Code.\n\n"), `every thread is given the agent's own instructions first: ${JSON.stringify(told.instructions).slice(0, 120)}`);
+  assert.match(told.instructions, /cloned the repository acme\/widgets/, "every thread is told what the claim made of the repository");
+  assert.match(told.instructions, /push_branch/);
+  const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
+  assert.equal(git(workspace, "symbolic-ref", "HEAD"), "refs/heads/main");
+  assert.equal(git(workspace, "rev-parse", "HEAD"), pull.base);
+  assert.equal(git(workspace, "remote", "get-url", "origin"), `${site.url}/acme/widgets.git`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+/** An MCP server on loopback (fixtures/fake-mcp-server.mjs) saved on the server as `name`, and a revision granted its add,
+ *  pinned as a save pins it, with `body` beside (unattended by default: its calls need no person's approval). `fake.log`
+ *  holds what reached it. */
+async function agentMcp(t, name = "calc", body = { approvals: "never" }) {
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { mcpServersOverStore } = await import("../dist/mcp-servers-store.js");
+  const token = `not-a-secret-${"pane-agent-mcp-bearer"}`;
+  const fake = await startFakeMcp({ token });
+  t.after(() => fake.close());
+  const revised = async (server) => {
+    const registry = mcpServersOverStore(server, { AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64") }, "test");
+    registry.attach("http://127.0.0.1:9", "http://127.0.0.1:9", true); // key-gate: loopback-rule a local install's own address in a test, never an endpoint
+    t.after(() => registry.close());
+    await registry.save(name, { url: fake.url, auth: { type: "bearer", token } });
+    const row = await server.mcp.server(name);
+    const mcpPin = { [name]: { url: row.url, tools: row.tools.map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema })) } };
+    return { body: { tools: [`mcp:${name}/add`], ...body }, mcpPin };
+  };
+  const calls = () => fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "add");
+  return { fake, revised, calls, token };
+}
+
+test("a Codex pane of an agent with an MCP server: Codex is given the server under its own name, on the pane's token, and a call of its tool reaches it through the run's gateway, the call journaled", { timeout: 120_000 }, async (t) => {
+  const { revised, calls, token } = await agentMcp(t);
+  const { entries, logged, dir } = await paneRun(t, { revised, hosted: { mcpLoopback: true } });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${said()}`);
+  assert.deepEqual(told, { server: "calc", tools: ["add"], add: "5" }, "listed under its name, only what the agent is granted, and its call answered by the server");
+  assert.equal(calls().length, 1, "the call reached the agent's server once");
+  assert.ok(calls().every((call) => call.authorization), "with the server's own credential, which the session never held");
+  const journal = await entries();
+  const start = journal.find((e) => e.data?.tool === "calc.add");
+  assert.deepEqual(start?.data.input, { a: 2, b: 3 }, `the call is journaled: ${journal.map((e) => e.kind).join(",")}`);
+  assert.deepEqual(journal.filter((e) => e.data?.callId === start.data.callId).map((e) => e.data.status ?? "started"), ["started", "done"]);
+
+  // The server's credential reaches nothing Codex holds: app-server's environment (which holds the pane's token, by its
+  // variable), its config or any file of the pane's data, the run's journal.
+  const envs = descendantEnvs("fake-codex-app-server.mjs");
+  if (envs !== undefined) {
+    assert.ok(envs.length >= 1, "app-server's process is this test's");
+    assert.ok(envs.some((env) => env.includes("AGENTRUN_PANE_MCP_TOKEN=")), "app-server holds the pane's token");
+    for (const env of envs) assert.ok(!env.includes(token), "app-server's environment holds no server credential");
+  }
+  for (const path of filesUnder(dir)) {
+    let bytes;
+    try {
+      bytes = readFileSync(path);
+    } catch {
+      continue;
+    }
+    assert.ok(!bytes.includes(token), `${path} holds the server's credential`);
+  }
+  assert.ok(!JSON.stringify(journal).includes(token), "nor the run's journal");
+});
+
+/** A Codex pane of an agent with an MCP server (agentMcp's `body`) whose session calls its add, on `launched`: what the call
+ *  answered, how many calls reached the server, and the call's journal records. */
+async function agentMcpCall(t, body, launched = {}) {
+  const { revised, calls } = await agentMcp(t, "calc", body);
+  const { entries, logged } = await paneRun(t, { revised, launched, hosted: { mcpLoopback: true } });
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${logged.join("\n")}`);
+  const journal = await entries();
+  const start = journal.find((e) => e.data?.tool === "calc.add");
+  return { answer: told.add, sent: calls().length, statuses: journal.filter((e) => e.data?.callId === start?.data.callId).map((e) => e.data.status ?? "started") };
+}
+
+test("a Codex pane's call of an agent's MCP tool passes the run's one gate first, the web tools' own: one that asks a person is refused in words, since a pane's call has no one to ask, journaled refused, nothing sent", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, statuses } = await agentMcpCall(t, {});
+  assert.match(answer, /^mcp:calc\/add is set to ask a person first.*a pane's call has no one to ask: it was not run\.$/);
+  assert.equal(sent, 0, "nothing sent");
+  assert.deepEqual(statuses, ["started", "refused"]);
+});
+
+test("a Codex pane's call of an agent's MCP tool a setting denies is refused in the deny's words, nothing sent", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, statuses } = await agentMcpCall(t, { approvals: "never", toolSettings: { "mcp:calc/add": { permission: "deny" } } });
+  assert.match(answer, /mcp:calc\/add/);
+  assert.doesNotMatch(answer, /^5$/);
+  assert.equal(sent, 0, "nothing sent");
+  assert.deepEqual(statuses, ["started", "refused"]);
+});
+
+test("a Codex pane's calls of an agent's MCP tool count against the run's tool quotas, as its web calls do: one past the quota is refused in the quota's words, nothing sent", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, statuses } = await agentMcpCall(t, { approvals: "never" }, { tool_quotas: [{ tools: ["mcp:calc/add"], most: 0 }] });
+  assert.match(answer, /tool quota of at most/);
+  assert.equal(sent, 0, "nothing sent");
+  assert.deepEqual(statuses, ["started", "refused"]);
+});
+
+/** A fake GitHub: installation 777 covers acme/widgets, a token minted for it at each ask, and each revoke kept. */
+async function fakeGitHubApp(t) {
+  const minted = [];
+  const revoked = [];
+  const gh = createServer((req, res) => {
+    req.resume().on("end", () => {
+      const answer = (status, doc) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(doc));
+      if (req.url === "/repos/acme/widgets/installation") return answer(200, { id: 777 });
+      if (req.method === "POST" && req.url === "/app/installations/777/access_tokens") {
+        const token = `not-a-secret-ghs-pane-${minted.length + 1}`;
+        minted.push(token);
+        return answer(201, { token, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+      }
+      if (req.method === "DELETE" && req.url === "/installation/token") return revoked.push(String(req.headers.authorization).replace(/^Bearer /, "")), res.writeHead(204).end();
+      return answer(404, { message: "Not Found" });
+    });
+  });
+  await new Promise((resolve) => gh.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gh.close(resolve)));
+  return { api: `http://127.0.0.1:${gh.address().port}`, minted, revoked };
+}
+
+/** A Codex pane of an agent granted a GitHub App MCP server's tool: the server's token is minted for each claim (the
+ *  claim's MCP, passed to the pane loop to hold), and revoked at GitHub when the claim lets it go. `binary`: the
+ *  app-server the pane runs (the stand-in by default). */
+async function githubAppPane(t, { idleMs = 60_000, binary } = {}) {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { seal } = await import("../dist/sealing.js");
+  const { registryPin } = await import("./store-helpers.mjs");
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const github = await fakeGitHubApp(t);
+  const fake = await startFakeMcp({ token: (authorization) => /^Bearer not-a-secret-ghs-pane-/.test(authorization ?? "") });
+  t.after(() => fake.close());
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+  const add = { name: "add", title: "Add", description: "Add two numbers.", input_schema: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } }, required: ["a", "b"] }, annotations: { readOnlyHint: true } };
+  const revised = async (server) => {
+    for (const [field, value] of [["app_id", "4242"], ["private_key", privateKey], ["slug", "agentrun-test-app"]]) {
+      await server.triggerSettings.put({ adapter: "github", scope: "server", field, sealed: seal(SEAL_KEY, Buffer.from(value, "utf8"), `trigger_settings|github|server|${field}`).toString("base64") });
+    }
+    await server.mcp.put({ name: "gh", url: fake.url, auth: "github_app", tools: [add], sealed: null });
+    return { body: { tools: ["mcp:gh/add"], approvals: "never" }, mcpPin: await registryPin(server) };
+  };
+  const run = await paneRun(t, {
+    idleMs,
+    revised,
+    launched: { input: { content: "Fix https://github.com/acme/widgets" } },
+    hosted: { mcpLoopback: true, githubApi: github.api, githubMcpOrigin: new URL(fake.url).origin, ...(binary ? { paneCodex: { binary, boxBinary: "/fake/codex" } } : {}) },
+  });
+  const state = async (want) => until(async () => {
+    const row = await run.server.runs.get(RUN);
+    return row.state === want && row.runner === null && row;
+  }, `the pane ${want}: ${run.logged.join("\n")}`, 60_000);
+  // The revoke is sent as the token is let go, best effort: it lands with the claim's end, or soon after.
+  const revokedAll = async (what) => until(() => github.minted.length > 0 && github.minted.every((token) => github.revoked.includes(token)), `${what}: minted ${JSON.stringify(github.minted)}, revoked ${JSON.stringify(github.revoked)}`, 10_000);
+  return { ...run, github, state, revokedAll };
+}
+
+/** An app-server for `paneCodex.binary`: the stand-in, ended with `code` after `ms` (0: ended before it says where it
+ *  listens, so the session's start throws). */
+function endingAppServer(t, ms, code) {
+  const file = join(scratch(t, "ending-app-server"), "app-server.mjs");
+  writeFileSync(file, ms === 0 ? `#!/usr/bin/env node\nprocess.exit(${code});\n` : `#!/usr/bin/env node\nawait import(${JSON.stringify(APP_SERVER)});\nsetTimeout(() => process.exit(${code}), ${ms});\n`, { mode: 0o755 });
+  return file;
+}
+
+test("a pane's GitHub App MCP token is let go at every claim's end: a park revokes it, the woken claim mints its own, and a stop revokes that one", { timeout: 120_000 }, async (t) => {
+  const { server, github, state, revokedAll, logged } = await githubAppPane(t, { idleMs: 1_500 });
+  await state("parked");
+  assert.equal(github.minted.length, 1, `the claim minted the server's token: ${logged.join("\n")}`);
+  await revokedAll("the park revoked the claim's token");
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 });
+  assert.ok(woken, `the attach woke it: ${logged.join("\n")}`);
+  await until(() => github.minted.length === 2, "the woken claim minted its own token");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await state("stopped");
+  await revokedAll("the stop revoked the woken claim's token");
+});
+
+test("a pane's GitHub App MCP token is let go when its session ends on its own (the pane fails)", { timeout: 120_000 }, async (t) => {
+  const { github, state, revokedAll } = await githubAppPane(t, { binary: endingAppServer(t, 1_500, 3) });
+  const row = await state("failed");
+  assert.match(row.summary ?? "", /session ended/, JSON.stringify(row));
+  assert.equal(github.minted.length, 1);
+  await revokedAll("the failed pane revoked its token");
+});
+
+test("a pane's GitHub App MCP token is let go when its session's start throws", { timeout: 120_000 }, async (t) => {
+  const { github, state, revokedAll } = await githubAppPane(t, { binary: endingAppServer(t, 0, 1) });
+  await state("failed");
+  assert.equal(github.minted.length, 1, "the claim's MCP was made before the session's start threw");
+  await revokedAll("the start's throw revoked the claim's token");
+});
+
+test("the runner's Codex is fetched into the server's data directory while the agent's repository is cloned, not after", { timeout: 120_000 }, async (t) => {
+  const { existsSync } = await import("node:fs");
+  const { gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const gh = join(scratch(t, "pane-gh"), "gh");
+  pullRepo(gh, "acme/widgets");
+  const site = await gitHttp(t, gh);
+  const fetched = [];
+  let workspace;
+  const fetch = async (cache) => {
+    fetched.push({ cache, cloned: existsSync(join(workspace, ".git")) });
+    return APP_SERVER;
+  };
+  const { server, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url, paneCodex: { fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  assert.ok(existsSync(join(workspace, ".git")), "the repository was cloned");
+  assert.deepEqual(fetched, [{ cache: join(dir, "cache", "codex"), cloned: false }], "fetched once, into the data directory, before the clone was done");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a stop to a parked pane ends it with no session started and no sandbox made", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged } = await paneRun(t, { idleMs: 1_500 });
+  const said = () => logged.join("\n");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  const made = sandbox.made.count;
+  const started = logged.filter((line) => /Codex session for run/.test(line)).length;
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now.runner === null && now;
+  }, `the stop ends the parked pane: ${said()}`);
+  assert.equal(row.outcome, "cancelled");
+  assert.equal(sandbox.made.count, made, `no sandbox made for a stop: ${said()}`);
+  assert.equal(logged.filter((line) => /Codex session for run/.test(line)).length, started, `no session started for a stop: ${said()}`);
+});
+
+test("a runner's stop lets the pane's sandbox go before what the claim holds (its Archil keys) is dropped", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged, runner } = await paneRun(t);
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over");
+  await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${said()}`);
+  await runner.close();
+  assert.equal(sandbox.made.released, 1, `the stop let the sandbox go: ${said()}`);
+  assert.equal(sandbox.made.heldAtRelease, true, `the sandbox was let go while the claim still held its keys, so its folder's modes and links are recorded: ${said()}`);
+});
+
+test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as every run's claim does, so an Archil computer can be made", { timeout: 120_000 }, async (t) => {
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+  };
+  const { server, sandbox, logged } = await paneRun(t, { setup, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${logged.join("\n")}`);
+  await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
+  assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
+});
+
+/** Each pane CLI's launch and its runner's stand-ins (a fake CLI where the pane would fetch or install one). */
+const PANE_KINDS = {
+  codex: {},
+  pi: { launched: { pane: "pi" } },
+  claude: {
+    launched: { pane: "claude", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
+    hosted: { routeOf: async () => ({ provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: async () => "not-a-secret", auth: "x-api-key" }, model: "claude-sonnet-5-5" }), paneClaude: { binary: FAKE_CLAUDE } },
+  },
+  // agy is offered where the server lists it (a server that serves others drops it by default, harness-allow.ts).
+  agy: { agy: true, hostEnv: { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,agy" }, hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true } },
+};
+
+for (const [kind, given] of Object.entries(PANE_KINDS)) {
+  test(`a ${kind} pane of a Mode 2 (Archil) agent, claimed as a server's runner claims (each run that does not stay a process of its own), stays in its runner: its session is handed over, never refused for opening the agent's workspace`, { timeout: 120_000 }, async (t) => {
+    const disk = new FakeArchilDisk();
+    const control = archilControlFetch();
+    const setup = async (server) => {
+      await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+      await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+    };
+    let launched = given.launched ?? {};
+    if (given.agy) {
+      const { agyModels } = await import("../dist/harness-agy.js");
+      const { MODEL_PROVIDER } = await import("../dist/model.js");
+      launched = { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: agyModels()[0] } };
+    }
+    const { server, logged } = await paneRun(t, { setup, launched, ownProcesses: true, hostEnv: given.hostEnv ?? {}, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, ...given.hosted } });
+    const outcome = await until(async () => {
+      if (await readAgentAttach(server, SEAL_KEY, RUN, kind)) return "handed over";
+      const row = await server.runs.get(RUN);
+      return ["failed", "ended", "stopped"].includes(row.state) ? `${row.state}: ${JSON.stringify(row.error ?? row)}` : undefined;
+    }, `the ${kind} pane handed over or ended: ${logged.join("\n")}`, 60_000);
+    assert.equal(outcome, "handed over", `the ${kind} pane came up in its runner:\n${logged.join("\n")}`);
+  });
+}
+
+test("the session's environments.toml names the box alone: default = \"box\", include_local = false, its one environment the bridge on loopback, so Codex's model shell never runs on the runner", { timeout: 120_000 }, async (t) => {
+  // With the pinned Codex's unified exec on, this file is what keeps the model's commands off the runner: Codex offers a
+  // "local" environment (app-server's own host) unless include_local is false. The front drops every environment a TUI
+  // names (codex-front-methods.test.mjs, "a turn's overrides that name a place").
+  const { server, dir, logged } = await paneRun(t);
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  const panes = join(scratchFolder(dir, "agent-1", RUN), "pane");
+  const file = await until(() => existsSync(panes) && readdirSync(panes).map((epoch) => join(panes, epoch, "codex-home", "environments.toml")).find((one) => existsSync(one)), `the session's environments.toml written: ${said()}`);
+  const environments = parseToml(readFileSync(file, "utf8"));
+  assert.equal(environments.default, "box");
+  assert.equal(environments.include_local, false, "no environment on the runner's own host");
+  assert.deepEqual(environments.environments.map((one) => one.id), ["box"], "the box alone");
+  assert.match(environments.environments[0].url, /^ws:\/\/127\.0\.0\.1:\d+$/, "the bridge to the sandbox's exec-server, on loopback");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a runner's stop mirrors what the thread gained since the last mirror before the home goes, so the next claim restores it whole", { timeout: 120_000 }, async (t) => {
+  // No mirror on the session's timer before the stop: every line the thread has reaches the journal at the stop alone.
+  const { server, dir, logged, runner, entries } = await paneRun(t, { mirrorMs: 600_000 });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  const panes = join(scratchFolder(dir, "agent-1", RUN), "pane");
+  await until(() => existsSync(panes) && readdirSync(panes).some((epoch) => existsSync(join(panes, epoch, "codex-home", "stand-in.ready"))), `the stand-in wrote its thread: ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === ROLLOUT).length, 0, "nothing mirrored before the stop");
+  await runner.close();
+  const text = (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("");
+  assert.equal(text.split("\n").filter(Boolean).length, 2, `the thread's lines mirrored at the stop: ${said()}`);
+});
+
+test("a pane's model request is judged by the cap's rule before it is sent: one whose input and output could pass the cap is refused unsent; a raise is taken by the cap's rule", { timeout: 120_000 }, async (t) => {
+  // $0.000001: under $1 per million input tokens, any request's input bound alone passes it.
+  const { server, requests, logged, entries } = await paneRun(t, { launched: { max_cost_usd: 0.000001 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the stand-in went on past its refused request: ${said()}`);
+  assert.equal(requests.length, 0, `no request reached the model: ${requests.join(" | ")}`);
+  assert.deepEqual((await entries()).filter((e) => e.kind.startsWith("runner.")), [], "nothing booked for a request never sent");
+  await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 0.0000001 } });
+  await until(async () => (await server.commands(RUN, 0)).find((one) => one.kind === "raise")?.refused, `a lower cap is refused: ${said()}`);
+  await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
+  await until(async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "raise").at(-1)?.takenAt, `the raise is taken: ${said()}`);
+  assert.deepEqual((await entries()).filter((e) => e.kind === "agentrun.raise").map((e) => e.data.capUsd), [5], "its entry says the raised cap");
+});
+
+test("a pane's model request its client stopped part way (the CLI gone mid-answer) is booked at a figure, at most its hold, never an unknown that would refuse every later request of a capped pane", { timeout: 120_000 }, async (t) => {
+  // The model starts its answer and never ends it: the request is in flight until the CLI goes.
+  const answer = (res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+  };
+  const { server, requests, logged, entries } = await paneRun(t, { answer, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length > 0, `the request reached the model: ${said()}`);
+  // A stop ends the session, the CLI with it, its request cut part way.
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const asked = (await entries()).find((e) => e.kind === "runner.request");
+  const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === asked?.data.turn);
+  assert.ok(asked && typeof asked.data.heldUsd === "number" && asked.data.heldUsd > 0, `the cap held a figure for it: ${JSON.stringify(asked?.data)}`);
+  assert.equal(booked?.data.rule, "stopped", `booked by the rule of a request its client stopped: ${JSON.stringify(booked?.data)}`);
+  assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= asked.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
+  const row = await server.runs.get(RUN);
+  assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
+});
+
+test("a capped pane's request that finds the cap's room held by one in flight waits for it and is sent once it settles, never refused at once: a CLI's side request beside its answer", { timeout: 120_000 }, async (t) => {
+  // The first request's answer is held open until the test lets it go; the second is sent 50 ms after it, while the
+  // first holds the room.
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    void released.then(() => {
+      const events = [
+        { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+        { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+      ];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  };
+  // A cap the first request's hold takes all of (its output cut to fit), its answer costing a small part of it.
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions: "Code. [fake: 2 requests together]", launched: { max_cost_usd: 0.02 } });
+  t.after(() => release());
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length === 1, `the first request reached the model: ${said()}`);
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+  // The second waits while the first is out: not sent, not refused.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+  release();
+  await until(() => requests.length === 2, `the second request reached the model once the first settled: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request was refused for room");
+  await until(async () => (await entries()).filter((e) => e.kind === "runner.turn").length === 2, `both requests booked: ${said()}`);
+  const asked = (await entries()).filter((e) => e.kind === "runner.request");
+  assert.equal(asked.length, 2, "two requests admitted");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+for (const [how, instructions, ends, rule] of [
+  ["its CLI drops part way (an Esc, a side request it no longer needs)", "Code. [fake: 2 requests together] [fake: the first request dropped after 1000 ms]", false, "stopped"],
+  ["whose stream ends with no usage", "Code. [fake: 2 requests together]", true, "answered"],
+]) {
+  test(`a capped pane's request in flight ${how} lets its hold go at once: booked at most its hold, and the request that waited for its room is judged on what the run spent, never held for it`, { timeout: 120_000 }, async (t) => {
+    // The first request's answer starts and never completes: the gateway holds it open until the CLI drops it, or ends
+    // the stream a second in with no usage. The second, sent 50 ms after it, waits for the room the first holds.
+    const answer = (res, n) => {
+      if (n !== 1) return false;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+      if (ends) setTimeout(() => res.end(), 1_000);
+    };
+    const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 0.02 } });
+    const said = () => logged.join("\n");
+    const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+    await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+    await until(() => requests.length === 1, "the first request reached the model");
+    const first = (await entries()).find((e) => e.kind === "runner.request");
+    assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs (at least $0.004): ${JSON.stringify(first.data)}`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(requests.length, 1, `the second request waits while the first holds the room: ${await state()}`);
+    assert.doesNotMatch(said(), /spend_cap_reached/, "the second request was not refused while it waited");
+    // The first ends a second in. Its hold is let go at once: it is booked, at a figure at most its hold, and the waiting
+    // request is judged again on what the run has spent: sent, where what the first can have streamed in its second left
+    // room, else refused for the cap it took, in words of spend, never of holds for steps still running, and long before a
+    // wait's stall bound.
+    const booked = await until(async () => (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn), "the first request booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    assert.equal(booked.data.rule, rule, `booked by the rule of a request that ${how}: ${JSON.stringify(booked.data)}`);
+    assert.ok(typeof booked.data.bookedUsd === "number" && booked.data.bookedUsd <= first.data.heldUsd, `at a figure, at most its hold: ${JSON.stringify(booked.data)}`);
+    await until(() => requests.length === 2 || /spend_cap_reached/.test(said()), "the waiting request judged again once the first was booked", 10_000).catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    if (requests.length === 1) assert.match(said(), /this run has spent \$[0-9.]+ of its \$0\.02 cap/, "refused in words of what the run spent");
+    assert.doesNotMatch(said(), /for steps still running/, "never for a hold still counted");
+    // A request sent is answered whole, and booked only once its answer is read: wait for that before reading the books.
+    if (requests.length === 2) {
+      await until(async () => {
+        const all = await entries();
+        const second = all.find((e) => e.kind === "runner.request" && e.data.turn !== first.data.turn);
+        return second && all.some((e) => e.kind === "runner.turn" && e.data.turn === second.data.turn);
+      }, "the request sent once the first was booked is booked for its answer").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+    }
+    const asked = (await entries()).filter((e) => e.kind === "runner.request");
+    const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+    assert.deepEqual(asked.map((e) => e.data.turn), turns.map((e) => e.data.turn), `every request admitted is booked, none left holding: ${await state()}`);
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
+
+test("a capped pane's codex request that reasons, dropped 300 ms in, counts the reasoning any model can stream in that time (the proxy's own speed), not its whole budget: priced by what it can have streamed, below its hold, never at most", { timeout: 120_000 }, async (t) => {
+  // The answer starts and is held open until the CLI drops it 300 ms in. Its request asks no effort, so its reasoning
+  // budget is its whole output bound (this route's 4,096 tokens), which its hold counts; no speed is stated for its model.
+  // At 3,000 a second with the stop's 1,024-token allowance, the hold fills only after a second: room for a slow machine.
+  // The kernel's tests show the bound's size on a 128,000-token budget; this one, that a pane's stop is priced by it.
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+  };
+  const instructions = "Code. [fake: the first request dropped after 300 ms]";
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 2 } });
+  const said = () => logged.join("\n");
+  const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length >= 1, "the request reached the model");
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  await until(async () => (await entries()).some((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn), "the dropped request booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+  const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn);
+  assert.equal(booked?.data.rule, "stopped", `booked as a stop: ${JSON.stringify(booked?.data)}`);
+  assert.ok(booked.data.bookedUsd < first.data.heldUsd && !booked.data.atMost, `a second's reasoning, below its $${first.data.heldUsd} hold and never at most: ${JSON.stringify(booked.data)}`);
+  assert.equal(booked.data.streamed, true, `marked streamed, so the run's cost reads that figure: ${JSON.stringify(booked.data)}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a run stopped while its pane's request is still open settles that request: booked by what it can have streamed, never left holding, never at most its hold", { timeout: 120_000 }, async (t) => {
+  // The answer starts and is held open; the run is stopped (runs stop) while it is. Its request reasons with no effort
+  // asked, so its budget is its whole output bound, 128,000 tokens here: counted whole, the stop was at most its hold.
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+  };
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions: "Code.", launched: { max_cost_usd: 2 }, outputCeiling: 128_000 });
+  const said = () => logged.join("\n");
+  const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length >= 1, "the request reached the model");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const asked = (await entries()).filter((e) => e.kind === "runner.request");
+  const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+  assert.deepEqual(turns.map((e) => e.data.turn), asked.map((e) => e.data.turn), `every request admitted is settled at the run's end: ${await state()}`);
+  for (const turn of turns) assert.ok(typeof turn.data.bookedUsd === "number" && !turn.data.atMost, `a figure, never at most its hold: ${JSON.stringify(turn.data)}`);
+  const row = await server.runs.get(RUN);
+  assert.equal(typeof row.costUsd, "number", `the run's cost is a figure: ${JSON.stringify(row.costUsd)}`);
+});
+
+test("a capped pane's request its CLI drops part way, with no reasoning it did not stream, is booked at what it can have streamed, priced as its admission prices it, well below its hold: the request that waited for its room is sent", { timeout: 120_000 }, async (t) => {
+  // As above: the first answer starts and is held open until the CLI drops it a second in; the second waits for its room.
+  const answer = (res, n) => {
+    if (n !== 1) return false;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } })}\n\n`);
+  };
+  const instructions = "Code. [fake: 2 requests together] [fake: the first request dropped after 1000 ms] [fake: no reasoning]";
+  const { server, requests, logged, entries } = await paneRun(t, { answer, instructions, launched: { max_cost_usd: 0.02 } });
+  const said = () => logged.join("\n");
+  const state = async () => `${requests.join(" | ")} ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => [e.kind, e.data]))} ${said()}`;
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length === 1, "the first request reached the model");
+  const first = (await entries()).find((e) => e.kind === "runner.request");
+  assert.ok(first.data.heldUsd > 0.02 - 0.004, `the first request holds the room a second needs: ${JSON.stringify(first.data)}`);
+  await until(() => requests.length === 2, "the waiting request sent once the first was booked").catch(async (error) => assert.fail(`${error.message}: ${await state()}`));
+  const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn);
+  assert.equal(booked?.data.rule, "stopped", `booked as a stop: ${JSON.stringify(booked?.data)}`);
+  assert.ok(booked.data.bookedUsd < first.data.heldUsd / 2 && !booked.data.atMost, `at what it can have streamed, well below its hold: ${JSON.stringify(booked.data)}`);
+  // Marked as a stop priced by what streamed (turnCostOf), so the run's cost reads that figure, never unknown.
+  assert.equal(booked.data.streamed, true, `marked streamed: ${JSON.stringify(booked.data)}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request was refused");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const row = await server.runs.get(RUN);
+  assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
+});
+
+test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {
+  // The first request's gateway times out; every later one is answered whole.
+  const answer = (res, n) => (n === 1 ? void res.writeHead(504, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "upstream timed out" } })) : false);
+  const { server, requests, logged, entries } = await paneRun(t, { answer, idleMs: 1_500, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(async () => (await entries()).some((e) => e.kind === "runner.turn"), `the timed-out request is booked: ${said()}`);
+  const lost = (await entries()).find((e) => e.kind === "runner.turn");
+  assert.equal(lost.data.usd, null, `its cost is unknown: ${JSON.stringify(lost.data)}`);
+  assert.equal(typeof lost.data.bookedUsd, "number", `booked for the cap at a figure: ${JSON.stringify(lost.data)}`);
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  // A wake sends the next request, under the cap: admitted, never refused for an unknown spend.
+  assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke the pane: ${said()}`);
+  await until(() => requests.length === 2, `the capped pane's next request reached the model: ${requests.join(" | ")} ${said()}`);
+  assert.doesNotMatch(said(), /spent is unknown/, "no request was refused for an unknown spend");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a pane whose earlier claim was lost mid-request books that request cut at its hold, in the run's conversation, and a capped pane goes on sending: the cut answers the request it books", { timeout: 120_000 }, async (t) => {
+  const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+  // What an earlier claim left: its request booked in the run's conversation, its answer never (the claim lost as it streamed).
+  const setup = async (server) => {
+    const seed = await server.claim(RUN, "earlier-claim", { leaseMs: 30_000 });
+    const journal = server.journal(seed);
+    const id = await journal.mintId();
+    const result = await journal.commit([[
+      { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+      { type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "runner.request", data: { turn: 1, model: "gpt-5.4-mini", aggregate: true, heldUsd: 0.001 } } },
+    ]], () => {}, BACKGROUND_CONTEXT);
+    assert.ok(result.stored, `the earlier claim's request is in the journal: ${result.refused}`);
+    await server.release(seed);
+  };
+  const { server, requests, logged, entries } = await paneRun(t, { setup, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length > 0, `the capped pane's request reached the model, its earlier request's cost known at most its hold: ${said()}`);
+  const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+  const cut = turns.find((e) => e.data.cut === true);
+  assert.equal(cut?.data.turn, 1, "the earlier request is booked cut");
+  assert.equal(cut?.data.bookedUsd, 0.001, "at its hold");
+  assert.equal(String(cut?.conversationId), String(ROOT_CONVERSATION_ID), "in the run's conversation, where its request is");
+});

@@ -108,8 +108,8 @@ test("the validator refuses an MCP need in the old shape or a bad one, a categor
   await has(edit("category: research", "category: games"), /category is one of engineering, security, sales, marketing, research, finance, operations, compliance, personal/);
   await has(edit("tags: [notes, digest]", "tags: [Notes]"), /tags is a list of at most 8 tags/);
   await has(edit("tags: [notes, digest]", `tags: [${Array.from({ length: 9 }, (_, i) => `t${i}`).join(", ")}]`), /tags is a list of at most 8 tags/);
-  await has((files) => void (files["examples/monday/input.json"] = JSON.stringify({ content: "Digest this week's notes." })), /^examples\/: a package's folders are skills\/, rules\/ and evals\/$/);
-  await has((files) => void (files["docs/notes.md"] = "x\n"), /^docs\/: a package's folders are skills\/, rules\/ and evals\/$/);
+  await has((files) => void (files["examples/monday/input.json"] = JSON.stringify({ content: "Digest this week's notes." })), /^examples\/: a package's folders are skills\/, rules\/, evals\/ and samples\/$/);
+  await has((files) => void (files["docs/notes.md"] = "x\n"), /^docs\/: a package's folders are skills\/, rules\/, evals\/ and samples\/$/);
   await has(edit("parameters:", "checks: [has-summary]\nparameters:"), /^agent\.md: no field checks: the fields are /);
 });
 
