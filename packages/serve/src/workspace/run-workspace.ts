@@ -131,6 +131,8 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     region: claim.region,
     // The claim's own mint (archil-claim.ts token(), revoked by its revoke()).
     ...(typeof claim.token === "function" ? { mountToken: () => claim.token() } : {}),
+    // The view's own: a read-only disk user (archil-claim.ts viewToken), never the run's token.
+    ...(options.view && typeof claim.viewToken === "function" ? { viewToken: () => claim.viewToken() } : {}),
   });
   const sweep = async (when: "start" | "end"): Promise<void> => {
     try {
