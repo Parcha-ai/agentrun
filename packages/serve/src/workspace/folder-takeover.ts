@@ -36,7 +36,7 @@ export class ArchilDelegationError extends Error {
 
 type Context = { readonly signal?: AbortSignal };
 
-async function call(options: ArchilControlOptions, method: string, path: string, what: string, context: Context, body?: unknown): Promise<unknown> {
+async function call(options: ArchilControlOptions, method: string, path: string, what: string, context: Context, body?: unknown): Promise<Response> {
   const key = await options.key();
   let response: Response;
   try {
@@ -54,23 +54,37 @@ async function call(options: ArchilControlOptions, method: string, path: string,
     const { words } = await errorOf(response, [key]);
     throw new ArchilDelegationError(`Archil refused to ${what} (${response.status}): ${words}`, response.status);
   }
-  return response.json().catch(() => undefined);
+  return response;
 }
 
 const trimmed = (path: string): string => path.replace(/^\/+|\/+$/g, "");
 
-/** Every write delegation on disk `diskId`. */
+/** Every write delegation on disk `diskId`. Only a whole list Archil answered counts: a body that can't be read, or a
+ *  list that is not there or holds an entry that is not a delegation, is an ArchilDelegationError, never an empty list
+ *  (which would read as a folder no one holds). */
 export async function listDelegations(options: ArchilControlOptions, diskId: string, context: Context = {}): Promise<ArchilDelegation[]> {
-  const body = (await call(options, "GET", `/api/disks/${encodeURIComponent(diskId)}/delegations`, `list the delegations on the disk ${diskId}`, context)) as { data?: { delegations?: unknown } } | undefined;
-  const list = Array.isArray(body?.data?.delegations) ? (body.data.delegations as Record<string, unknown>[]) : [];
-  return list
-    .filter((one) => typeof one?.clientId === "string" && (typeof one.inodeId === "number" || typeof one.inodeId === "string") && typeof one.path === "string")
-    .map((one) => ({ clientId: one.clientId as string, inodeId: one.inodeId as number | string, path: trimmed(one.path as string), isPending: one.isPending === true, isOrphaned: one.isOrphaned === true }));
+  const what = `list the delegations on the disk ${diskId}`;
+  const response = await call(options, "GET", `/api/disks/${encodeURIComponent(diskId)}/delegations`, what, context);
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    throw new ArchilDelegationError(`Archil's answer to ${what} could not be read whole: ${error instanceof Error ? error.message : String(error)}`, response.status);
+  }
+  const list = (body as { data?: { delegations?: unknown } } | null)?.data?.delegations;
+  if (!Array.isArray(list)) throw new ArchilDelegationError(`Archil answered ${what} with no list of delegations`, response.status);
+  return list.map((entry: unknown, at) => {
+    const one = entry as Record<string, unknown> | null;
+    const whole = typeof one?.clientId === "string" && (typeof one.inodeId === "number" || typeof one.inodeId === "string") && typeof one.path === "string" && typeof one.isOrphaned === "boolean";
+    if (!whole) throw new ArchilDelegationError(`Archil answered ${what} with entry ${at} that is not a delegation (a clientId, an inodeId, a path and isOrphaned)`, response.status);
+    return { clientId: one!.clientId as string, inodeId: one!.inodeId as number | string, path: trimmed(one!.path as string), isPending: one!.isPending === true, isOrphaned: one!.isOrphaned as boolean };
+  });
 }
 
 /** Revokes one delegation. */
 export async function revokeDelegation(options: ArchilControlOptions, diskId: string, delegation: Pick<ArchilDelegation, "clientId" | "inodeId">, context: Context = {}): Promise<void> {
-  await call(options, "POST", `/api/disks/${encodeURIComponent(diskId)}/revoke-delegation`, `revoke a delegation on the disk ${diskId}`, context, { clientId: delegation.clientId, inodeId: delegation.inodeId });
+  const response = await call(options, "POST", `/api/disks/${encodeURIComponent(diskId)}/revoke-delegation`, `revoke a delegation on the disk ${diskId}`, context, { clientId: delegation.clientId, inodeId: delegation.inodeId });
+  await response.body?.cancel().catch(() => undefined);
 }
 
 /** What a takeover found and did: `free`, no delegation was on the folder; `taken`, the dead box's were revoked. */

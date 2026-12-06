@@ -9,7 +9,7 @@ const KEY = "fake-archil-account-key-0003";
 const DISK = "dsk-00000000000a7a01";
 
 /** Archil's delegations on DISK, as `delegations` lists them; a revoke removes one. `refuse`: the status every call answers. */
-function delegationsFake(delegations, { refuse } = {}) {
+function delegationsFake(delegations, { refuse, listBody } = {}) {
   const held = delegations.map((one) => ({ isPending: false, ...one }));
   const calls = [];
   const fetch = async (url, init) => {
@@ -17,7 +17,7 @@ function delegationsFake(delegations, { refuse } = {}) {
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method: init.method, path, body, auth: init.headers.Authorization });
     if (refuse) return new Response(JSON.stringify({ success: false, error: `no, ${KEY}` }), { status: refuse });
-    if (init.method === "GET" && path === `/api/disks/${DISK}/delegations`) return Response.json({ success: true, data: { delegations: held } });
+    if (init.method === "GET" && path === `/api/disks/${DISK}/delegations`) return listBody ? listBody() : Response.json({ success: true, data: { delegations: held } });
     if (init.method === "POST" && path === `/api/disks/${DISK}/revoke-delegation`) {
       const at = held.findIndex((one) => one.clientId === body.clientId && one.inodeId === body.inodeId);
       if (at < 0) return new Response(JSON.stringify({ success: false, error: "no such delegation" }), { status: 404 });
@@ -70,4 +70,24 @@ test("orphaned and the box confirmed gone: the checkout and every delegation und
 test("Archil's refusal is an error in words with no key", async () => {
   const fake = delegationsFake([], { refuse: 403 });
   await assert.rejects(listDelegations(fake.control, DISK), (error) => error instanceof ArchilDelegationError && error.status === 403 && !error.message.includes(KEY));
+});
+
+test("only a whole list Archil answered counts: a body that breaks off, no list, or an entry that is not a delegation is an error, never a free folder", async () => {
+  const cases = {
+    "a body that breaks off": () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"success":true,"data":{"delegations":[{"clientId":"c-a",')); controller.error(new Error("the connection was reset")); } }), { status: 200, headers: { "content-type": "application/json" } }),
+    "a body that is not JSON": () => new Response("<html>gateway</html>", { status: 200 }),
+    "no list": () => Response.json({ success: true, data: {} }),
+    "an entry with no isOrphaned": () => Response.json({ success: true, data: { delegations: [{ clientId: "c-a", inodeId: 11, path: "wt/a" }] } }),
+    "an entry that is null": () => Response.json({ success: true, data: { delegations: [null] } }),
+  };
+  for (const [name, listBody] of Object.entries(cases)) {
+    const fake = delegationsFake([], { listBody });
+    let asked = 0;
+    await assert.rejects(takeOverFolder({ control: fake.control, diskId: DISK, folder: "wt/a", boxGone: async () => (asked++, true) }), (error) => error instanceof ArchilDelegationError && !error.message.includes(KEY), name);
+    assert.equal(asked, 0, `${name}: the provider is not asked`);
+    assert.equal(revokes(fake).length, 0, `${name}: nothing is revoked`);
+  }
+  // An explicit empty list is a free folder.
+  const empty = delegationsFake([], { listBody: () => Response.json({ success: true, data: { delegations: [] } }) });
+  assert.deepEqual(await takeOverFolder({ control: empty.control, diskId: DISK, folder: "wt/a", boxGone: async () => true }), { outcome: "free" });
 });
