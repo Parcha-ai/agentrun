@@ -132,13 +132,13 @@ const HIDDEN = 2_000;
 const summarized = {
   ...policy,
   reasoningHidden: () => HIDDEN,
-  // A speed no model reaches: its stop comes at its first bytes, and the budget its summary left counts whole.
+  // A speed no model reaches: the time it was open bounds nothing, and once its content streamed none of the budget counts.
   outputTokensPerSecondMost: () => 1e12,
   reasoningBytesOf: (event) => Buffer.byteLength(dataOf(event).summary ?? ''),
   contentBytesOf: (event) => { const data = dataOf(event); return Buffer.byteLength(data.summary ?? '') + Buffer.byteLength(data.text ?? ''); },
 };
 
-test("a request its client stops part way books what its content streamed and the part of its hidden reasoning budget its summary did not cover, max(0, budget - summary), as the proxy's stop fields say it, never the wire's bytes; a later process reads the same", async (t) => {
+test("a request its client stops part way once its content streamed books what its content streamed and nothing of its hidden reasoning budget, as the proxy's stop fields say it, never the wire's bytes; a later process reads the same", async (t) => {
   const [summary, text] = ['Weighing the two readings', 'The answer so far: 思考'];
   const stream = Buffer.from(`event: summary\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 1, summary })}\n\nevent: text\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 2, text })}\n\n`);
   // What a stop counts at, as serve's cap counts it: what streamed and the 1,024-token allowance, at $10 a million.
@@ -163,9 +163,9 @@ test("a request its client stops part way books what its content streamed and th
   });
   await settled;
   const content = Buffer.byteLength(summary) + Buffer.byteLength(text);
-  const want = stoppedUsd(content + Math.max(0, HIDDEN - Buffer.byteLength(summary)));
+  const want = stoppedUsd(content);
   assert.ok(want < HOLD && stream.length !== content, 'the case tells the figures apart: within the hold, and the wire is not the content');
-  assert.equal(Math.round(booking.spentUsd() * 1e9) / 1e9, Math.round(want * 1e9) / 1e9, "the stop's content and its unseen reasoning");
+  assert.equal(Math.round(booking.spentUsd() * 1e9) / 1e9, Math.round(want * 1e9) / 1e9, "the stop's content, and nothing of the budget");
   assert.equal(Math.round((await later(store)) * 1e9) / 1e9, Math.round(want * 1e9) / 1e9, 'read again at the same figure');
 });
 
