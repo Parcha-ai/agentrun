@@ -804,7 +804,24 @@ function ollamaAsks(asks: EdgeAsks): OllamaAsks & { temperature?: number; sampli
 /** A part of a pi-ai message, as the context carries it. */
 type Part = { readonly type: string; readonly [key: string]: unknown };
 
-const textOf = (content: string | MessagesBlock[] | undefined): string => (typeof content === "string" ? content : (content ?? []).filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n"));
+/** The line Claude Code opens its system prompt with, as a block of its own: its attribution for Anthropic
+ *  ("x-anthropic-billing-header: cc_version=…; cc_entrypoint=…;"), which the provider reads as a header and drops, block
+ *  and all, never as the prompt. */
+const BILLING_HEADER = "x-anthropic-billing-header:";
+
+/** A Messages request's system prompt as pi-ai's one text: its text blocks joined, less a billing header line at the head
+ *  of any of them (a block that was that line alone goes whole). Joined with the rest, the header made the whole prompt
+ *  one block the provider dropped: Claude Code's own prompt and every word appended to it never reached the model. A
+ *  mention of the header further down a block is the prompt's own and stays. */
+function systemOf(system: string | MessagesBlock[] | undefined): string {
+  const texts = typeof system === "string" ? [system] : (system ?? []).filter((block) => block.type === "text").map((block) => block.text ?? "");
+  const kept = texts.flatMap((text) => {
+    if (!text.startsWith(BILLING_HEADER)) return [text];
+    const end = text.indexOf("\n");
+    return end < 0 ? [] : [text.slice(end + 1)];
+  });
+  return kept.join("\n");
+}
 
 /** A Messages block as pi-ai's part: a text as text, a base64 image as an image; anything else none. */
 const partOf = (block: MessagesBlock): Part[] =>
@@ -812,7 +829,7 @@ const partOf = (block: MessagesBlock): Part[] =>
 
 /** A tool_result's content as pi-ai's toolResult content: its parts in order (partOf), so a screenshot a tool returned
  *  reaches the model, with the texts between two images joined by "\n" into one part, so a result of text alone is the
- *  one text it always was (textOf). A string is one text. Never empty: a result with no text or image part is one empty
+ *  one text it always was (its text blocks joined by "\n"). A string is one text. Never empty: a result with no text or image part is one empty
  *  text. */
 const resultOf = (content: string | MessagesBlock[] | undefined): Part[] => {
   if (typeof content === "string" || content === undefined) return [{ type: "text", text: content ?? "" }];
@@ -855,7 +872,7 @@ function contextOf(body: MessagesRequest, target: PiModel, providerId: (id: stri
     }
     if (said.length) messages.push({ role: "user", content: said, timestamp: Date.now() });
   }
-  const system = typeof body.system === "string" ? body.system : textOf(body.system);
+  const system = systemOf(body.system);
   return {
     ...(system ? { systemPrompt: system } : {}),
     messages,
