@@ -12,6 +12,10 @@
 // downloads (knobs.downloads, by session id) with their total, and GET /v1/downloads/{id} is one's bytes.
 // The key is the X-BB-API-Key header.
 //
+// OpenBase (openbase.test) is the same fake in OpenBase's shape (fakeOpenBase): its own host and key, a connectUrl that
+// is wss: on that host, a live view under /live/, and a 400 for verified or solveCaptchas true, as OpenBase refuses them
+// (its spec/COVERAGE.md, POST /v1/sessions).
+//
 // Kernel (api.kernel.test), as the Kernel provider calls it: POST /browsers makes a browser with a CDP and
 // a live-view URL and keeps its tags; GET /browsers/{id} reads one (404 once deleted); GET /browsers?status=active&
 // tags[key]=value&limit&offset pages by X-Has-More and X-Next-Offset; DELETE /browsers/{id} ends one (404: unknown).
@@ -26,6 +30,8 @@ export const BROWSERBASE_URL = "https://api.browserbase.test";
 export const KERNEL_URL = "https://api.kernel.test";
 export const BROWSERBASE_KEY = "bb_fake_key_for_tests";
 export const KERNEL_KEY = "kernel_fake_key_for_tests";
+export const OPENBASE_URL = "https://openbase.test";
+export const OPENBASE_KEY = "ob_fake_key_for_tests";
 /** Text a vendor echoes into an error body: an error that copies the vendor's words would carry it. */
 export const ECHO = "VENDOR-ECHO-SECRET";
 
@@ -159,10 +165,11 @@ function recorder(base) {
 /**
  * A fake Browserbase. knobs: failCreate (a status the create answers, with ECHO in its body), releaseLag (reads that
  * still say RUNNING after a release), product and title (what the fake browser says), navigate ("throws" or
- * "errorText": a navigate that fails), loseCreate (see lost).
+ * "errorText": a navigate that fails), loseCreate (see lost). base, key, live and openbase make it another server of
+ * the same API (fakeOpenBase).
  */
 export function fakeBrowserbase(knobs = {}) {
-	const rec = recorder(BROWSERBASE_URL);
+	const rec = recorder(knobs.base ?? BROWSERBASE_URL);
 	const known = browsers();
 	const cdp = cdpDialer(known, knobs);
 	const sessions = new Map();
@@ -192,13 +199,16 @@ export function fakeBrowserbase(knobs = {}) {
 	};
 	const fetch = async (input, init) => {
 		const call = await rec.read(input, init);
-		if (call.headers["X-BB-API-Key"] !== BROWSERBASE_KEY) return json(401, { error: `Unauthorized ${ECHO}` });
+		if (call.headers["X-BB-API-Key"] !== (knobs.key ?? BROWSERBASE_KEY)) return json(401, { error: `Unauthorized ${ECHO}` });
 		const [, , , id, sub] = call.path.split("/");
 		if (call.method === "POST" && call.path === "/v1/sessions") {
 			if (knobs.failCreate) return json(knobs.failCreate, { error: `no ${ECHO}` });
 			// Browserbase refuses a userMetadata key with a dot, as it answered live on 11-08.
 			const dotted = Object.keys(call.body?.userMetadata ?? {}).find((key) => key.includes("."));
 			if (dotted !== undefined) return json(400, { error: "Bad Request", message: `Key is not a valid metadata key: ${dotted}`, statusCode: 400 });
+			// OpenBase solves no CAPTCHA and sets a stealth session's identity itself: it refuses both, as its API answers.
+			const settings = call.body?.browserSettings ?? {};
+			if (knobs.openbase && (settings.verified === true || settings.solveCaptchas === true)) return json(400, { error: `browserSettings.${settings.verified ? "verified" : "solveCaptchas"} is not supported ${ECHO}` });
 			const sid = `sess_${++seq}`;
 			const now = Date.parse("2026-11-08T12:00:00.000Z") + seq * 1000;
 			const s = {
@@ -253,7 +263,7 @@ export function fakeBrowserbase(knobs = {}) {
 		if (call.method === "GET" && sub === undefined) return json(200, lagging(s));
 		if (call.method === "GET" && sub === "debug") {
 			if (s.status !== "RUNNING") return json(400, { error: `Session is not running ${ECHO}` });
-			const live = `https://www.browserbase.test/devtools-fullscreen/inspector.html?s=${s.id}&token=SECRET-live-${s.id}`;
+			const live = knobs.live ? knobs.live(s.id) : `https://www.browserbase.test/devtools-fullscreen/inspector.html?s=${s.id}&token=SECRET-live-${s.id}`;
 			return json(200, { debuggerFullscreenUrl: live, debuggerUrl: live.replace("-fullscreen", ""), wsUrl: s.connectUrl, pages: [{ id: "p1", url: "about:blank", title: "", debuggerFullscreenUrl: live }] });
 		}
 		if (call.method === "POST" && sub === undefined) {
@@ -268,6 +278,23 @@ export function fakeBrowserbase(knobs = {}) {
 		return json(404, { error: "no such route" });
 	};
 	return { fetch, cdp: cdp.dial, dialed: cdp.dialed, sessions, contexts, calls: rec.calls, only: rec.only };
+}
+
+/**
+ * A fake OpenBase: the Browserbase fake on OpenBase's host, with its key, its URLs and its refusals. The defaults go into
+ * the caller's own knobs object, so a knob a test sets on it later (loseCreate) still reaches the fake.
+ */
+export function fakeOpenBase(knobs = {}) {
+	const defaults = {
+		base: OPENBASE_URL,
+		key: OPENBASE_KEY,
+		openbase: true,
+		// OpenBase's own shape: the connect URL it is configured with, then the session's signing key in the query.
+		connectUrl: (sid) => `wss://openbase.test/?signingKey=SECRET-${sid}`,
+		live: (sid) => `https://openbase.test/live/${sid}?token=SECRET-live-${sid}`,
+	};
+	for (const [name, value] of Object.entries(defaults)) if (knobs[name] === undefined) knobs[name] = value;
+	return fakeBrowserbase(knobs);
 }
 
 /**

@@ -416,8 +416,8 @@ test("a key saved is read by name with no restart: capabilities lose the tool's 
   };
   // The browser runs on either vendor's keys (tool-plane.ts): unavailable, its reason names both, and no one list is missing.
   // The plane keeps its own value (a run's meta stores it); only the words a person reads name Settings first.
-  const STORED_NO_BROWSER_KEY = "unavailable: no browser key: set or save Browserbase's (BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID) or Kernel's (KERNEL_API_KEY)";
-  const reason = "it needs a Browserbase key: save one in Settings → API Keys (or set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts), or a Kernel key: save one in Settings → API Keys (or set KERNEL_API_KEY where the server starts)";
+  const STORED_NO_BROWSER_KEY = "unavailable: no browser key: set or save Browserbase's (BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID) or Kernel's (KERNEL_API_KEY) or OpenBase's (OPENBASE_API_KEY and OPENBASE_BASE_URL)";
+  const reason = "it needs a Browserbase key: save one in Settings → API Keys (or set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts), or a Kernel key: save one in Settings → API Keys (or set KERNEL_API_KEY where the server starts), or OPENBASE_API_KEY, set where the server starts; and OPENBASE_BASE_URL, set where the server starts";
   const unset = { name: "browser", nodes: false, calls: false, runner_only: true, available: false, reason, harnesses: ["pi", "claude-agent", "codex", "opencode"], provider: "auto", default_provider: "auto", permission: "allow", default_permission: "allow", permissions: ["allow", "deny"], resolves: STORED_NO_BROWSER_KEY, key: "browserbase" };
   assert.deepEqual(await browser(), unset);
   assert.deepEqual((await api("GET", "/capabilities")).body.tools.filter((tool) => tool.key).map((tool) => [tool.name, tool.key]), [["web_fetch", "firecrawl"], ["web_search", "firecrawl"], ["fal", "fal"], ["browser", "browserbase"]], "only a tool a key unlocks names one; the web tools name Firecrawl's, the first key their auto asks");

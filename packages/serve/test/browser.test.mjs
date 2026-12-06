@@ -29,17 +29,17 @@ test("capabilities list browser with the variables it is missing (names only), a
   const caps = (await client(baseUrl)("GET", "/capabilities")).body;
   // Half of Browserbase's keys and none of Kernel's: no vendor runs, and the reason names each one's variables.
   // The plane keeps its own value (a run's meta stores it); only the words a person reads name Settings first.
-  const STORED_NO_BROWSER_KEY = "unavailable: no browser key: set or save Browserbase's (BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID) or Kernel's (KERNEL_API_KEY)";
-  const reason = "it needs a Browserbase key: save one in Settings → API Keys (or set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts), or a Kernel key: save one in Settings → API Keys (or set KERNEL_API_KEY where the server starts)";
+  const STORED_NO_BROWSER_KEY = "unavailable: no browser key: set or save Browserbase's (BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID) or Kernel's (KERNEL_API_KEY) or OpenBase's (OPENBASE_API_KEY and OPENBASE_BASE_URL)";
+  const reason = "it needs a Browserbase key: save one in Settings → API Keys (or set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts), or a Kernel key: save one in Settings → API Keys (or set KERNEL_API_KEY where the server starts), or OPENBASE_API_KEY, set where the server starts; and OPENBASE_BASE_URL, set where the server starts";
   const { summary: _, why: __, ...listed } = caps.tools.find((tool) => tool.name === "browser");
-  assert.deepEqual(listed, { name: "browser", blurb: "Browse websites in a hosted browser", nodes: false, calls: false, runner_only: true, available: false, reason, harnesses: ["pi", "claude-agent", "codex", "opencode"], providers: ["auto", "browserbase", "kernel", "chrome"], provider: "auto", default_provider: "auto", permission: "allow", default_permission: "allow", permissions: ["allow", "deny"], resolves: { pi: STORED_NO_BROWSER_KEY, "claude-agent": STORED_NO_BROWSER_KEY, codex: STORED_NO_BROWSER_KEY, opencode: STORED_NO_BROWSER_KEY }, key: "browserbase" });
+  assert.deepEqual(listed, { name: "browser", blurb: "Browse websites in a hosted browser", nodes: false, calls: false, runner_only: true, available: false, reason, harnesses: ["pi", "claude-agent", "codex", "opencode"], providers: ["auto", "browserbase", "kernel", "openbase", "chrome"], provider: "auto", default_provider: "auto", permission: "allow", default_permission: "allow", permissions: ["allow", "deny"], resolves: { pi: STORED_NO_BROWSER_KEY, "claude-agent": STORED_NO_BROWSER_KEY, codex: STORED_NO_BROWSER_KEY, opencode: STORED_NO_BROWSER_KEY }, key: "browserbase" });
   // No workflow model node takes the browser (#2098).
   assert.ok(!caps.workflows.node_tools.includes("browser"), JSON.stringify(caps.workflows.node_tools));
   assert.ok(!JSON.stringify(caps).includes("fake-project"), "no value of a variable is shown");
   assert.equal((await api("POST", "/agents", { definition: { id: "browse", name: "browse", instructions: "Browse.", tools: ["browser"] } })).status, 201);
   const refused = await api("POST", "/agents/browse/runs", { input: { content: "Browse the example page." } });
   assert.deepEqual([refused.status, refused.body.error.code], [409, "agent_not_runnable"]);
-  assert.match(refused.body.error.message, /The\ tool\ browser\ does\ not\ run\ here\ on\ pi:\ it\ needs\ a\ Browserbase\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ BROWSERBASE_API_KEY\ and\ BROWSERBASE_PROJECT_ID\ where\ the\ server\ starts\),\ or\ a\ Kernel\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ KERNEL_API_KEY\ where\ the\ server\ starts\)\./);
+  assert.match(refused.body.error.message, /The\ tool\ browser\ does\ not\ run\ here\ on\ pi:\ it\ needs\ a\ Browserbase\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ BROWSERBASE_API_KEY\ and\ BROWSERBASE_PROJECT_ID\ where\ the\ server\ starts\),\ or\ a\ Kernel\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ KERNEL_API_KEY\ where\ the\ server\ starts\),\ or\ OPENBASE_API_KEY,\ set\ where\ the\ server\ starts;\ and\ OPENBASE_BASE_URL,\ set\ where\ the\ server\ starts\./);
   assert.deepEqual((await api("GET", "/runs")).body.runs, []);
 });
 

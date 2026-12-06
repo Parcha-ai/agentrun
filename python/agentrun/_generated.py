@@ -1849,7 +1849,7 @@ class DefinitionToolSettingsCalendarEvents(TypedDict, total=False):
 
 
 class DefinitionToolSettingsBrowser(TypedDict, total=False):
-    provider: Literal["auto", "browserbase", "kernel", "chrome"]
+    provider: Literal["auto", "browserbase", "kernel", "openbase", "chrome"]
     permission: Literal["allow", "deny"]
 
 
@@ -2371,7 +2371,7 @@ class DefinitionInputToolSettingsCalendarEvents(TypedDict, total=False):
 
 
 class DefinitionInputToolSettingsBrowser(TypedDict, total=False):
-    provider: Literal["auto", "browserbase", "kernel", "chrome"]
+    provider: Literal["auto", "browserbase", "kernel", "openbase", "chrome"]
     permission: Literal["allow", "deny"]
 
 
@@ -9445,7 +9445,7 @@ class _FeaturesRequired(TypedDict):
     quotes: bool
     usage: FeaturesUsage
     efforts: list[Effort]
-    browser: Literal["browserbase", "chrome", "none", "kernel"]
+    browser: Literal["browserbase", "chrome", "none", "kernel", "openbase"]
     sign_ins: bool
     vault: bool
     query: bool
@@ -10916,7 +10916,7 @@ class GetToolSettingsResponseWebFetch(_GetToolSettingsResponseWebFetchRequired, 
 
 
 class _GetToolSettingsResponseBrowserRequired(TypedDict):
-    provider: Literal["auto", "browserbase", "kernel", "chrome"]
+    provider: Literal["auto", "browserbase", "kernel", "openbase", "chrome"]
 
 
 class GetToolSettingsResponseBrowser(_GetToolSettingsResponseBrowserRequired, total=False):
@@ -11013,7 +11013,7 @@ class PutToolSettingsBodyCalendarEvents(TypedDict, total=False):
 
 
 class PutToolSettingsBodyBrowser(TypedDict, total=False):
-    provider: Literal["auto", "browserbase", "kernel", "chrome"]
+    provider: Literal["auto", "browserbase", "kernel", "openbase", "chrome"]
     permission: Literal["allow", "deny"]
 
 
@@ -11072,7 +11072,7 @@ class PutToolSettingsResponseWebFetch(_PutToolSettingsResponseWebFetchRequired, 
 
 
 class _PutToolSettingsResponseBrowserRequired(TypedDict):
-    provider: Literal["auto", "browserbase", "kernel", "chrome"]
+    provider: Literal["auto", "browserbase", "kernel", "openbase", "chrome"]
 
 
 class PutToolSettingsResponseBrowser(_PutToolSettingsResponseBrowserRequired, total=False):

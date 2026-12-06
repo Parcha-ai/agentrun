@@ -44,7 +44,7 @@ test("auto: Browserbase where its keys are held, else Kernel where its key is, e
   assert.equal(NO_CHROME, "unavailable: a local Chrome is not set up on this server");
   // The choices a setting may name, the server's or an agent's: chrome among them, anything else refused by field.
   assert.deepEqual(settingsIssues({ browser: { provider: "chrome" } }), []);
-  assert.deepEqual(settingsIssues({ browser: { provider: "local" } }, "definition.tool_settings").map((i) => [i.field, i.reason, i.message]), [["definition.tool_settings.browser.provider", "not_an_option", "definition.tool_settings.browser.provider is one of auto, browserbase, kernel, chrome"]]);
+  assert.deepEqual(settingsIssues({ browser: { provider: "local" } }, "definition.tool_settings").map((i) => [i.field, i.reason, i.message]), [["definition.tool_settings.browser.provider", "not_an_option", "definition.tool_settings.browser.provider is one of auto, browserbase, kernel, openbase, chrome"]]);
 });
 
 test("a run's plane names its browser from the server's keys, set or saved; a later launch keeps it, but a vendor whose key is gone is unavailable, never the other, and web_fetch's own kernel is no vendor", () => {
@@ -126,7 +126,7 @@ test("pick the browser through the API: a Kernel key saved and checked, Kernel p
   assert.deepEqual([put.status, put.body.browser], [200, { provider: "kernel" }]);
   assert.deepEqual((await api("GET", "/settings/tools")).body.browser, { provider: "kernel" });
   const listed = await browserTool();
-  assert.deepEqual([listed.available, listed.providers, listed.provider, listed.default_provider, listed.resolves.pi, listed.why.pi], [true, ["auto", "browserbase", "kernel", "chrome"], "kernel", "auto", "kernel", "Kernel, picked in settings"]);
+  assert.deepEqual([listed.available, listed.providers, listed.provider, listed.default_provider, listed.resolves.pi, listed.why.pi], [true, ["auto", "browserbase", "kernel", "openbase", "chrome"], "kernel", "auto", "kernel", "Kernel, picked in settings"]);
 
   // Two agents: one on the server's pick, one that picks Browserbase for itself.
   assert.equal((await api("POST", "/agents", agent("kern", { instructions: "Browse.", tools: ["browser"] }))).status, 201);

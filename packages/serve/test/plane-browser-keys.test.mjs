@@ -142,7 +142,7 @@ test("a run's process opens the plane's browser through its runner: the runner h
   const asked = fakeBrowserbase(t);
   const { held, frames } = await across(t);
   const planes = await held.planeBrowsers();
-  assert.deepEqual(planes.held, { browserbase: true, kernel: true }, "the runner holds both vendors' keys for the claim");
+  assert.deepEqual(planes.held, { browserbase: true, kernel: true, openbase: false }, "the runner holds both vendors' keys for the claim");
   // The run's plane is checked against what its runner holds: Browserbase stays its vendor, though the run holds no key.
   assert.equal(recheckPlane({ browser: "browserbase" }, {}, undefined, planes.held).browser, "browserbase");
   assert.match(recheckPlane({ browser: "browserbase" }, {}).browser, /^unavailable/, "on the run's own environment alone it would not be");

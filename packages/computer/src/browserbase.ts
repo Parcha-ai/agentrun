@@ -89,8 +89,6 @@ import {
 import { failFor, ok, type Result, vendorFail } from "./result.js";
 import { connectionError } from "./test-connection.js";
 
-/** This module's failures: one with code vendor names Browserbase. */
-const fail = failFor("browserbase");
 
 const VERSION: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const NAME = "Browserbase";
@@ -118,6 +116,42 @@ const LIFECYCLE: ReadonlyArray<ReadonlyArray<SessionStatus>> = [["PENDING"], ["R
 /** A label key Browserbase's metadata can carry once its dots are underscores: letters, digits and dots, so the mapping is one to one. */
 const LABEL_KEY = /^[A-Za-z0-9.]+$/;
 
+/** A server's name with its article, as a sentence opens on it: "a Browserbase", "an OpenBase". */
+const articled = (name: string) => `${/^[AEIOU]/i.test(name) ? "an" : "a"} ${name}`;
+
+/**
+ * Who answers the Browserbase v1 API behind a BrowserbaseProvider: Browserbase itself (BROWSERBASE_DIALECT), or a
+ * server that speaks the same API, such as OpenBase (openbase.ts). The calls, the labels, idempotent create, release and
+ * every rule the provider keeps are the same; these are what differ.
+ */
+export interface BrowserbaseDialect {
+	/** The provider's id, which every failure with code vendor names. */
+	id: string;
+	/** The server's name in words. */
+	name: string;
+	/** The host a session's CDP URL must be on, or a subdomain of it (cdpUrlProblem). */
+	cdpHost: string;
+	/** What a stealth session asks for: Browserbase's Verified browser with its CAPTCHA solver, or advancedStealth alone. */
+	stealth: "verified" | "advanced";
+	/** How long after a saving session ends the server may still write the profile back. */
+	settleMs: number;
+	/** Each session's isolation, as capabilities() declares it. */
+	isolation: ComputerCapabilities["isolation"];
+	/** Whether the provider reads the gateway variables (BROWSERBASE_BASE_URL, BROWSERBASE_CONNECT_BASE_URL) and a projectId. */
+	gateway: boolean;
+}
+
+/** Browserbase's own: the provider's default. */
+export const BROWSERBASE_DIALECT: BrowserbaseDialect = {
+	id: "browserbase",
+	name: NAME,
+	cdpHost: BROWSERBASE_CDP_DOMAIN,
+	stealth: "verified",
+	settleMs: BROWSERBASE.profiles.settleMs,
+	isolation: "vm",
+	gateway: true,
+};
+
 /** The userMetadata key a label key is written under: each "." as "_", since Browserbase refuses a dot there. */
 export const metadataKey = (labelKey: string) => labelKey.replaceAll(".", "_");
 /** The label key a userMetadata key reads back as: each "_" as ".". */
@@ -133,13 +167,13 @@ const fromMetadata = (held: unknown): Record<string, string> => withoutCreateLab
 /** A session as its create label finds it: its id, when Browserbase made it, and its labels. */
 const heldOf = (s: BrowserbaseSession): HeldBrowser => ({ id: s.id, ...(s.createdAt ?? s.startedAt ? { createdAt: (s.createdAt ?? s.startedAt) as string } : {}), labels: fromMetadata(s.userMetadata) });
 
-/** Why labels cannot ride a Browserbase session's userMetadata, in words naming the label; undefined when they can. */
-export function browserbaseLabelsProblem(labels: unknown): string | undefined {
+/** Why labels cannot ride a Browserbase session's userMetadata, in words naming the label; undefined when they can. `name` is the server's, in words. */
+export function browserbaseLabelsProblem(labels: unknown, name: string = NAME): string | undefined {
 	const problem = labelsProblem(labels);
 	if (problem) return problem;
 	for (const [key, value] of Object.entries(labels as Record<string, string>)) {
-		if (!LABEL_KEY.test(key)) return `a Browserbase label's key is letters, digits and dots (each dot is written as "_" in the session's metadata, which refuses a dot), not ${JSON.stringify(key)}`;
-		if (/['\\]/.test(value)) return `the label ${JSON.stringify(key)} holds a quote or a backslash, which list's query to Browserbase cannot carry`;
+		if (!LABEL_KEY.test(key)) return `${articled(name)} label's key is letters, digits and dots (each dot is written as "_" in the session's metadata, which refuses a dot), not ${JSON.stringify(key)}`;
+		if (/['\\]/.test(value)) return `the label ${JSON.stringify(key)} holds a quote or a backslash, which list's query to ${name} cannot carry`;
 	}
 	return undefined;
 }
@@ -204,18 +238,21 @@ export interface BrowserbaseApi {
 /** A plain id as Browserbase answers one (a context's, a download's): a token, never a path. */
 const plainId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(id);
 
-/** Browserbase's v1 REST API over fetch: the default api. */
-export function browserbaseRest({ apiKey, apiUrl = BROWSERBASE_API_URL, projectId, fetch: fetcher = fetch }: { apiKey: string; apiUrl?: string; projectId?: string; fetch?: typeof fetch }): BrowserbaseApi {
-	const o = { vendor: NAME, fetch: fetcher, base: httpsBase(apiUrl, "the Browserbase API URL"), headers: { "X-BB-API-Key": apiKey } };
+/**
+ * Browserbase's v1 REST API over fetch: the default api. `name` is the server that answers it, in words: Browserbase, or
+ * another that speaks the same API (OpenBase); every failure names it.
+ */
+export function browserbaseRest({ apiKey, apiUrl = BROWSERBASE_API_URL, projectId, fetch: fetcher = fetch, name = NAME }: { apiKey: string; apiUrl?: string; projectId?: string; fetch?: typeof fetch; name?: string }): BrowserbaseApi {
+	const o = { vendor: name, fetch: fetcher, base: httpsBase(apiUrl, `the ${name} API URL`), headers: { "X-BB-API-Key": apiKey } };
 	const session = (call: string, json: unknown, status: number) => {
-		if (typeof (json as BrowserbaseSession | null)?.id !== "string") throw new BrowserVendorError(NAME, call, status, "not_a_session");
+		if (typeof (json as BrowserbaseSession | null)?.id !== "string") throw new BrowserVendorError(name, call, status, "not_a_session");
 		return json as BrowserbaseSession;
 	};
 	return {
 		async create(body, signal) {
 			const call = "POST /v1/sessions";
 			const answer = await restCall(o, "POST", "/v1/sessions", call, { body, ...(signal ? { signal } : {}) });
-			if (answer.status === 404) throw new BrowserVendorError(NAME, call, 404);
+			if (answer.status === 404) throw new BrowserVendorError(name, call, 404);
 			return session(call, answer.json, answer.status);
 		},
 		async retrieve(id, signal) {
@@ -228,8 +265,8 @@ export function browserbaseRest({ apiKey, apiUrl = BROWSERBASE_API_URL, projectI
 			const params = new URLSearchParams({ status: query.status, ...(query.q === undefined ? {} : { q: query.q }) });
 			const answer = await restCall(o, "GET", "/v1/sessions", call, { query: params, ...(signal ? { signal } : {}) });
 			// A list is never "not found": a 404 is a wrong base URL, and an empty answer would hide every session.
-			if (answer.status === 404) throw new BrowserVendorError(NAME, call, 404);
-			if (!Array.isArray(answer.json)) throw new BrowserVendorError(NAME, call, answer.status, "not_a_list");
+			if (answer.status === 404) throw new BrowserVendorError(name, call, 404);
+			if (!Array.isArray(answer.json)) throw new BrowserVendorError(name, call, answer.status, "not_a_list");
 			return answer.json as BrowserbaseSession[];
 		},
 		async release(id, signal) {
@@ -241,14 +278,14 @@ export function browserbaseRest({ apiKey, apiUrl = BROWSERBASE_API_URL, projectI
 		async debug(id, signal) {
 			const call = "GET /v1/sessions/{id}/debug";
 			const answer = await restCall(o, "GET", `/v1/sessions/${encodeURIComponent(id)}/debug`, call, signal ? { signal } : {});
-			if (answer.status === 404) throw new BrowserVendorError(NAME, call, 404);
+			if (answer.status === 404) throw new BrowserVendorError(name, call, 404);
 			return (answer.json ?? {}) as BrowserbaseDebug;
 		},
 		async createContext(signal) {
 			const call = "POST /v1/contexts";
 			const answer = await restCall(o, "POST", "/v1/contexts", call, { body: projectId ? { projectId } : {}, ...(signal ? { signal } : {}) });
 			const id = (answer.json as { id?: unknown } | null)?.id;
-			if (answer.status === 404 || !plainId(id)) throw new BrowserVendorError(NAME, call, answer.status, "no_context_id");
+			if (answer.status === 404 || !plainId(id)) throw new BrowserVendorError(name, call, answer.status, "no_context_id");
 			return id;
 		},
 		async deleteContext(id, signal) {
@@ -260,9 +297,9 @@ export function browserbaseRest({ apiKey, apiUrl = BROWSERBASE_API_URL, projectI
 			const query = new URLSearchParams({ sessionId, limit: String(DOWNLOADS_PAGE), offset: String(offset) });
 			const answer = await restCall(o, "GET", "/v1/downloads", call, { query, ...(signal ? { signal } : {}) });
 			// A list is never "not found": a 404 is a wrong base URL, and an empty answer would hide every file.
-			if (answer.status === 404) throw new BrowserVendorError(NAME, call, 404);
+			if (answer.status === 404) throw new BrowserVendorError(name, call, 404);
 			const page = answer.json as { downloads?: unknown; total?: unknown } | null;
-			if (!Array.isArray(page?.downloads) || !Number.isInteger(page.total)) throw new BrowserVendorError(NAME, call, answer.status, "not_a_list");
+			if (!Array.isArray(page?.downloads) || !Number.isInteger(page.total)) throw new BrowserVendorError(name, call, answer.status, "not_a_list");
 			return { downloads: page.downloads as BrowserbaseDownload[], total: page.total as number };
 		},
 		async readDownload(id, signal) {
@@ -340,8 +377,17 @@ const deadlineOf = (s: BrowserbaseSession) => {
 
 /** Computers that are Browserbase sessions. */
 export class BrowserbaseProvider implements ComputerProvider, BrowserComputerProvider {
-	readonly id = "browserbase";
+	/** The dialect's id (BrowserbaseDialect): Browserbase's own unless a provider built on this one names another. */
+	readonly id = "browserbase" as string;
 	readonly version = VERSION;
+	/** The server's name in words, with its article, and the failures this provider's own checks return. */
+	readonly #name: string;
+	readonly #aName: string;
+	readonly #fail: ReturnType<typeof failFor>;
+	/** The host a session's CDP URL must be on (the dialect's), and what its stealth asks for and how it is isolated. */
+	readonly #cdpHost: string;
+	readonly #stealth: BrowserbaseDialect["stealth"];
+	readonly #isolation: BrowserbaseDialect["isolation"];
 	/**
 	 * A session ends at its timeout, a wall clock; it may be stealth (Verified, with the CAPTCHA solver); it opens a
 	 * context as a profile (written back within its descriptor's settle window after a saving session ends) and keeps
@@ -369,14 +415,23 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	 */
 	readonly #madeFor = new Map<string, string>();
 
-	constructor({ apiKey, projectId, apiUrl, env = {}, fetch: fetcher, confirm = DEFAULT_CONFIRM, sleep = defaultSleep, cleanupMs = RECOVER_MS }: BrowserbaseProviderOptions) {
-		if (typeof apiKey !== "string" || apiKey === "") throw new Error("set options.apiKey to a Browserbase API key: the provider reads no environment");
-		const gateway = env.BROWSERBASE_BASE_URL?.trim() || undefined;
-		this.#connectBase = connectBaseOf(env.BROWSERBASE_CONNECT_BASE_URL?.trim() || undefined);
+	/** `dialect` names the server that answers the API: Browserbase unless another (OpenBase) builds on this provider. */
+	constructor({ apiKey, projectId, apiUrl, env = {}, fetch: fetcher, confirm = DEFAULT_CONFIRM, sleep = defaultSleep, cleanupMs = RECOVER_MS }: BrowserbaseProviderOptions, dialect: BrowserbaseDialect = BROWSERBASE_DIALECT) {
+		this.id = dialect.id;
+		this.#name = dialect.name;
+		this.#aName = articled(dialect.name);
+		this.#fail = failFor(dialect.id);
+		this.#cdpHost = dialect.cdpHost;
+		this.#stealth = dialect.stealth;
+		this.#isolation = dialect.isolation;
+		if (typeof apiKey !== "string" || apiKey === "") throw new Error(`set options.apiKey to ${this.#aName} API key: the provider reads no environment`);
+		// Only Browserbase's own dialect is fronted by a gateway or names a project.
+		const gateway = dialect.gateway ? env.BROWSERBASE_BASE_URL?.trim() || undefined : undefined;
+		this.#connectBase = dialect.gateway ? connectBaseOf(env.BROWSERBASE_CONNECT_BASE_URL?.trim() || undefined) : undefined;
 		const behindGateway = Boolean(gateway || this.#connectBase);
-		this.#projectId = behindGateway ? undefined : projectId || undefined;
+		this.#projectId = behindGateway || !dialect.gateway ? undefined : projectId || undefined;
 		const base = apiUrl || gateway;
-		this.#api = browserbaseRest({ apiKey, ...(base ? { apiUrl: base } : {}), ...(this.#projectId ? { projectId: this.#projectId } : {}), ...(fetcher ? { fetch: fetcher } : {}) });
+		this.#api = browserbaseRest({ apiKey, name: dialect.name, ...(base ? { apiUrl: base } : {}), ...(this.#projectId ? { projectId: this.#projectId } : {}), ...(fetcher ? { fetch: fetcher } : {}) });
 		this.#urls = memoryUrls();
 		this.#confirm = confirm;
 		this.#sleep = sleep;
@@ -384,7 +439,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		this.#browser = {
 			timeout: "wall-clock",
 			stealth: true,
-			profiles: { settleMs: BROWSERBASE.profiles.settleMs },
+			profiles: { settleMs: dialect.settleMs },
 			downloads: { path: BROWSERBASE_DOWNLOADS_PATH },
 		};
 		this.profiles = { create: (context) => this.#createProfile(context), remove: (pointer, context) => this.#removeProfile(pointer, context) };
@@ -402,7 +457,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 			kind: "browser",
 			lifetime: "vendor",
 			network: [...BROWSERBASE.network],
-			isolation: "vm",
+			isolation: this.#isolation,
 			os: "linux",
 			daemon: "none",
 			groups: [...(BROWSERBASE.capabilities[0] as KindCapabilities).groups],
@@ -413,10 +468,10 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	}
 
 	check(spec: ComputerSpec): Refusal[] {
-		const refusals = checkBrowser(spec, this.capabilities(), NAME, BROWSERBASE_MIN_LIFETIME_MS);
+		const refusals = checkBrowser(spec, this.capabilities(), this.#name, BROWSERBASE_MIN_LIFETIME_MS);
 		const labels = (spec as { labels?: unknown } | null)?.labels;
 		if (labels !== undefined && !refusals.some((r) => r.field === "labels")) {
-			const problem = browserbaseLabelsProblem(labels);
+			const problem = browserbaseLabelsProblem(labels, this.#name);
 			if (problem) refusals.push({ field: "labels", message: problem });
 		}
 		return refusals;
@@ -433,7 +488,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	async create(spec: ComputerSpec, context: CreateContext): Promise<Result<CreatedComputer>> {
 		const refusals = this.check(spec);
 		return this.#requests.create(spec, context, {
-			refuse: fail,
+			refuse: this.#fail,
 			...(refusals.length > 0 ? { refused: refusals.map(({ field, message }) => `${field}: ${message}`).join("; ") } : {}),
 			make: async (request) => {
 				const made = await this.#createNamed(spec, request, context.signal);
@@ -445,12 +500,12 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 
 	/** Everything create does under the request's name: the session Browserbase holds under it, or a new one. */
 	async #createNamed(spec: ComputerSpec, request: string, signal?: AbortSignal): Promise<Result<CreatedComputer>> {
-		if (signal?.aborted) return fail("aborted", "create was aborted before Browserbase was called");
+		if (signal?.aborted) return this.#fail("aborted", `create was aborted before ${this.#name} was called`);
 		const held = await this.#sessions({ [CREATE_LABEL]: request }, signal);
 		if (!held.ok) return held;
 		const found = heldBrowser(spec.labels ?? {}, held.value.map(heldOf));
 		if (found !== undefined) {
-			if (found.differ.length > 0) return fail("exists", otherSpecWords(`${request} (session ${found.id})`, "was made", found.differ));
+			if (found.differ.length > 0) return this.#fail("exists", otherSpecWords(`${request} (session ${found.id})`, "was made", found.differ));
 			this.#requestOf.set(found.id, request);
 			return ok(refOf({ id: found.id }));
 		}
@@ -461,10 +516,12 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		const attempt = { [ATTEMPT_LABEL]: newAttempt() };
 		const written = { [CREATE_LABEL]: request, ...attempt, ...spec.labels };
 		// Browserbase solves CAPTCHAs unless told not to: a browser's options say so either way, the solver only with stealth.
+		// A server of the advanced dialect (OpenBase) solves none and refuses both fields: its stealth is advancedStealth.
+		const verified = this.#stealth === "verified";
 		const browserSettings = {
 			...(browser?.viewport ? { viewport: { width: browser.viewport.width, height: browser.viewport.height } } : {}),
-			...(browser !== undefined ? { solveCaptchas: browser.stealth === true } : {}),
-			...(browser?.stealth ? { verified: true } : {}),
+			...(verified && browser !== undefined ? { solveCaptchas: browser.stealth === true } : {}),
+			...(browser?.stealth ? (verified ? { verified: true } : { advancedStealth: true }) : {}),
 			...(browser?.profile ? { context: { id: browser.profile.pointer, persist: browser.profile.save } } : {}),
 		};
 		const body = {
@@ -478,27 +535,27 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		try {
 			made = await this.#api.create(body, signal);
 		} catch (error) {
-			const failed = vendorFailure("browserbase", NAME, "POST /v1/sessions", error);
+			const failed = vendorFailure(this.id, this.#name, "POST /v1/sessions", error);
 			if (failed.ok || !createUncertain(error)) return failed;
 			// The session may have been made though its answer never came: found by this POST's attempt label and
 			// released, and the request is ended, so it is never made again.
 			this.#requests.end(request);
-			return causedFail(failed.error.code, `${failed.error.message}; ${await this.#recover(attempt, request)}`, causeOf(failed), "browserbase");
+			return causedFail(failed.error.code, `${failed.error.message}; ${await this.#recover(attempt, request)}`, causeOf(failed), this.id);
 		}
-		if (idProblem(made?.id, NAME) !== undefined) {
+		if (idProblem(made?.id, this.#name) !== undefined) {
 			this.#requests.end(request);
-			return vendorFail("browserbase",`Browserbase POST /v1/sessions answered with no session id, so there is no session to connect to; ${await this.#recover(attempt, request)}`);
+			return vendorFail(this.id, `${this.#name} POST /v1/sessions answered with no session id, so there is no session to connect to; ${await this.#recover(attempt, request)}`);
 		}
 		this.#requests.made(request);
 		// Another process's create of this request may have made one too (#converge): the older is answered.
 		const converged = await this.#converge(spec, request, made, signal);
 		if (converged !== undefined) return converged;
 		this.#requestOf.set(made.id, request);
-		const unusable = cdpUrlProblem(made.connectUrl, NAME, CDP_DOMAIN);
+		const unusable = cdpUrlProblem(made.connectUrl, this.#name, this.#cdpHost);
 		if (unusable !== undefined) {
 			// The session is made and billed (keepAlive, up to its timeout): released here, under the cleanup's own bound.
 			const released = await boundedRelease("session", made.id, this.#cleanupMs, (bound) => this.release(refOf(made), "delete", { signal: bound }));
-			return vendorFail("browserbase",`Browserbase POST /v1/sessions made a session with no CDP URL to hand over: ${unusable}; ${released.ok ? "the session was released" : `the session was not released (${released.error.message}), and its labels let a sweep find it`}`);
+			return vendorFail(this.id, `${this.#name} POST /v1/sessions made a session with no CDP URL to hand over: ${unusable}; ${released.ok ? "the session was released" : `the session was not released (${released.error.message}), and its labels let a sweep find it`}`);
 		}
 		this.#urls.set(made.id, made.connectUrl as string);
 		return ok(refOf(made));
@@ -518,20 +575,20 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 			// The caller is gone: the session this POST made is released, never under the caller's signal.
 			this.#requests.end(request);
 			const released = await boundedRelease("session", mine.id, this.#cleanupMs, (bound) => this.#releaseSession(mine.id, bound));
-			return fail("aborted", `create was aborted once Browserbase had made the session ${mine.id}; ${released.ok ? "the session was released" : `the session could not be released (${released.error.message}), and its labels let a sweep find it`}`);
+			return this.#fail("aborted", `create was aborted once ${this.#name} had made the session ${mine.id}; ${released.ok ? "the session was released" : `the session could not be released (${released.error.message}), and its labels let a sweep find it`}`);
 		}
 		const kept = convergedBrowser(listed.value.map(heldOf), heldOf(mine));
 		if (kept === "mine") return undefined;
 		const released = await boundedRelease("session", mine.id, this.#cleanupMs, (bound) => this.#releaseSession(mine.id, bound));
-		if (!released.ok) return fail(released.error.code, `${request} keeps the session ${kept.id}, the older of its two, and the session ${mine.id} made for it could not be released (${released.error.message})`);
+		if (!released.ok) return this.#fail(released.error.code, `${request} keeps the session ${kept.id}, the older of its two, and the session ${mine.id} made for it could not be released (${released.error.message})`);
 		const alive = await this.#alive(kept.id, signal);
 		if (!alive.ok) return alive;
 		if (!alive.value) {
 			this.#requests.end(request);
-			return fail("exists", endedWords(request));
+			return this.#fail("exists", endedWords(request));
 		}
 		const differ = labelsDiffer(spec.labels ?? {}, kept.labels, "read back");
-		if (differ.length > 0) return fail("exists", otherSpecWords(`${request} (session ${kept.id})`, "was made", differ));
+		if (differ.length > 0) return this.#fail("exists", otherSpecWords(`${request} (session ${kept.id})`, "was made", differ));
 		this.#requestOf.set(kept.id, request);
 		return ok(refOf({ id: kept.id }));
 	}
@@ -548,10 +605,10 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		if (!read.ok && read.error.code !== "not_found" && read.error.code !== "gone") return read;
 		if (!read.ok) {
 			this.#requests.end(request);
-			return fail("exists", endedWords(request));
+			return this.#fail("exists", endedWords(request));
 		}
 		const differ = labelsDiffer(spec.labels ?? {}, fromMetadata(read.value.userMetadata), "read back");
-		if (differ.length > 0) return fail("exists", otherSpecWords(`${request} (session ${before})`, "was made", differ));
+		if (differ.length > 0) return this.#fail("exists", otherSpecWords(`${request} (session ${before})`, "was made", differ));
 		this.#requestOf.set(before, request);
 		return ok(refOf({ id: before }));
 	}
@@ -561,42 +618,42 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		try {
 			return ok(await this.#api.createContext(signal));
 		} catch (error) {
-			return vendorFailure("browserbase", NAME, "POST /v1/contexts", error);
+			return vendorFailure(this.id, this.#name, "POST /v1/contexts", error);
 		}
 	}
 
 	/** Deletes the context; one Browserbase no longer knows is removed. The words never carry the pointer. */
 	async #removeProfile(pointer: string, { signal }: CallContext = {}): Promise<Result<void>> {
-		if (!pointerOk(pointer)) return fail("invalid", "a profile's pointer is a plain token, as profiles.create gave it");
+		if (!pointerOk(pointer)) return this.#fail("invalid", "a profile's pointer is a plain token, as profiles.create gave it");
 		try {
 			await this.#api.deleteContext(pointer, signal);
 			return ok(undefined);
 		} catch (error) {
-			return vendorFailure("browserbase", NAME, "DELETE /v1/contexts/{id}", error);
+			return vendorFailure(this.id, this.#name, "DELETE /v1/contexts/{id}", error);
 		}
 	}
 
 	/** Every row of a session's downloads, page by page until total; a page that cannot be read fails the whole list. */
 	async #downloadRows(id: string, signal?: AbortSignal): Promise<Result<BrowserbaseDownload[]>> {
-		const problem = idProblem(id, NAME);
-		if (problem) return fail("invalid", problem);
+		const problem = idProblem(id, this.#name);
+		if (problem) return this.#fail("invalid", problem);
 		const rows: BrowserbaseDownload[] = [];
 		for (let pages = 0; pages < MAX_PAGES; pages++) {
 			let got: { downloads: BrowserbaseDownload[]; total: number };
 			try {
 				got = await this.#api.listDownloads(id, rows.length, signal);
 			} catch (error) {
-				return vendorFailure("browserbase", NAME, "GET /v1/downloads", error);
+				return vendorFailure(this.id, this.#name, "GET /v1/downloads", error);
 			}
 			for (const row of got.downloads) {
 				if (!plainId(row?.id) || typeof row.filename !== "string" || row.filename === "" || !Number.isFinite(row.size) || row.size < 0) {
-					return vendorFail("browserbase", "Browserbase GET /v1/downloads answered a row that is not a download");
+					return vendorFail(this.id, `${this.#name} GET /v1/downloads answered a row that is not a download`);
 				}
 			}
 			rows.push(...got.downloads);
 			if (got.downloads.length === 0 || rows.length >= got.total) return ok(rows);
 		}
-		return vendorFail("browserbase", `Browserbase kept answering more pages of downloads past ${MAX_PAGES}`);
+		return vendorFail(this.id, `${this.#name} kept answering more pages of downloads past ${MAX_PAGES}`);
 	}
 
 	/**
@@ -604,13 +661,13 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	 * the answer does not hold a well-formed one. undefined for a session Browserbase does not know (404).
 	 */
 	async sessionUsage(ref: ComputerRef, { signal }: CallContext = {}): Promise<Result<BrowserSessionUsage | undefined>> {
-		const problem = idProblem(ref?.id, NAME);
-		if (problem) return fail("invalid", problem);
+		const problem = idProblem(ref?.id, this.#name);
+		if (problem) return this.#fail("invalid", problem);
 		let found: BrowserbaseSession | undefined;
 		try {
 			found = await this.#api.retrieve(ref.id, signal);
 		} catch (error) {
-			return vendorFailure("browserbase", NAME, "GET /v1/sessions/{id}", error);
+			return vendorFailure(this.id, this.#name, "GET /v1/sessions/{id}", error);
 		}
 		if (!found) return ok(undefined);
 		const at = (value: unknown) => (typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(Date.parse(value)).toISOString() : null);
@@ -627,19 +684,19 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 
 	/** A download's bytes by its name: refused past maxBytes before it is fetched when its size says so, and cut once the stream passes it. */
 	async #readDownload(ref: ComputerRef, name: string, maxBytes: number, { signal }: CallContext = {}): Promise<Result<AsyncIterable<Uint8Array>>> {
-		if (!Number.isInteger(maxBytes) || maxBytes < 0) return fail("invalid", "maxBytes is a whole number of bytes");
+		if (!Number.isInteger(maxBytes) || maxBytes < 0) return this.#fail("invalid", "maxBytes is a whole number of bytes");
 		const rows = await this.#downloadRows(ref?.id, signal);
 		if (!rows.ok) return rows;
 		const row = rows.value.find((d) => d.filename === name);
-		if (row === undefined) return fail("not_found", `the Browserbase session ${ref.id} downloaded no file named ${JSON.stringify(name)}`);
-		if (row.size > maxBytes) return fail("limit", `the download ${JSON.stringify(name)} is ${row.size} bytes, larger than the ${maxBytes}-byte limit`);
+		if (row === undefined) return this.#fail("not_found", `the ${this.#name} session ${ref.id} downloaded no file named ${JSON.stringify(name)}`);
+		if (row.size > maxBytes) return this.#fail("limit", `the download ${JSON.stringify(name)} is ${row.size} bytes, larger than the ${maxBytes}-byte limit`);
 		let body: AsyncIterable<Uint8Array> | undefined;
 		try {
 			body = await this.#api.readDownload(row.id, signal);
 		} catch (error) {
-			return vendorFailure("browserbase", NAME, "GET /v1/downloads/{id}", error);
+			return vendorFailure(this.id, this.#name, "GET /v1/downloads/{id}", error);
 		}
-		if (body === undefined) return fail("not_found", `Browserbase no longer holds the download ${JSON.stringify(name)}`);
+		if (body === undefined) return this.#fail("not_found", `${this.#name} no longer holds the download ${JSON.stringify(name)}`);
 		return ok(limitedBytes(body, maxBytes, `the download ${JSON.stringify(name)}`));
 	}
 
@@ -673,27 +730,27 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		try {
 			running = await this.#api.list({ status: "RUNNING" }, signal);
 		} catch (error) {
-			const failed = vendorFailure("browserbase", NAME, "GET /v1/sessions", error);
+			const failed = vendorFailure(this.id, this.#name, "GET /v1/sessions", error);
 			if (failed.ok) return failed;
 			const reached = (error as { status?: unknown } | null)?.status !== undefined || failed.error.code === "aborted";
-			return fail(reached ? connectionError(failed.error).code : "unreachable", failed.error.message);
+			return this.#fail(reached ? connectionError(failed.error).code : "unreachable", failed.error.message);
 		}
 		const n = Array.isArray(running) ? running.length : 0;
-		return ok({ detail: `Browserbase answered: ${n} running ${n === 1 ? "session" : "sessions"} in the project` });
+		return ok({ detail: `${this.#name} answered: ${n} running ${n === 1 ? "session" : "sessions"} in the project` });
 	}
 
 	/** The session, when Browserbase still runs it; not_found in words when it does not know it, gone when it has ended. */
 	async #running(id: string, signal?: AbortSignal): Promise<Result<BrowserbaseSession>> {
-		const problem = idProblem(id, NAME);
-		if (problem) return fail("invalid", problem);
+		const problem = idProblem(id, this.#name);
+		if (problem) return this.#fail("invalid", problem);
 		let found: BrowserbaseSession | undefined;
 		try {
 			found = await this.#api.retrieve(id, signal);
 		} catch (error) {
-			return vendorFailure("browserbase", NAME, "GET /v1/sessions/{id}", error);
+			return vendorFailure(this.id, this.#name, "GET /v1/sessions/{id}", error);
 		}
-		if (found === undefined) return fail("not_found", `no Browserbase session has the id ${id}`);
-		if (!LIVE.has(found.status as SessionStatus)) return fail("gone", `the Browserbase session ${id} has ended (${found.status ?? "no status"}): only a running session is attached or connected to`);
+		if (found === undefined) return this.#fail("not_found", `no ${this.#name} session has the id ${id}`);
+		if (!LIVE.has(found.status as SessionStatus)) return this.#fail("gone", `the ${this.#name} session ${id} has ended (${found.status ?? "no status"}): only a running session is attached or connected to`);
 		return ok(found);
 	}
 
@@ -710,7 +767,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 
 	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal }: CallContext = {}): Promise<Result<AttachedComputer>> {
 		const given = (typeof ref === "object" && ref !== null ? ref : {}) as { id?: unknown; labels?: unknown };
-		if ((given.id === undefined) === (given.labels === undefined)) return fail("invalid", "attach takes { id } or { labels }, one of them");
+		if ((given.id === undefined) === (given.labels === undefined)) return this.#fail("invalid", "attach takes { id } or { labels }, one of them");
 		if (given.id !== undefined) {
 			const found = await this.#running(given.id as string, signal);
 			return found.ok ? ok(this.#attached(found.value)) : found;
@@ -719,8 +776,8 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		const listed = await this.#sessions(labels, signal);
 		if (!listed.ok) return listed;
 		const words = JSON.stringify(labels);
-		if (listed.value.length === 0) return fail("not_found", `no running Browserbase session has the labels ${words}`);
-		if (listed.value.length > 1) return fail("invalid", `${listed.value.length} Browserbase sessions have the labels ${words}: ${listed.value.map((s) => s.id).join(", ")}`);
+		if (listed.value.length === 0) return this.#fail("not_found", `no running ${this.#name} session has the labels ${words}`);
+		if (listed.value.length > 1) return this.#fail("invalid", `${listed.value.length} ${this.#name} sessions have the labels ${words}: ${listed.value.map((s) => s.id).join(", ")}`);
 		return ok(this.#attached(listed.value[0] as BrowserbaseSession));
 	}
 
@@ -732,9 +789,9 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	 * session found in two answers reads as the later one says.
 	 */
 	async #sessions(labels: Record<string, string>, signal?: AbortSignal, statuses: ReadonlySet<SessionStatus> = LIVE): Promise<Result<BrowserbaseSession[]>> {
-		const problem = browserbaseLabelsProblem(labels);
-		if (problem) return fail("invalid", problem);
-		if (Object.keys(labels).length === 0) return fail("invalid", "list and attach take at least one label: a Browserbase project holds sessions this provider did not make");
+		const problem = browserbaseLabelsProblem(labels, this.#name);
+		if (problem) return this.#fail("invalid", problem);
+		if (Object.keys(labels).length === 0) return this.#fail("invalid", `list and attach take at least one label: ${this.#aName} project holds sessions this provider did not make`);
 		const first = Object.entries(labels).find(queryable);
 		const q = first === undefined ? undefined : `user_metadata['${metadataKey(first[0])}']:'${first[1]}'`;
 		const found = new Map<string, BrowserbaseSession>();
@@ -749,7 +806,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 				}
 			}
 		} catch (error) {
-			return vendorFailure("browserbase", NAME, "GET /v1/sessions", error);
+			return vendorFailure(this.id, this.#name, "GET /v1/sessions", error);
 		}
 		return ok([...found.values()]);
 	}
@@ -762,7 +819,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 
 	/** Always open: a Browserbase browser reaches the open web, and a change is refused in words. */
 	async network(ref: ComputerRef, policy?: NetworkSpec, { signal }: CallContext = {}): Promise<Result<NetworkPolicy>> {
-		if (policy !== undefined && policy !== "open") return fail("refused", `a Browserbase browser's network is open; it cannot be set to ${JSON.stringify(policy)}`);
+		if (policy !== undefined && policy !== "open") return this.#fail("refused", `${this.#aName} browser's network is open; it cannot be set to ${JSON.stringify(policy)}`);
 		const found = await this.#running(ref?.id, signal);
 		return found.ok ? ok("open") : found;
 	}
@@ -774,8 +831,8 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	 */
 	async connect(ref: ComputerRef): Promise<Result<ComputerConnection>> {
 		const id = ref?.id;
-		const problem = idProblem(id, NAME);
-		if (problem) return fail("invalid", problem);
+		const problem = idProblem(id, this.#name);
+		if (problem) return this.#fail("invalid", problem);
 		let url = this.#urls.get(id);
 		const found = await this.#running(id);
 		if (!found.ok) {
@@ -783,15 +840,15 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 			if (found.error.code !== "not_found" && found.error.code !== "gone") return found;
 			if (url === undefined) return found;
 			this.#urls.delete(id);
-			return fail("gone", found.error.code === "gone" ? found.error.message : `the Browserbase session ${id} is gone: ${found.error.message}`);
+			return this.#fail("gone", found.error.code === "gone" ? found.error.message : `the ${this.#name} session ${id} is gone: ${found.error.message}`);
 		}
 		if (url === undefined) {
-			if (typeof found.value.connectUrl !== "string" || found.value.connectUrl === "") return fail("not_found", `the Browserbase session ${id} is not available for connection`);
+			if (typeof found.value.connectUrl !== "string" || found.value.connectUrl === "") return this.#fail("not_found", `the ${this.#name} session ${id} is not available for connection`);
 			url = found.value.connectUrl;
 		}
 		// Whatever held it (create, a read, a host's url store), a URL a driver would dial is wss: on Browserbase's own domain.
-		const unusable = cdpUrlProblem(url, NAME, CDP_DOMAIN);
-		if (unusable !== undefined) return vendorFail("browserbase",`the Browserbase session ${id} is not handed over: ${unusable}`);
+		const unusable = cdpUrlProblem(url, this.#name, this.#cdpHost);
+		if (unusable !== undefined) return vendorFail(this.id, `the ${this.#name} session ${id} is not handed over: ${unusable}`);
 		this.#urls.set(id, url);
 		const hello = browserHello(VERSION, this.capabilities().groups);
 		const client = browserClient(hello, (signal) => this.#alive(id, signal));
@@ -800,10 +857,10 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 
 	/** Asks Browserbase to release the session and waits until it reads as ended; one already ended or unknown is released. */
 	async release(ref: ComputerRef, how: ReleaseHow, { signal }: CallContext = {}): Promise<Result<void>> {
-		if (how !== "delete") return fail("refused", `a Browserbase session is released with "delete"; it cannot be stopped and kept, so ${String(how)} is refused and the session is left as it is`);
+		if (how !== "delete") return this.#fail("refused", `${this.#aName} session is released with "delete"; it cannot be stopped and kept, so ${String(how)} is refused and the session is left as it is`);
 		const id = ref?.id;
-		const problem = idProblem(id, NAME);
-		if (problem) return fail("invalid", problem);
+		const problem = idProblem(id, this.#name);
+		if (problem) return this.#fail("invalid", problem);
 		// The request's session is ended here: a later create of it is refused exists, never made again.
 		const request = this.#requestOf.get(id);
 		if (request !== undefined) this.#requests.end(request);
@@ -819,13 +876,13 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 				try {
 					return ok(await this.#api.release(id, signal));
 				} catch (error) {
-					return vendorFailure("browserbase", NAME, "POST /v1/sessions/{id}", error);
+					return vendorFailure(this.id, this.#name, "POST /v1/sessions/{id}", error);
 				}
 			},
 			running: () => this.#alive(id, signal),
 			confirm: this.#confirm,
 			sleep: this.#sleep,
-			stillRunning: `Browserbase session ${id} still running after a release request`,
+			stillRunning: `${this.#name} session ${id} still running after a release request`,
 		});
 		if (released.ok) this.#urls.delete(id);
 		return released;
@@ -833,16 +890,16 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 
 	/** The session's live view, which takes input: a view-only one is refused, never handed over as one. */
 	async stream(ref: ComputerRef, options: { viewOnly?: boolean } = {}, { signal }: CallContext = {}): Promise<Result<BrowserStream>> {
-		if (options.viewOnly) return fail("unsupported", "Browserbase's live view takes input; it has no view-only URL");
+		if (options.viewOnly) return this.#fail("unsupported", `${this.#name}'s live view takes input; it has no view-only URL`);
 		const found = await this.#running(ref?.id, signal);
 		if (!found.ok) return found;
 		let live: BrowserbaseDebug;
 		try {
 			live = await this.#api.debug(ref.id, signal);
 		} catch (error) {
-			return vendorFailure("browserbase", NAME, "GET /v1/sessions/{id}/debug", error);
+			return vendorFailure(this.id, this.#name, "GET /v1/sessions/{id}/debug", error);
 		}
-		if (typeof live?.debuggerFullscreenUrl !== "string" || live.debuggerFullscreenUrl === "") return fail("not_found", `Browserbase gave no live view for the session ${ref.id}`);
+		if (typeof live?.debuggerFullscreenUrl !== "string" || live.debuggerFullscreenUrl === "") return this.#fail("not_found", `${this.#name} gave no live view for the session ${ref.id}`);
 		return ok({
 			url: live.debuggerFullscreenUrl,
 			...(typeof live.debuggerUrl === "string" ? { framed: live.debuggerUrl } : {}),

@@ -60,7 +60,8 @@ function providerFiles() {
 	for (const name of readdirSync(SRC)) {
 		if (!name.endsWith(".ts")) continue;
 		const source = readFileSync(new URL(name, SRC), "utf8");
-		if (!/\bclass\s+\w+\s+implements\s+(ComputerProvider|MachineHost)\b/.test(source)) continue;
+		// A provider built on another's class (OpenBase on Browserbase's) extends it and still implements the interface.
+		if (!/\bclass\s+\w+\s+(?:extends\s+\w+\s+)?implements\s+(ComputerProvider|MachineHost)\b/.test(source)) continue;
 		const id = /\breadonly id = "([^"]+)"/.exec(source)?.[1] ?? descriptorIdOf(source);
 		found.push({ file: name.replace(/\.ts$/, ""), id });
 	}

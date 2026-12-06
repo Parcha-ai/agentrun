@@ -258,7 +258,7 @@ export type DefinitionInput = {
       permission?: "allow" | "ask" | "deny";
     };
     browser?: {
-      provider?: "auto" | "browserbase" | "kernel" | "chrome";
+      provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
       permission?: "allow" | "deny";
     };
     subagent?: {
@@ -1507,7 +1507,7 @@ export type Features = {
     meters: Array<Meter>;
   };
   efforts: Array<Effort>;
-  browser: "browserbase" | "chrome" | "none" | "kernel";
+  browser: "browserbase" | "chrome" | "none" | "kernel" | "openbase";
   sign_ins: boolean;
   vault: boolean;
   query: boolean;
@@ -6814,7 +6814,7 @@ export type GetToolSettingsResponse = {
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
-    provider: "auto" | "browserbase" | "kernel" | "chrome";
+    provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
     permission?: "allow" | "ask" | "deny";
   };
   [key: string]: unknown;
@@ -6870,7 +6870,7 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   browser?: {
-    provider?: "auto" | "browserbase" | "kernel" | "chrome";
+    provider?: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
     permission?: "allow" | "deny";
   };
   subagent?: {
@@ -6909,7 +6909,7 @@ export type PutToolSettingsResponse = {
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
-    provider: "auto" | "browserbase" | "kernel" | "chrome";
+    provider: "auto" | "browserbase" | "kernel" | "openbase" | "chrome";
     permission?: "allow" | "ask" | "deny";
   };
   [key: string]: unknown;

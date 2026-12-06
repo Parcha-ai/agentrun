@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/openbase`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -520,7 +520,7 @@ in the kernel's tool registry, keyed by these groups.
   | vercel | none: `prepareImage()` answers the box image's tag in the project's registry (`boxVercelImage()`) |
   | orgo | desktop: `ORGO_BASE_IMAGE` ("linux") |
   | phone-harness | phone: `PHONE_IMAGE` ("android") |
-  | browserbase, kernel, local | browser: `BROWSER_IMAGE` ("chromium") |
+  | browserbase, kernel, openbase, local | browser: `BROWSER_IMAGE` ("chromium") |
 
   | id | label | kinds | keys (required unless marked) | mounts | metered |
   | --- | --- | --- | --- | --- | --- |
@@ -532,6 +532,7 @@ in the kernel's tool registry, keyed by these groups.
   | phone-harness | Phone harness | phone | `PHONE_HARNESS_API_KEY` | none | yes |
   | browserbase | Browserbase | browser | `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` | none | yes |
   | kernel | Kernel | browser | `KERNEL_API_KEY` | none | yes |
+  | openbase | OpenBase | browser | `OPENBASE_API_KEY`, `OPENBASE_BASE_URL` | none | no |
   | local | Local Chrome | browser | none | none | no |
 
 - A provider's capabilities and mounts are its descriptor's, and nowhere else. A unit test holds each provider built
@@ -756,6 +757,7 @@ live under:
   | `AGENTRUN_E2B_TEMPLATE` | E2B's `template`, which its `prepareImage()` answers (unset: the box template); E2B's `imageEnv` too |
   | `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` | Browserbase's `apiKey`, `projectId`: the names pi-browser reads today |
   | `KERNEL_API_KEY` | Kernel's `apiKey`: the name pi-browser reads today |
+  | `OPENBASE_API_KEY`, `OPENBASE_BASE_URL` | OpenBase's `apiKey` and `apiUrl` (the operator's own server, `https:`), both required |
   | `BOXD_API_KEY`, `BOXD_ORG`, `BOXD_REGION` | boxd's `apiKey`, `org` and `region` (unset: the key's own org, the API's home region) |
   | `SMOLCLOUD_API_KEY` | smol cloud's `apiKey` |
   | `GROUNDBOX_API_KEY` | Groundbox's `apiKey` |
@@ -2849,6 +2851,8 @@ none.
 
 ## Browsers: Browserbase and Kernel
 
+(OpenBase, a self-hosted server that speaks Browserbase's API, is [below](#openbase-a-self-hosted-browserbase-dialect).)
+
 A browser is a computer of kind `browser`: a vendor's browser session that answers CDP. No computerd runs (daemon
 `none`): the provider answers hello and ping itself, from the vendor's API, and refuses any other method in words, since
 a browser is driven over CDP. `connect(ref)` reads the browser first (one that has ended, or that the vendor no longer
@@ -2980,6 +2984,32 @@ AGENTRUN_COMPUTER_LIVE_BROWSERBASE=1 COMPUTER_BROWSERBASE_API_KEY=... COMPUTER_B
   pnpm --filter @parcha/agentrun-computer run conformance --provider browserbase
 AGENTRUN_COMPUTER_LIVE_KERNEL=1 COMPUTER_KERNEL_API_KEY=... \
   pnpm --filter @parcha/agentrun-computer run conformance --provider kernel
+AGENTRUN_COMPUTER_LIVE_OPENBASE=1 COMPUTER_OPENBASE_API_KEY=... COMPUTER_OPENBASE_API_URL=https://... \
+  pnpm --filter @parcha/agentrun-computer run conformance --provider openbase --kind browser
+```
+
+### OpenBase: a self-hosted Browserbase dialect
+
+The `openbase` provider (OpenBase, `openbase.ts`) is a browser on an [OpenBase](https://github.com/afterfault/openbase)
+server the operator runs: self-hosted Chrome that speaks Browserbase's v1 API. `OpenBaseProvider` is
+`BrowserbaseProvider` with a dialect (`BrowserbaseDialect`), so sessions, labels as `userMetadata`, the create's
+lookup and converge, release, profiles (contexts), downloads, the live view (`/debug`) and `sessionUsage` are the same
+code and the same table above. What the dialect changes:
+
+| | Browserbase | OpenBase |
+| --- | --- | --- |
+| API | `https://api.browserbase.com` | `apiUrl` (`OPENBASE_BASE_URL`), required, `https:` only |
+| CDP URL's host | `*.browserbase.com`, `wss:` | the `apiUrl`'s host, `wss:` |
+| project | `projectId`, required | none |
+| `stealth` | `verified` and `solveCaptchas` | `advancedStealth` (OpenBase refuses `verified` and a captcha solver) |
+| `isolation` | `vm` | `container` |
+| profile settle | 10 s | 5 s |
+| metered | yes | no: the operator's own machines |
+
+```ts
+import { OpenBaseProvider } from "@parcha/agentrun-computer/openbase";
+
+const openbase = new OpenBaseProvider({ apiKey: process.env.OPENBASE_API_KEY, apiUrl: process.env.OPENBASE_BASE_URL });
 ```
 
 ## A local browser: this machine's Chrome, no keys

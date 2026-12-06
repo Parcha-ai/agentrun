@@ -1,4 +1,4 @@
-// The browser case set, run through the conformance CLI as `--provider browserbase` and `--provider kernel` are, against
+// The browser case set, run through the conformance CLI as `--provider browserbase`, `--provider openbase` and `--provider kernel` are, against
 // the fake vendors and a fake CDP browser (test/fake-browser.mjs): no key, no network, no wall-clock wait. Each passes
 // Core with one browser for the whole run and leaves nothing behind; a browser that drifts from what a case checks
 // fails that case in words, and no report carries a signed URL.
@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { browserCases, formatReport, kindCases, runConformance } from "../dist/index.js";
 import { main } from "../dist/conformance/cli.js";
-import { BROWSERBASE_KEY, BROWSERBASE_URL, fakeBrowserbase, fakeKernel, KERNEL_KEY, KERNEL_URL } from "./fake-browser.mjs";
+import { BROWSERBASE_KEY, BROWSERBASE_URL, fakeBrowserbase, fakeKernel, fakeOpenBase, KERNEL_KEY, KERNEL_URL, OPENBASE_KEY, OPENBASE_URL } from "./fake-browser.mjs";
 
 const sink = () => {
 	let text = "";
@@ -30,6 +30,16 @@ const VENDORS = {
 		env: { AGENTRUN_COMPUTER_LIVE_BROWSERBASE: "1", COMPUTER_BROWSERBASE_API_KEY: BROWSERBASE_KEY, COMPUTER_BROWSERBASE_API_URL: BROWSERBASE_URL },
 		// The creates the vendor took: health.no-key-in-errors asks one more with a planted key, which it refuses (401).
 		creates: (fake) => fake.only("POST", "/v1/sessions").filter((call) => call.headers["X-BB-API-Key"] === BROWSERBASE_KEY).length,
+		live: (fake) => [...fake.sessions.values()].filter((s) => s.status === "RUNNING").length,
+	},
+	openbase: {
+		fake: fakeOpenBase,
+		async make(fake) {
+			const { OpenBaseProvider } = await import("../dist/openbase.js");
+			return new OpenBaseProvider({ apiKey: OPENBASE_KEY, apiUrl: OPENBASE_URL, fetch: fake.fetch, sleep: async () => {} });
+		},
+		env: { AGENTRUN_COMPUTER_LIVE_OPENBASE: "1", COMPUTER_OPENBASE_API_KEY: OPENBASE_KEY, COMPUTER_OPENBASE_API_URL: OPENBASE_URL },
+		creates: (fake) => fake.only("POST", "/v1/sessions").filter((call) => call.headers["X-BB-API-Key"] === OPENBASE_KEY).length,
 		live: (fake) => [...fake.sessions.values()].filter((s) => s.status === "RUNNING").length,
 	},
 	kernel: {
