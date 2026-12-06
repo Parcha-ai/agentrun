@@ -204,24 +204,26 @@ test("a gateway timeout or a server error OpenRouter answers by status (a 504, a
   }
 });
 
-test("a Messages client's request with no stream whose answer failed after it began, or in words (a provider's 5xx, a transport error), is answered as a Messages error it does not ask again, and its cost said to be unknown", async () => {
+test("a Messages client's request with no stream whose answer failed after it began, or in words (a provider's 5xx, a transport error), is answered as a Messages error it does not ask again, the proxy told its provider answered, with the usage and cost it reported before the error", async () => {
   const { forMessagesClients } = await import("../dist/runner/model-route.js");
   const ev = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
   const start = ev("message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 0, output_tokens: 0 } } });
   const began = start + ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) + ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "Hel" } }) + ev("error", { message: "Provider disconnected", error: { type: "api_error", message: "Provider disconnected" } });
   const status = start + `event: error\ndata: 502 {"error":{"code":502,"message":"Provider returned error"}}\n\n`;
   const transport = start + "event: error\ndata: socket hang up\n\n";
-  for (const [what, sse, code, words] of [["after content", began, 500, /Provider disconnected/], ["a 5xx in words", status, 502, /^Provider returned error$/], ["a transport error in words", transport, 500, /socket hang up/]]) {
+  const usedThen = start + ev("message_delta", { delta: { stop_reason: null }, usage: { input_tokens: 2_000, output_tokens: 300, cache_read_input_tokens: 100, cache_creation_input_tokens: 0, cost: 0.0042 } }) + ev("error", { message: "Provider disconnected", error: { type: "api_error", message: "Provider disconnected" } });
+  const reads = { "after content": {}, "after its usage and cost": { usage: { input: 2_000, output: 300, cacheRead: 100, cacheWrite: 0 }, usd: 0.0042 }, "a 5xx in words": {}, "a transport error in words": {} };
+  for (const [what, sse, code, words] of [["after content", began, 500, /Provider disconnected/], ["after its usage and cost", usedThen, 500, /Provider disconnected/], ["a 5xx in words", status, 502, /^Provider returned error$/], ["a transport error in words", transport, 500, /socket hang up/]]) {
     const route = async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-    let said = 0;
-    const answer = await forMessagesClients(route)("https://model-route.invalid/v1/messages", { method: "POST", body: JSON.stringify({ model: "m", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }), costUnknown: () => void said++ });
+    const said = [];
+    const answer = await forMessagesClients(route)("https://model-route.invalid/v1/messages", { method: "POST", body: JSON.stringify({ model: "m", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }), answeredError: (read) => void said.push(read) });
     const read = await answer.json();
     assert.equal(answer.status, code, `${what}: ${JSON.stringify(read)}`);
     assert.equal(read.type, "error", what);
     assert.equal(read.error.type, "api_error", what);
     assert.match(read.error.message, words, `${what}: in the provider's words`);
     assert.equal(answer.headers.get("x-should-retry"), "false", `${what}: the route already asked; each ask again is held at an unknown cost`);
-    assert.equal(said, 1, `${what}: its cost said to be unknown, once`);
+    assert.deepEqual(said, [reads[what]], `${what}: the proxy told once, with what the stream reported before its error`);
   }
 });
 

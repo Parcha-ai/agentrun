@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderCostUnknown, type ProviderHeard, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
@@ -639,9 +639,10 @@ export function forMessagesClients(route: typeof fetch): typeof fetch {
     if (joinable(sse)) return wholeOf(sse);
     // One that failed after it began, or in words alone (a provider's 5xx, a transport error): the model may have run
     // and been billed. Its client, which asked for an answer whole, reads a Messages error whole, never a stream, and the
-    // proxy is told its cost is unknown (ProviderCostUnknown), so it books it so, never at nothing. Not asked again
-    // (`x-should-retry: false`): the route already asked its provider, and each ask would be held at an unknown cost.
-    (init as { costUnknown?: ProviderCostUnknown }).costUnknown?.();
+    // proxy is told the provider answered (ProviderAnsweredError), with the usage and cost the stream reported before its
+    // error (readOf), so it books it at those, else at an unknown cost, never at nothing. Not asked again
+    // (`x-should-retry: false`): the route already asked its provider, and each ask would be held at its cost.
+    (init as { answeredError?: ProviderAnsweredError }).answeredError?.(readOf(sse));
     const failed = failureOf(sse);
     return messagesError(failed.words, failed.status, failed.type, { "x-should-retry": "false" });
   }) as typeof fetch;
@@ -719,6 +720,30 @@ function wholeOf(sse: string): Response {
 
 /** A Messages error answer: `words` its message, 500 api_error unless said otherwise. */
 const messagesError = (words: string, status = 500, type = "api_error", headers?: Record<string, string>): Response => Response.json({ type: "error", error: { type, message: words } }, { status, ...(headers ? { headers } : {}) });
+
+/** What a stream reported of its cost before it failed (forMessagesClients): its usage, the message_start's with each
+ *  message_delta's over it, when any count is above 0, and the cost it stated in that usage (`cost`, OpenRouter's). */
+function readOf(sse: string): AnsweredErrorRead {
+  let said: Record<string, unknown> = {};
+  for (const frame of sse.replace(/\r\n|\r/g, "\n").split("\n\n")) {
+    const data = frame.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice("data: ".length)).join("\n");
+    let event: { type?: unknown; message?: { usage?: Record<string, unknown> }; usage?: Record<string, unknown> };
+    try {
+      event = JSON.parse(data) as typeof event;
+    } catch {
+      continue;
+    }
+    if (event?.type === "message_start" && event.message?.usage) said = { ...said, ...event.message.usage };
+    else if (event?.type === "message_delta" && event.usage) said = { ...said, ...event.usage };
+  }
+  const count = (value: unknown): number => (typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0);
+  const usage = { input: count(said.input_tokens), output: count(said.output_tokens), cacheRead: count(said.cache_read_input_tokens), cacheWrite: count(said.cache_creation_input_tokens) };
+  const cost = said.cost;
+  return {
+    ...(usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0 ? { usage } : {}),
+    ...(typeof cost === "number" && Number.isFinite(cost) && cost > 0 ? { usd: cost } : {}),
+  };
+}
 
 /** The failure a stream that cannot be joined ended in (forMessagesClients): its error event's words, from its JSON (the
  *  provider's own) or as they are (a translation's words, which start with the provider's status where it had one:
