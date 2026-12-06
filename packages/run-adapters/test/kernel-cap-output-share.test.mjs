@@ -170,3 +170,31 @@ test("a share at its ceiling, or one its model key sized, names no cut of the ca
   assert.ok(keyed.outputTokensMax < SHARE.most, JSON.stringify(keyed));
   assert.equal(keyed.capCut, undefined, `the key sized it, and a higher cap would not: ${JSON.stringify(keyed)}`);
 });
+
+// agy's share since a request goes alone (OutputShare.beside): one request in flight, its least 1,024, and 4,096 output
+// tokens kept back for a side request (its title) when nothing else of the run is in flight.
+const ALONE = Object.freeze({ inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 });
+const BESIDE_USD = (4_096 * NEON.price.output) / 1e6;
+
+test("a share that keeps a side request's tokens back asks what the run has left less them, when nothing else is in flight", async () => {
+  const alone = await judge(0.5, { outputShare: ALONE });
+  assert.ok(Math.abs(alone.outputTokensMax - fits(0.5 - BESIDE_USD)) <= 1, `$0.50 less the side's tokens: ${alone.outputTokensMax}, ${fits(0.5 - BESIDE_USD)}`);
+  // With a side request in flight (held already), nothing more is kept back: the cap's rule leaves this one what is left beside it.
+  const beside = await judge(0.5, { outputShare: ALONE, inFlight: [{ model: NEON.id, holdUsd: 0.05, inputTokensMax: 900, outputTokensMax: 3_072 }] });
+  assert.ok(Math.abs(beside.outputTokensMax - fits(0.45)) <= 1, `$0.50 less the $0.05 held: ${beside.outputTokensMax}, ${fits(0.45)}`);
+  // A reserve never refuses: a run that pays for the least beside what is held sends it.
+  const tight = await judge(worst(1_024) + 0.001, { outputShare: ALONE });
+  assert.ok("holdUsd" in tight && tight.outputTokensMax === 1_024, JSON.stringify(tight));
+});
+
+test("a share cut far below its ask names the cap that sends the same step with twice the output it was cut at, not its whole ask", async () => {
+  const cut = await judge(0.4, { outputShare: ALONE, spentUsd: 0.02 });
+  assert.ok(cut.outputTokensMax > 1_024 && cut.outputTokensMax < 32_000 && cut.capCut, JSON.stringify(cut));
+  // $0.02 spent, the side's tokens, and this request at twice its output: well under its whole ask's worst case.
+  const want = 0.02 + BESIDE_USD + worst(2 * cut.outputTokensMax);
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - want) < 0.011, `${cut.capCut.raiseToUsd} ~ ${want}`);
+  assert.ok(cut.capCut.raiseToUsd < worst(ALONE.most), "not the whole worst case");
+  // At that cap the same step goes with twice that output (to a token), short of its ask.
+  const raised = await judge(cut.capCut.raiseToUsd, { outputShare: ALONE, spentUsd: 0.02 });
+  assert.ok(raised.outputTokensMax >= 2 * cut.outputTokensMax - 1 && raised.outputTokensMax < ALONE.most, `${raised.outputTokensMax} vs twice ${cut.outputTokensMax}`);
+});

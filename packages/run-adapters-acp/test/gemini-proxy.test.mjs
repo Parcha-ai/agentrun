@@ -704,19 +704,20 @@ const capped = (capUsd) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () =
 
 test("a turn's request asks the cap for agy's output share, and leaves with the output it was sized to", async (t) => {
   const sizes = [];
-  for (const capUsd of [10, 1.5, 1]) {
+  for (const capUsd of [10, 1, 0.6]) {
     const asks = [];
     const { origin, post, turn } = await started(t, { asks, before: capped(capUsd) });
     const answer = await post(turn, agyBody());
     assert.equal(answer.status, 200, answer.text);
-    assert.deepEqual(asks[0].outputShare, { inFlight: 2, least: 1_024, most: 65_535 });
+    assert.deepEqual(asks[0].outputShare, { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 });
     sizes.push(origin.requests[0].body.generationConfig.maxOutputTokens);
   }
-  const [roomy, half, third] = sizes;
+  const [roomy, dollar, less] = sizes;
   assert.equal(roomy, 65_535, 'with room: the share\'s ceiling, past the 32,000 the host lists');
-  assert.ok(half > 17_408 && half < 65_535, `$1.50: what half of it buys, ${half}`);
-  assert.ok(third > 17_408 && third < half, `$1: what half of it buys, ${third}`);
-  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 2, least: 1_024, most: 65_535 });
+  // All the run has left, less its input and the 4,096 output tokens kept back for a title: $1 buys about 55,000.
+  assert.ok(dollar > 50_000 && dollar < 65_535, `$1: what it buys beside a title, ${dollar}`);
+  assert.ok(less > 17_408 && less < dollar, `$0.60: what it buys beside a title, ${less}`);
+  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 });
 });
 
 test("a pane's agy: tools kept from each of its MCP servers (the sandbox's and agentrun's), and its tool rater's models sent on the session's model", () => {
@@ -831,8 +832,10 @@ test("a run that has spent $0.44 of its $1 cap sends agy's next step (once refus
   assert.equal(answer.status, 200, `sent, not refused: ${answer.text}`);
   assert.ok(asks[0].inputTokensMax > 26_000 && asks[0].inputTokensMax < 29_000, `its input bound, as the refused step's: ${asks[0].inputTokensMax}`);
   assert.equal(asks[0].outputTokensLeast, 1_024 + 16_384, 'its least: the answer and HIGH thinking');
-  assert.equal(origin.requests[0].body.generationConfig.maxOutputTokens, 17_408, 'half of what is left buys less: it goes with its least');
-  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 2, least: 1_024, most: 65_535 });
+  // What is left ($0.56), less its input and a title's 4,096 tokens, buys about 24,000: more than its least.
+  const sent = origin.requests[0].body.generationConfig.maxOutputTokens;
+  assert.ok(sent > 17_408 && sent < 26_000, `it goes with what the cap leaves it beside a title: ${sent}`);
+  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 });
 });
 
 test("agy's least is its answer and its thinking level's allowance, shrunk to twice the most thinking the session's answers reported (thoughtsTokenCount, as Gemini's usage frame writes it)", async (t) => {
@@ -855,6 +858,71 @@ test("agy's least is its answer and its thinking level's allowance, shrunk to tw
   const unthinking = await started(t, { asks: none, origin: { usage: { ...usage, thoughtsTokenCount: 0, totalTokenCount: 2_251 } }, before: capped(10) });
   for (let i = 0; i < 2; i++) assert.equal((await unthinking.post(unthinking.turn, agyBody())).status, 200);
   assert.deepEqual(none.map((ask) => ask.outputTokensLeast), [17_408, 1_024]);
+});
+
+// agy's title request as its pinned build (1.5.14) sends it with a conversation's first prompt, beside the turn's: the
+// title generator's prompt and the person's words, LOW thinking, 65,536 output tokens asked, no tools field.
+const TITLE_PROMPT = "You are a conversation title generator. Respond with ONLY a short conversation title (3-5 words, title-cased, no prefix) describing the USER's intent.";
+const titleBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Say just the word alive.' }] }], systemInstruction: { role: 'user', parts: [{ text: TITLE_PROMPT }] }, generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'LOW' }, maxOutputTokens: 65_536 } });
+/** A turn's request with `bytes` of the person's words: its input bound about that and agy's own. */
+const stepBody = (bytes) => agyBody({ extra: { contents: [{ role: 'user', parts: [{ text: `${'context. '.repeat(Math.ceil(bytes / 9))}Say just the word alive.` }] }] } });
+/** agy's share before this change: two requests in flight, each asking what half the run has left buys (its title too). */
+const BEFORE_SHARE = Object.freeze({ inFlight: 2, least: 1_024, most: 65_535 });
+/** The cap's judgement of `request` (as the proxy asked the run to admit it) on a run of `capUsd` that has spent
+ *  `spentUsd`, with `held` (USD) in flight, under `share` (the one it was asked with when none is named). */
+const judgedAt = (request, { capUsd, spentUsd = 0, held = [], share }) => capped(capUsd)({ ...request, spentUsd, inFlight: held.map((holdUsd) => ({ model: MODEL, holdUsd })), ...(share ? { outputShare: share } : {}) });
+
+test("a fresh run (B): agy's title request, sent with the first prompt beside its turn, holds only its own least, never half the run, so a $0.40 run sends its first prompt (refused before); $0.30 still cannot, and its start says so", async (t) => {
+  const seen = [];
+  // agy sends the turn 40 ms after its title, before the title is answered: no thinking is seen yet (its usage says none).
+  const usage = { promptTokenCount: 120, candidatesTokenCount: 4, totalTokenCount: 124 };
+  const { origin, post, turn } = await started(t, { origin: { usage }, before: (request) => (seen.push(request), capped(10)(request)) });
+  assert.equal((await post(turn, titleBody())).status, 200);
+  assert.equal((await post(turn, stepBody(5_300))).status, 200);
+  const [title, step] = seen;
+  assert.deepEqual(title.outputShare, { inFlight: 1, least: 1_024, most: 3_072 }, 'the title: its own least, an answer and LOW thinking');
+  assert.equal(origin.requests[0].body.generationConfig.maxOutputTokens, 3_072, 'and it goes out with that much');
+  assert.deepEqual(step.outputShare, AGY_OUTPUT_SHARE, 'the turn: its share');
+  assert.ok(step.inputTokensMax > 7_000 && step.inputTokensMax < 8_500, `a first step's input bound, as a dogfood run's: ${step.inputTokensMax}`);
+  for (const capUsd of [0.4, 0.3]) {
+    // Before: the title asked what half the run had left, and held it while the turn's request was judged.
+    const titleBefore = await judgedAt(title, { capUsd, share: BEFORE_SHARE });
+    assert.ok(Math.abs(titleBefore.holdUsd - capUsd / 2) < 0.001, `before, the title held half of $${capUsd}: ${titleBefore.holdUsd}`);
+    const stepBefore = await judgedAt(step, { capUsd, held: [titleBefore.holdUsd], share: BEFORE_SHARE });
+    assert.ok('refuse' in stepBefore, `before, $${capUsd} refused the first prompt: ${JSON.stringify(stepBefore)}`);
+    // Now: the title holds its least (3,072 output tokens and its input), and the turn is judged beside that.
+    const titleNow = await judgedAt(title, { capUsd });
+    assert.ok(titleNow.holdUsd < 0.056 && titleNow.outputTokensMax === 3_072, `the title holds its least: ${JSON.stringify(titleNow)}`);
+    const stepNow = await judgedAt(step, { capUsd, held: [titleNow.holdUsd] });
+    if (capUsd === 0.4) assert.ok(!('refuse' in stepNow) && stepNow.outputTokensMax > 17_408, `$0.40 sends it, past its least: ${JSON.stringify(stepNow)}`);
+    else assert.ok('refuse' in stepNow && stepNow.figures.needsUsd > 0.3 - titleNow.holdUsd, `$0.30 cannot pay for its least beside the title: ${JSON.stringify(stepNow)}`);
+  }
+});
+
+test("a long ask near a small cap (C): agy's turn asks all the run has left less a title's 4,096 tokens, not half of it, and a cut names the cap that gives the step twice the output it was cut at, not twice its whole worst case", async (t) => {
+  const seen = [];
+  const results = [];
+  // A first answer that thought 512 tokens (as a dogfood run's earlier one-word turns had): the long ask's least is 1,024 + 1,024.
+  const usage = { promptTokenCount: 2_210, candidatesTokenCount: 4, totalTokenCount: 2_726, thoughtsTokenCount: 512 };
+  const { origin, post, turn } = await started(t, { origin: { usage }, before: (request) => (seen.push(request), results.push(capped(seen.length === 1 ? 10 : 0.3)({ ...request, spentUsd: 0.02 })), results.at(-1)) });
+  assert.equal((await post(turn, agyBody())).status, 200);
+  assert.equal((await post(turn, stepBody(12_700))).status, 200);
+  const [, step] = seen;
+  assert.equal(step.outputTokensLeast, 2_048, 'its least, the thinking seen');
+  assert.ok(step.inputTokensMax > 14_500 && step.inputTokensMax < 15_700, `the input bound a dogfood run's cut reproduces at: ${step.inputTokensMax}`);
+  // Before: half of the $0.28 left, less its input, bought about 5,460 tokens (a dogfood run saw 5,463), and $0.19 stayed idle.
+  const before = await judgedAt(step, { capUsd: 0.3, spentUsd: 0.02, share: BEFORE_SHARE });
+  assert.ok(before.outputTokensMax > 5_300 && before.outputTokensMax < 5_650, `before: ${before.outputTokensMax}`);
+  // Now: all of it but 4,096 output tokens kept back for a title: about 9,850.
+  const now = await results[1];
+  const sent = origin.requests[1].body.generationConfig.maxOutputTokens;
+  assert.equal(sent, now.outputTokensMax);
+  assert.ok(sent > 9_500 && sent < 10_200, `now: ${sent}`);
+  // Its cut's figure: the run's $0.02, the title's 4,096 tokens, and this step at twice its output: about $0.47, where
+  // the doubled worst case (65,535 output tokens, twice) said $2.11.
+  const twice = (15_000 * 3.3 + 2 * sent * 16.5) / 1e6;
+  assert.equal(now.capCut.capUsd, 0.3);
+  assert.ok(now.capCut.raiseToUsd > 0.3 && Math.abs(now.capCut.raiseToUsd - (0.02 + (4_096 * 16.5) / 1e6 + twice)) < 0.015, `twice its cut beside what it holds and keeps back: ${JSON.stringify(now.capCut)}`);
 });
 
 test("a pane's agy answer the run's cap cut (MAX_TOKENS on the output the cap left) ends clean, in the cap's words and the figure to raise to, so agy shows it and never asks again; any other answer is passed as it came", async () => {
