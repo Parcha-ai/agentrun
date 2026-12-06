@@ -2939,14 +2939,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // run's records at each call: its spend, each request in flight in any of its sessions at the lesser of its hold and
         // the reserve, a step that stays held at its hold (a hold-only step still open, a browser session's reserve, is no
         // spend in its records, but the cap holds it; a pending paid step). One a lost claim left open was given back or
-        // booked cut at this claim's open (bookCut, the paid and decision cuts above). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
-        // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
-        // undefined while it does not.
+        // booked cut at this claim's open (bookCut, the paid and decision cuts above). A refusal returns its words and the
+        // cap it was judged under. Read the cap and ceiling together before awaiting spend so a raise during the read
+        // takes effect at the next call.
         const wrapUpAt = async (): Promise<{ words: string; capUsd: number } | undefined> => {
           // A run whose spec gives no cap (no runCap) has none to wrap up at, as overCap reads it.
           if (!spec.runCap) return undefined;
           const capUsd = capNow();
           if (capUsd === undefined) return undefined;
+          const ceilingUsd = ceilingNow();
           // What the run keeps back to answer, priced on the main model's last request admitted on this claim (its next one
           // is priced at least as high): none yet, no wrap-up, as no tool call comes before a request.
           const reserveUsd = reserveOf(capNote.lastFigures);
@@ -2958,7 +2959,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const absorbed = absorbedProviders(process.env);
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
-          const reachUsd = capReachOf(capUsd, ceilingNow())!;
+          const reachUsd = capReachOf(capUsd, ceilingUsd)!;
           if (!wrappingUp(reachUsd, wrapUpTaken(reads, beside, reserveUsd), reserveUsd)) return undefined;
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
           return { words: wrapUpText(reachUsd, capNote.lastModel, stepAndAnswerFor(capNote.lastFigures, (step0Usd) => typicalCost(capNote.costs, step0Usd)), capNote.lastEffort), capUsd };
