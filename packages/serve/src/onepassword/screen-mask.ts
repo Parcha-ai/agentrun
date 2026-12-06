@@ -79,42 +79,63 @@ function wholes(text: string, forms: readonly string[], marks: Set<number>, at: 
  *  as its output is, past its own line breaks and the spaces that start its lines. */
 const seenForm = (form: string) => visible(form, { mode: "text", afterBreak: false }).text;
 
-/** A stream mask over text of `encode`'s alphabet: one per stream, chunk by chunk. */
-function chunks(values: () => readonly string[], encode: (form: string) => string): (chunk: string) => string {
-  const scan: Scan = { mode: "text", afterBreak: false };
-  /** The values the last chunk ended part way into: each form, and how much of it came. */
-  let open: { form: string; at: number }[] = [];
-  return (chunk) => {
-    const forms = [...new Set(formsOf(values(), encode).map(seenForm))].filter((form) => form.length >= MIN_SECRET);
-    const seen = visible(chunk, scan);
-    if (!forms.length) {
-      open = [];
-      return chunk;
-    }
-    const { text, at } = seen;
-    if (!text) return chunk;
+/** Where a value a chunk ended in stands: its form, and how much of it came. */
+type Open = { form: string; at: number };
+
+/** A matcher over a stream's chunks, as one projection of them gives them: each chunk's indexes that are part of a value,
+ *  a value split across chunks too. It keeps every way the last chunk could have ended part way into a value, not only
+ *  the longest: a shorter one may be the one the next chunk completes. */
+function matcher(): (text: string, forms: readonly string[]) => Set<number> {
+  let open: Open[] = [];
+  return (text, forms) => {
     const marks = new Set<number>();
-    const next: { form: string; at: number }[] = [];
+    if (!text) return marks;
+    const next = new Map<string, Open>();
+    const keep = (one: Open) => next.set(`${one.at}\u0000${one.form}`, one);
     // The rest of a value the last chunk ended in, where this one goes on with it.
-    for (const { form, at: came } of open) {
-      const rest = form.slice(came);
-      if (text.startsWith(rest)) for (let i = 0; i < rest.length; i++) marks.add(at[i]!);
+    for (const { form, at } of open) {
+      const rest = form.slice(at);
+      if (text.startsWith(rest)) for (let i = 0; i < rest.length; i++) marks.add(i);
       else if (rest.startsWith(text)) {
-        for (const i of at) marks.add(i);
-        next.push({ form, at: came + text.length });
+        for (let i = 0; i < text.length; i++) marks.add(i);
+        keep({ form, at: at + text.length });
       }
     }
-    wholes(text, forms, marks, (i) => at[i]!);
-    // A value this chunk ends part way into: its head masked from MIN_SECRET characters on, and remembered either way.
+    wholes(text, forms, marks);
+    // Each way this chunk ends part way into a value, remembered; its longest head masked from MIN_SECRET characters on.
     for (const form of forms) {
+      let longest = 0;
       for (let n = Math.min(form.length - 1, text.length); n >= 1; n--) {
         if (!text.endsWith(form.slice(0, n))) continue;
-        if (n >= MIN_SECRET) for (let i = text.length - n; i < text.length; i++) marks.add(at[i]!);
-        next.push({ form, at: n });
-        break;
+        keep({ form, at: n });
+        longest ||= n;
       }
+      if (longest >= MIN_SECRET) for (let i = text.length - longest; i < text.length; i++) marks.add(i);
     }
-    open = next;
+    open = [...next.values()];
+    return marks;
+  };
+}
+
+/** A stream mask over text of `encode`'s alphabet: one per stream, chunk by chunk. Each chunk is matched twice: as a
+ *  person sees it (a value a terminal UI coloured, wrapped or indented), and as it is (a value inside an escape
+ *  sequence's payload, a link's URL, which a person does not see but the bytes still carry). */
+function chunks(values: () => readonly string[], encode: (form: string) => string): (chunk: string) => string {
+  const scan: Scan = { mode: "text", afterBreak: false };
+  let seenMatch = matcher();
+  let rawMatch = matcher();
+  return (chunk) => {
+    const raw = formsOf(values(), encode);
+    const { text, at } = visible(chunk, scan);
+    if (!raw.length) {
+      seenMatch = matcher();
+      rawMatch = matcher();
+      return chunk;
+    }
+    const seen = [...new Set(raw.map(seenForm))].filter((form) => form.length >= MIN_SECRET);
+    // A line break or other control character inside a value is never put as `*`: a value of many lines keeps its lines.
+    const marks = new Set([...rawMatch(chunk, raw)].filter((i) => chunk[i]! >= " " && chunk[i] !== "\x7f"));
+    for (const i of seenMatch(text, seen)) marks.add(at[i]!);
     return put(chunk, marks);
   };
 }
@@ -136,13 +157,37 @@ export function byteMask(values: () => readonly string[]): (chunk: Buffer) => Bu
   };
 }
 
-/** A whole line with each value in it masked: pi's RPC lines, each whole. */
+/** A whole line with each value in it masked: pi's RPC lines, each whole and JSON. Each string in the line (a key's
+ *  too) is masked as decoded, and the line written again, so a mask never touches the JSON around a string (a value
+ *  that starts with a quote, once matched across one, would break the line). A line that is not JSON is masked as
+ *  text, each value as written and as JSON writes it. */
 export function lineMask(values: () => readonly string[]): (line: string) => string {
   return (line) => {
-    const forms = formsOf(values(), (form) => form);
-    if (!forms.length) return line;
-    const marks = new Set<number>();
-    wholes(line, forms, marks);
-    return put(line, marks);
+    const given = values().filter((value) => value.length >= MIN_SECRET);
+    if (!given.length) return line;
+    const maskText = (text: string, forms: readonly string[]) => {
+      const marks = new Set<number>();
+      wholes(text, forms, marks);
+      return put(text, marks);
+    };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return maskText(line, formsOf(given, (form) => form));
+    }
+    let changed = false;
+    const walk = (node: unknown): unknown => {
+      if (typeof node === "string") {
+        const out = maskText(node, given);
+        if (out !== node) changed = true;
+        return out;
+      }
+      if (Array.isArray(node)) return node.map(walk);
+      if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([key, inner]) => [walk(key), walk(inner)]));
+      return node;
+    };
+    const out = walk(parsed);
+    return changed ? JSON.stringify(out) : line;
   };
 }

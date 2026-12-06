@@ -91,3 +91,36 @@ test("a value of many lines (a private key) is found as it is printed or read ba
   const bytes = Buffer.from(`${key}\n`, "utf8");
   assert.equal(byteMask(() => [key])(bytes).toString("utf8"), `${masked(key)}\n`);
 });
+
+test("a split the longest head would miss: a value whose start repeats, ended part way twice, is still caught in the next chunk", () => {
+  // The chunk ends in two heads of the value: "abcabc" (6) and "abc" (3). The next chunk completes the shorter one.
+  const value = "abcabcXYZzz";
+  const mask = streamMask(() => [value]);
+  const shown = mask("abcabc") + mask("abcXYZzz");
+  assert.equal(shown.includes(value), false, JSON.stringify(shown));
+  assert.equal(shown, "abcabc********", "the value's head under MIN_SECRET is shown, the rest masked");
+  const bytes = byteMask(() => [value]);
+  assert.equal(Buffer.concat([bytes(Buffer.from("abcabc")), bytes(Buffer.from("abcXYZzz"))]).toString(), "abcabc********");
+});
+
+test("a value inside an escape sequence's payload (a terminal link's URL) is masked in the bytes too, the link kept", () => {
+  const value = made();
+  const link = `\x1b]8;;https://example.com/?t=${value}\x1b\\open\x1b]8;;\x1b\\\n`;
+  const expected = link.replace(value, stars(value));
+  assert.equal(streamMask(() => [value])(link), expected);
+  assert.equal(byteMask(() => [value])(Buffer.from(link)).toString(), expected);
+  // Split across chunks inside the URL.
+  const mask = byteMask(() => [value]);
+  const cut = link.indexOf(value) + 11;
+  assert.equal(Buffer.concat([mask(Buffer.from(link.slice(0, cut))), mask(Buffer.from(link.slice(cut)))]).toString(), expected);
+});
+
+test("pi's lines stay JSON whatever the value: one that starts with a quote, matched where a string begins, is masked inside the string", () => {
+  const value = `"${made()}`;
+  const line = JSON.stringify({ type: "message_update", text: value.slice(1), other: `x ${value} y` });
+  const shown = lineMask(() => [value])(line);
+  const parsed = JSON.parse(shown);
+  assert.equal(parsed.other, `x ${stars(value)} y`);
+  assert.equal(parsed.text, value.slice(1), "the string that only holds the value's rest is left as it is");
+  assert.equal(lineMask(() => [value])("not json " + value), `not json ${stars(value)}`);
+});
