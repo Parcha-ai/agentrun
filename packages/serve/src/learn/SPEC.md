@@ -560,7 +560,8 @@ harness, and nothing is stored for it:
   record of the laid workflow (`workflow_held`: its audits, its check, a correction, a failed draft, nothing to check it
   on; `recompiling` unless it stopped), or its check at work (`workflow_checking`); or the money rule's stop as the
   claim made it (`cost_stop`: the two sides its journal's `workflow_first` entry kept, never today's costs;
-  `no_by_hand_cost`);
+  `no_by_hand_cost`); the promotion records are read as they stood when the run ended, so a later promotion or hold
+  never changes an older run's receipt;
 - with no learned workflow yet, how far the agent is from the next threshold (`runs_until`): `learning-setting.ts`
   thresholdOf is the one read of it (today compile_after), over its caller's completed runs started up to the run read
   (lastOwnRuns `upTo`), so an older run reads the same later;

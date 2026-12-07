@@ -217,8 +217,11 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   // why none served when one was there to.
   const calls: WorkflowCall[] = workflowCallsIn({ workflow_calls: view.workflow_calls });
   const laid = started.workflows ?? [];
+  // The agent's promotion records as they stood when the run ended: a promotion or hold written since never changes what
+  // an older run's receipt says (a held workflow promoted later, a newer champion of one it called).
+  const asOf = row.endedAt ?? Number.POSITIVE_INFINITY;
   let records: PromotionRecord[] | undefined;
-  const promotions = async () => (records ??= await promotionsOf(store.learning, agentId).catch(() => []));
+  const promotions = async () => (records ??= (await promotionsOf(store.learning, agentId).catch(() => [])).filter((one) => !(Date.parse(one.at) > asOf)));
   const servedName = typeof view.workflow?.name === "string" ? view.workflow.name : null;
   const platform = calls.find((call) => call.caller === "platform" && call.outcome !== "refused");
   if (servedName && (platform || view.first_choice === "served")) {

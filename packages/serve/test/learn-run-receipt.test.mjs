@@ -160,10 +160,11 @@ test("the agent's own call: a draft not checked yet says so, a checked one does 
 
   // Its audits held it: 3 of the 10 rows read disagreed; one recompile is asked.
   const disagreement = (n) => ({ run: `audit.r${n}`, served: `r${n}`, input: "", agent: null, draft: null });
-  await putPromotions(store, "source", [
+  const held = [
     { workflow: "answer", digest: DIGEST, at: new Date(1_000).toISOString(), decided: "promote", reason: "checked: promoted" },
     { workflow: "answer", digest: DIGEST, at: new Date(2_000).toISOString(), decided: "hold", reason: "held: its audits disagreed", audit: { window: 10, disagree: 3, rows: 10, disagreements: [1, 2, 3].map(disagreement) } },
-  ]);
+  ];
+  await putPromotions(store, "source", held);
   const heldBy = { text: "My workflow `answer` is held: 3 of 10 audits disagreed; recompiling.", items: [{ kind: "workflow_held", workflow: "answer", reason: "audits", recompiling: true, disagreed: 3, of: 10 }] };
   // A hold reaches the claim as a promotion verdict that serves none (first_choice not_promoted), and as a check that
   // refused it at the claim (held): each says the hold.
@@ -171,6 +172,9 @@ test("the agent's own call: a draft not checked yet says so, a checked one does 
   assert.deepEqual(await receipt("held-1"), heldBy);
   await end("held-2", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "held" }, kept: null });
   assert.deepEqual(await receipt("held-2"), heldBy);
+  // Its recompile promoted after those runs ended: their receipts still say the hold they met.
+  await putPromotions(store, "source", [...held, { workflow: "answer", digest: DRAFT, at: new Date(Date.now() + 1_000).toISOString(), decided: "promote", reason: "checked: promoted" }]);
+  assert.deepEqual(await receipt("held-1"), heldBy, "a promotion written after the run ended never changes its receipt");
   // Its recompile's check at work: not promoted, being checked.
   await putPromotions(store, "source", [{ workflow: "answer", digest: DRAFT, at: new Date(3_000).toISOString(), decided: "replaying", reason: "checking" }]);
   await end("checking-1", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "not_promoted" }, kept: null });
