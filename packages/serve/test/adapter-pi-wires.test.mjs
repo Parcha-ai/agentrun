@@ -34,7 +34,7 @@ const SOURCES = {
   // Google's Gemini API, xAI's Responses API and DeepSeek's Chat Completions: none is a wire pi's session speaks to a
   // vendor of its own, so each goes through the route's translation, pi-ai speaking the vendor's API.
   google: { model: "google/gemini-4-neon", env: () => ({ GEMINI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", calls: false, translated: true },
-  xai: { model: "xai/grok-4.7", env: () => ({ XAI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/responses", calls: false, translated: true },
+  xai: { model: "xai/grok-4.7", env: () => ({ XAI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/responses", calls: true, translated: true },
   deepseek: { model: "deepseek/deepseek-flash", env: () => ({ DEEPSEEK_API_KEY: KEY }), wire: "anthropic-messages", path: "/chat/completions", calls: false, translated: true },
 };
 
@@ -117,8 +117,14 @@ test("every source main's pi takes opens on the runner on its wire, offers the s
       assert.equal(route.provider.api, source.wire, "its wire");
       assert.equal(typeof route.fetch === "function", Boolean(source.translated), "translated only where pi-ai speaks neither wire");
       const paths = [];
-      const { row, store, asked } = await capRun(t, { specOf: () => specOn(route, countingGateway(gateway.url, paths)), runCap: { capUsd: () => undefined, modelOf: () => undefined } });
+      const calls = [];
+      const { row, store, asked } = await capRun(t, { specOf: () => specOn(route, countingGateway(gateway.url, paths), calls), runCap: { capUsd: () => undefined, modelOf: () => undefined } });
       assert.equal(row.state, "ended", JSON.stringify(row));
+      // Where the gateway answers with a tool call, the call ran the session's tool and its result went back on the wire.
+      if (source.calls) {
+        assert.deepEqual(calls, ["note"], "the model's call ran the session's tool");
+        assert.ok(gateway.requests.length >= 2 && JSON.stringify(gateway.requests.at(-1).body).includes("noted"), "the tool's result went back to the model");
+      }
       assert.ok(gateway.requests.length >= 1 && gateway.requests.every((request) => request.path.endsWith(source.path)), JSON.stringify(gateway.requests.map((request) => request.path)));
       // No origin is asked for a count before an answer request, straight to OpenAI included: each request goes alone.
       assert.ok(!paths.includes(COUNT_PATH), JSON.stringify(paths));
