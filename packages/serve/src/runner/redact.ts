@@ -121,7 +121,7 @@ export function requestCut(redact: Redact, options: { readonly keep?: boolean; r
     keptChars = 0;
     const needles = heldNeedles(values);
     left = valueMatcher(values);
-    shortest = Math.min(...[...needles.forms, ...needles.hexes, ...needles.folds].filter(Boolean).map((form) => form.length));
+    shortest = shortestForm(needles);
   };
   return (text) => {
     if (!text) return text;
@@ -135,7 +135,7 @@ export function requestCut(redact: Redact, options: { readonly keep?: boolean; r
     if (values.length === 0 || text.length < shortest) return text;
     const known = kept.get(text);
     if (known !== undefined) return known;
-    const cut = cutOf(text, values, left, Math.max(PIECE_MIN, Math.min(BINARY_PIECE_MIN, shortest)), budgetOf(text.length));
+    const cut = cutOf(text, values, left, binaryMinOf(shortest), budgetOf(text.length));
     if (cut === undefined && throws) throw new HeldLeft();
     const out = cut ?? "[redacted]";
     if (keep && text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
@@ -185,6 +185,12 @@ const PIECE_MIN = MIN_SECRET;
  *  Random bytes then give ~110,000 characters of 8-byte runs from a 5 MiB image's 4 alignments, about a second of
  *  matching on top of the image's ~3 s cut; held values whose forms are all 16 or longer cost nothing more. */
 const BINARY_PIECE_MIN = 16;
+/** The length of the shortest form of held values (heldNeedles: as written, encoded, hex, case-folded). */
+const shortestForm = (needles: ReturnType<typeof heldNeedles>): number =>
+  Math.min(...[...needles.forms, ...needles.hexes, ...needles.folds].filter(Boolean).map((form) => form.length));
+/** The shortest printable run read from decoded binary bytes when held values' shortest form is `shortest` long:
+ *  BINARY_PIECE_MIN, or that form's length where it is shorter, never below PIECE_MIN (requestCut, bytesHold). */
+const binaryMinOf = (shortest: number): number => Math.max(PIECE_MIN, Math.min(BINARY_PIECE_MIN, shortest));
 /** The shortest run a base64 or base64url decoder reads (12 characters: 9 bytes). */
 const BASE64_MIN = 12;
 
@@ -350,8 +356,9 @@ export class HeldLeft extends Error {
  *    bytes found by its UTF-8 bytes read one to a character too;
  *  - as UTF-16, little- or big-endian (a Windows text file, a registry export);
  *  - in its percent-encoded or base64 runs decoded again and again (decodedReads: partly percent-encoded, encoded
- *    twice, base64 of a percent-encoded value), each read for the value as it stands; bytes whose decodings come to more
- *    than fileReadBudget characters count as holding one, as requestCut refuses such a text.
+ *    twice, base64 of a percent-encoded value; a decoded binary run read from the shortest held form's length), each
+ *    read for the value as it stands; bytes whose decodings come to more than fileReadBudget characters count as
+ *    holding one, as requestCut refuses such a text.
  *  Not the whole-text matcher requestCut runs on text: on bytes that are no text it costs about 50 ms a kilobyte. A
  *  redactor that does not know its values: whether it changes them. */
 export function bytesHold(redact: Redact): (latin1: string) => boolean {
@@ -368,7 +375,9 @@ export function bytesHold(redact: Redact): (latin1: string) => boolean {
     });
     if (wide.some((form) => latin1.includes(form))) return true;
     const plain = [...new Set([...values, ...spelled])];
-    const reads = decodedReads(latin1, fileReadBudget(latin1.length));
+    // Decoded binary runs read from the shortest held form's length, as requestCut reads them: a short value
+    // percent-encoded between unprintable bytes inside base64 is a run shorter than BINARY_PIECE_MIN.
+    const reads = decodedReads(latin1, fileReadBudget(latin1.length), binaryMinOf(shortestForm(heldNeedles(values))));
     return reads === undefined || reads.some((read) => plain.some((value) => read.includes(value)));
   };
 }

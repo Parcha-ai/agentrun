@@ -315,6 +315,30 @@ test("a long file that holds a percent escape is read whole, not refused: text p
   assert.ok(Buffer.from(file("long/blob.bin")).equals(binary), "written byte for byte");
 });
 
+test("a file that is not UTF-8 text is refused when it holds a short held value partly percent-encoded between unprintable bytes inside base64, a small file or one past a request's read budget", async () => {
+  // A held value of 8 characters: every run of it read from decoded binary bytes is shorter than 16.
+  const short = "fake-tk1";
+  const redact = heldRedactor(secretRedactor([]));
+  redact.hold([short]);
+  const { ws, file } = await opened(redact);
+  const written = [];
+  for (const words of [4, 40_000]) {
+    const inner = Buffer.concat([Buffer.from(`x${"plain words of a long text. ".repeat(words)}`), Buffer.from([0xff]), Buffer.from(`%66${short.slice(1)}`), Buffer.from([0xff])]);
+    const bytes = Buffer.concat([Buffer.from([0]), Buffer.from(inner.toString("base64"))]);
+    try {
+      await ws.write(`media/short-${words}.bin`, bytes);
+      written.push(words);
+    } catch (error) {
+      assert.equal(error.code, "REFUSED", error.message);
+    }
+  }
+  assert.deepEqual(written, [], "binary files written with a short held value in them");
+  assert.equal(file("media/short-4.bin"), undefined);
+  const clean = Buffer.concat([Buffer.from([0]), Buffer.from(Buffer.concat([Buffer.from("plain words"), Buffer.from([0xff]), Buffer.from("%66ake-ok1"), Buffer.from([0xff])]).toString("base64"))]);
+  await ws.write("media/short-clean.bin", clean);
+  assert.ok(Buffer.from(file("media/short-clean.bin")).equals(clean), "one that holds no held value is written as it is");
+});
+
 test("a file that is not UTF-8 text whose decodings, nested again and again, come to more than the redactor reads for its length is refused: nothing is written", async () => {
   const { ws, file } = await opened();
   // An escape's "%" escaped as "%25" thousands of times over: each decoding peels one level, so they come to far more
