@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, KEY_SETTLE_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS } from "../dist/index.js";
+import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, KEY_SETTLE_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "../dist/index.js";
 
 const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const phoned = "daemon-android/src/core/java/ai/agentrun/phoned/";
@@ -42,15 +42,21 @@ test("a ui.act's foreground steps hold the phone as UiDriver.java runs them: a r
 	assert.match(ui, /if \(clock\.now\(\) - start >= Settle\.SIGN_MS\) return landedInFront\(start\);/);
 	for (const kind of ["press", "set", "perform", "click", "type", "key", "nav", "scroll", "drag"]) assert.ok(new RegExp(`\\{"${kind}"`).test(ui), `${kind} is a step`);
 	assert.match(ui, /if \(s\.dx == 0 && s\.dy == 0\) return answer\(/);
+	// A type into a field, in the foreground, reads its focus up to tries times, pausing between reads.
+	const focus = /for \(int tries = 0; !focusedNow && tries < ([0-9]+); tries\+\+\) \{\s*focusedNow = into\.refresh\(\) && into\.focused\(\);\s*if \(!focusedNow\) device\.clock\(\)\.sleep\(([0-9]+)\);/.exec(ui);
+	assert.ok(focus, "a typed field's focus is waited for");
+	assert.equal(UI_TYPE_FOCUS_MS, Number(focus[1]) * Number(focus[2]));
 });
 
-test("actStepsMs counts each step's wait for a sign, every drag's ms (DEFAULT_DRAG_MS left out), and with foreground a right click, a click's tap gaps and a scroll's swipe", () => {
+test("actStepsMs counts each step's wait for a sign, every drag's ms (DEFAULT_DRAG_MS left out), and with foreground a right click, a click's tap gaps, a typed field's focus and a scroll's swipe", () => {
 	assert.equal(actStepsMs(undefined, true), 0);
 	assert.equal(actStepsMs([{ drag: [[0, 0], [1, 1]] }, { drag: [[0, 0], [1, 1]], ms: 50 }], false), DEFAULT_DRAG_MS + 50 + 2 * UI_SIGN_MS);
-	// Six steps that wait for a sign; a scroll that moves nothing waits for none; entries that are no step count 0.
-	const steps = [{ click: [1, 1], button: "right" }, { click: "e1", count: 3 }, { click: "e2" }, { scroll: [1, 1], dy: -2000 }, { scroll: "e3", dx: 10 }, { scroll: "e4" }, { press: "e5" }, "junk", null];
-	assert.equal(actStepsMs(steps, false), 6 * UI_SIGN_MS);
-	assert.equal(actStepsMs(steps, true), 6 * UI_SIGN_MS + UI_RIGHT_CLICK_MS + 2 * UI_CLICK_GAP_MS + (2000 + UI_SCROLL_GAP_MS) + (DEFAULT_DRAG_MS + UI_SCROLL_GAP_MS));
+	// Seven steps that wait for a sign; a scroll that moves nothing waits for none; entries that are no step count 0.
+	const steps = [{ click: [1, 1], button: "right" }, { click: "e1", count: 3 }, { click: "e2" }, { scroll: [1, 1], dy: -2000 }, { scroll: "e3", dx: 10 }, { scroll: "e4" }, { press: "e5" }, { type: "hi", into: "e6" }, "junk", null];
+	assert.equal(actStepsMs(steps, false), 7 * UI_SIGN_MS);
+	assert.equal(actStepsMs(steps, true), 7 * UI_SIGN_MS + UI_RIGHT_CLICK_MS + 2 * UI_CLICK_GAP_MS + (2000 + UI_SCROLL_GAP_MS) + (DEFAULT_DRAG_MS + UI_SCROLL_GAP_MS) + UI_TYPE_FOCUS_MS);
+	// A type with no field named types where the focus is: nothing to wait for.
+	assert.equal(actStepsMs([{ type: "hi" }], true), UI_SIGN_MS);
 });
 
 test("batchMs counts each timed action's ms, or its default when left out, a double tap's gap, and the settle before an action that follows a key", () => {
