@@ -303,6 +303,7 @@ export type DefinitionInput = {
     stop_window?: number;
     repick?: boolean;
     repick_max_chars?: number;
+    answer_step_down?: boolean;
   };
   checkout?: "pull_request" | "repository" | "none";
   max_requests?: number;
@@ -1026,6 +1027,10 @@ export type Run = {
     } | {
       kind: "learning_cost_usd";
       usd: number | null;
+    } | {
+      kind: "answer_step_down";
+      workflow: string;
+      state: "served" | "checking" | "fell_back";
     }>;
   } | null;
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
@@ -1206,6 +1211,7 @@ export type RunCreate = {
       stop_window?: number;
       repick?: boolean;
       repick_max_chars?: number;
+      answer_step_down?: boolean;
     };
   };
   repo?: string;
@@ -2220,6 +2226,9 @@ export type ListLearningPromotionsResponse = {
     replay_id?: string;
     commit?: string;
     via?: "sdk";
+    step_down?: {
+      from: string;
+    };
     audit?: {
       window: number;
       disagree: number;

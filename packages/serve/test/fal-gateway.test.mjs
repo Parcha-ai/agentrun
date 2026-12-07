@@ -584,3 +584,13 @@ test("gateway: a job made before is collected by its request_id with no operator
   assert.equal(book.admits.length, 0, "nothing booked");
   assert.ok(gw.calls.every((call) => call.method === "GET"), "polled and read, never submitted");
 });
+
+test("a caller passing models as anything but a list of ids gets a refusal, never a throw, and nothing is sent", async () => {
+  for (const models of [{ [MODEL]: 0.01 }, "fal-ai/flux", null, 7]) {
+    const gw = gateway(completes());
+    const answer = await falJob({ model: MODEL, input: { prompt: "a zebra" } }, { base: BASE, key: () => KEY, wait: async () => {}, fetch: gw.fetch, models, prices: { prices: new Map([[MODEL, 0.01]]) } });
+    assert.equal(answer.ok, false, JSON.stringify(models));
+    assert.match(answer.refused, /this agent lists no fal models .* Nothing was sent\./);
+    assert.equal(gw.calls.length, 0, "nothing sent");
+  }
+});

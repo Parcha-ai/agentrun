@@ -14,7 +14,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { AssistantEntry, ROOT_CONVERSATION_ID, type StorageWrite, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
 import { type EntryLike, REQUEST_COST, type RunMetrics, runMetricsOf } from "./timeline/index.js";
 import { defaultData } from "./files.js";
-import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
+import { type Answer, CACHE_SOURCES, isCompressed, openSession, cacheTotals, childrenOf, conversationOf, cursorSessionId, fileCache, HARNESS_OF, inOrder, type JoinedFile, type Locator, locatorKey, locatorOf, locatorParent, type LocatorSize, locatorSize, mirroredIn, mostEffortOf, ownRequests, priceRequests, READERS, withRetired, readSession, type Session, SOURCE_NAMES, SOURCES, type Source, sessionKey, sessionLocators, type Turn, sessionBreaks, withSubagentCosts } from "@parcha/agentrun-import";
 import { type Found, hoursOf, type OpenAt, summaryLines } from "./import-summary.js";
 import { stopOnce } from "./stop-signals.js";
 import { catalogPrices, type Listed, providerModels } from "./model.js";
@@ -1413,8 +1413,10 @@ export async function runImport(store: ImportStore, plan: Plan, options: ImportO
   // This server's own secrets, then every key the import finds.
   add(options.own ?? []);
   const report: ImportReport = { agents: [], skipped: [...plan.skipped], already: plan.already, ...(plan.stopped ? { stopped: true } : {}) };
-  let prices: Promise<Map<string, Listed[]>> | undefined;
-  const catalog = () => (prices ??= catalogPrices());
+  // Sessions are priced with the models a pi-ai bump retired too (withRetired): a session on one ran when it was listed.
+  let prices: Promise<ReadonlyMap<string, readonly Listed[]>> | undefined;
+  // A retired entry carries its provider and price alone, the fields a price reads.
+  const catalog = () => (prices ??= catalogPrices().then((listed) => withRetired(listed) as ReadonlyMap<string, readonly Listed[]>));
   const held = await importedIn(store);
   // Whether a model catalog here lists a session's model ("provider/model id"), keys aside: one none lists is no model to pin.
   let models: ReturnType<typeof providerModels> | undefined;

@@ -10,9 +10,9 @@ import type { Store } from "./store/store.js";
 import type { LearningMode, LearningReason } from "./learning.js";
 import type { RunLaunch } from "./run-launch.js";
 import { readLaunchBody } from "./run-launch.js";
-import { draftsEarly, runLearningOf, type Threshold, thresholdOf } from "./learning-setting.js";
+import { answerStepDownOf, draftsEarly, runLearningOf, type Threshold, thresholdOf } from "./learning-setting.js";
 import { lastOwnRuns, draftFailedOf } from "./learn/compile.js";
-import { championOf, type PromotionRecord, promotionsOf } from "./learn/promote.js";
+import { championOf, type PromotionRecord, promotionOf, promotionsOf } from "./learn/promote.js";
 import { workflowCallsIn, type WorkflowCall } from "./learning-cost.js";
 import { pastRunsOverStore, roundsOf } from "./store-reads/learning.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -47,10 +47,16 @@ export type ReceiptItem =
   | { readonly kind: "workflow_called"; readonly workflow: string; readonly checked: boolean }
   | { readonly kind: "workflow_checking"; readonly workflow: string }
   | { readonly kind: "workflow_held"; readonly workflow: string; readonly reason: ReceiptHeld; readonly recompiling: boolean; readonly agreed?: number; readonly disagreed?: number; readonly of?: number; readonly served_usd?: number; readonly by_hand_usd?: number }
+  | { readonly kind: "answer_step_down"; readonly workflow: string; readonly state: AnswerStepDown }
   | { readonly kind: "runs_until"; readonly what: Threshold["what"]; readonly n: number }
   | { readonly kind: "learning_cost_usd"; readonly usd: number | null };
 export type ReceiptKind = ReceiptItem["kind"];
-export const RECEIPT_KINDS = ["off", "dropped", "corrections_added", "workflow_compiled", "workflow_served", "workflow_handed_back", "workflow_called", "workflow_checking", "workflow_held", "runs_until", "learning_cost_usd"] as const satisfies readonly ReceiptKind[];
+export const RECEIPT_KINDS = ["off", "dropped", "corrections_added", "workflow_compiled", "workflow_served", "workflow_handed_back", "workflow_called", "workflow_checking", "workflow_held", "answer_step_down", "runs_until", "learning_cost_usd"] as const satisfies readonly ReceiptKind[];
+/** Where a workflow's step-down (learning.answer_step_down, learn/step-down.ts) stood for a run it served: `served`, its
+ *  fast-answer revision answered it; `checking`, the revision it steps down from answered it while that one is checked;
+ *  `fell_back`, that revision answered it because the fast-answer one is held. */
+export const ANSWER_STEP_DOWN = ["served", "checking", "fell_back"] as const;
+export type AnswerStepDown = (typeof ANSWER_STEP_DOWN)[number];
 export type Receipt = { readonly text: string; readonly items: readonly ReceiptItem[] };
 
 /** A dollar figure in a receipt's words: cents, "under $0.01" for less than a cent, "$0" for none. */
@@ -108,6 +114,11 @@ function sentenceOf(item: ReceiptItem): string | undefined {
       }[item.reason];
       return `My workflow ${named(item.workflow)} is held: ${why}.`;
     }
+    case "answer_step_down": return {
+      served: "Its answer ran on the fast model, a step-down its check and audits hold to my own answers.",
+      checking: `A fast-answer revision of my workflow ${named(item.workflow)} is being checked against my own answers.`,
+      fell_back: `The fast-answer revision of my workflow ${named(item.workflow)} is held, so the one that answers on my own model served.`,
+    }[item.state];
     case "runs_until": return `${plural(item.n, "more run", "more runs")} until I ${{ compile: "write my workflow", draft: "write my draft workflow", check: "check my workflow to run it first" }[item.what]}.`;
     case "learning_cost_usd": return item.usd === null ? "Learning's cost is not known yet." : `Learning cost ${receiptUsd(item.usd)}.`;
   }
@@ -138,6 +149,17 @@ function heldOf(workflow: string, record: PromotionRecord): ReceiptItem {
   if (draftFailedOf(record)) return { kind: "workflow_held", workflow, reason: "draft_failed", recompiling };
   if (record.check?.n === 0) return { kind: "workflow_held", workflow, reason: "unchecked", recompiling: false };
   return { kind: "workflow_held", workflow, reason: "check", recompiling, agreed: record.check?.agreed ?? 0, of: record.check?.n ?? 0 };
+}
+
+/** Where `workflow`'s step-down stood for a run its revision at `digest` served, over the records as of the run's end:
+ *  `served` when that revision is a step-down; else, of the newest step-down from it, `checking` while it replays and
+ *  `fell_back` once it is held; undefined for none (or one promoted, which serves the runs it may). */
+function stepDownOf(records: readonly PromotionRecord[], workflow: string, digest: unknown): AnswerStepDown | undefined {
+  if (typeof digest !== "string") return undefined;
+  if (promotionOf(records, workflow, digest)?.step_down) return "served";
+  const down = records.findLast((one) => one.workflow === workflow && one.step_down?.from === digest);
+  const now = down ? promotionOf(records, workflow, down.digest)?.decided : undefined;
+  return now === "replaying" ? "checking" : now === "hold" ? "fell_back" : undefined;
 }
 
 /** The run read's fields a receipt reads (store-view.ts viewOfRun and server.ts allInViewOf). */
@@ -235,6 +257,8 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
     if (view.path === "workflow") {
       const past = await pastRunsOverStore(store, agentId).catch(() => undefined);
       items.push({ kind: "workflow_served", workflow: name(servedName), served_usd: view.cost?.upper_bound === true ? null : usdOf(view.cost?.usd), by_hand_usd: past?.by_hand?.mean_usd ?? null });
+      const down = answerStepDownOf(setting) ? stepDownOf(await promotions(), servedName, (row.metrics as { workflow_digest?: unknown } | null)?.workflow_digest) : undefined;
+      if (down) items.push({ kind: "answer_step_down", workflow: name(servedName), state: down });
     } else if (view.path === "handed_back") items.push({ kind: "workflow_handed_back", workflow: name(servedName) });
   }
   const own = new Map<string, boolean>();

@@ -91,6 +91,15 @@ export type LaunchedComputer = {
   release(): Promise<void>;
 };
 
+/** The starts that failed because their computer stopped answering while the run's folder was pushed into it: no answer
+ *  in time, or its stream lost. Nothing of the run's ran there, so another computer may be pushed the folder instead
+ *  (computer-for-claim.ts lazyLaunch). */
+const unansweredPushes = new WeakSet<object>();
+export const pushUnanswered = (error: unknown): boolean => typeof error === "object" && error !== null && unansweredPushes.has(error);
+/** The codes such a push fails with: a call past its bound, and every call of a stream that failed (DaemonClient). An
+ *  abort, a refusal (a tripwire's, a cap's, the daemon's own) and a source that failed have other codes. */
+const UNANSWERED: ReadonlySet<unknown> = new Set(["gone", "timeout", "unreachable"]);
+
 /** What a sandbox made at the run's first call of it runs then, of the start's own steps (ResolvedComputer.start), in a
  *  start's order: the run's folder made ready for it (`mount`: a synced folder's disk read whole, an Archil mount's
  *  credential minted; its words thrown, the start's), a launch's failure in the start's words (`failure`), and the folder
@@ -703,7 +712,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           mark("computer.folder", at, { vendor: entry.id });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;
-          throw diskSaid === undefined ? failure(error, lead, "claim-sync") : unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
+          if (diskSaid !== undefined) throw unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
+          const thrown = failure(error, lead, "claim-sync");
+          if (!again && !isOwnWords(error) && UNANSWERED.has((error as { code?: unknown } | null)?.code)) unansweredPushes.add(thrown);
+          throw thrown;
         }
       };
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
