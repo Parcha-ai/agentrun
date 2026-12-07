@@ -42,7 +42,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLive, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
@@ -576,8 +576,9 @@ export interface StartDeps {
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
    *  shareShortOf, its words and its figures); undefined when it can, or when that cannot be said. `rateOf`: on a run with
    *  rates (its limits' rateOfLimits), whether or not it brings a key, its budget is the host's dollars and the request is
-   *  priced at its provider's rate. */
-  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json, rateOf?: (provider: string | undefined) => number): Promise<ShareShort | undefined>;
+   *  priced at its provider's rate. `pane`: the CLI a pane run runs (attach-clis.ts), whose first request is priced as its
+   *  pane sends it. */
+  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json, rateOf?: (provider: string | undefined) => number, pane?: string): Promise<ShareShort | undefined>;
   /** The revision a run starts on, its MCP tools pinned: one that grants an MCP tool and was saved with no pin (before
    *  pins were made at save, or an inline agent's version stored then) is pinned once, at its first run (server.ts
    *  pinFirst), from the servers its agent's (`agent`) workspace reaches; any other as it is. */
@@ -818,6 +819,23 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  a run this start made. */
 export type StartedRun = RunRow & { existing?: true };
 
+/** The fields of a pane start that may join the agent's live pane before prepareLaunch (startRun): what a pane command
+ *  sends, each about the run a start would make, none naming anything of the caller's that a check guards. */
+const JOIN_FIELDS: ReadonlySet<string> = new Set(["input", "pane", "effort", "max_cost_usd"]);
+
+/** The CLI pane run `runId` is a session of, as its launch names it (undefined when it names none). */
+async function paneCliOf(store: Store, runId: string): Promise<unknown> {
+  return ((await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+}
+
+/** Live pane `runId` answered to a start of a `cli` pane (`existing`), when it is a session of that CLI and has not ended;
+ *  else undefined, for the start to go on as one. */
+async function liveOfCli(store: Store, runId: string, cli: string): Promise<StartedRun | undefined> {
+  const live = await store.runs.get(runId);
+  if (!live || FINAL_STATES.includes(live.state) || (await paneCliOf(store, runId)) !== cli) return undefined;
+  return { ...live, existing: true };
+}
+
 export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
@@ -835,6 +853,22 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
+  // EXPERIMENTAL: a pane start of an agent whose pane of the same CLI is live answers that pane (as create's PaneLive
+  // does below), before any check of a new run's. The live run keeps its own cap, model and runner, so a start's checks
+  // (its cap against its harness's first request, the runners' presence) are not its, and a join is never refused by
+  // them. A pane of another CLI, or none live, starts as before: create decides under its lock.
+  // Only a start that names nothing a check guards joins here: a body of JOIN_FIELDS alone that reads right
+  // (runBodyIssues), with no key, seal, trigger or firing handed. Any other (a file, a disk, a repo, a revision, a key the
+  // caller hands) goes through prepareLaunch, whose checks of those are never skipped, and joins at create as before.
+  // Who may start the agent's runs at all (the caller's token, its workspace, the agent in it, its archive) is checked by
+  // the route before this (server.ts needRunnableAgent), and the agent's own checks above still run.
+  const joinable = isObject(body) && typeof body.pane === "string" && Object.keys(body).every((field) => JOIN_FIELDS.has(field)) && !keys?.length && !sealed && !trigger && !firing && !from && !ownModelKey && deps.runBodyIssues(body).length === 0;
+  const asked = joinable ? (body.pane as string) : undefined;
+  const livePane = asked !== undefined ? await store.runs.livePane(entry.agent.id) : undefined;
+  if (livePane !== undefined && asked !== undefined) {
+    const joined = await liveOfCli(store, livePane, asked);
+    if (joined) return joined;
+  }
   const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -868,7 +902,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     if (error instanceof PaneLive) {
       const live = await store.runs.get(error.runId);
       if (live) {
-        const cli = ((await store.runs.launch(error.runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+        const cli = await paneCliOf(store, error.runId);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
         return { ...live, existing: true };
       }
@@ -1152,7 +1186,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A run whose model budget (its cap, and no more than its own model key holds under its limits) cannot pay for one of its
   // harness's requests at the least output it is sent with: refused at its start, never at its first step.
   // On a run with rates, at its provider's rate, on the server's keys as on its own.
-  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input, rateOfLimits(limits)) : undefined;
+  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input, rateOfLimits(limits), pane) : undefined;
   // Its details name the refusal (MODEL_BUDGET_SHORT) and its figures as numbers, so a caller says what to change in
   // its own words without reading these.
   if (short !== undefined) {

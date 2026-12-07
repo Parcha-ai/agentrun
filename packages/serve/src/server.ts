@@ -455,9 +455,6 @@ export type ServeOptions = {
   /** The no-cost-words setting (AGENTRUN_NO_COST_WORDS=1): a served Timeline row's words say no cost, for a host that
    *  prices runs its own way; each row's `usage` still carries it (TimelineOptions.costWords). */
   noCostWords?: boolean;
-  /** The MCP endpoint's computer tools (AGENTRUN_MCP_COMPUTERS=1, mcp-computers.ts): off unless set, since until each
-   *  account has an egress tier of its own they hand any token a computer on the operator's provider accounts. */
-  mcpComputers?: boolean;
   /** A test's seam: the table the computer tools rank providers by (default the computer package's ROUTE_TABLE). No
    *  environment variable, flag or setting maps onto it. */
   mcpRouteTable?: readonly RouteRow[];
@@ -2820,7 +2817,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // no box relay here — a runner (its own process, sharing only this store) claims and runs every run. The leaves a start
   // needs that live in this request layer are gathered once as StartDeps; the run's model is resolved once, now (the runner
   // reads launch.model alone).
-  const modelOf = (_entry: AgentEntry, revision: Revision) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, revision);
+  const launchModelOf = (revision: Revision) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, revision);
+  const modelOf = (_entry: AgentEntry, revision: Revision) => launchModelOf(revision);
   // Why no runner here can take a run, while every runner there refused to claim (runner/presence.ts): read from the
   // store at each start, capabilities and health answer, so a runner in another process (or on another host over one
   // Postgres) counts as the one beside this server does, and a runner that can claim, once there, clears it at once.
@@ -2943,13 +2941,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
-    shareShort: async (revision, capUsd, limits, input, rateOf) => {
+    shareShort: async (revision, capUsd, limits, input, rateOf, pane) => {
       if (revision.kind !== "agentic") return undefined;
       const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
       const [{ shareShortOf }, { modelKeyUsdOf }, { offKeyProviders }] = await Promise.all([import("./cap-short.js"), import("./run-limits.js"), import("./prices.js")]);
       const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, offKeyProviders(env))) : capUsd;
       // On a run with rates, its budget and the request's price are both the host's dollars.
-      return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf);
+      // A pane's driver runs its launch's model (runner/pane-drivers.ts), resolved as the launch resolves it (modelOf): a pi
+      // agent's in an agy pane is its own harness's default, not agy's. One that cannot be resolved is refused by the
+      // run's other checks, in their words.
+      let launched: Awaited<ReturnType<typeof launchModelOf>>;
+      try {
+        launched = pane === undefined ? undefined : await launchModelOf(revision);
+      } catch {
+        return undefined;
+      }
+      return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf, pane, launched);
     },
     pinFirst: (revision, agent) => pinFirst(revision, agent),
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
@@ -8271,10 +8278,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts). Its computer tools
-  // (mcp-computers.ts) only under AGENTRUN_MCP_COMPUTERS=1, ranking the providers Settings → Computers lists (--faux's under
-  // --faux) on the measured table, a conformance pass's age read on this server's clock.
-  const mcpComputers = options.mcpComputers === true ? { providers: () => (options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date() } : undefined;
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(mcpComputers ? { computers: mcpComputers } : {}) });
+  // (mcp-computers.ts) are always there, ranking the providers Settings → Computers lists (--faux's under --faux) on the
+  // measured table, a conformance pass's age read on this server's clock; with no provider ready, they say why for each.
+  // Each provider as a run's start reads it (registryHere, by the runner's keys): an image its operator names here is one
+  // the tools offer and route by.
+  const mcpComputers = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date() };
+  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, computers: mcpComputers });
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
     const text = JSON.stringify(body);

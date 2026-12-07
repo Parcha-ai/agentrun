@@ -91,6 +91,12 @@ export interface GpuCapability {
 	region?: string;
 	/** The size a GPU computer gets for each GPU (the vendor's defaults). */
 	perGpu?: { cpus: number; memoryMb: number; diskMb: number };
+	/**
+	 * The images a GPU computer starts from, where the provider makes them from these alone and its check() refuses any
+	 * other with GPUs (Daytona: its GPU snapshot, or its default). Absent: any image the configuration takes. The router
+	 * reads it (route.ts offerRefusal), so it never offers GPUs from an image the provider would refuse.
+	 */
+	images?: string[];
 	/** The mount kinds a GPU computer takes, where fewer than capabilities().mount: a synced folder, which needs no FUSE. */
 	mounts?: MountKind[];
 	/**
@@ -153,6 +159,9 @@ export interface AllowCapability {
  */
 export type DaemonMode = "pid1" | "child" | "none";
 
+/** What keeps a computer's programs apart (capabilities().isolation); descriptor.ts ISOLATIONS lists them, weakest first. */
+export type Isolation = "host" | "container" | "gvisor" | "microvm" | "vm" | "machine";
+
 export interface ComputerCapabilities {
 	/** What the computer is: the shape its tools take. With daemon, it sets which groups are Core. */
 	kind: ComputerKind;
@@ -172,7 +181,7 @@ export interface ComputerCapabilities {
 	 * What keeps the computer's programs apart from everything else. host: they are processes of the machine the
 	 * provider runs on, as its user (the local browser's Chrome, held only by Chrome's own sandbox and its egress proxy).
 	 */
-	isolation: "container" | "gvisor" | "microvm" | "vm" | "machine" | "host";
+	isolation: Isolation;
 	os: ComputerOs;
 	/**
 	 * With release "stop": true when a stop ends in deletion, so release(ref, "stop") leaves no computer, listed or

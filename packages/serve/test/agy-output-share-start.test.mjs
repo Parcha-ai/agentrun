@@ -30,6 +30,48 @@ test("agy on Gemini 4 Neon: $0.25 for model requests cannot pay for one request 
   assert.equal(await shareShortOf(env, "agy", AGY, 0.5), undefined, "refused at 32,768 tokens before ($0.55)");
 });
 
+// An agy pane's first prompt goes with agy's own system prompt and tools (AGY_PANE_BASE_INPUT_TOKENS, measured on its
+// pinned build, its tool prompt in it), at HIGH whatever the revision says (a pane runs `<model>-high`), with its title
+// request beside it at its own least (AGY_TITLE: 3,072 output tokens at LOW), on the pane's route (agyPricedRoute).
+test("an agy pane run's start counts its first prompt as its pane sends it, agy's own prompt and tools and its title beside it, at the pane's price: $0.30 is refused at $0.37 (it was let start and its first prompt refused), $0.37 starts", async (t) => {
+  const env = await envOf(t);
+  const short = await shareShortOf(env, "agy", AGY, 0.3, "", undefined, "agy");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
+  assert.equal(short?.message, "This run's budget for model requests ($0.30) cannot pay for its first prompt on gemini-4-neon: agy sends it with room for at least 17,408 output tokens, beside its title request, which costs up to $0.37 there. Give the run at least $0.37 for model requests.");
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.37, "", undefined, "agy"), undefined);
+  // $0.37: 17,408 output tokens and 7,508 of input at $16.50 and $3.30 a million ($0.312), and the title's 3,072 and 800
+  // ($0.053): what a fresh dogfood run needed on its first prompt ($0.32 beside the title's hold).
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.3), undefined, "a headless run's start is as it was");
+  assert.equal((await shareShortOf(env, "agy", { ...AGY, thinking: "low" }, 0.3, "", undefined, "agy"))?.leastUsd, 0.37, "a pane runs HIGH whatever the revision says");
+  // On the pane's route: its price is the one the pane's cap holds each request at.
+  const dear = { ...env, AGENT_MODEL_PRICE: "6.6,33,0.66,0" };
+  assert.equal((await shareShortOf(dear, "agy", AGY, 0.3, "", undefined, "agy"))?.leastUsd, 0.74);
+});
+
+// A pi agent can run in an agy pane: its requests are agy's there, so its start is checked as agy's pane's (it was not
+// checked at all: pi's policy shares no output).
+test("a pi agent's run in an agy pane is checked as the pane sends its first prompt: $0.30 is refused at $0.37, as an agy agent's", async (t) => {
+  const env = await envOf(t);
+  const short = await shareShortOf(env, "pi", AGY, 0.3, "", undefined, "agy");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
+  assert.equal(await shareShortOf(env, "pi", AGY, 0.37, "", undefined, "agy"), undefined);
+});
+
+// The pane's driver runs its launch's model (runner/pane-drivers.ts agyDriver: launch.model, as the server resolves it), so
+// a pi agent naming no model, whose host's pi default is Gemini 4 Hydrogen, runs Hydrogen there: priced at Hydrogen's
+// least, never at agy's own default's (Neon's $0.37).
+test("an agy pane's start check prices the model its launch runs: a pi agent launched on Gemini 4 Hydrogen starts at $0.20 and is refused at $0.10 for $0.19", async (t) => {
+  const env = await envOf(t);
+  const hydrogen = { provider: "agent-model", modelId: "gemini-4-hydrogen" };
+  const bare = { instructions: "Answer." };
+  assert.equal(await shareShortOf(env, "pi", bare, 0.2, "", undefined, "agy", hydrogen), undefined, "Neon's $0.37 refused it before");
+  const short = await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", hydrogen);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.1, leastUsd: 0.19 });
+  assert.match(short?.message ?? "", /on gemini-4-hydrogen:/);
+  // A launch model the pane cannot price says nothing here (the run's other checks name it), never another model's figure.
+  assert.equal(await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", { provider: "agent-model", modelId: "no-such-model" }), undefined);
+});
+
 const revisionOf = () => ({ id: "r1", agentId: "a1", kind: "agentic", body: { instructions: "Answer.", harness: "agy", model: "gemini-4-neon", tools: [], skills: {} }, createdAt: 0 });
 const entryOf = () => ({ agent: { id: "a1", name: "Agent one", description: null, currentRevision: "r1", createdAt: 0, archivedAt: null }, revision: revisionOf(), version: 1, revisions: 1, sizes: new Map() });
 const startDeps = (env, asked) => ({
@@ -151,4 +193,34 @@ test("on a run with rates, the start check prices its first request at its rate,
   assert.deepEqual(asked, [{ modelUsd: 0.1, rated: true }]);
   // Through the gateway its first request names no charger yet, so it counts at the highest rate given: at 8, $0.10 is short.
   await assert.rejects(startRun(store, deps, entryOf(), rated({ google: 0.1, daytona: 8 })), (error) => error.extra?.details?.reason === "model_budget_short");
+});
+
+test("a pane start of an agent whose pane of the same CLI is live joins it before any check of a new run's: a cap too short for agy's first request is not refused, nothing is priced or made", async (t) => {
+  const env = await envOf(t);
+  // An agy agent on a sandbox, as a pane's agent is.
+  const paneBody = { ...revisionOf().body, computer: { kind: "sandbox", provider: "docker" } };
+  const { store } = await storeOn(t, { clock: { now: Date.now() } });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: paneBody });
+  const paneEntry = () => ({ ...entryOf(), revision: { ...revisionOf(), body: paneBody } });
+  const paneDeps = (asked) => ({ ...startDeps(env, asked), pinnedOf: async () => ({ revision: { ...revisionOf(), body: paneBody }, version: 1 }) });
+  // The agent's live agy pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI).
+  const live = await store.runs.create({ id: "pane-1", agentId: "a1", revisionId: "r1", pane: true }, { body: { pane: "agy" } });
+  const asked = [];
+  const joined = await startRun(store, paneDeps(asked), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 });
+  assert.deepEqual([joined.id, joined.existing], [live.id, true], JSON.stringify(joined));
+  assert.deepEqual(asked, [], "a join prices no start: the live run's cap is its own");
+  assert.deepEqual((await store.runs.list({})).map((row) => row.id), ["pane-1"], "no run is made");
+
+  // A body with a field wrong is refused as it is today, live pane or not: only a start that reads right joins.
+  const wrongDeps = { ...paneDeps([]), runBodyIssues: (body) => (body.bogus !== undefined ? [{ field: "bogus", reason: "unknown", message: "bogus is not a field" }] : []) };
+  await assert.rejects(startRun(store, wrongDeps, paneEntry(), { input: { content: "agy session" }, pane: "agy", bogus: 1 }), (error) => error.code === "input_invalid" && /bogus/.test(JSON.stringify(error.extra ?? error.message)));
+  // A start naming anything a check guards (here a repo; a file, a disk, a revision alike) is not joined early: it goes
+  // through every check of a start, the cap's first, as before.
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", repo: "acme/widgets", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  // A pane start of another CLI is no join: it is checked as a start (here its cap refused first), as before.
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "pi session" }, pane: "pi", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  // The pane ended: a start is a new run's again, its cap checked.
+  const claim = await store.claim("pane-1", "runner-t");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
 });

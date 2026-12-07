@@ -384,6 +384,11 @@ export type RunSummary = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    image?: string;
+    gpu?: {
+      type: string;
+      count: number;
+    };
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -869,6 +874,11 @@ export type Run = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    image?: string;
+    gpu?: {
+      type: string;
+      count: number;
+    };
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -4197,6 +4207,7 @@ export type ListComputersResponse = {
           diskMb: number;
         };
         mounts?: Array<string>;
+        images?: Array<string>;
         fence?: "netns" | "userns-netns";
         why?: string;
       };
@@ -4682,6 +4693,7 @@ export type SaveComputerKeysResponse = {
       diskMb: number;
     };
     mounts?: Array<string>;
+    images?: Array<string>;
     fence?: "netns" | "userns-netns";
     why?: string;
   };

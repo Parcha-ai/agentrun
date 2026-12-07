@@ -3,12 +3,16 @@
 // them by, the order they are tried in, fast or cheap, the caller's region first and the unmeasured last, and why each
 // one dropped was dropped. No vendor, no clock, no environment.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { defineProvider, entryOf, PROVIDERS } from "../dist/index.js";
-import { routeComputer } from "../dist/route.js";
+import { DaytonaProvider } from "../dist/daytona.js";
+import { defineProvider, entryOf, ISOLATIONS, PROVIDERS } from "../dist/index.js";
+import { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, routeComputer } from "../dist/route.js";
 
-const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"] };
-const DESKTOP = { kind: "desktop", groups: ["screen", "input.pointer", "input.keys"] };
+const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
+const DESKTOP = { kind: "desktop", groups: ["screen", "input.pointer", "input.keys"], isolation: "vm" };
 const KEEPS = { keepsState: true, resume: false };
 
 /** A fake provider entry: id, and its configurations; everything else as a provider with no keys declares it. */
@@ -158,6 +162,88 @@ test("ties break by provider id, whatever order the providers and the table come
 			assert.deepEqual(ids(picks), ["alpha", "bravo", "charlie", "delta"], `${prefer} ${order}`);
 		}
 	}
+});
+
+test("an image is had from a provider that offers it for the kind by name; the configuration it selects is the one its GPUs and keep are read from", () => {
+	const providers = [
+		entry("named", [{ ...DESKTOP, image: "linux" }, { ...DESKTOP, image: "windows" }], { defaultImage: { desktop: "linux" } }),
+		entry("linuxonly", [{ ...DESKTOP, image: "linux" }]),
+		entry("plain", [DESKTOP]),
+	];
+	const windows = routeComputer({ kind: "desktop", image: "windows", prefer: "fast" }, everyone(providers), [], OPTIONS);
+	assert.deepEqual(ids(windows.picks), ["named"]);
+	assert.deepEqual(reasons(windows.skipped), {
+		linuxonly: 'LINUXONLY has no desktop image "windows": its desktop images are linux',
+		plain: 'PLAIN has no desktop image "windows": it offers none to choose',
+	});
+	assert.deepEqual(ids(routeComputer({ kind: "desktop", prefer: "fast" }, everyone(providers), [], OPTIONS).picks), ["linuxonly", "named", "plain"], "no image: each one's default");
+	// The GPUs and the keep are the selected configuration's: here only its "cuda" image has them.
+	const cuda = entry("cuda", [{ ...SANDBOX, image: "base" }, { ...SANDBOX, image: "cuda", gpu: { types: ["L4"], max: 1 }, persistence: KEEPS }], { defaultImage: { sandbox: "base" } });
+	const gpu = { type: "L4", count: 1 };
+	assert.match(reasons(routeComputer({ kind: "sandbox", gpu, prefer: "fast" }, everyone([cuda]), [], OPTIONS).skipped).cuda, /^CUDA: this provider offers no GPU/);
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", image: "cuda", gpu, persistent: true, prefer: "fast" }, everyone([cuda]), [], OPTIONS).picks), ["cuda"]);
+	assert.deepEqual(reasons(routeComputer({ kind: "sandbox", image: "base", persistent: true, prefer: "fast" }, everyone([cuda]), [], OPTIONS).skipped), { cuda: `CUDA's "base" sandbox keeps no computer for an agent between runs: it declares no persistence` });
+});
+
+test("an isolation need is met at its level or above: container < gvisor < microvm = vm < machine; a GPU computer's is its GPUs' where they say one", () => {
+	assert.deepEqual(Object.keys(ISOLATION_RANK).sort(), [...ISOLATIONS].sort(), "every isolation a configuration may declare has a rank");
+	assert.deepEqual([...ISOLATION_NEEDS], ["container", "gvisor", "microvm", "vm", "machine"]);
+	const providers = ["container", "gvisor", "microvm", "vm", "machine", "host"].map((isolation) => entry(isolation, [{ ...SANDBOX, isolation }]));
+	const picked = (isolation) => ids(routeComputer({ kind: "sandbox", isolation, prefer: "fast" }, everyone(providers), [], OPTIONS).picks);
+	assert.deepEqual(picked("container"), ["container", "gvisor", "machine", "microvm", "vm"], "host meets no need");
+	assert.deepEqual(picked("gvisor"), ["gvisor", "machine", "microvm", "vm"]);
+	assert.deepEqual(picked("microvm"), ["machine", "microvm", "vm"]);
+	assert.deepEqual(picked("vm"), ["machine", "microvm", "vm"], "a microVM is a VM's level");
+	assert.deepEqual(picked("machine"), ["machine"]);
+	const { skipped } = routeComputer({ kind: "sandbox", isolation: "microvm", prefer: "fast" }, everyone(providers), [], OPTIONS);
+	assert.deepEqual(reasons(skipped).container, "CONTAINER: its sandbox is isolated by container, less than microvm");
+	// A VM whose GPU computers run on gVisor (as Modal's do).
+	const gpus = entry("gpus", [{ ...SANDBOX, isolation: "vm", gpu: { types: ["T4"], max: 1, isolation: "gvisor" } }]);
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", isolation: "vm", prefer: "fast" }, everyone([gpus]), [], OPTIONS).picks), ["gpus"]);
+	const withGpu = routeComputer({ kind: "sandbox", isolation: "vm", gpu: { type: "T4", count: 1 }, prefer: "fast" }, everyone([gpus]), [], OPTIONS);
+	assert.deepEqual(reasons(withGpu.skipped), { gpus: "GPUS: its sandbox with GPUs is isolated by gvisor, less than vm" });
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", isolation: "gvisor", gpu: { type: "T4", count: 1 }, prefer: "fast" }, everyone([gpus]), [], OPTIONS).picks), ["gpus"]);
+});
+
+test("over the real providers: an H100 is Daytona's or Modal's, as their descriptors declare; isolated as a VM, neither's", () => {
+	const gpu = { type: "H100", count: 1 };
+	const h100 = routeComputer({ kind: "sandbox", gpu, prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
+	assert.deepEqual(ids(h100.picks), ["daytona", "modal"]);
+	assert.match(reasons(h100.skipped).e2b, /^E2B: this provider offers no GPU/);
+	const eight = routeComputer({ kind: "sandbox", gpu: { type: "H100", count: 8 }, prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
+	assert.deepEqual(ids(eight.picks), ["modal"], "Daytona gives one");
+	const vm = routeComputer({ kind: "sandbox", gpu, isolation: "vm", prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
+	assert.deepEqual(vm.picks, []);
+	assert.deepEqual([reasons(vm.skipped).daytona, reasons(vm.skipped).modal], ["Daytona: its sandbox with GPUs is isolated by container, less than vm", "Modal: its sandbox with GPUs is isolated by gvisor, less than vm"]);
+	// Every real configuration declares one, so a need is read off each provider with no vendor call.
+	for (const one of PROVIDERS) for (const configuration of one.capabilities) assert.ok(ISOLATIONS.includes(configuration.isolation), `${one.id}: ${configuration.isolation}`);
+});
+
+test("over the real providers: GPUs and an image are judged together, as the provider's check() judges them: Daytona's GPU computers start from its GPU snapshot or its default alone, so a snapshot the operator names gives none", (t) => {
+	const gpu = { type: "H100", count: 1 };
+	const daytona = PROVIDERS.find((one) => one.id === "daytona");
+	const dir = mkdtempSync(join(tmpdir(), "route-daytona-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const daemonPath = join(dir, "computerd");
+	writeFileSync(daemonPath, "a stand-in for computerd\n");
+	const provider = new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath, fetch: async () => assert.fail("no request") });
+	// The image serve starts a Daytona sandbox from (computer-deps.ts computerSpecOf): the operator's snapshot, else the
+	// kind's default. The router says yes exactly where check() takes that image with the GPUs, the image asked or not.
+	for (const named of [undefined, "my-snapshot", "daytona-gpu", "default"]) {
+		const entry = named === undefined ? daytona : { ...daytona, namedImage: named };
+		const checked = provider.check({ image: named ?? daytona.defaultImage.sandbox, lifetimeMs: 600_000, network: "none", gpu });
+		for (const asked of named === undefined ? [undefined] : [undefined, named]) {
+			const refused = offerRefusal({ kind: "sandbox", gpu, ...(asked === undefined ? {} : { image: asked }) }, entry);
+			assert.equal(refused === undefined, checked.length === 0, `named ${named}, asked ${asked}: the router says ${refused}, check() ${JSON.stringify(checked)}`);
+		}
+	}
+	const snapshot = { ...daytona, namedImage: "my-snapshot" };
+	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot", gpu }, snapshot), 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"');
+	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot" }, snapshot), undefined, "with no GPU, the snapshot is one of Daytona's");
+	const routed = routeComputer({ kind: "sandbox", image: "my-snapshot", gpu, prefer: "fast" }, everyone([snapshot, ...PROVIDERS.filter((one) => one.id !== "daytona")]), [], OPTIONS);
+	assert.deepEqual(routed.picks, [], "no provider gives an H100 from my-snapshot");
+	// Modal's GPU computers take any of its images, and E2B gives none: only Daytona declares the images its GPUs start from.
+	assert.deepEqual(PROVIDERS.flatMap((one) => one.capabilities.filter((configuration) => configuration.gpu?.images !== undefined).map(() => one.id)), ["daytona"]);
 });
 
 test("over the real providers: each one is picked or skipped with a reason, and a browser is never a sandbox", () => {
