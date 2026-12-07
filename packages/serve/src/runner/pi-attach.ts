@@ -90,9 +90,10 @@ export async function heldOpen(pid: number, path: string): Promise<boolean | und
   return false;
 }
 
-/** Resolves once process `pid` (pi) has closed `path`: none of its descriptors resolves to it. pi answers a person's
- *  `!command` before the output file it names is closed (pi 1.5.2's executor ends the file's stream and returns without
- *  waiting for it to finish) and says nothing when it is, so the file is read only after this. Where pi's descriptors
+/** Resolves once process `pid` (pi) has closed `path`: none of its descriptors resolves to it. pi 1.5.2 answered a
+ *  person's `!command` before the output file it names was closed (its executor ended the file's stream and returned
+ *  without waiting for it to finish), and says nothing when it is. pi 1.8.0 closes the file before it answers, so this
+ *  resolves at its first look; it stays as the check that the file is whole before it is read. Where pi's descriptors
  *  cannot be read (no /proc: not a runner's Linux), the file's size unchanged across two looks 100 ms apart, which holds
  *  against the pause of a stream's flush, not against a writer that stops for longer. Rejects, saying so, when pi still
  *  writes it after `ms`, or at `signal`. */
@@ -185,7 +186,7 @@ export const DIALOG_CLOSED = "agentrun_dialog_closed";
 
 /** The pi this pane's lists below were read against (package.json pins it exactly); a test fails when the installed pi
  *  is another one, or when its RPC mode's commands are not PI_RPC_COMMANDS. */
-export const PI_VERSION = "1.5.2";
+export const PI_VERSION = "1.8.0";
 /** Every command the pinned pi's RPC mode takes (its rpc-mode.js), so that one a newer pi adds is looked at, not let
  *  through: what a client may send is PI_CLIENT_COMMANDS, and everything else is refused. */
 export const PI_RPC_COMMANDS = [
@@ -423,7 +424,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     const sessions = join(opts.agentDir, "sessions");
     await mkdir(sessions, { recursive: true, mode: 0o700 });
     await writeFile(join(opts.agentDir, "models.json"), JSON.stringify(piModels(opts.route, proxy.url, keyEnv), null, 2), { mode: 0o600 });
-    await writeFile(join(opts.agentDir, "settings.json"), JSON.stringify({ defaultProvider: PI_PROVIDER, defaultModel: opts.route.model, ...(opts.effort ? { defaultThinkingLevel: opts.effort } : {}), enableInstallTelemetry: false, quietStartup: true }, null, 2), { mode: 0o600 });
+    await writeFile(join(opts.agentDir, "settings.json"), JSON.stringify({ defaultProvider: PI_PROVIDER, defaultModel: opts.route.model, ...(opts.effort ? { defaultThinkingLevel: opts.effort } : {}), quietStartup: true }, null, 2), { mode: 0o600 });
     // Its MCP servers: the pane's own and the agent's it serves (pane-mcp.ts `servers`), their tools declared to the model
     // as pi's own are (`direct`), the token from pi's environment. Written fresh, or removed, at each start: the servers
     // are this claim's.
@@ -459,7 +460,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     const pi: ChildProcess = spawn(process.execPath, args, {
       cwd: "/",
       env: {
-        PATH: opts.path ?? "/usr/bin:/bin", HOME: work, TMPDIR: spill, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
+        PATH: opts.path ?? "/usr/bin:/bin", HOME: work, TMPDIR: spill, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", NO_COLOR: "1",
         [keyEnv]: proxyKey, ...bridge.env,
         ...(opts.mcp ? { [mcpTokenEnv]: opts.mcp.token } : {}),
       },

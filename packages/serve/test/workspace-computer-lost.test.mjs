@@ -260,6 +260,8 @@ function modesAndLinks(root) {
   chmodSync(join(root, "private"), 0o700);
   symlinkSync("tool.sh", join(root, "latest"));
   writeFileSync(join(root, "plain.txt"), "plain\n");
+  // The default mode whatever the umask (a host's 0077 would write it 0600, a mode the sync records).
+  chmodSync(join(root, "plain.txt"), 0o644);
 }
 
 test("an Archil mount's release where the disk runs commands: the computer is let go first, then one command on the disk records the folder's modes and links, never a listing through the computer (a big folder's took over 60 s over the network and was cut off)", async () => {

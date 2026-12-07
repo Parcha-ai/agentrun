@@ -65,9 +65,9 @@
   },
   "dependencies": {
     "@1password/sdk": "0.6.0",
-    "@earendil-works/pi-agent-core": "1.5.2",
-    "@earendil-works/pi-codemode": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-codemode": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@lydell/node-pty": "1.1.0",
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/server": "2.4.0",
@@ -111,9 +111,9 @@
     "yaml": "2.9.0"
   },
   "peerDependencies": {
-    "@earendil-works/chord": "1.5.2",
+    "@earendil-works/chord": "1.8.0",
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-durable": "1.5.2",
+    "@earendil-works/pi-durable": "1.8.0",
     "@pydantic/monty": "1.6.0",
     "opencode-ai": "1.19.5"
   },
@@ -126,9 +126,9 @@
     }
   },
   "devDependencies": {
-    "@earendil-works/chord": "1.5.2",
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-durable": "1.5.2",
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
     "@pydantic/monty": "1.6.0",
     "@types/pg": "8.23.1",
     "@types/proxy-addr": "2.0.3",

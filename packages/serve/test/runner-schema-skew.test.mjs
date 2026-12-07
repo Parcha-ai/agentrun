@@ -392,13 +392,28 @@ test("the runs' fetch group column (0040) is additive: the floor at 40 stays 39,
   const group = all.find((m) => m.version === 40);
   assert.deepEqual([group?.name, group?.breaking], ["run_fetch_group", false], "0040_run_fetch_group.sql, additive");
   assert.equal(all.filter((m) => m.name === "run_fetch_group").length, 1, "one fetch group migration, at 0040");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [39, 40], "0039 then 0040, in order");
+  assert.deepEqual(all.slice(38, 40).map((m) => m.version), [39, 40], "0039 then 0040, in order");
   assert.match(group.sql, /ALTER TABLE runs ADD COLUMN IF NOT EXISTS fetch_group TEXT/);
   const state = { version: 40, runnerFloor: floorAt(40) };
   assert.equal(state.runnerFloor, 39);
   assert.equal(runnerOn(state, 38), "refused", "a runner of the build before the panes");
   assert.equal(runnerOn(state, 39), "opens", "a runner that knows 39 opens it: it reads no fetch group");
   assert.equal(runnerOn(state, 40), "opens", "this build's runner");
+});
+
+// The workflow journal's key rewrite (0041) is breaking for runners: pi-durable 1.8 refuses the NUL a runner of an earlier
+// build joins a journal key and an effect id with, and the rewritten keys hold U+0001, which that runner never reads, so
+// the floor rises to 41 and that runner stops claiming.
+test("the effect key migration (0041) is breaking for runners: the floor rises to 41, and a runner that knows only 40 is refused", () => {
+  const all = migrationsIn();
+  const rekey = all.find((m) => m.version === 41);
+  assert.deepEqual([rekey?.name, rekey?.breaking], ["effect_key_separator", true], "0041_effect_key_separator.sql says \"-- runners: breaking\" in its leading comment");
+  assert.deepEqual(all.slice(-2).map((m) => m.version), [40, 41], "0040 then 0041, in order");
+  assert.match(rekey.sql, /UPDATE pi_documents/);
+  const state = { version: 41, runnerFloor: floorAt(41) };
+  assert.equal(state.runnerFloor, 41);
+  assert.equal(runnerOn(state, 40), "refused", "a runner of the build before the rewrite, which joins its keys by NUL");
+  assert.equal(runnerOn(state, 41), "opens", "this build's runner");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

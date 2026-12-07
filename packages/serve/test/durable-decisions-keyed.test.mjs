@@ -31,7 +31,7 @@ const row = (i, extra = {}) => ({
 function documentsOf(file, kind) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const count = (family) => db.prepare('SELECT COUNT(*) AS n FROM documents WHERE kind = ? AND family = ? AND retired_at IS NULL').get(JSON.stringify(kind), family).n;
+    const count = (family) => db.prepare('SELECT COUNT(*) AS n FROM documents WHERE kind = ? AND family = ? AND retired_at IS NULL').get(kind, family).n; // pi-durable 1.8 keeps kinds and keys as plain text
     return { single: count(0), family: count(1) };
   } finally { db.close(); }
 }
@@ -40,13 +40,13 @@ function documentsOf(file, kind) {
 function decisionLines(file) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const revisions = db.prepare("SELECT d.id, d.kind AS doc, d.family, d.key_value, r.seq, r.kind, r.version, r.content FROM documents d JOIN document_revisions r ON r.document_id = d.id WHERE d.kind LIKE '\"agentrun.decisions%' ORDER BY r.seq").all();
+    const revisions = db.prepare("SELECT d.id, d.kind AS doc, d.family, d.key_value, r.seq, r.kind, r.version, r.content FROM documents d JOIN document_revisions r ON r.document_id = d.id WHERE d.kind LIKE 'agentrun.decisions%' ORDER BY r.seq").all();
     const values = new Map();
     return revisions.map((rev) => {
       const value = rev.kind === 'base' ? JSON.parse(rev.content) : apply(structuredClone(values.get(rev.id)), JSON.parse(rev.content));
       values.set(rev.id, value);
-      const kind = JSON.parse(rev.doc);
-      return { kind, data: { doc: kind, ...(rev.family === 1 ? { key: JSON.parse(rev.key_value) } : {}), value, version: rev.version } };
+      const kind = rev.doc;
+      return { kind, data: { doc: kind, ...(rev.family === 1 ? { key: rev.key_value } : {}), value, version: rev.version } };
     });
   } finally { db.close(); }
 }

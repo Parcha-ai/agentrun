@@ -295,14 +295,14 @@ test("SQLite keeps version 18: a server's open keys each imported package in the
   put.run("upload:plans", "upload:plans", "b".repeat(64), null);
   raw.close();
   // A runner opens only its own version, and needs nothing of imported_templates (SQLITE_RUNNER_NEEDS): one of this build
-  // opens the store as the earlier build left it, and one of the build before (version 18) the store as this server leaves it.
-  assert.equal(SCHEMA_VERSION, 18, "the version a runner of the build before knows");
+  // opens the store as the earlier build left it, and one of the build before of this version the store as this server leaves it.
+  assert.equal(SCHEMA_VERSION, 19, "the version a runner of the build before knows");
   await (await openSqliteStore({ file, role: "runner" })).close();
   const store = await openSqliteStore({ file });
   t.after(() => store.close());
   const read = new DatabaseSync(file, { readOnly: true });
   t.after(() => read.close());
-  assert.equal(read.prepare("SELECT schema_version AS v FROM store_meta").get().v, 18, "the version stays");
+  assert.equal(read.prepare("SELECT schema_version AS v FROM store_meta").get().v, SCHEMA_VERSION, "the version stays");
   assert.equal(read.prepare("SELECT pk FROM pragma_table_info('imported_templates') WHERE name = 'id'").get().pk, 0, "no key on the id alone");
   await (await openSqliteStore({ file, role: "runner" })).close();
   assert.deepEqual((await store.importedTemplates.list()).map((row) => [row.workspace, row.id, row.sha[0]]), [[A, ID, "a"], [null, "upload:plans", "b"]]);

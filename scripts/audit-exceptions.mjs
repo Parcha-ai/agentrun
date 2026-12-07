@@ -4,25 +4,6 @@
 // taken out, not left to expire.
 /** @type {({ package: string, under: string | string[], advisories: string[], expires: string } | { package: string, requiredBy: Record<string, string>, advisories: string[], expires: string })[]} */
 export const AUDIT_EXCEPTIONS = [
-  // cross-spawn before 7.1.0 escapes a batch file's arguments wrongly on Windows (GHSA-ghv9-86vm-4v8m), and from 7.0.4
-  // also lets backslashes before a double quote inject an argument there (GHSA-m6qr-m48x-3xhh, published 2026-12-04).
-  // Both are fixed in 7.1.0. Before 7.1.1 it also misses that a command is a batch file when the command is not a plain
-  // program name or path (quoted, or with trailing dots or spaces), so its arguments go unescaped (GHSA-w3gc-668g-rf8f,
-  // published 2026-12-04, fixed in 7.1.1). All three are Windows-only. pi-coding-agent and pi-mcp pin 7.0.6 exactly
-  // (through pi 1.7.0), and npm hoists that copy to the consumer's top level, so no `under` parent names it. pi 1.8.0
-  // pins 7.1.2, but moving to it also changes pi-durable's stored journals, so the exception runs to 2026-12-31, the
-  // same day as the minimatch and ws ones below: the advisories reach only Windows, and the server runs on Linux. Taken
-  // out when pi drops the exact pin.
-  { package: 'cross-spawn', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-mcp': '1.5.2' }, advisories: ['GHSA-ghv9-86vm-4v8m', 'GHSA-m6qr-m48x-3xhh', 'GHSA-w3gc-668g-rf8f'], expires: '2026-12-31' },
-  // minimatch 11.0.0 through 11.0.6 compiles a long wildcard pattern in quadratic time, and through 11.0.7 keeps large
-  // expansions in its global cache and escapes some literals wrongly. pi-coding-agent pins 11.0.3 exactly (through pi
-  // 1.7.0), so a consumer installs that copy whatever this repository resolves elsewhere (its other copy is 11.0.9).
-  // Taken out when pi drops the exact pin.
-  { package: 'minimatch', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2' }, advisories: ['GHSA-cf2h-pxjq-68xw', 'GHSA-hqmv-qgp3-jx75', 'GHSA-c859-jr93-m5j4'], expires: '2026-12-31' },
-  // ws before 8.23.0 answers every ping with a pong without bound, so a peer can exhaust its memory. The server's own ws is
-  // 8.23.1, but chord 1.5.2 names ws 8.21.0 exactly as an optional peer, and npm installs that copy beside the server's for
-  // it. Taken out when chord's peer range admits a fixed ws.
-  { package: 'ws', requiredBy: { '@earendil-works/chord': '1.5.2' }, advisories: ['GHSA-37g9-w4hg-h9qr'], expires: '2026-12-31' },
   // Every advisory npm's audit names on tar 7 (2026-12-02), the copy e2b brings: e2b requires ^7.5.22 through its latest
   // release (2.67.1), so a consumer installs a 7.x copy, and npm hoists it to the top level. All but two are about
   // extracting or reading an archive, which e2b never does: it imports only tar.create, to pack a template's build

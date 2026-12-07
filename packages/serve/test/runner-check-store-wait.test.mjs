@@ -69,7 +69,7 @@ async function serverMade(t) {
 /** The store in `dir` taken back to version 17, as the release before this one left it: a runner of this build waits
  *  for its server (StoreAwaitsServer) until that server brings it to this version at its open. */
 function behind(dir) {
-  assert.equal(SCHEMA_VERSION, 18);
+  assert.equal(SCHEMA_VERSION, 19);
   const db = new DatabaseSync(join(dir, STORE_FILE));
   db.exec("ALTER TABLE store_meta DROP COLUMN ledger_rerecorded");
   db.exec("UPDATE store_meta SET schema_version = 17 WHERE singleton = 1");

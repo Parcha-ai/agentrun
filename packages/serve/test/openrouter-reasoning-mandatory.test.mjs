@@ -2,8 +2,8 @@
 // "none". On the runner's route (model-route.ts routeOf, the translation pi's session reaches an OpenRouter model through),
 // pi-ai's Chat Completions client turns reasoning off with `reasoning: {effort: "none"}` unless the model's thinkingLevelMap
 // maps off to null, and OpenRouter answers that with a 400, "Reasoning is mandatory for this endpoint and cannot be
-// disabled.", on every request. ERNIE 5.5 Flash Preview (free) is one serve adds to pi-ai's catalog (local-models.ts
-// ADDED_MODELS), a copy of Ling 3.1 Flash, whose map is null. Ling 3.2 Flash (free), which lists `reasoning` among its
+// disabled.", on every request. ERNIE 5.5 Flash Preview (free) is one: pi-ai 1.8.0 lists it with off mapped to "none",
+// and serve maps it to null (local-models.ts MUST_REASON). Ling 3.2 Flash (free), which lists `reasoning` among its
 // supported parameters too but whose reasoning is not mandatory, keeps off. The mirror of #2918 (Sonnet 5.5 on a gateway).
 // The upstream here is a stand-in for OpenRouter's Chat Completions endpoint that refuses as OpenRouter does: nothing
 // leaves loopback.

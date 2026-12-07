@@ -39,11 +39,21 @@ function storeFailure(error: unknown): RecoveryError {
   return new RecoveryError(own instanceof Error ? own.message : String(own), typeof code === "string" ? code : undefined, { cause: error });
 }
 
-/** An effect's key in `agentrun.effects`: its journal key, then its id. The two are joined by NUL, so neither may hold
- *  one: two pairs could otherwise name the same document. */
+/** What joins a journal key to an effect id in a document key: U+0001. pi-durable 1.8 refuses a document key holding NUL
+ *  (U+0000), the separator before it; a store that kept keys joined by NUL has them rewritten to this one (Postgres
+ *  migration 0041, the SQLite store's upgrade from version 18), so a run started before still opens. */
+export const EFFECT_KEY_SEPARATOR = "\u0001";
+
+/** An effect's key in `agentrun.effects` (and a map item's in `agentrun.items`, a state's in `agentrun.states`): its
+ *  journal key, then its id, joined by EFFECT_KEY_SEPARATOR, so neither may hold one: two pairs could otherwise name the
+ *  same document. Nor NUL, which pi-durable refuses in a key (as it refuses a lone surrogate, itself). */
 export const effectKey = (key: string, id: string) => {
-  if (key.includes("\u0000") || id.includes("\u0000")) throw new RecoveryError("A journal key and an effect id hold no NUL character");
-  return `${key}\u0000${id}`;
+  for (const part of [key, id]) {
+    if (part.includes(EFFECT_KEY_SEPARATOR) || part.includes("\u0000")) {
+      throw new RecoveryError("A journal key and an effect id hold no U+0000 or U+0001 character");
+    }
+  }
+  return `${key}${EFFECT_KEY_SEPARATOR}${id}`;
 };
 
 /** A base every 32 deltas keeps a read of the journal short, however long the run. */

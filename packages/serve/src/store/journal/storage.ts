@@ -440,7 +440,7 @@ export class RunStorage implements Journal {
     }
     // COMMIT returned: the stored batches are durable (to the store's synchronous level; flush makes them so on disk).
     for (const [index, seq] of seqs.entries()) receive(index, seq);
-    return refused === undefined ? { stored: seqs.length } : { stored: seqs.length, refused: refused.error };
+    return refused === undefined ? { kind: "stored", stored: seqs.length } : { kind: "refused", stored: seqs.length, refused: refused.error };
   }
 
   /**

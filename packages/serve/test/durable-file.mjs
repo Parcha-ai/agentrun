@@ -26,7 +26,7 @@ function revisionsOf(db, id) {
 
 function sessionDocId(db, kind, key) {
   const row = db.prepare("SELECT id FROM documents WHERE kind = ? AND scope_kind = 'session' AND owner_id = 0 AND family = ? AND key_value = ? AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1")
-    .get(JSON.stringify(kind), key === undefined ? 0 : 1, JSON.stringify(key ?? ''));
+    .get(kind, key === undefined ? 0 : 1, key ?? ''); // pi-durable 1.8 keeps a kind and a key as plain text (its SQLite schema 3)
   return row?.id;
 }
 

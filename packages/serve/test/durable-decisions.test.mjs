@@ -29,7 +29,7 @@ function storedDecisions(file) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     const doc = db.prepare("SELECT id FROM documents WHERE kind = ? AND scope_kind = 'session' AND owner_id = 0 AND family = 0 AND key_value = ? AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1")
-      .get(JSON.stringify(DECISION_RECEIPTS_DOC), JSON.stringify(''));
+      .get(DECISION_RECEIPTS_DOC, ''); // pi-durable 1.8 keeps kinds and keys as plain text
     assert.ok(doc, 'one session document named agentrun.decisions');
     const versions = db.prepare('SELECT DISTINCT version FROM document_revisions WHERE document_id = ?').all(doc.id).map((r) => r.version);
     assert.deepEqual(versions, [1], 'every revision is of document version 1');
@@ -45,8 +45,8 @@ function storedFamily(file) {
   const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const docs = db.prepare("SELECT id, key_value FROM documents WHERE kind = ? AND scope_kind = 'session' AND owner_id = 0 AND family = 1 AND retired_at IS NULL").all(JSON.stringify(DECISION_RECEIPTS_DOC));
-    return docs.map((doc) => ({ key: JSON.parse(doc.key_value), doc })).sort((a, b) => (a.key < b.key ? -1 : 1)).map(({ key, doc }) => {
+    const docs = db.prepare("SELECT id, key_value FROM documents WHERE kind = ? AND scope_kind = 'session' AND owner_id = 0 AND family = 1 AND retired_at IS NULL").all(DECISION_RECEIPTS_DOC);
+    return docs.map((doc) => ({ key: doc.key_value, doc })).sort((a, b) => (a.key < b.key ? -1 : 1)).map(({ key, doc }) => {
       const base = db.prepare("SELECT seq, content FROM document_revisions WHERE document_id = ? AND kind = 'base' ORDER BY seq DESC LIMIT 1").get(doc.id);
       let value = JSON.parse(base.content);
       for (const delta of db.prepare('SELECT content FROM document_revisions WHERE document_id = ? AND seq > ? ORDER BY seq').all(doc.id, base.seq)) value = apply(value, JSON.parse(delta.content));

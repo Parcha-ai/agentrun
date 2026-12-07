@@ -1,6 +1,7 @@
 // What requests cost at a catalog's list prices: pi-ai's catalog and its calculateCost, the pricing serve's import
 // estimates a session with when the source wrote no cost of its own. pi-ai is a dependency, loaded on the first price asked
 // for (not at startup); a load that fails throws with its reason, never a price of null that says nothing why.
+import { RETIRED_PRICES } from "./retired-prices.js";
 import type { Usage } from "./types.js";
 
 export type ModelCost = { input: number; output: number; cacheRead: number; cacheWrite: number; tiers?: unknown };
@@ -20,10 +21,22 @@ export function catalogOf(models: readonly { id: string; provider: string; cost?
   return out;
 }
 
-/** pi-ai's built-in catalog, by model id. serve prices with its own catalog (pi-ai's, with serve's overrides and added
- *  models), which it passes in; the CLI imports pi-ai itself. */
+/** `catalog` with each retired model's last list price (retired-prices.ts, what a pi-ai bump dropped) where it lists no
+ *  entry for that provider and id: a session ran on the model whenever it ran, so it is priced as it was billed. Its own
+ *  entries stand. For pricing a session only: a retired model is never one to offer a run. */
+export function withRetired(catalog: Catalog): Catalog {
+  const out = new Map<string, Listed[]>([...catalog].map(([id, listed]) => [id, [...listed]]));
+  for (const { provider, id, cost } of RETIRED_PRICES) {
+    const listed = out.get(id) ?? out.set(id, []).get(id)!;
+    if (!listed.some((entry) => entry.provider === provider)) listed.push({ provider, cost: { ...cost } });
+  }
+  return out;
+}
+
+/** pi-ai's built-in catalog, by model id, with the models it retired (withRetired). serve prices with its own catalog
+ *  (pi-ai's, with serve's overrides and added models, and withRetired), which it passes in; the CLI imports pi-ai itself. */
 export async function builtinCatalog(): Promise<Catalog> {
-  return catalogOf((await import("@earendil-works/pi-ai/providers/all")).builtinModels().getModels());
+  return withRetired(catalogOf((await import("@earendil-works/pi-ai/providers/all")).builtinModels().getModels()));
 }
 
 /** pi-ai's calculateCost: what one request's usage costs at a model's price. */

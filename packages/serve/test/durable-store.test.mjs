@@ -123,15 +123,17 @@ test('document store: readJournal lists a keyed-layout journal\'s effects as the
   assert.equal(keyedTogether.effects.length, 5);
 });
 
-test('document store: a key or an effect id with a NUL is refused, so two journals never name one effect document', async () => {
+test('document store: a key or an effect id with a NUL or a U+0001 (the separator that joins them) is refused, so two journals never name one effect document', async () => {
   const harness = await open(join(mkdtempSync(join(root, 'run-')), 'run.sqlite'));
-  await assert.rejects(documentStore(harness, 'a\u0000b').open({ binding: 'binding-1' }), /NUL/);
-  const journal = await documentStore(harness, 'a').open({ binding: 'binding-1' });
-  await assert.rejects(journal.admit('b\u0000c', 'lookup', 'args-1', {}), /NUL/);
-  assert.deepEqual([journal.revision, journal.effects()], [0, []]);
-  await journal.close();
-  const next = await documentStore(harness, 'a\u0000b').open({ binding: 'binding-1' }).catch((error) => error);
-  assert.match(next.message, /NUL/);
+  for (const held of ['\u0000', '\u0001']) {
+    await assert.rejects(documentStore(harness, `a${held}b`).open({ binding: 'binding-1' }), /U\+0000 or U\+0001/);
+    const journal = await documentStore(harness, 'a').open({ binding: 'binding-1' });
+    await assert.rejects(journal.admit(`b${held}c`, 'lookup', 'args-1', {}), /U\+0000 or U\+0001/);
+    assert.deepEqual([journal.revision, journal.effects()], [0, []]);
+    await journal.close();
+    const next = await documentStore(harness, `a${held}b`).open({ binding: 'binding-1' }).catch((error) => error);
+    assert.match(next.message, /U\+0000 or U\+0001/);
+  }
   await harness.close(ctx);
 });
 

@@ -25,7 +25,7 @@ import { calculateCost } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { CACHE_SOURCES, cacheHome, cacheTotals } from "./cache.js";
 import { MOST_THREADS, parseHome, type ReadFailure } from "./home.js";
-import { type CalculateCost, catalogOf } from "./price.js";
+import { type CalculateCost, catalogOf, withRetired } from "./price.js";
 import { SOURCES, type Source } from "./readers/index.js";
 
 const USAGE = `usage: agentrun-import <home> [--sources ${SOURCES.join(",")}] [--threads N] [--read-ahead BYTES[k|m|g]] --known-answer | --cache`;
@@ -73,7 +73,7 @@ async function main(): Promise<void> {
   const threads = values.threads === undefined ? undefined : wholeOf("--threads", values.threads, 1, false, MOST_THREADS);
   const readAhead = values["read-ahead"] === undefined ? undefined : wholeOf("--read-ahead", values["read-ahead"], 0, true);
   const failures: ReadFailure[] = [];
-  const options = { sources: sources as Source[], catalog: catalogOf(builtinModels().getModels()), calculateCost: calculateCost as unknown as CalculateCost, failures };
+  const options = { sources: sources as Source[], catalog: withRetired(catalogOf(builtinModels().getModels())), calculateCost: calculateCost as unknown as CalculateCost, failures };
   const failed = (): boolean => {
     for (const { source, key, error } of failures) process.stderr.write(`agentrun-import: cannot read ${source} ${key} (${codeOf(error)})\n`);
     if (failures.length) process.exitCode = 1;

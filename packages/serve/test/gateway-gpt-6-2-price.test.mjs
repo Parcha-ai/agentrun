@@ -1,5 +1,5 @@
 // The model gateway serves gpt-6.2-sol and gpt-6.2-astra, and serve prices a gateway model from its catalog (pi-ai's,
-// with serve's own entries: model.ts gatewayPrices, local-models.ts ADDED_MODELS), so each one, named bare or under the
+// which lists both since 1.8.0: model.ts gatewayPrices), so each one, named bare or under the
 // gateway's prefix (agent-model/), has its list price, and a capped run on it is let through the launch check
 // (unpricedModels, blockersOf) instead of refused with "has no price here". No network: the gateway is a stand-in on
 // loopback (fixtures/faux-gateway.mjs) and the keys are dummies.

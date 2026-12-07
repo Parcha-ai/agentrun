@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { scratch, serve, withEnv } from "./support.mjs";
 
 const FAST = "anthropic/claude-haiku-4-5";
-const STRONG = "anthropic/claude-sonnet-4-5";
+const STRONG = "anthropic/claude-sonnet-4-6";
 const DELEGATES = `---\nname: delegates\nversion: 1.0.0\ndescription: Hands work to subagents.\ntools: [read, subagent]\nmodel:\n  tier: fast\n  fast: ${FAST}\n  strong: ${STRONG}\n---\nDelegate.\n`;
 /** Its own tier, fast, names no model of its own: its fast subagents run on the agent's own model, `prefer`. */
 const OWN_TIER = `---\nname: own-tier\nversion: 1.0.0\ndescription: Hands work to subagents on its own tier.\ntools: [read, subagent]\nmodel:\n  tier: fast\n  prefer: ${FAST}\n  strong: ${STRONG}\n---\nDelegate.\n`;

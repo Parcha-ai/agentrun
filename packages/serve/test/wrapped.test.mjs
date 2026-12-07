@@ -230,7 +230,7 @@ test("the import worker's Wrapped read names its threads and read-ahead: the cor
   t.after(() => rm(dir, { recursive: true, force: true }));
   // The worker's own import of the import package, and only that one, is a stub that hands back the options it was called with.
   const stub = join(dir, "stub.mjs");
-  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead }) => ({ threads, readAhead });\n");
+  await writeFile(stub, "export const wrappedHome = async (_home, _year, { threads, readAhead }) => ({ threads, readAhead });\nexport const withRetired = (catalog) => catalog;\n");
   const hooks = join(dir, "hooks.mjs");
   await writeFile(hooks, `import { registerHooks } from "node:module";
 registerHooks({ resolve: (specifier, context, next) => (specifier === "@parcha/agentrun-import" && context.parentURL?.endsWith("/import-worker.js") ? { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true } : next(specifier, context)) });

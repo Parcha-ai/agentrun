@@ -9,6 +9,7 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { timelineOf } from "../dist/timeline/index.js";
 import * as modelModule from "../dist/model.js";
 import { runModels } from "../dist/model.js";
+import { withLocalModels } from "../dist/local-models.js";
 import { agent, follow, responsesEndpoint, serve } from "./support.mjs";
 
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" };
@@ -98,10 +99,13 @@ test("through a gateway a revision's provider/model-id is sent whole (OpenRouter
   assert.equal(await sent({ AGENT_MODEL_GATEWAY_IDS: "bare", AGENT_MODEL: "openai/gpt-4o" }, undefined), "openai/gpt-4o");
   for (const value of ["whole", "1", "BARE", "true"]) assert.equal(await sent({ AGENT_MODEL_GATEWAY_IDS: value }, "openai/gpt-4o"), "openai/gpt-4o", value);
   // A host model set whole, as OpenRouter names it, that the catalog lists only bare: priced as that vendor's entry.
-  const ids = new Set(builtinModels().getModels().map((model) => model.id));
-  const bare = builtinModels().getModels().find((model) => total(model.cost) > 0 && !ids.has(`${model.provider}/${model.id}`) && total(model.cost) !== total(highest(model.id)));
+  // Read from serve's catalog, its own prices in place (local-models.ts PRICE_OVERRIDES), as runModels prices.
+  const served = withLocalModels(builtinModels()).getModels();
+  const servedHighest = (id) => served.filter((model) => model.id === id).reduce((top, { cost }) => (total(cost) > total(top) ? cost : top), { input: 0, output: 0 });
+  const ids = new Set(served.map((model) => model.id));
+  const bare = served.find((model) => total(model.cost) > 0 && !ids.has(`${model.provider}/${model.id}`) && total(model.cost) !== total(servedHighest(model.id)));
   assert.ok(bare, "the catalog has a model listed only bare whose provider prices it below the highest");
-  const vendorCost = entries(bare.id).find((entry) => entry.provider === bare.provider).cost;
+  const vendorCost = bare.cost;
   assert.deepEqual((await costOf({ AGENT_MODEL: `${bare.provider}/${bare.id}` })).default, vendorCost, `${bare.provider}/${bare.id}`);
 });
 

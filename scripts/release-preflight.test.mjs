@@ -283,15 +283,15 @@ test('with report (AGENTRUN_AUDIT=report) an advisory no exception accepts is an
 }));
 
 test("publication reads the consumer's installed versions from the receipt for a requiredBy exception", () => fixture(async root => {
-  const crossSpawn = { severity: 'critical', isDirect: false, effects: ['@earendil-works/pi-mcp'], nodes: ['node_modules/cross-spawn'],
-    via: [{ url: 'https://github.com/advisories/GHSA-ghv9-86vm-4v8m', severity: 'critical' }] };
-  const piMcp = { severity: 'critical', isDirect: false, effects: [], nodes: ['node_modules/@earendil-works/pi-mcp'], via: ['cross-spawn'] };
+  const tar = { severity: 'critical', isDirect: false, effects: ['e2b'], nodes: ['node_modules/tar'],
+    via: [{ url: 'https://github.com/advisories/GHSA-25mm-r35j-6hgm', severity: 'critical' }] };
+  const e2b = { severity: 'critical', isDirect: false, effects: [], nodes: ['node_modules/e2b'], via: ['tar'] };
   const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 2, total: 2 };
-  await putJson(join(root, '.release/npm-audit.json'), { vulnerabilities: { 'cross-spawn': crossSpawn, '@earendil-works/pi-mcp': piMcp }, metadata: { vulnerabilities: counts } });
+  await putJson(join(root, '.release/npm-audit.json'), { vulnerabilities: { tar, e2b }, metadata: { vulnerabilities: counts } });
   const now = Date.parse('2026-12-01T12:00:00Z');
-  await checkReleaseAudit(root, counts, now, { 'node_modules/cross-spawn': '7.0.6', 'node_modules/@earendil-works/pi-mcp': '1.5.2' });
+  await checkReleaseAudit(root, counts, now, { 'node_modules/tar': '7.5.22', 'node_modules/e2b': '2.63.0' });
   await assert.rejects(checkReleaseAudit(root, counts, now), /Critical dependency advisories block publication/, 'no installed versions, no exception');
-  await assert.rejects(checkReleaseAudit(root, counts, now, { 'node_modules/@earendil-works/pi-mcp': '1.6.0' }), /Critical dependency advisories block publication/);
+  await assert.rejects(checkReleaseAudit(root, counts, now, { 'node_modules/e2b': '2.64.0' }), /Critical dependency advisories block publication/);
 }));
 
 test('the release path runs the audit check on the receipt it publishes', () => fixture(async root => {

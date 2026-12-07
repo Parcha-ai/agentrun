@@ -181,9 +181,10 @@ export interface PiAdapterOptions {
 
 const PROVIDER = "agentrun-session";
 
-/** The input tokens pi (the @earendil-works/pi-* 1.5.2 packages serve pins) sends in a run's first model request before
- *  the agent's own prompt: pi writes no system prompt of its own, so it is serve's (the environment line and the wrapper
- *  around the agent's instructions) and the host's code mode tool, which every run is offered, with no tool granted.
+/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.8.0) sends in a
+ *  run's first model request before the agent's own prompt: pi writes no system prompt of its own, so it is serve's (the
+ *  environment line and the wrapper around the agent's instructions) and the host's code mode tool, which every run is
+ *  offered, with no tool granted.
  *  Counted with o200k_base on the first request a run sent through its spec to a scripted provider on gpt-6.1-sol, 396
  *  tokens (code mode's Python sentence, its `language` field and its words for a run with no shell among them), stated
  *  at 390 so its date line never puts it over (test/cap-save-warning.test.mjs keeps it at or under that count). A save
