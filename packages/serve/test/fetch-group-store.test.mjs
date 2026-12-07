@@ -27,7 +27,7 @@ test("a run's fetch scope is its workspace, its own then its agent's, else the g
 
 // Postgres migration 0040 only adds the column: a store at 0039 (the build before) keeps every run it has, each with no
 // group, so each is counted as it was (alone, being in no workspace); a run started after names its own group.
-test("Postgres migration 0040 adds runs.fetch_group to a store at 0039: a run kept from before has none and is counted alone, a run started after keeps the group it names, and the floor stays at 39", postgresOnly("the upgrade from 0039"), async (t) => {
+test("Postgres migration 0040 adds runs.fetch_group to a store at 0039: a run kept from before has none and is counted alone, a run started after keeps the group it names, and it moves no runner floor", postgresOnly("the upgrade from 0039"), async (t) => {
   const schema = await freshSchema();
   const sql = await client(schema);
   t.after(async () => {
@@ -48,7 +48,7 @@ test("Postgres migration 0040 adds runs.fetch_group to a store at 0039: a run ke
   assert.ok(latest >= 40);
   assert.deepEqual([(await store.schemaState()).version, await column()], [latest, 1], `this build's server takes it to ${latest}, adding the column`);
   assert.deepEqual((await sql.query("SELECT name, runners_breaking FROM schema_migrations WHERE version = 40")).rows, [{ name: "run_fetch_group", runners_breaking: false }]);
-  assert.deepEqual(await runnerFloorOf(sql, schema), { version: latest, runnerFloor: 39 }, "additive: the floor stays where the panes put it");
+  assert.deepEqual(await runnerFloorOf(sql, schema), { version: latest, runnerFloor: migrationsIn().filter((m) => m.breaking).at(-1).version }, "additive: the floor is the latest breaking migration's, never 0040's");
   assert.deepEqual((await sql.query("SELECT id, state, fetch_group FROM runs")).rows, [{ id: "run-kept", state: "ended", fetch_group: null }], "the kept run, as it was, with no group");
   assert.equal(await store.runs.fetchScope("run-kept"), null, "counted alone, as before the migration");
 

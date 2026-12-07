@@ -84,6 +84,9 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_CODEX", "AGENT_MODEL_CODEX_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_FAST_PRICE",
   "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_PI", "AGENT_MODEL_PI_PRICE", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG", "AGENT_MODEL_STRONG_PRICE",
   "AGENT_THINKING",
+  // The operator's fal prices on the model gateway (fal-gateway-models.ts falOperatorPrices), which the run's fal tool
+  // holds and books each job at: without them every fal job of the run is refused.
+  "AGENT_FAL_PRICES",
   // The browser's rate, which the run reads before holding and booking session time.
   "AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE", "AGENTRUN_BROWSER_USD_PER_HOUR_KERNEL", "AGENTRUN_BROWSER_USD_PER_HOUR_CDP",
   // The faux browser's switches a test sets for the run it starts.
@@ -135,7 +138,6 @@ export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
   OPENAI_BASE_URL: "@earendil-works/pi-coding-agent",
   PI_OFFLINE: "@earendil-works/pi-coding-agent",
   PI_SKIP_VERSION_CHECK: "@earendil-works/pi-coding-agent",
-  PI_TELEMETRY: "@earendil-works/pi-coding-agent",
   // Open: points pi at the runner's own agent folder.
   PI_CODING_AGENT_DIR: "@earendil-works/pi-coding-agent",
 };

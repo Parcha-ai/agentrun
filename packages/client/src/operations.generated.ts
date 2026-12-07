@@ -234,7 +234,7 @@ export type DefinitionInput = {
     };
     fal?: {
       permission?: "allow" | "ask" | "deny";
-      models?: Record<string, number>;
+      models?: Array<string> | Record<string, number>;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -6843,7 +6843,7 @@ export type GetTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -6969,7 +6969,7 @@ export type ImportTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7088,7 +7088,7 @@ export type ListTemplatesResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
