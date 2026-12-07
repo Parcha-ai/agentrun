@@ -291,21 +291,26 @@ test("runs_start past the answer time answers the idempotency_key it sent (one i
   const tool = caller(server);
   const start = { agent_id: "calc", input: { content: "What is six times seven?" } };
 
-  const late = await tool("runs_start", start);
-  const made = await hold.reached;
-  assert.equal(late.isError, true, JSON.stringify(late));
-  const error = late.structuredContent.error;
-  assert.deepEqual([error.code, error.retryable], ["still_working", true], JSON.stringify(error));
-  assert.match(error.idempotency_key ?? "", MINTED, `the key it made, answered: ${JSON.stringify(error)}`);
-  for (const words of ["runs_start", `idempotency_key "${error.idempotency_key}"`, "runs_get"]) assert.ok(error.message.includes(words), `it says ${words}: ${error.message}`);
+  // The start is held once its run is made, before its answer is kept under its key: let go here, whatever is asserted.
+  let made;
+  try {
+    const late = await tool("runs_start", start);
+    assert.equal(late.isError, true, JSON.stringify(late));
+    const error = late.structuredContent.error;
+    assert.deepEqual([error.code, error.retryable], ["still_working", true], JSON.stringify(error));
+    assert.match(error.idempotency_key ?? "", MINTED, `the key it made, answered: ${JSON.stringify(error)}`);
+    for (const words of ["runs_start", `idempotency_key "${error.idempotency_key}"`, "runs_get"]) assert.ok(error.message.includes(words), `it says ${words}: ${error.message}`);
+    made = { key: error.idempotency_key, run_id: (await hold.reached).run_id };
 
-  // The first start is still at work under the key: a retry is told so, and starts nothing.
-  const busy = await tool("runs_start", { ...start, idempotency_key: error.idempotency_key });
-  assert.equal(busy.structuredContent.error?.code, "idempotency_in_progress", JSON.stringify(busy));
-  hold.release();
+    // The first start is still at work under the key: a retry is told so, and starts nothing.
+    const busy = await tool("runs_start", { ...start, idempotency_key: made.key });
+    assert.equal(busy.structuredContent.error?.code, "idempotency_in_progress", JSON.stringify(busy));
+  } finally {
+    hold.release();
+  }
   let again;
   for (const end = Date.now() + 30_000; Date.now() < end; await sleep(100)) {
-    again = await tool("runs_start", { ...start, idempotency_key: error.idempotency_key });
+    again = await tool("runs_start", { ...start, idempotency_key: made.key });
     if (again.structuredContent.error?.code !== "idempotency_in_progress") break;
   }
   assert.equal(again.isError, undefined, JSON.stringify(again));
