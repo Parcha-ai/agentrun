@@ -3,7 +3,7 @@ name: Model freshness weekly
 # Says when serve's model list falls behind (scripts/model-freshness.mjs): pi-ai's catalog against npm's latest, each
 # model vendor's own list where its key is a secret here, and the model gateway's list where its URL is. Report only: what
 # is behind goes in one issue, opened or rewritten each week and closed once nothing is, instead of a red run. A vendor
-# or gateway with no secret is skipped, and the issue says so.
+# or gateway with no secret is not checked, and the issue says so; a check that fails keeps the issue open.
 on:
   schedule:
     - cron: '23 6 * * 1'
@@ -11,7 +11,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 # One run at a time: each reads the open issue before it writes, so two at once could both open it.
 concurrency:
@@ -19,17 +18,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  model-freshness:
+  # npm's latest pi-ai is code nobody here has reviewed: it runs in a job with no secret, no write permission and no
+  # credential left in the checkout, and only its ids leave it, as JSON the report checks (readCatalog).
+  latest-catalog:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - run: node scripts/model-freshness.mjs --catalog-out "$RUNNER_TEMP/latest-catalog.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: latest-catalog
+          path: ${{ runner.temp }}/latest-catalog.json
+          retention-days: 7
+
+  model-freshness:
+    needs: latest-catalog
+    # Even when the catalog job failed: the vendors and the gateway are still checked, and the issue says the catalog
+    # could not be read rather than closing as current.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      # The gateway's models are priced by serve's own lookup (catalogPrice), so serve is built.
+      - run: node scripts/build-workspaces.mjs --only @parcha/agentrun-serve
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: latest-catalog
+          path: ${{ runner.temp }}/latest-catalog
       - name: File what is behind in the one issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,4 +76,4 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.MODEL_FRESHNESS_DEEPSEEK_API_KEY }}
           MODEL_GATEWAY_URL: ${{ secrets.MODEL_FRESHNESS_GATEWAY_URL }}
           MODEL_GATEWAY_KEY: ${{ secrets.MODEL_FRESHNESS_GATEWAY_KEY }}
-        run: node scripts/model-freshness.mjs --issue --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: node scripts/model-freshness.mjs --catalog "$RUNNER_TEMP/latest-catalog/latest-catalog.json" --issue --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { catalogIds, diffCatalogs, diffVendor, issuePlan, report, unpricedOnGateway } from './model-freshness.mjs';
+import { catalogPrice, catalogPrices } from '../packages/serve/dist/model.js';
+import { catalogIds, diffCatalogs, diffVendor, issuePlan, readCatalog, report, unpricedOnGateway } from './model-freshness.mjs';
 
 test('a catalog is each provider\'s chat ids, sorted; an image or classifier model is no chat model', () => {
   assert.deepEqual(catalogIds([
@@ -20,9 +21,25 @@ test('a vendor\'s own list against the catalog: what it serves unlisted, and wha
   assert.deepEqual(diffVendor(['grok-4.6', 'grok-4.7'], ['grok-4.7', 'grok-4.8']), { unlisted: ['grok-4.8'], gone: ['grok-4.6'] });
 });
 
-test('a gateway model is priced when any provider lists its id, bare or as vendor/id', () => {
-  const catalog = { anthropic: ['claude-sonnet-5-5'], openrouter: ['google/gemini-4-neon'] };
-  assert.deepEqual(unpricedOnGateway(catalog, ['claude-sonnet-5-5', 'gemini-4-neon', 'grep-fast', 'grep-fast']), ['grep-fast']);
+test('a vendor\'s models that are no chat model, and its dated snapshots, are never unlisted: OpenAI\'s /v1/models names them all', () => {
+  const served = ['gpt-6.1-sol', 'gpt-6.3-sol', 'gpt-4o-2024-08-06', 'text-embedding-3-small', 'tts-1-hd', 'whisper-1', 'dall-e-3', 'gpt-image-2', 'omni-moderation-latest', 'gpt-4o-realtime-preview', 'gpt-4o-mini-transcribe', 'gpt-4o-search-preview', 'sora-2', 'davinci-002'];
+  assert.deepEqual(diffVendor(['gpt-6.1-sol'], served), { unlisted: ['gpt-6.3-sol'], gone: [] });
+});
+
+test('a gateway model is unpriced where serve\'s own lookup finds no metered price: a $0 entry is none, a version spelled the other way is one', async () => {
+  const prices = await catalogPrices();
+  const priceOf = id => catalogPrice(prices, id, undefined);
+  assert.ok(prices.has('big-pickle') && !priceOf('big-pickle'), 'the catalog lists big-pickle at $0 alone');
+  assert.ok(!prices.has('gpt-6-1-sol') && priceOf('gpt-6-1-sol'), 'serve prices gpt-6-1-sol as gpt-6.1-sol');
+  assert.deepEqual(unpricedOnGateway(['claude-sonnet-5-5', 'gemini-4-neon', 'gpt-6-1-sol', 'big-pickle', 'grep-fast', 'grep-fast'], priceOf), ['big-pickle', 'grep-fast']);
+});
+
+test('the latest catalog\'s JSON gives a version and lists of ids, or is refused', () => {
+  assert.deepEqual(readCatalog({ latest: '1.9.0', ids: { xai: ['grok-4.8', 'grok-4.7'] }, extra: 'ignored' }), { latest: '1.9.0', ids: { xai: ['grok-4.7', 'grok-4.8'] } });
+  assert.throws(() => readCatalog({ latest: '1.9.0; rm -rf /', ids: {} }), /names no version/);
+  assert.throws(() => readCatalog({ latest: '1.9.0', ids: [] }), /lists no ids/);
+  assert.throws(() => readCatalog({ latest: '1.9.0', ids: { xai: [{ id: 'grok' }] } }), /xai ids are not a list of ids/);
+  assert.throws(() => readCatalog(null), /names no version/);
 });
 
 test('the report says what is behind; a source not checked is named, never counted behind', () => {
@@ -35,7 +52,8 @@ test('the report says what is behind; a source not checked is named, never count
   assert.equal(behind.behind, true);
   assert.match(behind.text, /npm's latest is 1\.9\.0/);
   assert.match(behind.text, /\*\*openai\*\*: adds `gpt-6\.3-sol`/);
-  assert.match(behind.text, /1 are in no provider's catalog/);
+  assert.match(behind.text, /no metered price for 1, so a run on one is unpriced/);
+  assert.equal(behind.failed, false);
   const many = report({ pinned: '1.8.0', latest: '1.9.0', release: { openrouter: { added: Array.from({ length: 45 }, (_, i) => `m-${i}`), removed: [] } } });
   assert.match(many.text, /and 5 more/);
 });
@@ -48,4 +66,21 @@ test('one issue: opened when behind, rewritten while open, closed once current, 
   assert.deepEqual([update.action, update.number], ['update', 12]);
   assert.match(update.body, /\(\[run\]\(https:\/\/example\.test\/run\)\)/);
   assert.match(update.body, /## pi-ai$/);
+});
+
+test('a configured check that fails is no check that passed: the report says it failed, and the issue stays open with it', () => {
+  const failing = report({ pinned: '1.8.0', latest: '1.8.0', vendors: { openai: { failed: 'api.openai.com answered 429' }, xai: { skipped: 'no XAI_API_KEY' } }, gateway: { failed: 'gateway.test answered 401' } });
+  assert.deepEqual([failing.behind, failing.failed], [false, true]);
+  assert.match(failing.text, /\*\*openai\*\*: the check failed \(api\.openai\.com answered 429\)/);
+  assert.match(failing.text, /\*\*xai\*\*: not checked \(no XAI_API_KEY\)/);
+  assert.match(failing.text, /## Model gateway\nThe check failed \(gateway\.test answered 401\)/);
+  const unread = report({ pinned: '1.8.0', catalogFailed: 'the job that reads it wrote nothing' });
+  assert.deepEqual([unread.behind, unread.failed], [false, true]);
+  assert.match(unread.text, /npm's latest could not be read: the job that reads it wrote nothing/);
+  const kept = issuePlan({ ...failing, open: 12 });
+  assert.deepEqual([kept.action, kept.number], ['update', 12]);
+  assert.match(kept.body, /could not finish, so whether serve's model list is current is not known/);
+  assert.equal(issuePlan({ ...failing, open: undefined }).action, 'open');
+  assert.match(issuePlan({ behind: true, failed: true, text: '', open: 12 }).body, /behind\. Bump .* Some of its configured checks failed; each failure is below\. More may be behind\./);
+  assert.equal(issuePlan({ behind: false, failed: false, text: '', open: 12 }).action, 'close', 'closed once every configured check passes');
 });
