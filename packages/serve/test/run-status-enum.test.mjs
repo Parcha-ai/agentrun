@@ -7,23 +7,48 @@ import ts from "typescript";
 
 const src = fileURLToPath(new URL("../src", import.meta.url));
 const consoleRoot = fileURLToPath(new URL("../../../apps/console", import.meta.url));
+const consoleStatusModule = join("src", "lib", "run-status.ts");
 const terminal = ["completed", "failed", "cancelled"];
 const waiting = ["input_required", "paused"];
+const queuedOrWorking = ["queued", "working"];
 const graph = [...terminal, "stopped", "escalated"];
 const computer = [...terminal, "expired"];
 const signature = (words) => [...words].sort().join(", ");
-const wireGroups = new Set([terminal, waiting, graph, computer, [...terminal, ...waiting], [...terminal, ...waiting, "queued", "working"]].map(signature));
+const wireGroups = new Set([terminal, waiting, graph, computer, [...terminal, ...waiting], [...terminal, ...waiting, ...queuedOrWorking]].map(signature));
+const consoleGroups = new Set([...wireGroups, signature(queuedOrWorking), signature([...queuedOrWorking, ...waiting])]);
 
 const storedFinal = ["ended", "stopped", "failed"];
 const storedFinalSignature = signature(storedFinal);
+const sourceGroups = new Set([...wireGroups, storedFinalSignature]);
 
-function statusSets(source, file) {
+const isOr = node => ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.BarBarToken;
+
+function equalityChain(node) {
+  if (isOr(node)) {
+    const left = equalityChain(node.left);
+    const right = equalityChain(node.right);
+    if (left && right && left.receiver === right.receiver) {
+      return { receiver: left.receiver, values: [...left.values, ...right.values] };
+    }
+  } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+             (ts.isIdentifier(node.left) || ts.isPropertyAccessExpression(node.left)) && ts.isStringLiteral(node.right)) {
+    return { receiver: node.left.getText(), values: [node.right.text] };
+  }
+}
+
+function statusSets(source, file, { groups = sourceGroups, equalityChains = false } = {}) {
   const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const sets = [];
   const visit = (node) => {
+    let values;
     if (ts.isArrayLiteralExpression(node) && node.elements.every(ts.isStringLiteralLike)) {
-      const key = signature(node.elements.map(({ text }) => text));
-      if (wireGroups.has(key) || key === storedFinalSignature) sets.push({ key, line: ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1 });
+      values = node.elements.map(({ text }) => text);
+    } else if (equalityChains && isOr(node) && !isOr(node.parent)) {
+      values = equalityChain(node)?.values;
+    }
+    if (values) {
+      const key = signature(values);
+      if (groups.has(key)) sets.push({ key, line: ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1 });
     }
     ts.forEachChild(node, visit);
   };
@@ -53,6 +78,15 @@ test("the wire statuses keep the order of the OpenAPI contract with serve's paus
   const values = contract.components.schemas.RunStatus.enum;
   assert.deepEqual(STATUSES, values.toSpliced(values.indexOf("working") + 1, 0, "paused"));
   assert.deepEqual(STATUSES, openapiDocument(() => undefined).components.schemas.RunStatus.enum);
+  const generated = [
+    [new URL("../../client/src/operations.generated.ts", import.meta.url), /^export type RunStatus = (.*);$/m],
+    [join(consoleRoot, "src", "lib", "api.generated.ts"), /^  RunStatus: (.*);$/m],
+  ];
+  for (const [file, declaration] of generated) {
+    const union = declaration.exec(await readFile(file, "utf8"))?.[1];
+    assert.ok(union, `Expected a generated RunStatus union in ${file}.`);
+    assert.deepEqual(union.split(" | ").map(member => JSON.parse(member)), STATUSES, String(file));
+  }
 });
 
 test("the final stored run states preserve both SQL orders", async () => {
@@ -98,17 +132,32 @@ test("the CLI and Python client use the same terminal and person-wait members", 
   }
 });
 
-test("the console shares its terminal run statuses", async () => {
+test("the console shares its run status sets", async () => {
   const copies = [];
+  const activeGroups = [];
   for await (const file of glob("src/**/*.{ts,tsx}", { cwd: consoleRoot })) {
     if (/\.(test|stories|generated)\./.test(file) || file.startsWith(join("src", "demo") + sep)) continue;
-    for (const { key, line } of statusSets(await readFile(join(consoleRoot, file), "utf8"), file)) {
-      if (key === signature(terminal)) copies.push({ file, line });
+    for (const { key, line } of statusSets(await readFile(join(consoleRoot, file), "utf8"), file, { groups: consoleGroups, equalityChains: true })) {
+      const location = `${file}:${line}`;
+      if (file === consoleStatusModule && key === signature(queuedOrWorking)) activeGroups.push(location);
+      else copies.push(`${location} repeats ${key}.`);
     }
   }
-  // The console's list and waiting-status pass adopts runState's remaining copy.
-  assert.deepEqual(copies.map(({ file }) => file).sort(), [join("src", "lib", "runState.ts")],
-    copies.map(({ file, line }) => `${file}:${line}`).sort().join("\n"));
+  assert.deepEqual(copies.sort(), []);
+  assert.equal(activeGroups.length, 1, "The console status module owns one queued or working group.");
+});
+
+test("the console guard detects exact status equality chains", () => {
+  const source = [
+    'const waiting = run.status === "paused" || run.status === "input_required";',
+    'const final = status === "completed" || status === "failed" || status === "cancelled";',
+    'const mixed = run.status === "paused" || other.status === "input_required";',
+    'const inTurn = status === "queued" || (status === "working" && state === "working");',
+  ].join("\n");
+  assert.deepEqual(statusSets(source, "run-fixture.ts", { groups: consoleGroups, equalityChains: true }), [
+    { key: "input_required, paused", line: 1 },
+    { key: "cancelled, completed, failed", line: 2 },
+  ]);
 });
 
 test("only the console run status module imports from the client", async () => {
@@ -131,5 +180,5 @@ test("only the console run status module imports from the client", async () => {
       }
     }
   }
-  assert.deepEqual(imports, [`${join("src", "lib", "run-status.ts")}: ../../../../packages/client/src/run-status`]);
+  assert.deepEqual(imports, [`${consoleStatusModule}: ../../../../packages/client/src/run-status`]);
 });

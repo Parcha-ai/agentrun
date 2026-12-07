@@ -562,6 +562,8 @@ export interface ComputerProvider {
 	/** A complete active list for exactly this run, or a failure, in at most two requests. Providers exposing this
 	 *  method must honor oneAttempt on release and bound confirmation reads to seven requests. */
 	listForRecovery?(runId: string, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	/** Scoped recovery looks back this far from a run's end. Defaults to the provider's maximum lifetime. */
+	readonly recoveryLookbackMs?: number;
 	/** Reads the network back; with a policy, sets it, or refuses in words when it cannot. Never wider than asked. */
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
