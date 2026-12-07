@@ -34,23 +34,29 @@ const parse = (frame: string): Json | undefined => {
 /** How long the relay waits for the pane's keys to answer a command's grant: every frame after it waits as long. */
 export const GRANT_MS = 30_000;
 
-/** Where a bash command's script is in `argv` (`bash -lc <script>`, as Codex runs every command; after `env -u NAME …`,
- *  as the front runs a view's command that unsets variables), else undefined. */
-function bashScript(argv: readonly string[]): number | undefined {
+/** Where a shell command's script is in `argv` (`<shell> -c <script>`: `bash -lc` where the sandbox's shell is bash,
+ *  `/bin/sh -c` where it is sh, as a hosted box's is; after `env -u NAME …`, as the front runs a view's command that
+ *  unsets variables), and whether its shell is bash; else undefined. */
+function shellScript(argv: readonly string[]): { at: number; bash: boolean } | undefined {
   let at = 0;
   if (argv[0] === "env") for (at = 1; argv[at] === "-u" && at + 1 < argv.length; at += 2);
-  return argv.length === at + 3 && /(^|\/)bash$/.test(argv[at]!) && /^-[a-z]*c[a-z]*$/.test(argv[at + 1]!) ? at + 2 : undefined;
+  const shell = /(^|\/)(bash|dash|sh)$/.exec(argv[at] ?? "")?.[2];
+  return shell && argv.length === at + 3 && /^-[a-z]*c[a-z]*$/.test(argv[at + 1]!) ? { at: at + 2, bash: shell === "bash" } : undefined;
 }
 
 /** `argv` as it runs when it uses `agentrun-secret`: the shell function before its script, and the keys it asks for; or
  *  the one line it is refused with. Undefined: it does not use `agentrun-secret`. */
 async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
   if (!secretAsk(argv.join(" "))) return undefined;
-  const at = bashScript(argv);
-  if (at === undefined) return { refused: `${SECRET_PROGRAM}: it runs in a bash command (bash -c), not as ${argv[0]}'s argument` };
-  const asked = await secretExec(argv[at]!, secrets);
+  const script = shellScript(argv);
+  if (!script) return { refused: `${SECRET_PROGRAM}: it runs in a shell command (sh -c or bash -c), not as ${argv[0]}'s argument` };
+  const asked = await secretExec(argv[script.at]!, secrets);
   if (!asked || "refused" in asked) return asked;
-  return { argv: argv.map((arg, i) => (i === at ? asked.prelude + arg : arg)), ...(asked.env ? { env: asked.env } : {}) };
+  // The shell function is named agentrun-secret, a name sh (dash) takes for no function: the command runs under bash,
+  // which every sandbox has (the pane's tool bridge runs its commands with it), and keeps its flags.
+  const shell = script.at - 2;
+  const run = argv.map((arg, i) => (i === script.at ? asked.prelude + arg : i === shell && !script.bash ? "/bin/bash" : arg));
+  return { argv: run, ...(asked.env ? { env: asked.env } : {}) };
 }
 
 /** The relay's two directions between Codex and its exec-server (runner/codex-attach.ts bridgeConnection). */

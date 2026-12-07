@@ -3426,7 +3426,9 @@ run's journal and timeline before the command starts, and each grant or refusal 
 (`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
 `agentrun-secret` refuses the command by name, and nothing runs. Codex runs its commands through its own exec-server in
 the sandbox, whose stdio the runner relays: the relay finds the same syntax in each command Codex starts there, and in a
-person's `!command` and a view's command (the session's front), and does the same.
+person's `!command` and a view's command (the session's front), and does the same. Where the sandbox's shell is sh, as a
+hosted box's is, a command that uses `agentrun-secret` runs under bash, since sh takes no function of that name; every
+other command runs as Codex sent it.
 
 What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
 every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's

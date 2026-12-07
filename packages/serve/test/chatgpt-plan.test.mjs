@@ -131,9 +131,9 @@ function fakeOpenAI(t) {
       if (body.model === "gpt-6.1-sol" && body.reasoning?.effort === "none") {
         return Response.json({ error: { message: "Unsupported value: 'none' is not supported with the 'gpt-6.1-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh'.", type: "invalid_request_error", param: "reasoning.effort", code: "unsupported_value" } }, { status: 400 });
       }
-      // `holdResponse`: a promise the answer waits on, so a test acts while a run's request is out. `callOnce`: the next
-      // answer calls this tool (one no agent has), so the run sends one more request after it.
-      if (o.holdResponse) await o.holdResponse;
+      // `holdResponse` signals that the request is out and waits to answer it. `callOnce` makes the run send one more
+      // request by calling a tool the agent doesn't have.
+      if (o.holdResponse) await o.holdResponse();
       const usage = { input_tokens: 120, output_tokens: 12, total_tokens: 132 };
       if (o.callOnce) {
         const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: o.callOnce, arguments: "{}", status: "completed" };
@@ -163,6 +163,22 @@ function fakeOpenAI(t) {
   };
   t.after(() => void (globalThis.fetch = real));
   return o;
+}
+
+function holdFirstResponse(t, openai) {
+  const request = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const hold = () => {
+    request.resolve();
+    return answer.promise;
+  };
+  const release = () => {
+    if (openai.holdResponse === hold) openai.holdResponse = undefined;
+    answer.resolve();
+  };
+  openai.holdResponse = hold;
+  t.after(release);
+  return { requested: request.promise, release };
 }
 
 /** The address the sign-in tab ends on, for the sign-in whose authorize link is `authorizeUrl`. */
@@ -2565,15 +2581,12 @@ test("a run a runner's stop drains renews the plan's token when it needs to: its
     const close = () => (closing ??= runner.close());
     t.after(close);
     // The run's first answer is held, then calls a tool no agent has: the run sends its next request once it is answered.
-    let release;
-    openai.holdResponse = new Promise((resolve) => (release = resolve));
-    t.after(() => release());
+    const { requested, release } = holdFirstResponse(t, openai);
     openai.callOnce = "no_such_tool";
-    const sent = openai.responses.length;
     assert.equal((await server.api("POST", "/agents", agent(`drain-${where}`))).status, 201);
     const started = await server.api("POST", `/agents/drain-${where}/runs`, { input: { content: "What is six times seven?" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
-    await until(() => openai.responses.length > sent, `${where}: the run's first request is out`);
+    await requested;
     // Signed in again, near its end: the run's next request has to renew it.
     openai.expiresIn = 200;
     await signedIn(server.api);
@@ -2582,7 +2595,6 @@ test("a run a runner's stop drains renews the plan's token when it needs to: its
     // The stop begins with the run in its turn: the drain lets it go on to its end, its next request included.
     const stopped = close();
     await new Promise((resolve) => setTimeout(resolve, 300));
-    openai.holdResponse = undefined;
     release();
     await stopped;
     const { last } = await follow(server.api, started.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
@@ -2610,15 +2622,12 @@ test("a run a runner's stop drains that needs the plan's token renewed after the
     let closing;
     const close = () => (closing ??= runner.close());
     t.after(close);
-    let release;
-    openai.holdResponse = new Promise((resolve) => (release = resolve));
-    t.after(() => release());
+    const { requested, release } = holdFirstResponse(t, openai);
     openai.callOnce = "no_such_tool";
-    const sent = openai.responses.length;
     assert.equal((await server.api("POST", "/agents", agent(`late-${where}`))).status, 201);
     const started = await server.api("POST", `/agents/late-${where}/runs`, { input: { content: "What is six times seven?" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
-    await until(() => openai.responses.length > sent, `${where}: the run's first request is out`);
+    await requested;
     // Signed in again with 200 s from OpenAI, sealed as 20 s (pi-ai takes 3 minutes off expires_in): at the run's next
     // request, 4.5 s into the stop, it would not outlive the drain plus RENEWAL_DRAIN_MS, so it needs a renewal (asItIs).
     // Sent as it is instead, the run would end completed in the drain, which the hand-back asserts below refuse.
@@ -2630,7 +2639,6 @@ test("a run a runner's stop drains that needs the plan's token renewed after the
     const startedAt = Date.now();
     const stopped = close();
     await new Promise((resolve) => setTimeout(resolve, RUNNER_RENEWALS_SERVED_MS + 500));
-    openai.holdResponse = undefined;
     release();
     await stopped;
     assert.ok(Date.now() - startedAt < 20_000, `${where}: handed back at once, not at the drain's end: ${Date.now() - startedAt} ms`);
