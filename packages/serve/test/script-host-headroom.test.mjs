@@ -5,8 +5,9 @@
 // catch, so a Node or engine upgrade that grows the host past a limit ends every jailed script of that language at its
 // start. Here each language's script runs in the real host, started as script-jail.ts starts it: through the real jail
 // where one is built (AGENTRUN_SCRIPT_JAIL_PATH, CI's runas job), else through a stand-in that sets the same limits and
-// execs the host. Its VmData and VmPeak are read while the script waits on a tool call, and the room left under each
-// limit must hold one more Worker of this Node's, and 1 GiB at the least: Monty's pool starts one Worker, and the next
+// execs the host. Its VmData and VmPeak are read while the script waits on a tool call, with the limits it runs under
+// (its own /proc limits, which must be the ones asked for: a limit that did not take fails the test), and the room left
+// under each limit must hold one more Worker of this Node's, and 1 GiB at the least: Monty's pool starts one Worker, and the next
 // one, or a code range of the same order, is what an upgrade adds. A script that asks for more memory than codemode
 // gives it fails at the engine's own limit, in the engine's words, never by the host's death.
 import assert from "node:assert/strict";
@@ -73,11 +74,15 @@ function workerCost() {
 }
 
 /** A stand-in for the jail's exec: what it confines aside, the program runs under RLIMIT_DATA `data` and RLIMIT_AS `as`,
- *  as the jail execs it. A limit it cannot set (one past an inherited hard limit) stops it before the program runs, so
- *  no room is measured against a limit the program does not have. */
-function standIn({ data, as }) {
-  const path = join(dir, `jail-${data}-${as}`);
-  writeFileSync(path, `#!/bin/sh\nset -e\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nulimit -d ${Math.floor(data / 1024)}\nulimit -v ${Math.floor(as / 1024)}\nexec "$@"\n`);
+ *  as the jail execs it. A limit it cannot set (one past an inherited hard limit) stops it before the program runs.
+ *  `heldData`: a hard RLIMIT_DATA it inherits, below `data` (a row's); `lenient`: a limit it cannot set is let pass, and
+ *  the program runs under what it inherited (a row's, to show the room check reads the limits the host has). */
+function standIn({ data, as }, { heldData, lenient = false } = {}) {
+  const path = join(dir, `jail-${data}-${as}-${heldData ?? "free"}-${lenient ? "lenient" : "strict"}`);
+  const kb = (bytes) => Math.floor(bytes / 1024);
+  const set = (flag, bytes) => `ulimit ${flag} ${kb(bytes)}${lenient ? " || true" : ""}`;
+  const held = heldData === undefined ? "" : `ulimit -d ${kb(heldData)}\n`;
+  writeFileSync(path, `#!/bin/sh\nset -e\n${held}while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\n${set("-d", data)}\n${set("-v", as)}\nexec "$@"\n`);
   chmodSync(path, 0o755);
   return path;
 }
@@ -95,11 +100,31 @@ function hosts() {
     });
 }
 
-/** Process `pid`'s writable memory (VmData) and the most address space it has held (VmPeak), in bytes. */
+/** Process `pid`'s writable memory (VmData), the most address space it has held (VmPeak), and the soft RLIMIT_DATA and
+ *  RLIMIT_AS it runs under (`limits`, from its /proc limits; Infinity for unlimited), in bytes. */
 function memoryOf(pid) {
   const status = readFileSync(`/proc/${pid}/status`, "utf8");
   const field = (name) => Number(status.match(new RegExp(`^${name}:\\s+(\\d+) kB$`, "m"))[1]) * 1024;
-  return { data: field("VmData"), peak: field("VmPeak") };
+  const limits = readFileSync(`/proc/${pid}/limits`, "utf8");
+  const limit = (name) => {
+    const soft = limits.match(new RegExp(`^${name}\\s+(\\S+)`, "m"))[1];
+    return soft === "unlimited" ? Infinity : Number(soft);
+  };
+  return { data: field("VmData"), peak: field("VmPeak"), limits: { data: limit("Max data size"), as: limit("Max address space") } };
+}
+
+/** The room a host left under each limit it ran under (`seen`, memoryOf's), asserted: the limits it has must be the ones
+ *  asked for (`asked`), and the room under each must hold one Worker's cost (`worker`) and ROOM_MIN at the least. */
+function assertRoom(language, asked, worker, { data, peak, limits }) {
+  for (const [limit, name] of [["data", "RLIMIT_DATA"], ["as", "RLIMIT_AS"]]) {
+    assert.equal(limits[limit], asked[limit], `${language}: the host runs under ${name} ${gib(limits[limit])}, not the ${gib(asked[limit])} asked for`);
+  }
+  const room = { data: limits.data - data, as: limits.as - peak };
+  for (const [limit, name] of [["data", "RLIMIT_DATA"], ["as", "RLIMIT_AS"]]) {
+    const margin = Math.max(ROOM_MIN, worker[limit]);
+    assert.ok(room[limit] >= margin, `${language}: room ${gib(room[limit])} under the jail's ${name} ${gib(limits[limit])} is less than ${gib(margin)} (one Worker on Node ${process.version}: ${gib(worker[limit])}; 1 GiB at the least)`);
+  }
+  return room;
 }
 
 const SCRIPTS = { javascript: 'await tools.read_file({}); return "done";', python: 'await tools.read_file({})\nreturn "done"' };
@@ -134,12 +159,9 @@ for (const language of ["javascript", "python"]) {
     assert.equal(answer.structured, "done", `the ${language} host did not complete its script under RLIMIT_DATA ${gib(limits.data)} and RLIMIT_AS ${gib(limits.as)}: ${answer.text}`);
     assert.equal(seen.length, 1, `one ${language} host while the script ran`);
     const [{ data, peak }] = seen;
-    const room = { data: limits.data - data, as: limits.as - peak };
-    t.diagnostic(`${language} on Node ${process.version} via ${REAL ? "the jail" : "a stand-in"}: VmData ${gib(data)} under ${gib(limits.data)} (room ${gib(room.data)}; one Worker ${gib(worker.data)}), VmPeak ${gib(peak)} under ${gib(limits.as)} (room ${gib(room.as)}; one Worker ${gib(worker.as)})`);
-    for (const [limit, name] of [["data", "RLIMIT_DATA"], ["as", "RLIMIT_AS"]]) {
-      const margin = Math.max(ROOM_MIN, worker[limit]);
-      assert.ok(room[limit] >= margin, `${language}: room ${gib(room[limit])} under the jail's ${name} ${gib(limits[limit])} is less than ${gib(margin)} (one Worker on Node ${process.version}: ${gib(worker[limit])}; 1 GiB at the least)`);
-    }
+    t.diagnostic(`${language} on Node ${process.version} via ${REAL ? "the jail" : "a stand-in"}: VmData ${gib(data)} under ${gib(seen[0].limits.data)}, VmPeak ${gib(peak)} under ${gib(seen[0].limits.as)} (one Worker ${gib(worker.data)} data, ${gib(worker.as)} address space)`);
+    const room = assertRoom(language, limits, worker, seen[0]);
+    t.diagnostic(`room: ${gib(room.data)} under RLIMIT_DATA, ${gib(room.as)} under RLIMIT_AS`);
   });
 
   // The engine's limit binds first: a script past codemode's memory fails in its engine's words, and the host lives to
@@ -162,4 +184,22 @@ test("a Python host started under too little address space fails its script, nev
   assert.equal(answer.isError, true, answer.text);
   assert.match(answer.text, /can't jail scripts/);
   assert.deepEqual(seen, [], "no tool call ran");
+});
+
+// A limit that did not take is no room: a host under a hard RLIMIT_DATA it inherited 1 GiB below the jail's, which
+// the stand-in cannot raise, is never measured against the 4 GiB asked for. Stopped at the failed limit, its script
+// fails; let past it, the host runs under that and the room check fails on the limit it has.
+test("a limit the stand-in cannot set fails the headroom check, never passes it", { skip: linuxOnly, timeout: 60_000 }, async () => {
+  const limits = jailLimits();
+  const heldData = limits.data - GiB;
+  const stopped = await runIn(standIn(limits, { heldData }), "javascript");
+  assert.notEqual(stopped.answer.structured, "done");
+  assert.match(stopped.answer.text, /can't jail scripts/);
+  assert.deepEqual(stopped.seen, [], "no host ran");
+  const { answer, seen } = await runIn(standIn(limits, { heldData, lenient: true }), "javascript");
+  assert.equal(answer.structured, "done", answer.text);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].limits.data, heldData, "the host runs under the limit it inherited");
+  const said = `runs under RLIMIT_DATA ${gib(heldData)}, not the ${gib(limits.data)} asked for`;
+  assert.throws(() => assertRoom("javascript", limits, workerCost(), seen[0]), (error) => error.message.includes(said));
 });
