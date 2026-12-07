@@ -46,6 +46,17 @@
   "dependencies": {
     "@parcha/agentrun-dsl": "0.1.0-beta.83"
   },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.8.0"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Parcha-ai/agentrun.git",

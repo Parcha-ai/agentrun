@@ -4,7 +4,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { checkCapabilities, DecisionProviderError } from "@parcha/agentrun-dsl";
 import type { DecisionCapabilities, DecisionContext, DecisionOutcome, DecisionProvider, DecisionRequest, ProviderAnswer } from "@parcha/agentrun-dsl";
-import { takesEffort, temperatureFor, type TemperatureRecord, temperatureRecord } from "./claude-models.js";
+import { claudeFacts, takesEffort, temperatureFor, type TemperatureRecord, temperatureRecord } from "./claude-models.js";
 
 const KEY_VARIABLE = "ANTHROPIC_API_KEY";
 const BASE_VARIABLE = "ANTHROPIC_BASE_URL";
@@ -148,7 +148,8 @@ export function anthropicProvider(options: AnthropicOptions = {}): AnthropicProv
       const root = (options.baseURL ?? process.env[BASE_VARIABLE] ?? BASE_URL).replace(/\/+$/, "");
       const model = request.model ?? options.model ?? MODEL;
       const price = ANTHROPIC_PUBLISHED_PRICING[model] ?? options.pricing;
-      const temperature = temperatureFor(model);
+      const facts = await claudeFacts(model);
+      const temperature = temperatureFor(model, facts);
       const format = { type: "json_schema", schema: schemaOf(request.questions) };
       const body = JSON.stringify({
         model,
@@ -156,7 +157,7 @@ export function anthropicProvider(options: AnthropicOptions = {}): AnthropicProv
         system: ANTHROPIC_SYSTEM,
         messages: [{ role: "user", content: JSON.stringify({ state: request.state ?? null, questions: request.questions }) }],
         temperature,
-        output_config: takesEffort(model) ? { effort: "low", format } : { format },
+        output_config: takesEffort(model, facts) ? { effort: "low", format } : { format },
       });
       const sampled = temperatureRecord(temperature, root === BASE_URL);
       const headers = { "content-type": "application/json", "anthropic-version": API_VERSION, "x-api-key": key };
