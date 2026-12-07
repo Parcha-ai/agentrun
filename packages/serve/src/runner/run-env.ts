@@ -131,7 +131,6 @@ export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
   OPENAI_BASE_URL: "@earendil-works/pi-coding-agent",
   PI_OFFLINE: "@earendil-works/pi-coding-agent",
   PI_SKIP_VERSION_CHECK: "@earendil-works/pi-coding-agent",
-  PI_TELEMETRY: "@earendil-works/pi-coding-agent",
   // Open: points pi at the runner's own agent folder.
   PI_CODING_AGENT_DIR: "@earendil-works/pi-coding-agent",
 };

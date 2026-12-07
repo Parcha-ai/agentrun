@@ -1,7 +1,8 @@
 // A workflow journal a server of pi 1.5.2 left, its documents keyed by journal key and id joined by NUL, opens under pi
 // 1.8 once this build's server has rewritten the keys (U+0001: workflow/store.ts EFFECT_KEY_SEPARATOR): SQLite's upgrade
 // from version 18 (schema.ts effectKeyUpgrade), Postgres migration 0041. A runner of this build waits for that server, and
-// the rewrite keeps a backslash a key holds, so a key whose text reads "\u0000" is never cut there.
+// the rewrite keeps a backslash a key holds, so a key whose text reads "\u0000" is never cut there. A document a runner of
+// an earlier build keys by NUL after that (a rolling upgrade) is rewritten by the next claim of its run (store.ts #claimRuns).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -90,6 +91,41 @@ test("a workflow journal kept under NUL keys opens after this build's server rew
   assert.deepEqual(await again.items([ITEM]), [{ driver: KEY, effects: ["e1"], index: 0 }]);
   assert.deepEqual(await again.stateOf(STATE), { pinned: true });
   await again.close();
+  await second.harness.close(ctx);
+});
+
+test("a document a runner of an earlier build keyed by NUL after the rewrite (a rolling upgrade) is rewritten by the next claim of its run, before its journal reads it", async (t) => {
+  const { store: server, file } = await storeOn(t);
+  await server.agents.create({ id: "agent-1", name: "Flows" }, { id: "rev-1", kind: "agentic", body: {} });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const first = await journalOn(server, "before");
+  const journal = await first.store.open(bound);
+  await journal.admit("e1", "lookup", "args-1", { step: "admitted" }, "session-1");
+  await journal.complete("e1", { value: 7 }, { step: "done" }, () => ({ items: { [ITEM]: { driver: KEY, effects: ["e1"], index: 0 } }, states: { [STATE]: { pinned: true } } }));
+  await journal.close();
+  await first.harness.close(ctx);
+  await server.close();
+
+  // The store is at this build's version; only the run's documents are as the earlier build's runner wrote them.
+  const db = await raw(file);
+  const kinds = EFFECT_KEY_KINDS.map(() => "?").join(", ");
+  for (const row of await db.all(`SELECT id, key_value, record FROM pi_documents WHERE run_id = ? AND kind IN (${kinds})`, "run-1", ...EFFECT_KEY_KINDS)) {
+    await db.run("UPDATE pi_documents SET key_value = ?, record = ? WHERE run_id = ? AND id = ?", asBefore(row.key_value), asBefore(row.record), "run-1", row.id);
+  }
+  await db.close();
+
+  const again = await reopen(file, "server");
+  t.after(() => again.close().catch(() => {}));
+  const second = await journalOn(again, "after");
+  const after = await raw(file);
+  const keys = (await after.all(`SELECT key_value FROM pi_documents WHERE run_id = ? AND kind IN (${kinds})`, "run-1", ...EFFECT_KEY_KINDS)).map((row) => JSON.parse(row.key_value));
+  await after.close();
+  assert.deepEqual(keys.sort(), [effectKey(KEY, "e1"), effectKey(KEY, ITEM), effectKey(KEY, STATE)].sort(), "the claim rewrote every NUL key of the run");
+  const read = await second.store.open(bound);
+  assert.deepEqual(read.effect("e1"), { id: "e1", name: "lookup", argsHash: "args-1", status: "completed", session: "session-1", result: { value: 7 } });
+  assert.deepEqual(await read.items([ITEM]), [{ driver: KEY, effects: ["e1"], index: 0 }]);
+  assert.deepEqual(await read.stateOf(STATE), { pinned: true });
+  await read.close();
   await second.harness.close(ctx);
 });
 
