@@ -850,7 +850,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       };
       const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
-        // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
+        // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
         deadline,

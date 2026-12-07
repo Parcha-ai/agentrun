@@ -90,8 +90,9 @@ export interface CodeModeDeps {
 
 /** How long past its yield (the time Codex waits on an `exec` or a `wait` before it answers "Script running") the code-mode host
  *  may leave one unanswered, no nested call of it running, before the turn fails. The first `exec` of a session also starts
- *  the host: Codex gives up on its handshake by itself at about 30 s, inside this. Codex itself waits on the host without
- *  bound: a host that took the session and then went quiet held the turn open until the invocation was stopped. */
+ *  the host: Codex gives up on its handshake by itself at about 30 s, inside this. Codex 0.164.0 waited on the host without
+ *  bound once it took the session (a quiet host held the turn open until the invocation was stopped); 0.174.0 gives up on
+ *  a quiet host by itself at about a minute (test/code-mode-host-down.test.mjs), which this check still bounds. */
 export const HOST_SILENCE_MS = 60_000;
 
 interface Dangling {

@@ -1,7 +1,7 @@
 // A code-mode model's script that the code-mode host did not run fails its turn, naming codex-code-mode-host; it never ends
 // "completed" with no tool run, and never waits on the host without end. Codex answers an exec in its own words, with no
-// script status, when the host is off, did not start, answered outside its protocol, or died with the script in it, and ends
-// its turn completed; and it waits on a host that took the script and went quiet for as long as the host stays up.
+// script status, when the host is off, did not start, answered outside its protocol, died with the script in it, or (since
+// 0.174.0) went quiet with the script in it for about a minute, and ends its turn completed.
 //  - Pure: an exec's output counts as the script's only under one of Codex's script status headers (scripts.ts SCRIPT_STATUS),
 //    or as Codex's answer to an exec the model wrote wrong (EXEC_MISTAKES), which it can put right; anything else is unrun.
 //    Only the output's first text is read: a header a script printed comes after Codex's own, never in its place. What a
@@ -10,8 +10,8 @@
 //    at its pin bump. "Script failed" is built at run time, so the real host's answer to a script that throws holds it.
 //  - The pinned binary, through the adapter, with a scripted provider behind the session's proxy, and a host beside it that
 //    does not run the script: none there, one that exits, one that answers bytes that are not the protocol, one that never
-//    answers; a stand-in host (code-mode-stand-in-host.mjs) that goes wrong at each step of the protocol, or goes quiet at
-//    one; the real host killed as it is handed the script, killed once the script's nested call ran, and out of memory under
+//    answers; a stand-in host (code-mode-stand-in-host.mjs, gRPC on its stdio as Codex 0.174.0 speaks to its host) that goes
+//    wrong at each step of the protocol, or goes quiet at one; the real host killed as it is handed the script, killed once the script's nested call ran, and out of memory under
 //    a script (one that printed a status header of its own first included). The controls have the real host: the tool
 //    runs, a script that throws fails as the script's own failure, a script that prints a header or Codex's words for a dead
 //    host completes, a script that notify()s its progress before or past its yield completes, and each exec the model wrote wrong (EXEC_MISTAKES, with no host beside Codex at all) is told so; each
@@ -45,8 +45,21 @@ const binary = verifyCodexBinary(findCodex());
 const problem = binary instanceof Error ? binary.message : undefined;
 const skip = problem && env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? problem : false;
 
-/** Codex 0.164.0's answers to an exec whose script its host did not run, as it words them (probed): no script status. */
+/** Codex's answers to an exec whose script its host did not run, as 0.164.0 and then 0.174.0 (gRPC) word them (probed): no
+ *  script status. */
 const UNRUN = [
+  'failed to spawn code-mode host /opt/codex/bin/codex-code-mode-host: host executable was not found',
+  'gRPC code-mode session opening failed: code: \'The service is currently unavailable\', message: "code-mode host transport failed", source: tonic::transport::Error(Transport, hyper::Error(Io, Custom { kind: BrokenPipe, error: "stream closed because of a broken pipe" }))',
+  'gRPC code-mode session opening failed: code: \'Operation is not implemented or not supported\', message: "stand-in serves no such service"',
+  'gRPC code-mode session opening failed: code: \'Internal error\', message: "failed to decode Protobuf message: invalid wire type value: 6"',
+  'gRPC code-mode session opening failed: code: \'The service is currently unavailable\', message: "session lease ended before opening"',
+  'gRPC code-mode host timed out waiting for session opening response',
+  'gRPC code-mode session closed',
+  'gRPC code-mode execution failed: code: \'Internal error\', message: "stand-in will not run it"',
+  'gRPC code-mode execution returned cell 9 instead of 1',
+  'gRPC code-mode execution outcome failed: code: \'Unknown error\', message: "h2 protocol error: error reading a body from connection", source: hyper::Error(Body, Error { kind: GoAway(b"", FRAME_SIZE_ERROR, Library) })',
+  'gRPC code-mode host timed out waiting for execution response',
+  'gRPC code-mode host timed out waiting for execution outcome response',
   'code-mode host is disabled',
   'failed to spawn code-mode host /opt/codex/bin/codex-code-mode-host: No such file or directory (os error 2)',
   'code-mode host exited during handshake',
@@ -464,7 +477,8 @@ describe('live', { concurrency: true }, () => {
   const SPOOF = 'text("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");';
   const standIn = (mode) => ({ sh: `exec "${process.execPath}" "${STAND_IN_HOST}" ${mode}` });
   const NO_STATUS = /Codex answered it with no script status: \S/;
-  const QUIET = /the host left it unanswered for \d+ s/;
+  /** Codex's own answer to a host that went quiet with the script in it (0.174.0): no script status, and its timeout. */
+  const TIMED_OUT = /Codex answered it with no script status: gRPC code-mode host timed out waiting for execution (outcome )?response$/;
   const BROKEN = [
     // The host does not start.
     ['no host binary beside Codex', undefined, NO_STATUS],
@@ -480,49 +494,49 @@ describe('live', { concurrency: true }, () => {
     ['a host that closes its stdin at start and stays up', sh('exec 0<&-\nexec sleep 600'), NO_STATUS],
     ['a host that answers bytes that are not the protocol', sh('printf "not-the-protocol"\ncat >/dev/null'), NO_STATUS],
     ["a host that never answers, past Codex's handshake timeout", sh('exec sleep 600'), NO_STATUS],
-    // The host goes wrong at a step of the protocol.
-    ['a host that rejects the hello: no version in common', standIn('reject-version'), NO_STATUS],
-    ['a host that rejects the hello: no version in common (tagged)', standIn('reject-version-tagged'), NO_STATUS],
-    ['a host that rejects the hello: a capability missing', standIn('reject-capability'), NO_STATUS],
-    ['a host that rejects the hello as invalid', standIn('reject-invalid'), NO_STATUS],
-    ['a host that answers its hello with a version Codex never offered', standIn('ready-badversion'), NO_STATUS],
-    ['a host that answers its hello with a frame that is not JSON', standIn('ready-notjson'), NO_STATUS],
-    ['a host that answers its hello with a message of the wrong type', standIn('ready-wrongtype'), NO_STATUS],
-    ['a host that exits 0 after its hello', standIn('ready-exit0'), NO_STATUS],
-    ['a host that exits 1 after its hello', standIn('ready-exit1'), NO_STATUS],
+    // The host goes wrong at a step of the protocol (gRPC on its stdin and stdout: an HTTP/2 connection, the session's
+    // OpenSession stream, then each script's Execute stream).
+    ['a host that serves no code-mode service', standIn('open-unimplemented'), NO_STATUS],
     ['a host that refuses the session', standIn('open-error'), NO_STATUS],
-    ['a host that exits as the session opens', standIn('open-exit1'), NO_STATUS],
+    ['a host that answers the session with bytes that are no protocol buffer', standIn('open-notproto'), NO_STATUS],
+    ['a host that ends the session stream without opening the session', standIn('open-ended'), NO_STATUS],
+    ['a host that exits 0 as the session opens', standIn('open-exit0'), NO_STATUS],
+    ['a host that exits 1 as the session opens', standIn('open-exit1'), NO_STATUS],
+    // Codex waits a while for the session to open, then gives up on its own and answers the exec in its words.
+    ['a host that never opens the session', { ...standIn('open-hang'), script: QUICK_YIELD_JS }, NO_STATUS],
+    ['a host that exits 0 after it opened the session', standIn('opened-exit0'), NO_STATUS],
+    ['a host that exits 1 after it opened the session', standIn('opened-exit1'), NO_STATUS],
     ['a host that refuses the script', standIn('execute-error'), NO_STATUS],
     ['a host that exits as it is handed the script', standIn('execute-exit1'), NO_STATUS],
     ['a host killed (SIGKILL) as it is handed the script', standIn('execute-kill9'), NO_STATUS],
     ['a host that starts the script, then exits', standIn('started-exit1'), NO_STATUS],
     ['a host that starts the script, then writes bytes that are not the protocol', standIn('started-garbage'), NO_STATUS],
-    ['a host that starts the script, then answers a request Codex never made', standIn('started-wrong-request'), NO_STATUS],
+    ['a host that starts the script, then ends it with the outcome of a cell Codex never started', standIn('started-stray'), NO_STATUS],
     // The real host dies with the script in it.
-    ['the real host, killed (SIGKILL) as it is handed the script', { sh: `exec "${process.execPath}" "${STAND_IN_HOST}" kill-on-execute "$REAL_HOST"` }, NO_STATUS],
+    ['the real host, killed (SIGKILL) as it is handed the script', { sh: `exec "${process.execPath}" "${STAND_IN_HOST}" kill-on-execute "$REAL_HOST" "$@"` }, NO_STATUS],
     ['the real host, out of memory under the script', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: OOM }), NO_STATUS],
     // A script that lost its host part way is no completed turn, whatever of it ran.
-    ["the real host, killed (SIGKILL) once the script's nested call ran", realHost('exec $STAND_IN kill-after-call "$REAL_HOST"', { ran: ['x'] }), NO_STATUS],
+    ["the real host, killed (SIGKILL) once the script's nested call ran", realHost('exec $STAND_IN kill-after-call "$REAL_HOST" "$@"', { ran: ['x'] }), NO_STATUS],
     // A header the script printed is no status of Codex's.
     ['the real host, out of memory under a script that printed a status header of its own first', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `${SPOOF}\n${OOM}` }), NO_STATUS],
     // What a script notified is no status of Codex's either: before or past its yield, the host that dies after it leaves it unrun.
     ['the real host, out of memory under a script that notified its progress first', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `${NOTIFY_JS(3, 100)}\nnotify("Script completed");\n${OOM}` }), NO_STATUS],
     ['the real host, out of memory while the wait is on a yielded script that notified its progress', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `// @exec: {"yield_time_ms": 300}\n${NOTIFY_JS(5, 200)}\nnotify("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");\n${OOM}`, waitOn: { yield_time_ms: 10_000 } }), NO_STATUS],
     ['the real host, out of memory while the wait is on a yielded script that printed a status header of its own', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `// @exec: {"yield_time_ms": 300}\n${SPOOF}\nawait new Promise((r) => setTimeout(r, 1500));\n${OOM}`, waitOn: { yield_time_ms: 10_000 } }), NO_STATUS],
-    // The host goes quiet: Codex waits on it without end.
-    ['a host that answers its hello, then goes quiet', { ...standIn('ready-hang'), script: QUICK_YIELD_JS }, QUIET],
-    ['a host that answers its hello, then closes its stdout and stays up', { ...standIn('ready-closeout'), script: QUICK_YIELD_JS }, QUIET],
-    ['a host that never opens the session', { ...standIn('open-hang'), script: QUICK_YIELD_JS }, QUIET],
-    ['a host that opens the session with no limits, then never answers the script', { ...standIn('nolimits-hang'), script: QUICK_YIELD_JS }, QUIET],
-    ['a host that starts the script, then goes quiet', { ...standIn('started-hang'), script: QUICK_YIELD_JS }, QUIET],
+    // The host goes quiet once the session is open. Codex 0.164.0 waited on it without end (the adapter's own silence check,
+    // HOST_SILENCE_MS past the script's yield, ended the turn); Codex 0.174.0 gives up on its own first, about a minute in,
+    // and answers the exec in its words.
+    ['a host that opens the session, then never answers the script', { ...standIn('opened-hang'), script: QUICK_YIELD_JS }, TIMED_OUT],
+    ['a host that opens the session, then closes its stdout and stays up', { ...standIn('opened-closeout'), script: QUICK_YIELD_JS }, TIMED_OUT],
+    ['a host that opens the session with no limits, then never answers the script', { ...standIn('nolimits-hang'), script: QUICK_YIELD_JS }, TIMED_OUT],
+    ['a host that starts the script, then goes quiet', { ...standIn('started-hang'), script: QUICK_YIELD_JS }, TIMED_OUT],
   ];
 
   describe('a code-mode host that does not run the script fails the turn', { concurrency: 8 }, () => {
-    // The quiet hosts first: each takes two minutes or so, the rest a few seconds each beside them.
-    for (const [what, host, why] of [...BROKEN.filter((row) => row[2] === QUIET), ...BROKEN.filter((row) => row[2] !== QUIET)]) {
-      // A quiet host: the turn fails HOST_SILENCE_MS past the script's yield, then Codex waits up to a minute more on the host
-      // to end the script's cell before it ends the turn.
-      test(`${what}: the turn fails, naming codex-code-mode-host and why`, { skip, timeout: why === QUIET ? 300_000 : 150_000 }, async () => {
+    // The quiet hosts first: each takes a minute or so (Codex's own timeout), the rest a few seconds each beside them.
+    const quiet = (row) => row[2] === TIMED_OUT || row[1]?.sh?.includes('open-hang');
+    for (const [what, host, why] of [...BROKEN.filter(quiet), ...BROKEN.filter((row) => !quiet(row))]) {
+      test(`${what}: the turn fails, naming codex-code-mode-host and why`, { skip, timeout: quiet([what, host, why]) ? 300_000 : 150_000 }, async () => {
         const name = `broken-${++dirs}`;
         const body = host?.sh?.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host'));
         failedForTheHost(await turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: binDir(name, body), ...(host?.waitOn ? { waitOn: host.waitOn } : {}) }), why, host?.ran);
