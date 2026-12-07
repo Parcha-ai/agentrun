@@ -173,7 +173,7 @@ test("a pi run in its own process uses AGENT_MODEL_PI and books it at AGENT_MODE
   const endpoint = await responsesEndpoint(t, "42", tokens);
   withEnv(t, {
     AGENT_MODEL_BASE_URL: endpoint.url,
-    AGENT_MODEL_API_KEY: "not-a-secret-gateway",
+    AGENT_MODEL_API_KEY: "fake-test-key",
     AGENT_MODEL: "gpt-fixture-default",
     AGENT_MODEL_PRICE: "1,2",
     AGENT_MODEL_PI: "gpt-fixture-pi",
