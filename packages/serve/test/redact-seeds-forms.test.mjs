@@ -59,7 +59,7 @@ test("a URL fragment's and a query's pass, pw or passphrase, a password with a r
 const TOKEN = "fake-test-token-0123456789abcdef0123";
 const SHARED = { publicUrl: "https://agentrun.example.invalid" };
 
-test("a server that reaches more than one caller refuses to start while a key-named variable off the launcher's list, or a credential written into a variable (a URL's password, its slashes JSON-escaped too, a credential pair's value, a scheme-less proxy's password), is shorter than 8 characters, naming the variable and never its value; one owner's own server on loopback starts", async (t) => {
+test("a server that reaches more than one caller refuses to start while a key-named variable off the launcher's list, or a credential written into a variable (a URL's password, its slashes JSON-escaped too, or a scheme-less proxy's password), is shorter than 8 characters, naming the variable and never its value; one owner's own server on loopback starts", async (t) => {
   const cases = [
     ["SCRUB_SERVICE_API_KEY", "abc123", "abc123"],
     ["SCRUB_SIGNING_SECRET", "s3cr3t", "s3cr3t"],
@@ -67,7 +67,6 @@ test("a server that reaches more than one caller refuses to start while a key-na
     ["SCRUB_PROXY_URL", `${"http"}://u:${"pw12"}@proxy.invalid:3128`, "pw12"],
     ["SCRUB_SHARE_LINK", `https://files.invalid/share#${"password"}=${"frag12"}`, "frag12"],
     ["SCRUB_UPSTREAM_JSON", `{"url":"${"https"}:\\/\\/app:${"pw123"}@gw.invalid\\/v1"}`, "pw123"],
-    ["SCRUB_PG_CONNINFO", `host=db.invalid user=app ${"password"}=${"pw1234"} dbname=app`, "pw1234"],
     ["SCRUB_HTTPS_PROXY", `app:${"pw12"}@proxy.invalid:3128`, "pw12"],
   ];
   for (const [name, value, secret] of cases) {
@@ -83,13 +82,16 @@ test("a server that reaches more than one caller refuses to start while a key-na
   }
 });
 
-test("the short-secret check reads an OTLP header list in its own format alone, as the held list does: a short value under it, which the tracer's own cut takes, stops no start, and a credential pair written elsewhere does", () => {
-  const short = `hc${"7"}x1`;
-  const headers = `x-${"api-key"}=${short},Content-Type=application/json`;
-  for (const name of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"]) {
-    assert.deepEqual(shortSecretNames({ [name]: headers }), [], name);
-  }
-  assert.deepEqual(shortSecretNames({ SCRUB_HEADERS: headers }), ["SCRUB_HEADERS"]);
+test("the short-secret check counts no credential pair's reading: each is a prefix or piece the key might end at, not the key, so a full-length key, a long conninfo password and an OTLP header value (the exporter's own cut takes a short one) stop no start", () => {
+  const env = {
+    SCRUB_SERVICE_URL: `https://gateway.invalid/v1?${"api_key"}=abc/${canary(33)}`,
+    SCRUB_PG_CONNINFO: `host=db.invalid user=app ${"password"}=${canary(34)} dbname=app`,
+    SCRUB_COOKIE: `theme=dark; ${"session"}=${canary(35)}; lang=en`,
+    OTEL_EXPORTER_OTLP_HEADERS: `x-${"api-key"}=hc${"7"}x1,Content-Type=application/json`,
+  };
+  assert.deepEqual(shortSecretNames(env), []);
+  const held = runnerSecrets(env);
+  assert.deepEqual([canary(33), canary(34), canary(35)].filter((value) => !held.some((one) => one.includes(value))), [], "each key is still held");
 });
 
 test("the start's refusal names a public address without the user and password written into it", async (t) => {

@@ -184,24 +184,21 @@ const tooShort = (value: string): boolean => {
  *  this process holds it, every other variable of `env` named like a secret (SECRET_NAME), and every variable of `env`
  *  or launcher name that writes a short credential into itself in a form the redactor reads one in (secretsRead): a
  *  URL's password or credential parameter (urlCredentials; a user with no password beside it is a name, not a key), its
- *  slashes JSON-escaped too, a credential-named pair's value, or a scheme-less proxy's password. Names alone, never a
- *  value. A server that more than one caller reaches
+ *  slashes JSON-escaped too, or a scheme-less proxy's password. Names alone, never a value. A server that more than one caller reaches
  *  does not start with one (server.ts startServe), nor does a runner apart from its server that counts it as serving
  *  others (runner/main.ts runnerServesOthers). */
 export const shortSecretNames = (env: NodeJS.ProcessEnv = process.env): string[] => {
   const urlShort = (value: string): boolean =>
     URL_START.test(value) && urlSpans(value).some(({ start, end }) => urlCredentials(value, start, end, { spans: new Set(), left: QUERY_BUDGET }, "keys").some(tooShort));
-  // Each form secretsRead reads a credential written into a value in: a URL's (its slashes JSON-escaped too, as
-  // urlSeeds reads it), a credential-named pair's (pairSeeds; never in an OTLP header list, read in its own format), and
-  // a scheme-less proxy's password (schemelessPassword).
-  const writesShort = (value: string, paired: boolean): boolean =>
-    urlShort(value) ||
-    (value.includes("\\/") && urlShort(value.replace(/\\\//g, "/"))) ||
-    (paired && value.includes("=") && [...credentialPrefixes(value), ...pieceValues(value)].some(tooShort)) ||
-    schemelessPassword(value).some(tooShort);
-  const launcher = SECRET_NAMES.filter((name) => tooShort(own(name) ?? "") || writesShort(own(name) ?? "", true));
+  // A credential written into a value as one reading gives it whole: a URL's (its slashes JSON-escaped too, as urlSeeds
+  // reads it) and a scheme-less proxy's password (schemelessPassword). A credential-named pair's readings (pairSeeds)
+  // are every prefix and piece its value might end at, so the redactor finds the key whatever ends it; none of them is
+  // known to be the key, so a short one among them says nothing of the key's length, and they are not counted here.
+  const writesShort = (value: string): boolean =>
+    urlShort(value) || (value.includes("\\/") && urlShort(value.replace(/\\\//g, "/"))) || schemelessPassword(value).some(tooShort);
+  const launcher = SECRET_NAMES.filter((name) => tooShort(own(name) ?? "") || writesShort(own(name) ?? ""));
   const others = Object.entries(env)
-    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && !knownAsUser(name, value, env) && tooShort(value ?? "")) || writesShort(value ?? "", !OTLP_HEADER_LISTS.has(name))))
+    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && !knownAsUser(name, value, env) && tooShort(value ?? "")) || writesShort(value ?? "")))
     .map(([name]) => name);
   return [...new Set([...launcher, ...others])];
 };
