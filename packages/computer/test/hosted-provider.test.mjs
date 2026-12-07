@@ -2211,7 +2211,7 @@ test("a connection closed by its caller is not a deleted computer: no read-back,
 	assert.equal(fake.calls.filter(([name]) => name === "get").length, gets, "no read of the machine");
 });
 
-test("a stream that ends on a computer still running keeps the stream's words: only a deleted computer is not_found", async () => {
+test("a stream that ends on a computer still running keeps the stream's words", async () => {
 	const { provider, fake } = setup();
 	const ref = made(await create(provider));
 	const connected = made(await provider.connect(ref));

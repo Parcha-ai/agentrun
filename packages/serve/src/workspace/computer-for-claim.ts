@@ -884,14 +884,6 @@ async function providerLaunch(
   }
 }
 
-/** The words a hosted provider's connection answers every call in once its vendor deleted the machine (the computer
- *  package's hosted deletedSaid: "the computer <name> (<id>) was deleted: <vendor> no longer has it"). */
-const DELETED_SAID = /^the computer \S+ \(\S+\) was deleted: /;
-
-/** Whether `error` says the computer that answered it is gone (its connection ended, or its vendor deleted it), as a call
- *  in flight on one another call found lost answers. */
-const lossSaid = (error: ComputerError): boolean => error.code === "gone" || (error.code === "not_found" && DELETED_SAID.test(error.message));
-
 /** What a sandbox the claim made needs to be started again once its provider lost it (lostAware). */
 type Renewal = {
   readonly provider: ComputerProvider;
@@ -928,10 +920,9 @@ type Renewal = {
 
 /**
  * `first`, a sandbox the claim made through its provider (or took back from the run's park), held so its loss is not the
- * run's: a call it answers deleted (the hosted connection's own words, DELETED_SAID), or gone with its provider
- * confirming it no longer has it (attach answers not_found or gone), marks it lost, and that call fails code gone in
- * lostInCallWords (the computer was lost while it ran, and it was not run again), never not_found: a caller that reads
- * not_found as a program or file not there (the shell's fallback from bash to sh) would send it again, to the new one. The
+ * run's: a gone answer with reason provider_deleted, or with its provider confirming the loss on attach, marks it lost.
+ * That call fails with code gone and lostInCallWords (the computer was lost while it ran, and it was not run again).
+ * Callers can retry not_found as a missing program or file, for example by falling back from bash to sh. The
  * next call made inside one of the run's tool calls starts a new one in its place (`renewal.remake`, one at a time
  * however many calls ask) and goes to it: the lost one let go, the run's Timeline told (`started`). Each new one is the
  * claim's, under its epoch: a later claim lets it go as it lets any of the run's older computers go. A start that fails
@@ -994,8 +985,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   /** Whether `error`, answered by `held`, says its provider no longer has it. */
   const goneFrom = async (held: ProviderComputer, error: ComputerError): Promise<boolean> => {
-    if (error.code === "not_found") return DELETED_SAID.test(error.message);
     if (error.code !== "gone") return false;
+    if (error.goneReason === "provider_deleted") return true;
     const found = await renewal.provider.attach({ id: held.ref.id }).catch(() => undefined);
     return found !== undefined && !found.ok && (found.error.code === "not_found" || found.error.code === "gone");
   };
@@ -1016,7 +1007,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       letGo = false;
       return cutBy(held, why);
     }
-    spent = { code: "not_found", message: lostEnd(renewal.max, words) };
+    spent = { code: "gone", message: lostEnd(renewal.max, words) };
     await renewal.stop(spent.message);
     return spent;
   };
@@ -1106,7 +1097,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       // Another call found `held` lost, or replaced it, while this one was in flight on it (a command's stdout and stderr
       // read side by side): an answer that says gone is this call's cut by the same loss, never sent again either. Any
       // other answer stands, and starts nothing.
-      if (held !== current || lost) return lossSaid(answered.error) ? { ok: false, error: cutBy(held, answered.error) } : answered;
+      if (held !== current || lost) return answered.error.code === "gone" ? { ok: false, error: cutBy(held, answered.error) } : answered;
       const gone = await goneFrom(held, answered.error);
       if (!gone) return answered;
       // Read back after another call replaced it, or found it lost, or the run ended: cut by that loss, nothing more.
