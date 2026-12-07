@@ -23,8 +23,8 @@ export const gooseFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   wire: "anthropic-messages",
   // ACP has no steer: a message mid-turn waits for the turn's end.
   steer: false,
-  // A call Goose started is never run again: one cut off is reported interrupted, never repeated.
-  rerunsStarted: false,
+  // A call Goose started and the log ended is answered from it on a resume. One cut off before its end runs again only
+  // when it is replay-safe (resumeUnstartedCalls); one that may not run twice is reported interrupted, never repeated.
   // An answer cut at the output limit (stopReason max_tokens) ends the turn.
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Goose's own process beside the run's.
