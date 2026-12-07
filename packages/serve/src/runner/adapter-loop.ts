@@ -3516,13 +3516,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // follow-up's steer, handed over once it is, is sent as that turn. A claim that finds the follow-up already under way
         // (anything on the root after the end, or a root input in flight: a takeover or a drain mid follow-up) is no reopen:
         // its session recovers that turn as any open turn.
+        let endBeforeReopen: EndData | undefined;
         if (restarts === 0) {
           const rootId = root.id;
           // Read before this claim's own writes (foundEntries), and past the bookkeeping any claim writes on the root before
           // its turn (its session's key, a phase row, a takeover's note, the computer's hold, the learning seed it laid):
           // none of them is a turn of the follow-up's.
-          const endsRoot = foundEntries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind))?.kind === KINDS.end;
+          const lastInRoot = foundEntries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind));
           const inFlight = (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootId && one.type === "input");
+          if (lastInRoot?.kind === KINDS.end) endBeforeReopen = lastInRoot.data as unknown as EndData;
+          // Old queued stops wrote their only end on a non-root, ownerless conversation. Remove this lookup when the
+          // count of runs with that old stopped layout is zero on every store that can reopen them.
+          if (!lastInRoot && !inFlight && claim.from === "running" && !claim.lost && session!.state === "new") {
+            const [, previous] = (await gate.journal.scanConversations({ order: "ascending" }, 2, undefined, context)).items;
+            if (previous && !previous.owner && !previous.parent) {
+              const { items } = await gate.journal.scanEntries({ conversationId: previous.id, order: "ascending" }, 2, undefined, context);
+              const [entry] = items;
+              const end = entry?.data as unknown as EndData | undefined;
+              if (items.length === 1 && entry?.kind === KINDS.end && end?.state === "stopped" && end.outcome === "stopped") endBeforeReopen = end;
+            }
+          }
+          const endsRoot = endBeforeReopen !== undefined;
           if (endsRoot && !inFlight && session!.state === "open_turn") await session!.settleOpenTurn();
           // A session still new (a person stopped the run before its first input was sent): the follow-up is its first
           // input, and the input the person stopped is never sent.
@@ -3636,11 +3650,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // session that never started, asks nothing of it, and ends the run on the end it had before (a stop's, or its
             // learned workflow's answer). A message handed over from here on is the run's next claim's (`later`), never
             // queued for a first input that is never sent.
-            if (woke && !reopen.sent) {
+            if (woke && !reopen.sent && endBeforeReopen) {
               turnsOver = true;
               reopen = undefined;
               inputSent();
-              const { projectCheckpoint: _, ...before } = foundEntries.findLast((entry) => entry.kind === KINDS.end)!.data as unknown as EndData;
+              const { projectCheckpoint: _, ...before } = endBeforeReopen;
               return await writeEnd(harness, root, gate, before, []);
             }
           }
