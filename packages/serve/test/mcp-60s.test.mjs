@@ -90,7 +90,12 @@ test("computers_start not up within its answer time answers starting with the id
   const again = await untilUp(tool, { kind: "desktop", idempotency_key: starting.idempotency_key });
   assert.equal(again.id, starting.id);
   assert.equal(opened(seam), 1, "one computer, however many retries");
-  const released = await tool("computers_release", { id: starting.id });
+  // Its step wait is 200 ms here, so a slow box can answer "requested" first; its next says to call again.
+  let released = await tool("computers_release", { id: starting.id });
+  for (const end = Date.now() + 30_000; released.structuredContent.released === "requested" && Date.now() < end; await sleep(100)) {
+    assert.ok(released.structuredContent.next.includes("computers_release"), JSON.stringify(released.structuredContent));
+    released = await tool("computers_release", { id: starting.id });
+  }
   assert.equal(released.structuredContent.released, true, JSON.stringify(released.structuredContent));
 });
 
