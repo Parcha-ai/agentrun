@@ -82,7 +82,7 @@ test("the TypeScript client shares the wire status sets", async () => {
 });
 
 test("the CLI and Python client use the same terminal and person-wait members", async () => {
-  const { TERMINAL, PERSON_WAIT } = await import("../dist/run-status.js");
+  const { TERMINAL, PERSON_WAIT } = await import("@parcha/agentrun-client/run-status");
   const readers = [
     ["CLI", "../../agentrun/lib/follow.mjs", /^const (TERMINAL|PERSON) = new Set\(\[([^\n]*)\]\);$/gm],
     ["Python", "../../../python/agentrun/_live.py", /^(TERMINAL|PERSON) = frozenset\(\{([^\n]*)\}\)$/gm],
