@@ -719,6 +719,26 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo env "PATH=$PATH" AGENTRUN_TEST_WRITES_ETC=1 AGENTRUN_TELEMETRY=0 node --test test/baked-userns.test.mjs
+      # The script host's address-space headroom again, on the Node the image ships (the Dockerfile's NODE_VERSION): a
+      # Node may reserve more per isolate than the one the suites run on, and not shrink to fit the jail's RLIMIT_AS. Last
+      # in the job, since it changes the job's Node.
+      - name: The image's Node, by the Dockerfile
+        id: image-node
+        if: steps.paths.outputs.run == 'true'
+        run: echo "version=$(sed -n 's/^ARG NODE_VERSION=//p' packages/serve/docker/Dockerfile)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: ${{ steps.image-node.outputs.version }}
+      - name: The script host's headroom under the jail, on the image's Node (packages/serve)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        env:
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TELEMETRY: '0'
+        run: >-
+          node --version &&
+          node --test --import=./test/fixtures/sqlite-guard-register.mjs test/script-host-headroom.test.mjs
 
   pane-jail:
     # A Codex pane's app-server under the real pane jail (agentrun-jail pane, built here from packages/serve/runas/jail),
