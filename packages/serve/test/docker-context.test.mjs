@@ -47,7 +47,7 @@ test("the image's build context holds the workspace and the console's sources, a
   for (const path of dropped) assert.equal(existsSync(join(out, path)), false, `${path} is not in the context`);
 });
 
-test("every stage builds on one digest-pinned debian trixie base, its Node the verified 24.22.3 alone, and the runtime has git 2.40 or newer", async () => {
+test("every stage builds on one digest-pinned debian trixie base, its Node the verified 26.13.0 alone, and the runtime has git 2.40 or newer", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stages = [...dockerfile.matchAll(/^FROM (?:--platform=\S+ )?(\S+)(?: AS (\S+))?$/gm)].map(([, image, name]) => ({ image, name }));
   assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "inputs", "computerd", "runas", "phoned", "deps", "console", "build", "pack", "packed", "runtime-deps", "layout", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, the build inputs' stage, the daemon's, the run helper's and phoned's stages, the dependencies' stage, the console's, the build's, its archives' (pack, packed), the runtime dependencies' and the layout's stages, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
@@ -58,14 +58,14 @@ test("every stage builds on one digest-pinned debian trixie base, its Node the v
   for (const stage of stages) assert.equal(stage.image, on[stage.name] ?? stages[0].image, `one base for every stage: ${stage.name ?? "runtime"}`);
   // The node stage installs the release through install-node.sh, which verifies it against the pinned signer.
   const [, node] = dockerfile.split(/^FROM /m);
-  assert.match(node, /^ARG NODE_VERSION=24\.22\.3$/m, "Node 24.22.3, the November 2026 security release");
+  assert.match(node, /^ARG NODE_VERSION=26\.13\.0$/m, "Node 26.13.0, the official build");
   assert.match(node, /^ARG NODE_SIGNER=[0-9A-F]{40}$/m, "the signer pinned by its full fingerprint");
   assert.match(node, /^ARG NODE_RELEASE_KEYS=[0-9a-f]{40}$/m, "nodejs/release-keys pinned by commit");
   assert.match(node, /sh \/usr\/local\/sbin\/install-node\.sh "\$NODE_VERSION" "\$NODE_SIGNER" "\$NODE_RELEASE_KEYS" \/opt\/node/, "installed by the verifying script");
   const takers = dockerfile.split(/^FROM /m).slice(1).filter((stage) => /^COPY --from=node \/opt\/node\/ \/usr\/local\/$/m.test(stage)).map((stage) => /^\S+(?: AS (\S+))?/.exec(stage)?.[1] ?? "runtime");
   assert.deepEqual(takers, ["inputs", "computerd", "phoned", "deps", "runtime"], "each stage that runs node takes that Node, or starts from the deps stage, which has");
   assert.equal(dockerfile.match(/^COPY --from=node /gm)?.length, takers.length, "and only it");
-  const runtimeNode = /^RUN \[ "\$\(node --version\)" = v24\.22\.3 \][^\n]*\\\n[^\n]*find \/ -xdev -type f -name node ! -path \/usr\/local\/bin\/node/m;
+  const runtimeNode = /^RUN \[ "\$\(node --version\)" = v26\.13\.0 \][^\n]*\\\n[^\n]*find \/ -xdev -type f -name node ! -path \/usr\/local\/bin\/node/m;
   assert.match(dockerfile.slice(dockerfile.lastIndexOf("\nFROM ")), runtimeNode, "the runtime fails on any other node binary");
   // A source project's capture needs git (source-sync/capture-git.ts); the image holds itself to 2.40 by its own choice, and
   // trixie's is 2.47.

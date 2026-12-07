@@ -126,8 +126,8 @@ export function codexSpec(setup, options = {}) {
   });
 }
 
-/** The subject the suite runs: Codex through the adapter loop. What its adapter declares (steer false, rerunsStarted
- *  false, recoversCutAnswers 0): the suite derives the cases those rule out. The runner process the process cases start is no test runner, and
+/** The subject the suite runs: Codex through the adapter loop. What its adapter declares (steer false,
+ *  recoversCutAnswers 0): the suite derives the cases those rule out. The runner process the process cases start is no test runner, and
  *  the Codex stand-in runs only under one (its guard), so those cases cannot run on the stand-in. */
 export const codexSubject = {
   name: "codex through the adapter loop",
