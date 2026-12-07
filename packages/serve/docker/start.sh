@@ -38,7 +38,7 @@ set -u
 # Start with this script's own variables unset: a variable the caller's environment holds stays exported under its name,
 # so whatever this script puts in one of the same name would go into the environment of every process it starts.
 unset alone arg browser cli code data drain faux fd hand_secrets health held here host len listen loops module name \
-  outcome own pad pid port runner runner_code runner_held runner_len runner_pid server server_code server_pid stopping \
+  outcome own pad pid port runner runner_code runner_held runner_len runner_pid runner_v8 server server_code server_pid stopping \
   tries value waiter want what
 
 case $0 in */*) here=${0%/*}/.. ;; *) here=.. ;; esac
@@ -48,8 +48,15 @@ say() { printf 'agentrun-serve: %s\n' "$*" >&2; }
 # PROGRAM [ARG...]: a program but node or sh, run with no descriptor above stderr, so with no pipe that carries a secret
 # or this script's events.
 bare() { "$@" 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-; }
+# The runner's node starts with its young generation capped at 4 MiB a semi-space, as each run's process is
+# (src/runner/run-child-host.ts RUN_SEMI_SPACE_MIB): V8 sizes it from the heap limit (32 MiB a semi-space on a 2 GB pod)
+# and keeps it, mostly empty, between collections, about 57 MiB of a busy runner's private memory. A flag on node's
+# command line, never NODE_OPTIONS, which the runner would hand on to every run's environment and harness CLI.
+runner_v8=--max-semi-space-size=4
 
-# Any other command: that command alone, the launcher's pipe and its length handed on as they came.
+# `runner ...`: the runner alone, its young generation capped. Any other command: that command alone. Both with the
+# launcher's pipe and its length handed on as they came.
+[ "${1-}" != runner ] || exec node "$runner_v8" "$cli" "$@"
 [ "${1-}" = server-and-runner ] || exec node "$cli" "$@"
 shift
 
@@ -192,7 +199,7 @@ start_runner() {
   [ -z "$loops" ] || set -- --loops "$loops" "$@"
   [ -z "$drain" ] || set -- --drain-timeout "$drain" "$@"
   set -- runner --data "$data" "$@"
-  (held=$runner_held len=$runner_len; watch runner node "$cli" "$@") &
+  (held=$runner_held len=$runner_len; watch runner node "$runner_v8" "$cli" "$@") &
   runner=starting
 }
 

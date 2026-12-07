@@ -59,6 +59,39 @@ test("statements sent together are one round trip: a transaction's first SELECTs
   assert.deepEqual(await rows(), [1, 2, 3, 4]);
 });
 
+test("a lazy transaction's synchronous_commit = off rides in its BEGIN's round trip, its SELECTs with it and its writes with the COMMIT", ONLY, async (t) => {
+  const { connection, proxy, trips, rows } = await setup(t);
+  const at = proxy.connections.map((one) => one.log.length);
+  const lazy = await trips(() => connection.transaction(async (tx) => {
+    const [setting, seen] = await Promise.all([tx.get("SELECT current_setting('synchronous_commit') AS s"), tx.get("SELECT count(*)::int AS n FROM t")]);
+    tx.later({ sql: "INSERT INTO t VALUES (?)", params: [1] });
+    tx.later({ sql: "INSERT INTO t VALUES (?)", params: [2] });
+    return [setting.s, seen.n];
+  }, { lazy: true }));
+  assert.deepEqual(lazy.value, ["off", 0], "the SELECTs pipelined behind BEGIN see the lazy setting");
+  assert.equal(lazy.trips, 2, "BEGIN (with SET LOCAL synchronous_commit = off) and its SELECTs, then the writes with the COMMIT");
+  assert.deepEqual(await rows(), [1, 2]);
+  const begins = proxy.connections.flatMap((one, i) => one.log.slice(at[i] ?? 0)).filter((m) => m.type === "Q" && /^BEGIN/.test(m.sql));
+  assert.equal(begins.length, 1);
+  assert.match(begins[0].sql, /; SET LOCAL synchronous_commit = off$/, "one simple query: no round trip of its own");
+  // A durable one (no lazy) keeps the session's own (on), in the same 2.
+  const durable = await trips(() => connection.transaction(async (tx) => {
+    const setting = await tx.get("SELECT current_setting('synchronous_commit') AS s");
+    tx.later({ sql: "INSERT INTO t VALUES (?)", params: [3] });
+    return setting.s;
+  }));
+  assert.equal(durable.value, "on");
+  assert.equal(durable.trips, 2);
+  // A lazy commit turned durable mid-flight (a take staged on its way: storage.ts): the SET LOCAL lands before the COMMIT.
+  const turned = await connection.transaction(async (tx) => {
+    tx.later({ sql: "INSERT INTO t VALUES (?)", params: [4] });
+    await tx.run("SET LOCAL synchronous_commit = on");
+    return (await tx.get("SELECT current_setting('synchronous_commit') AS s")).s;
+  }, { lazy: true });
+  assert.equal(turned, "on");
+  assert.deepEqual(await rows(), [1, 2, 3, 4]);
+});
+
 test("a write never leaves before its transaction's BEGIN has answered", ONLY, async (t) => {
   const { connection, proxy } = await setup(t);
   const at = proxy.connections.map((one) => one.log.length);

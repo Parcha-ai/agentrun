@@ -8,13 +8,21 @@
 // the claim that holds it now.
 import { createHash } from "node:crypto";
 import { epochProblem } from "./mount.js";
-import { type ComputerOwner, ownerProblem } from "./provider.js";
+import { type ComputerOwner, ownerProblem, requestIdProblem } from "./provider.js";
 import { fail, ok, type Result } from "./result.js";
 
 export { epochProblem };
 
 /** The run a computer works for. */
 export const RUN_LABEL = "agentrun.run";
+/** The server that made this run's computer. */
+export const RUN_SERVER_LABEL = "agentrun.run.server";
+
+/** A create's request scoped to its server in a shared vendor account. */
+export function serverRequestId(requestId: string, server: string | undefined): string {
+	if (typeof server !== "string" || requestIdProblem(requestId) !== undefined) return requestId;
+	return createHash("sha256").update(RUN_SERVER_LABEL).update("\0").update(server).update("\0").update(requestId).digest("hex");
+}
 /** The claim epoch of the run's runner that made the computer, in decimal. */
 export const EPOCH_LABEL = "agentrun.epoch";
 /** The run label's hash (runHash), listed in place of RUN_LABEL by a provider that keeps only the hash and is listed
@@ -110,13 +118,13 @@ export function runProblem(run: unknown): string | undefined {
 }
 
 /**
- * The labels of a computer of this run, made under this claim epoch: { "agentrun.run": run, "agentrun.epoch": "<epoch>" }.
+ * The labels of a computer of this run, made under this claim epoch, with its server when known.
  * A run or an epoch that is not one is a caller's mistake, so it throws, in words.
  */
-export function runLabels(run: string, epoch: number): Record<string, string> {
+export function runLabels(run: string, epoch: number, server?: string): Record<string, string> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) throw new TypeError(problem);
-	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch) };
+	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch), ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }) };
 }
 
 /**

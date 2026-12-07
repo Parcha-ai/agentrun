@@ -185,6 +185,64 @@ func TestLogRefusesLinks(t *testing.T) {
 	}
 }
 
+func TestLogRefusesAnExistingFIFOWithoutWaitingForAReader(t *testing.T) {
+	tbl := table(t, process.Options{})
+	path := filepath.Join(t.TempDir(), "output.log")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() {
+		_, err := tbl.Start(context.Background(), process.StartParams{Argv: []string{"true"}, Log: path})
+		started <- err
+	}()
+	select {
+	case err := <-started:
+		if err == nil || kindOf(t, err) != rpc.KindExists {
+			t.Fatalf("the existing FIFO: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("process start did not refuse the FIFO")
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("the FIFO changed: %v %v", info, err)
+	}
+	if got := listAll(t, tbl); len(got) != 0 {
+		t.Fatalf("a refused start is in the table: %+v", got)
+	}
+}
+
+func TestAPtyPreservesTheCommandExitWithoutUtilLinuxScript(t *testing.T) {
+	for _, helper := range []string{"missing script", "incompatible script"} {
+		t.Run(helper, func(t *testing.T) {
+			bin := t.TempDir()
+			marker := filepath.Join(bin, "script-used")
+			t.Setenv("PATH", bin)
+			t.Setenv("SCRIPT_USED", marker)
+			if helper == "incompatible script" {
+				exitZero := []byte("#!/bin/sh\n: > \"$SCRIPT_USED\"\nexit 0\n")
+				if err := os.WriteFile(filepath.Join(bin, "script"), exitZero, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tbl := table(t, process.Options{})
+			p := start(t, tbl, process.StartParams{
+				Argv: []string{"/bin/sh", "-c", "test -t 0 && test -t 1 && printf native-pty && exit 7"},
+				Pty:  &process.Size{Cols: 80, Rows: 24},
+			})
+			if res := wait(t, tbl, p.ID); res.ExitCode == nil || *res.ExitCode != 7 {
+				t.Fatalf("wait %+v; terminal output %q", res, readAll(t, tbl, p.ID, "pty"))
+			}
+			if got := readAll(t, tbl, p.ID, "pty"); got != "native-pty" {
+				t.Fatalf("terminal output %q", got)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("script was called: %v", err)
+			}
+		})
+	}
+}
+
 // With waitGroup, a process runs until its program and every process left in its group have ended, and reports the
 // program's own exit: a job started with & keeps it running, and a signal reaches that job after the shell is gone.
 func TestWaitGroupRunsUntilTheGroupIsEmpty(t *testing.T) {

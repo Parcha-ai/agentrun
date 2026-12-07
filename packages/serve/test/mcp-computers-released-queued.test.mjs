@@ -8,7 +8,8 @@ import { memoryWalks } from "./computers-held-fixture.mjs";
 
 test("computers_start reports the named provider's capacity failure after its hold reads released", async () => {
   const provider = "faux-dial";
-  const computer = { kind: "desktop", provider, held: { state: "released" } };
+  // As the server reads the computer POST /computers/held made: held with no agent.
+  const computer = { kind: "desktop", provider, held: { state: "released", agent: false } };
   const reads = [
     { status: "queued", computer },
     {
@@ -20,6 +21,7 @@ test("computers_start reports the named provider's capacity failure after its ho
   const answer = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
   const deps = {
     providers: async () => fauxComputers().kinds.PROVIDERS,
+    ready: async () => ({ ok: true }),
     table: [],
     now: () => new Date(),
     timing: { pollMs: 5 },

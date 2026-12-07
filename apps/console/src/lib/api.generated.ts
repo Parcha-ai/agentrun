@@ -1073,6 +1073,11 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    queued_for?: {
+      kind: "usage_limit";
+      since: string;
+      retry_at: string;
+    } | null;
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
@@ -1122,6 +1127,7 @@ export interface components {
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     learning?: {
@@ -1404,6 +1410,7 @@ export interface components {
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     sdk?: {
@@ -1517,6 +1524,11 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    queued_for?: {
+      kind: "usage_limit";
+      since: string;
+      retry_at: string;
+    } | null;
     effort?: components["Effort"];
     error?: components["RunError"] | null;
     learning?: {
@@ -2920,6 +2932,18 @@ export interface operations {
       } | null;
       made: boolean;
       created: string[];
+    };
+  };
+  execHeldComputer: {
+    body: {
+      argv: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+    };
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      pid: number | null;
     };
   };
   finishChatGPTSignIn: {

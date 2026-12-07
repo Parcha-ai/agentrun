@@ -7,7 +7,9 @@ export const MAX_ANSWER = 4 << 20;
 /** The most of a file `runs_files` returns as text: a client's tool output is short (Claude Code's is about 25k tokens). */
 export const MAX_TEXT = 64 << 10;
 
-export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; headers?: Record<string, string> };
+/** One route call in process. `agentless`: a POST /runs that makes a computer held with no agent (in-process.ts
+ *  AGENTLESS), which only a route's own call carries (the held computers' start), never an MCP tool's. */
+export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; headers?: Record<string, string>; agentless?: true };
 /** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
 export type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
 /** What a tool or an extension's method works with: a route's answer, as the caller; another tool's result, as the

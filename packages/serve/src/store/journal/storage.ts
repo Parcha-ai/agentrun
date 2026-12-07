@@ -48,6 +48,16 @@ import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../
 /** A run's claim, as the journal is opened under it: the run and the epoch its claim holds. */
 export type JournalClaim = Pick<Claim, "runId" | "epoch">;
 
+/** What a claim's journal was told it stored, shared by every journal of that claim (the store keeps it across a close
+ *  and a reopen, until the claim is released). `seq`: the journal's next seq once its last stored commit returned: the
+ *  store holds every seq below it, unless the database lost a lazy commit in a crash of its own. `unproven`: a lazy commit
+ *  returned since the last proof that the store holds them all (RunStorage.landed). `lost`: the database lost a commit
+ *  the journal was told it stored: every commit and proof of the claim after it is Fenced. */
+export type JournalLanding = { seq: number | undefined; unproven: boolean; lost: boolean };
+
+/** A claim's landing before its journal's first commit. */
+export const newLanding = (): JournalLanding => ({ seq: undefined, unproven: false, lost: false });
+
 /** The store's connection as the journal uses it (sqlite/connection.ts StoreConnection, on SQLite or Postgres): reads, and
  *  one interactive transaction per commit. Its dialect (store/dialect.ts) when it names one; a connection that names none
  *  is SQLite's, as every connection was before there were two. */
@@ -261,6 +271,9 @@ export class RunStorage implements Journal {
    *  (readJournal, epoch 0) holds no claim, so its run can be purged while it is open: it reads the row each time. */
   readonly #conversations = new Map<number, string>();
   #closed = false;
+  /** What this claim's journal was told it stored (JournalLanding): the store hands the same one to the claim's journal
+   *  when it is reopened, so a loss found before a close still fences the claim after it. */
+  readonly #landing: JournalLanding;
   #closing: Promise<void> | undefined;
   #admittedReads = 0;
   /** Commits asked for and not yet settled: close waits for them. */
@@ -269,7 +282,8 @@ export class RunStorage implements Journal {
 
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
    *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string) {
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding()) {
+    this.#landing = landing;
     this.#db = db;
     this.#where = where;
     this.#dialect = db.dialect ?? SQLITE;
@@ -312,8 +326,8 @@ export class RunStorage implements Journal {
   }
 
   /** One transaction of the store's connection, its work stepping only its own statements (it holds every other call). */
-  #transaction<R>(work: (tx: SqliteExecutor) => Promise<R>): Promise<R> {
-    return this.#db.transaction((tx) => work(tx));
+  #transaction<R>(work: (tx: SqliteExecutor) => Promise<R>, options: { readonly lazy?: boolean } = {}): Promise<R> {
+    return this.#db.transaction((tx) => work(tx), options);
   }
 
   /** The run whose journal this is. */
@@ -381,14 +395,21 @@ export class RunStorage implements Journal {
     const taking: number[] = [];
     // Whether a stored batch of this commit writes the staged patch's effect: only then does the patch land.
     let patching = false;
+    // A commit of journal rows alone is lazy (TransactionOptions.lazy): the run's own at once, on the disk at the next
+    // flush, which comes before every call that must not run twice and every model request (side-effects.ts, Store.flush),
+    // as SQLite's every commit is. One that may land a staged run patch or take a command (what other processes act on:
+    // the run's state, its outbox rows, a person's answer) stays durable.
+    const lazy = staged === undefined && this.#takes.size === 0;
+    // The journal's next seq as this commit leaves it (read and moved on in its transaction).
+    let landedSeq: number | undefined;
     // Queued at once, with nothing awaited before it (a fresh journal reads its namespace inside the transaction), so a
     // store close asked after this commit waits for it. The transaction holds the store's one connection: its work awaits
     // only its own statements, never a model or a tool.
     await this.#transaction(async (tx) => {
       // The claim's fence (store/fence.ts): its epoch, and its lease not run out on the store's clock, read here inside the
-      // transaction so the check and the commit are one, once the run's row is held (a no-op on SQLite's one writer). Held
-      // shared (dialect shareLock): a claim, a release or the run's end, which move the epoch, waits for this commit; a
-      // renew, which moves only the lease, never does. A commit whose staged patch moves the run's state (an end, a park)
+      // transaction so the check and the commit are one, once the run's row is held (a no-op on SQLite's one writer). A
+      // claim, release or end waits for a commit holding the shared lock. A batch renew skips a row if the commit's
+      // state or list mark write holds a conflicting lock. A state-moving commit (an end, a park)
       // holds the row as every other state or epoch move does (lockRow "update"): a command's or a put's insert, which
       // holds it shared, waits for it and reads the run as it leaves it, never lands beside an end.
       //
@@ -410,6 +431,14 @@ export class RunStorage implements Journal {
       await keyLock;
       if ((await held) === undefined) throw new Fenced(this.#runId, this.#epoch);
       const metadata = await metadataRead;
+      // A seq this journal was told it stored is gone: the database crashed and lost lazy commits of it (it is the claim's
+      // alone, under the journal key). What the run's process holds is ahead of the store, so the claim writes no more:
+      // the run goes on from what the store holds, on its next claim, as after a crash of SQLite's host. Decided from the
+      // namespace read of this transaction, before any write of it is sent.
+      if (this.#landing.lost || (this.#landing.seq !== undefined && Number(metadata.next_seq) < this.#landing.seq)) {
+        this.#landing.lost = true;
+        throw new Fenced(this.#runId, this.#epoch);
+      }
       if (Number.isNaN(this.#nextId)) this.#nextId = Number(metadata.next_id);
       candidateNextId = this.#nextId;
       let next = Number(metadata.next_seq);
@@ -444,6 +473,7 @@ export class RunStorage implements Journal {
         for (const [command, { effect }] of this.#takes) if (fresh.has(effect) && !taking.includes(command)) taking.push(command);
         if (staged?.effect !== undefined && fresh.has(staged.effect)) patching = true;
       }
+      landedSeq = next;
       if (seqs.length > 0) {
         await writer.run(
           `INSERT INTO ${T.metadata} (run_id, next_id, next_seq) VALUES (?, ?, ?) ON CONFLICT (run_id) DO UPDATE SET next_id = excluded.next_id, next_seq = excluded.next_seq`,
@@ -466,8 +496,14 @@ export class RunStorage implements Journal {
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
         if (patching) await refuseLeftovers(tx, this.#runId, staged?.run?.state, now, this.#dialect, staged?.run?.keepsEnd === true, staged?.run?.census);
+        // A take staged while this commit was on its way, and taken by it: the commit is durable after all.
+        if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }
-    });
+    }, { lazy });
+    if (landedSeq !== undefined) this.#landing.seq = Math.max(this.#landing.seq ?? 0, landedSeq);
+    // Only Postgres's lazy commit can be lost while this process lives (SQLite's is lost only with its host, this process
+    // with it): there the next flush proves it held.
+    if (lazy && seqs.length > 0 && this.#dialect.name === "postgres") this.#landing.unproven = true;
     this.#nextId = Math.max(this.#nextId, candidateNextId);
     // Ids written now are no longer fresh: a take staged after this cannot name them.
     for (const [index, writes] of batches.entries()) {
@@ -488,6 +524,28 @@ export class RunStorage implements Journal {
     // COMMIT returned: the stored batches are durable (to the store's synchronous level; flush makes them so on disk).
     for (const [index, seq] of seqs.entries()) receive(index, seq);
     return refused === undefined ? { stored: seqs.length } : { stored: seqs.length, refused: refused.error };
+  }
+
+  /**
+   * `flush` (the store's durable commit), then the proof that the store holds every lazy commit this journal was told it
+   * stored before it: they are on the disk then, since the flush's commit came after them. A database that crashed in
+   * between lost some, and then this claim writes no more (Fenced, here and at every commit after), so no call that must
+   * not run twice runs on an intent the store does not hold. One read more, only when a lazy commit returned since the
+   * last proof.
+   */
+  async landed(flush: () => Promise<void>): Promise<void> {
+    const landing = this.#landing;
+    if (landing.lost) throw new Fenced(this.#runId, this.#epoch);
+    const expected = landing.unproven ? landing.seq : undefined;
+    await flush();
+    if (expected === undefined) return;
+    const metadata = await this.#read.get<{ next_seq: number | string }>(`SELECT next_seq FROM ${T.metadata} WHERE run_id = ?`, this.#runId);
+    if (metadata === undefined || Number(metadata.next_seq) < expected) {
+      landing.lost = true;
+      throw new Fenced(this.#runId, this.#epoch);
+    }
+    // Proven up to `expected`; a lazy commit that returned meanwhile is proven by the next flush.
+    if (landing.seq === expected) landing.unproven = false;
   }
 
   /**
