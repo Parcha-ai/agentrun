@@ -22,7 +22,7 @@
 import { DEFAULT_EXPECT_MS, ISOLATION_NEEDS, MAX_SETTLE_MS, SET_HOLD_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
-import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK } from "./computers-held.js";
+import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK, WALK_MS } from "./computers-held.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
 import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
 import { isObject, type Json } from "./validate.js";
@@ -120,10 +120,12 @@ async function startRun(args: Json, context: Context): Promise<Json> {
 }
 
 /** The starts that may still be on their way (computers_start's walks): each one's first run's id and its last attempt's,
- *  for each whose last attempt has not ended, or failed with a provider left to try; from the held computers' runs, by
- *  their labels. */
+ *  for each within its deadline (WALK_MS from its first attempt's create) whose last attempt has not ended, or failed with
+ *  a provider left to try; from the held computers' runs, by their labels. Past the deadline with no computer up, every
+ *  read of the walk ends it (computers-held.ts stepOf), so it is not on its way: so too a walk whose next attempt's create
+ *  was refused, its runs a failed attempt with a provider left, which only the deadline tells from one between steps. */
 async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null }[]> {
-  const walks = new Map<string, { plan: string[]; last: Json; attempts: number }>();
+  const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string }>();
   let cursor: string | undefined;
   do {
     const answer = await context.call({ method: "GET", path: "/runs", query: { label: `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}`, limit: 100, ...(cursor ? { cursor } : {}) } });
@@ -135,13 +137,16 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
       if (typeof first !== "string" || !isObject(run)) continue;
       const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0 };
       walk.attempts += 1;
+      if (run.run_id === first) walk.createdAt = String(run.created_at ?? "");
       if (String(run.created_at ?? "") > String(walk.last.created_at ?? "")) walk.last = run;
       walks.set(first, walk);
     }
     cursor = typeof page.next_cursor === "string" ? page.next_cursor : undefined;
   } while (cursor);
   // The provider it is on: its last attempt's; once that failed with one left, the next one's, which a step makes.
+  const now = Date.now();
   return [...walks]
+    .filter(([, walk]) => !(now - Date.parse(walk.createdAt ?? "") > WALK_MS))
     .filter(([, walk]) => !ENDED.has(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan.length))
     .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ENDED.has(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null }));
 }
@@ -483,7 +488,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_list", title: "List held computers", annotations: READ,
-      description: "The computers computers_start started that are still held (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls) and until, when it is let go if no call comes before. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, as it is stored. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
+      description: "The computers computers_start started that are still held (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls) and until, when it is let go if no call comes before. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, as it is stored, until the start's deadline; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
       inputSchema: { type: "object", properties: {} },
       run: (_args, context) => listRun(context),
     },
