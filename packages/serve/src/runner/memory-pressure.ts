@@ -18,6 +18,8 @@ export interface ContainerMemory {
   readonly level?: string;
   /** What every level read with it holds (bytes), by level: what an end freed is read at the level it was chosen at. */
   readonly usedAt?: ReadonlyMap<string, number>;
+  /** Every such level's limit (bytes), by level: the claim reserve's room is the least any of them has (claimReserve). */
+  readonly limitAt?: ReadonlyMap<string, number>;
 }
 
 /** Where the cgroup filesystem is mounted: the container's own cgroup under a cgroup namespace of its own, else the host's
@@ -81,7 +83,7 @@ export const cgroupPaths = (membership: string): { v2?: string; v1?: string } =>
  *  there are none. */
 const fullest = (levels: readonly ContainerMemory[]): ContainerMemory | undefined => {
   const most = levels.reduce<ContainerMemory | undefined>((most, level) => (most === undefined || level.usedBytes * most.limitBytes > most.usedBytes * level.limitBytes ? level : most), undefined);
-  return most && { ...most, usedAt: new Map(levels.map((level) => [level.level!, level.usedBytes])) };
+  return most && { ...most, usedAt: new Map(levels.map((level) => [level.level!, level.usedBytes])), limitAt: new Map(levels.map((level) => [level.level!, level.limitBytes])) };
 };
 
 /** The container's memory under the cgroup mount `root` (cgroup v2, else v1), or undefined when it has no limit or none
@@ -214,7 +216,8 @@ export function treeBytes(root: number, proc: string = "/proc", read: (path: str
 }
 
 /** The claim reserve (runner.ts claimByMemory): `room` reads the container's memory (`read`) and answers how many MiB the
- *  runner may still claim before MEMORY_REFUSE_PCT of its limit, once the runs still starting grew to their weight;
+ *  runner may still claim before MEMORY_REFUSE_PCT of its limit (the least of every limited level's: a container's own, a
+ *  pod's), once the runs still starting grew to their weight;
  *  `claimed` reserves a run's weight as its claim lands. A run still starting is one claimed in the last `holdMs` that its
  *  runner still holds (`held`, by run id) and that has not sent its first model request (StartingRun.asked). Each reserves
  *  what it has not grown into: its weight less what its tree holds now (`grown`, treeBytes of its process; nothing before
@@ -257,7 +260,15 @@ export function claimReserve({ read = containerMemory, now = Date.now, holdMs = 
       }
       readable = memory !== undefined;
       if (memory === undefined) return undefined;
-      return ((MEMORY_REFUSE_PCT / 100) * memory.limitBytes - memory.usedBytes - reserved) / MIB;
+      // The least room of every level with a limit (ContainerMemory.limitAt): the fullest by share may be a pod's with
+      // more bytes to spare than its container has under its own limit, and a run's growth is charged to both.
+      const share = MEMORY_REFUSE_PCT / 100;
+      let room = share * memory.limitBytes - memory.usedBytes;
+      for (const [level, used] of memory.usedAt ?? []) {
+        const limit = memory.limitAt?.get(level);
+        if (limit !== undefined) room = Math.min(room, share * limit - used);
+      }
+      return (room - reserved) / MIB;
     },
     claimed(runId, mib) {
       if (!readable || !(mib > 0)) return;

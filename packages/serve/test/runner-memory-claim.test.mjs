@@ -284,6 +284,13 @@ test("claimReserve: a run still starting reserves its weight less what its tree 
   assert.equal(reserve.room(held), line - 560 - 200, "a no longer held");
   clock.now = 60_000;
   assert.equal(reserve.room(held), line - 560, "a minute after c's claim: grown, or never to grow to its weight");
+  // A container at 600 of its 1000 in a pod at 11200 of 16000: the pod is the fuller by share (70% vs 60%) and has
+  // 2400 to its 85%, the container 250. The room is the container's, the least of the two, less what is reserved.
+  const levels = { usedBytes: 11200 * MiB, limitBytes: 16000 * MiB, level: "v2:/pod", usedAt: new Map([["v2:/pod/c", 600 * MiB], ["v2:/pod", 11200 * MiB]]), limitAt: new Map([["v2:/pod/c", 1000 * MiB], ["v2:/pod", 16000 * MiB]]) };
+  const nested = claimReserve({ read: () => levels });
+  assert.equal(nested.room(new Map()), 250);
+  nested.claimed("e", 224);
+  assert.equal(nested.room(new Map([["e", {}]])), 250 - 224);
   // A tree read that throws counts as none: the whole weight.
   const throwing = claimReserve({ read: container(1000, used), grown: () => { throw new Error("gone"); } });
   throwing.room(new Map());
