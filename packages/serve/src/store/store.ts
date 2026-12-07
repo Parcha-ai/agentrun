@@ -2357,8 +2357,10 @@ export interface Store {
    *  leaves nothing. StoreConstraint on a duplicate run id or import (source, session). */
   importRun(run: ImportRunInput): Promise<RunRow>;
   /** One durable commit: every commit before it, of every run, is on the disk when it resolves. Before a call that must
-   *  not run twice, at a run's end and when a claim is released. */
-  flush(): Promise<void>;
+   *  not run twice, at a run's end and when a claim is released. With `claim`, a run's loop's own flush: it also proves
+   *  that the store holds every commit that claim's journal was told it stored (a journal's lazy commit, RunStorage.landed),
+   *  and is Fenced when a crash of the database lost one. */
+  flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void>;
   /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
    *  `after` names a command of its kind that is no longer the run's newest. */
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;

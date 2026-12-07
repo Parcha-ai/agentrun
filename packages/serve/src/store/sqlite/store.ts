@@ -3499,8 +3499,12 @@ class SqliteStore implements Store {
     return this.#journals.size;
   }
 
-  async flush(): Promise<void> {
-    await this.#db.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true });
+  async flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void> {
+    const write = async () => void (await this.#db.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true }));
+    // A run's loop's flush: its journal's lazy commits proven held (RunStorage.landed).
+    const journal = claim === undefined ? undefined : this.#journals.get(journalKey(claim));
+    if (journal === undefined || journal.closed) return write();
+    await journal.landed(write);
   }
 
   async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after }: CommandWrite = {}): Promise<Command> {

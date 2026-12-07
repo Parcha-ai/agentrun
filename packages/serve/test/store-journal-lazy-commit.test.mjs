@@ -80,3 +80,36 @@ test("a lazy journal commit under a claim whose epoch moved on is refused with F
   assert.deepEqual({ ...(await db.get("SELECT list_mark, epoch FROM runs WHERE id = ?", "run-fenced")) }, listed, "the run row as the new claim left it");
   if (log) assert.deepEqual(await log(), [["pi_metadata", "off"]], "only the first commit, lazy, landed");
 });
+
+test("a database crash that lost a lazy commit fences the claim: the flush after it proves it gone, and no commit of the claim lands after", PG, async (t) => {
+  const db = await scratchConnection(t);
+  const claim = await runRow(db, "run-lost", 1);
+  const storage = await RunStorage.open(db.connection, claim);
+  const flush = () => db.connection.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true }).then(() => undefined);
+  await commitWrites(storage, [{ type: "conversation", value: { id: ROOT } }], context);
+  await storage.landed(flush);
+  // A lazy commit the journal is told it stored; then the database loses it (its crash, as recovery leaves the WAL's
+  // prefix: the commit's rows and its seq gone).
+  const lost = await storage.mintId();
+  await commitWrites(storage, [{ type: "entry", value: { id: lost, conversationId: ROOT, kind: "message" } }], context);
+  const { next_seq: seq } = await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-lost");
+  await db.exec(`DELETE FROM pi_entries WHERE run_id = 'run-lost' AND id = ${Number(lost)}`, `DELETE FROM pi_record_ids WHERE run_id = 'run-lost' AND id = ${Number(lost)}`, `UPDATE pi_metadata SET next_seq = ${Number(seq) - 1} WHERE run_id = 'run-lost'`);
+  // The run's next flush proves it gone: Fenced, so the call it comes before is never made.
+  await assert.rejects(storage.landed(flush), (error) => error instanceof Fenced && error.runId === "run-lost");
+  // And nothing of the claim lands after: its next commit is Fenced too, the journal as the crash left it.
+  await assert.rejects(commitWrites(storage, [{ type: "entry", value: { id: await storage.mintId(), conversationId: ROOT, kind: "message" } }], context), Fenced);
+  assert.equal(Number((await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-lost")).next_seq), Number(seq) - 1);
+});
+
+test("a database crash that lost a lazy commit fences the claim's next commit, before any flush", PG, async (t) => {
+  const db = await scratchConnection(t);
+  const claim = await runRow(db, "run-lost-commit", 1);
+  const storage = await RunStorage.open(db.connection, claim);
+  await commitWrites(storage, [{ type: "conversation", value: { id: ROOT } }], context);
+  const lost = await storage.mintId();
+  await commitWrites(storage, [{ type: "entry", value: { id: lost, conversationId: ROOT, kind: "message" } }], context);
+  const { next_seq: seq } = await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-lost-commit");
+  await db.exec(`DELETE FROM pi_entries WHERE run_id = 'run-lost-commit' AND id = ${Number(lost)}`, `DELETE FROM pi_record_ids WHERE run_id = 'run-lost-commit' AND id = ${Number(lost)}`, `UPDATE pi_metadata SET next_seq = ${Number(seq) - 1} WHERE run_id = 'run-lost-commit'`);
+  await assert.rejects(commitWrites(storage, [{ type: "entry", value: { id: await storage.mintId(), conversationId: ROOT, kind: "message" } }], context), Fenced);
+  assert.equal(Number((await db.get("SELECT COUNT(*) AS n FROM pi_entries WHERE run_id = ?", "run-lost-commit")).n), 0, "nothing landed after the loss");
+});
