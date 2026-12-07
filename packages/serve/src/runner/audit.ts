@@ -9,7 +9,7 @@
 //     it would park (an approval its owner's setting asks, a raise of that cap, a question) it ends at once in
 //     AUDIT_PARKED's words (AdapterRunSpec.neverWaits, the gate untouched: nothing is let through, no one is asked to
 //     answer), and its row is `parked`. Only a run started over the API (no trigger: its context is never rebuilt for a
-//     shadow) of an agent every tool of which only reads (learn/audit.ts auditWriterOf: readOnlyHint, AUDIT_READ_TOOLS): a
+//     shadow) of an agent every tool of which only reads (learn/audit.ts auditWriterOf, the replay's readOnlyHint rule): a
 //     shadow never writes again.
 //   settleAudits: each open started line (no result row yet) whose two runs, read by id, ended writes its row (agreed:
 //     the audited answer, its `turn`'s, judged against the shadow's as the check judges a draft against the agent's
