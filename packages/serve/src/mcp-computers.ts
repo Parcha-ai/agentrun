@@ -19,10 +19,11 @@
 // an image the operator names here (E2B's AGENTRUN_E2B_TEMPLATE, Daytona's AGENTRUN_DAYTONA_SNAPSHOT) is one a client
 // may ask for, as an agent's setting may name it.
 //
-// Off unless the operator turns them on (AGENTRUN_MCP_COMPUTERS=1, env-switch.ts MCP_COMPUTERS_ENV). Until each account
-// has an egress tier of its own, these tools are a free-compute surface: any holder of a token gets a computer, open to
-// the network, on the operator's provider accounts. Off, the endpoint has none of them (mcp.ts mcpEndpoint): tools/list
-// names none, and a call of one is answered as a tool it does not have.
+// Always listed (mcp.ts mcpEndpoint): tools/list is built once and clients keep it, so one who saves a provider's keys
+// after adding this server still sees them. Any holder of a token gets a computer on the providers whose keys this server
+// has; with none ready, computers_providers says why for each and computers_start is refused computer_unavailable with
+// what it skipped. A server whose token holders must not spend those accounts saves no provider keys. What bounds a
+// computer: the token on every call, the hold's idle minutes (computer-held.ts), the run's max_cost_usd, and the janitor.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerRefusal, type ProviderEntry, type RoutePick, type RouteRequest, type RouteRow, routeComputer, selectingImage, servingRefusals } from "@parcha/agentrun-computer";
