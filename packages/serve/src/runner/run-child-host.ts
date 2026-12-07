@@ -922,7 +922,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // none; its sessions still open at the claim's release end there.
   const handedSignIns = new Map<string, { readonly ref: string; readonly save: boolean }>();
   let planes: Promise<PlaneBrowsers> | undefined;
-  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor) })));
+  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { store, redact: cut, signIn: (vendor) => handedSignIns.get(vendor) })));
   const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.()];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
   const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;
