@@ -68,7 +68,7 @@ import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
-import { type AgentComputerHold, agentComputerOf, forgetAgentComputer, holdAgentComputer, keepAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
+import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, forgetAgentComputer, holdAgentComputer, keepAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
@@ -1196,6 +1196,9 @@ type OwnedContext = {
   readonly owner: ComputerOwner;
   readonly provider: string;
   readonly image: string | undefined;
+  /** The size its setting asked for (agentComputerSize): recorded beside the image, so a saved change of either makes a
+   *  new computer (reconcileAgentComputer). */
+  readonly size: AgentComputerSize;
   readonly note: (words: string) => void;
   /** Where the provider's own words go, the keys it was made with cut from them: a create refused for capacity
    *  (createRefusal), and a failed launch's cleanup its provider failed too (ownedStart's abandon). */
@@ -1287,7 +1290,7 @@ async function ownedStart(
   }
   // The computer is acquired: its cleanup is in place before anything else is awaited, and whatever fails from here (the
   // hold lost to a later claim included) lets go of exactly what this claim acquired.
-  const computer = { provider: context.provider, image: context.image, ...ref };
+  const computer = { provider: context.provider, image: context.image, ...context.size, ...ref };
   // The hold is marked letting go first, so no claim takes it over while the computer is detached. A claim that took it
   // over since (a later claim of this run, resumed, or another run once this one's row ended) has the computer now: it
   // is left as it is.
@@ -1870,6 +1873,7 @@ export async function computerForClaim(
           owner,
           provider: entry.id,
           image: configuration.image,
+          size: setting ? agentComputerSize(setting) : {},
           note: deps.onComputerNote ?? (() => {}),
           tell: { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] },
           said: { provider: entry.label, kind },
