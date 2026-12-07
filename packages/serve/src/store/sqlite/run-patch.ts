@@ -10,6 +10,7 @@ import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
+import { logLine } from "../../print.js";
 
 /** A WHERE condition on `runs`: the run is no built-in learning run (one a kept learning names, queued with it), which no
  *  list of runs names. */
@@ -144,7 +145,12 @@ export async function recordLedger(tx: Pick<SqliteExecutor, "run" | "all" | "get
   // a check's replay is its revision's check (on the key its launch names) whatever its end named; a run whose end named
   // no path is the agent's when its launch does not learn (learn/ledger.ts runEndOfLaunch).
   const body = (await readLaunch(tx, run.id).catch(() => undefined))?.body;
-  const { row, spend } = record(runEndOfLaunch(run, rounds, body));
+  const { row, spend, settled } = record(runEndOfLaunch(run, rounds, body));
+  // A job its round kept unknown (a request not metered yet when it answered) that the run's cost settles now: said once,
+  // when no row of the run held a job's figure before (its end's, or the heal of an unknown cost after it). A write of it
+  // again (a later end, a pass of the server's open) holds one already and says nothing.
+  const before = settled ? await tx.get<{ job_usd: number | null }>("SELECT job_usd FROM learning_ledger WHERE run_id = ?", run.id) : undefined;
+  if (settled && (before?.job_usd ?? null) === null) console.log(logLine("ledger_settled", { run: run.id, agent: run.agentId, job_usd: row.jobUsd! }));
   await tx.run(
     `INSERT INTO learning_ledger (run_id, agent_id, started_at, path, workflow, digest, not_served, job_usd, look_back_usd, cost, workflow_calls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (run_id) DO UPDATE SET agent_id = excluded.agent_id, started_at = excluded.started_at, path = excluded.path, workflow = excluded.workflow, digest = excluded.digest,
