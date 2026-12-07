@@ -125,6 +125,9 @@ async function startRun(args: Json, context: Context): Promise<Json> {
  *  was refused, its runs a failed attempt with a provider left, which only the deadline tells from one between steps. */
 async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null }[]> {
   const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string }>();
+  // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
+  // counted once by its id.
+  const seen = new Set<unknown>();
   let cursor: string | undefined;
   do {
     const answer = await context.call({ method: "GET", path: "/runs", query: { label: `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}`, limit: 100, ...(cursor ? { cursor } : {}) } });
@@ -133,7 +136,8 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
     for (const run of Array.isArray(page.runs) ? page.runs : []) {
       const labels = isObject(run) && isObject(run.labels) ? run.labels : {};
       const first = labels[WALK.first];
-      if (typeof first !== "string" || !isObject(run)) continue;
+      if (typeof first !== "string" || !isObject(run) || seen.has(run.run_id)) continue;
+      seen.add(run.run_id);
       const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0 };
       walk.attempts += 1;
       if (run.run_id === first) walk.createdAt = String(run.created_at ?? "");
