@@ -1,4 +1,5 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
+import type { ArchilTakeOver } from "./mount-archil.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
@@ -464,6 +465,9 @@ export interface KeyChoice {
 export interface CreateContext extends CallContext {
 	requestId: string;
 	mark?: CreateMark;
+	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
+	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
+	archilTakeOver?: ArchilTakeOver;
 }
 
 /**

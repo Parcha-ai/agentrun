@@ -8,8 +8,8 @@
 // routes call (its Dispatch): GET /computers, POST /runs (honoring run_id and the key), GET /runs/{id}, cancel and release.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PROVIDERS } from "@parcha/agentrun-computer";
-import { claimSeam, DAY_MS, heldServer, letGoSeen, tableNow } from "./computers-held-fixture.mjs";
+import { PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
+import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
 const { attemptId, heldComputersRoute, KEY_SPACE, WALK } = await import("../dist/computers-held.js");
@@ -210,17 +210,7 @@ test("POST /computers/held refuses a body not right by field, and a refusal of t
 const answer = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
 const merged = (base, read) => ({ ...base, ...read, computer: { ...base.computer, ...read.computer, held: { ...base.computer.held, ...read.computer?.held } } });
 
-/** The store's settings as a walk's record takes them (deps.walks): get, and the two compare-and-sets, over a Map. */
-function memoryWalks() {
-  const rows = new Map();
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  return {
-    rows,
-    get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),
-    putIfAbsent: async (key, value) => (rows.has(key) || rows.set(key, structuredClone(value)), structuredClone(rows.get(key))),
-    replaceIf: async (key, was, value) => (rows.has(key) && same(rows.get(key), was) ? (rows.set(key, structuredClone(value)), true) : false),
-  };
-}
+const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.startsWith("computers.walk."));
 
 /** The routes the held routes call, faked: GET /computers says each of `ready` is ready for `kind`; POST /runs makes the
  *  run its body names (409 run_exists for one made), under its key (the same body again replayed, another 409
@@ -228,7 +218,7 @@ function memoryWalks() {
  *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
  *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
  *  too), else none; one that throws is a server gone mid-step. */
-function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), fail } = {}) {
+function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
@@ -277,7 +267,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now: () => new Date(), timing, walks });
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route };
 }
@@ -583,10 +573,10 @@ test("DELETE of a start still coming up lets its attempt go and ends the start: 
 
 /** A start of a sandbox over the computer package's three providers, its walk's plan read off its first attempt, and
  *  each provider's reads set by `byPlace` (the plan's first, second, third) once it is known. */
-async function threeWay(byPlace, timing, fail) {
+async function threeWay(byPlace, timing, fail, key) {
   const script = {};
   const routes = fakeRoutes({ script, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [], fail: (request, runs) => fail?.(request, runs, routes) });
-  const first = (await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, timing)).body.id;
+  const first = (await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false }, ...(key === undefined ? {} : { key }) }, timing)).body.id;
   const plan = routes.bodies[0].labels[WALK.plan].split(" ");
   assert.equal(plan.length, 3, plan.join(" "));
   plan.forEach((provider, i) => (script[provider] = byPlace[i]));
@@ -631,10 +621,77 @@ test("a DELETE that lands while a reader makes the next attempt stops the start 
   assert.equal(routes.bodies.length, 2, "no third attempt");
 });
 
-test("a conformance pass older than 14 days drops its provider", async (t) => {
+// ---- A walk's record goes once it settles ----
+
+test("a start that settles up leaves no walk record, and a retry under its key replays the computer and starts none", async () => {
+  const routes = fakeRoutes({ script: { "faux-dial": [FAILED], "faux-desktop": [UP] } });
+  const got = await routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "up-1" });
+  assert.deepEqual([got.status, got.body.provider], [201, "faux-desktop"], JSON.stringify(got.body));
+  assert.deepEqual(walkRows(routes), [], "the record that moved the walk on is gone once it is up");
+  const again = await routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "up-1" });
+  assert.deepEqual([again.status, again.body.id, again.body.why], [201, got.body.id, "replayed"], JSON.stringify(again.body));
+  assert.equal(routes.bodies.length, 2, "no new start");
+  assert.deepEqual(walkRows(routes), []);
+});
+
+test("a start that fails on every provider leaves no walk record, and a retry under its key answers the failure and starts none", async () => {
+  const routes = fakeRoutes({ script: { "faux-dial": [FAILED], "faux-desktop": [FAILED] } });
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "fail-1" }), refusedWith("computer_unavailable"));
+  assert.deepEqual(walkRows(routes), [], "no record is left once no provider is");
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "fail-1" }), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /started with this key is let go, or never came up/), true));
+  assert.equal(routes.bodies.length, 2, "no new start");
+  assert.deepEqual(walkRows(routes), []);
+});
+
+test("a start let go by DELETE keeps its stop only until its deadline has passed twice: the next start sweeps it, and a retry under its key still answers it let go, starting none", async () => {
+  const timing = { pollMs: 5, startMs: 1_000, walkMs: 100 };
+  // Its first attempt failed and the next is not made: only the stop tells the walk from one to move on.
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]], timing, undefined, "del-1");
+  assert.equal((await routes.route("releaseHeldComputer", { id: first }, timing)).status, 200);
+  await sleepMs(250);
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false }, key: "del-1" }, timing), refusedWith("computer_unavailable"));
+  assert.deepEqual(walkRows(routes), [], "the stop was swept");
+  assert.equal(routes.runs.has(attemptId(first, 1)), false, "no next attempt, the stop gone or not");
+  assert.equal(routes.bodies.length, 1, "no new start");
+});
+
+test("a walk past its deadline is over: the attempt on is let go, nothing more is made, and its record is swept by a later start", async () => {
+  const timing = { pollMs: 5, startMs: 1_000, walkMs: 100 };
+  const { routes, first, plan } = await threeWay([[FAILED], [STARTING], [UP]], timing);
+  assert.equal((await routes.route("getHeldComputer", { id: first }, timing)).body.provider, plan[1], "moved on: a record is written");
+  assert.equal(walkRows(routes).length, 1);
+  await sleepMs(150);
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /within .*0\.1 s/), true));
+  assert.ok(routes.runs.get(attemptId(first, 1)).cancelled, "the attempt on was let go");
+  assert.equal(routes.bodies.length, 2, "no third attempt");
+  await sleepMs(100);
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, timing);
+  assert.deepEqual(walkRows(routes), [], "swept");
+});
+
+test("a conformance pass more than 14 days before the table's newest row drops its provider; a row with no pass is offered last, demoted saying why", async (t) => {
   const old = new Date(Date.now() - 20 * DAY_MS).toISOString();
   const { server } = await heldServer(t, { table: tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: old } : row)) });
   const desktop = (await server.api("GET", "/computers/providers?kind=desktop")).body;
   assert.deepEqual(desktop.picks.map((one) => one.provider), ["faux-desktop"]);
-  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*more than 14/);
+  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*days before the table's newest measurement .*more than 14/);
+  assert.equal(desktop.picks[0].demoted, null);
+
+  const unpassed = tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: undefined } : row));
+  const demoted = (await (await heldServer(t, { table: unpassed })).server.api("GET", "/computers/providers?kind=desktop")).body;
+  assert.deepEqual(demoted.picks.map((one) => [one.provider, one.demoted]), [["faux-desktop", null], ["faux-dial", "its desktop has no conformance pass on record"]], JSON.stringify(demoted));
+  assert.deepEqual(demoted.skipped.filter((one) => one.provider === "faux-dial"), []);
+});
+
+test("GET /computers/providers on a server whose clock is past the shipped table's date: modal and daytona still lead, and each pick shows its age_days", async () => {
+  const sandbox = async (now) => (await fakeRoutes({ kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: ROUTE_TABLE, now }).route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) })).body;
+  const later = await sandbox(() => new Date("2027-06-01T00:00:00Z"));
+  assert.deepEqual(later.picks.map((one) => [one.provider, one.unmeasured, one.age_days]), [["modal", false, 177], ["daytona", false, 177], ["e2b", true, null]], JSON.stringify(later));
+  assert.deepEqual(later.skipped.filter((one) => /conformance/.test(one.reason)), [], "no provider is skipped for its pass's age");
+  const modal = ROUTE_TABLE.find((row) => row.provider === "modal");
+  assert.deepEqual([later.picks[0].measured_at, later.picks[0].conformance_passed_at, later.picks[0].demoted], [modal.measuredAt, modal.conformancePassedAt, null]);
+  // The same answer at the table's own date, but for age_days.
+  const then = await sandbox(() => new Date("2026-12-06T00:00:00Z"));
+  assert.deepEqual(then.picks.map((one) => [one.provider, one.age_days]), [["modal", 0], ["daytona", 0], ["e2b", null]]);
+  assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), later.picks.map(({ age_days, ...rest }) => rest));
 });

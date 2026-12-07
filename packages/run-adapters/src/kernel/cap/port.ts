@@ -232,14 +232,15 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // the two, and one the key cannot hold at its least is refused for room, in the key's words, never at the gateway.
         const judged = key ? keyJudged(sized, capped, key, options.keyGrows?.() === true && spentUsd !== null && heldUsd !== null ? { capUsd, spentUsd, heldUsd } : undefined) : capped;
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
-        // sends it whole (beside what the run had spent and held as it was admitted; on a run with allowances, beside all
-        // of the cap but what its allowance and the pool left it).
+        // sends it whole once the cut answer is billed (beside what the run had spent and held as it was admitted, on a run
+        // with allowances all of the cap but what its allowance and the pool left it, and this request's own hold: the most
+        // its cut answer bills before the request is asked again).
         const taken = room ? capUsd - roomLeftUsd(room) : spentUsd !== null && heldUsd !== null ? spentUsd + heldUsd : undefined;
         const keepBack = isFigure(keepUsd) && keepUsd > 0 ? keepUsd + 2 * FIT_TOLERANCE : 0;
         const shareRaise = shareCut ? shareRaiseUsd(asked, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!) : undefined;
         const capCut = shareCut
           ? besideShare !== undefined && shareRaise !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, besideShare + inFlight + besideUsd + judged.heldUsd + shareRaise + keepBack) } : undefined
-          : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
+          : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.heldUsd + judged.uncutUsd) } : undefined;
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
         const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead) => judged.stoppedUsd(streamed, read) / modelRate };

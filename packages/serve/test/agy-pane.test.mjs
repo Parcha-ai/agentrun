@@ -113,7 +113,7 @@ test("an agy pane: its CLI's words, its driver, its agent file and its flags", (
 
 /** A scripted Gemini API on loopback: each model request (a POST) kept; a turn (one that offers tools) runs the sandbox's bash for
  *  RUN-IT, then reads the file it made, then answers; any other request (agy's title, its tool rater) a short text. */
-async function fakeGemini(t, keys = []) {
+async function fakeGemini(t, keys = [], { bill } = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -136,7 +136,9 @@ async function fakeGemini(t, keys = []) {
     else if (responses.length === 0) part = { functionCall: { name: `${SANDBOX_TOOL}bash`, args: { command: "echo from-box > made.txt && cat made.txt && pwd", toolSummary: "Make a file" } } };
     else if (responses.length === 1) part = { functionCall: { name: `${SANDBOX_TOOL}read`, args: { path: "made.txt", toolSummary: "Read the file" } } };
     else part = { text: "ALL-DONE in the box" };
-    const answer = { candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, totalTokenCount: 110 } };
+    // `bill`: the prompt the answer says it billed, from the request's body as sent (else 100).
+    const prompt = bill ? bill(body) : 100;
+    const answer = { candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: prompt, candidatesTokenCount: 10, totalTokenCount: prompt + 10 } };
     if ((req.url ?? "").includes("alt=sse")) {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(`data: ${JSON.stringify(answer)}\r\n\r\n`);
@@ -288,7 +290,8 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   const base = scratch(t, "agy-pane");
   const home = join(base, "agy-home");
   const cwd = join(base, "pane-agy", "run-agy-pane");
-  const model = await fakeGemini(t);
+  // Each request billed at a quarter of its bytes, a stand-in for Gemini's count.
+  const model = await fakeGemini(t, [], { bill: (body) => Math.ceil(Buffer.byteLength(body, "utf8") / 4) });
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
   const handed = [];
@@ -359,6 +362,16 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   // Ctrl-] leaves; the CLI goes on.
   term.type("\x1d");
   assert.equal((await attached).left, "escape");
+  // agy sends each step as the last one with the step's call and result appended, all else unchanged: from the turn's
+  // second request on, its input is bounded by the last bill and the bytes it adds. Each request's line in the run's log
+  // says so in numbers, never under what it billed.
+  const boundLines = lines.filter((line) => line.includes("model proxy (agy-gemini): input bound"));
+  assert.ok(boundLines.length >= turns.length, lines.join("\n"));
+  for (const line of boundLines) assert.match(line, /^agy-attach run run-agy-pane model: model proxy \(agy-gemini\): input bound \{"request":\d+,"bound":\d+,"by":"(bytes|earlier)","billed":\d+(,"thoughtBytes":\d+,"signatureBytes":\d+)?\}$/);
+  const bounds = boundLines.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
+  t.diagnostic(`input bounds: ${JSON.stringify(bounds)}`);
+  assert.ok(bounds.filter((b) => b.by === "earlier").length >= 2, `the turn's later steps by the last bill: ${JSON.stringify(bounds)}`);
+  for (const b of bounds) assert.ok(b.bound >= b.billed, `request ${b.request}: bound ${b.bound} under billed ${b.billed}`);
   assert.equal(session.host.terminals().length, 1);
   const argsOf = (pid) => readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
   const first = session.host.terminals()[0];

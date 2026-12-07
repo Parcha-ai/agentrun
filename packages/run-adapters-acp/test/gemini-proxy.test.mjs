@@ -113,7 +113,8 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
       const chunk = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
       const text = { candidates: [{ content: { role: 'model', parts: [{ text: 'hi' }] } }] };
       // `pad`: the last chunk carries that many characters of the answer, so its line is longer than the proxy keeps.
-      const last = { candidates: [{ content: { role: 'model', parts: [{ text: 'z'.repeat(pad) }] }, finishReason: finish }], usageMetadata: usage };
+      // `usage`: one for every answer, or a function of the request's body and its place (from 1).
+      const last = { candidates: [{ content: { role: 'model', parts: [{ text: 'z'.repeat(pad) }] }, finishReason: finish }], usageMetadata: typeof usage === 'function' ? usage(body, requests.length) : usage };
       if (req.url.includes(':streamGenerateContent')) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         if (hold) {
@@ -130,7 +131,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
   return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before } = {}) {
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before, log } = {}) {
   const origin = await fakeGemini(originOptions);
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -139,7 +140,7 @@ async function started(t, { origin: originOptions, server, tools = ['echo'], aut
   // `before`: the host's admission of each request (a run cap's beforeRequestOf), else none.
   const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); }, ...(before ? { beforeRequest: before } : {}) });
   const halted = [];
-  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price });
+  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price, ...(log ? { log } : {}) });
   // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
   const models = asks ? new Proxy(booking.models, { get: (target, name) => (name === 'beforeRequest' ? (request) => { asks.push(request); return target.beforeRequest(request); } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) : booking.models;
   const proxy = await factory({ models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
@@ -957,4 +958,82 @@ test("a pane's agy answer the run's cap cut (MAX_TOKENS on the output the cap le
   const clean = stream.replace('MAX_TOKENS', 'STOP');
   assert.equal((await read(policy.capCutAnswer(new Response(clean, { headers: { 'content-type': 'text/event-stream' } }), cut, { path: `/v1beta/models/${MODEL}:streamGenerateContent` }))).text, clean);
   assert.equal(geminiPolicy({ model: MODEL, tools: ['echo'] }).capCutAnswer, undefined, 'a headless run (no words given) has the cut told to its harness, as before');
+});
+
+// A dogfood run on a $1 cap, $0.383 spent after six long answers, refused "Say just the word alive." for needing $0.67:
+// each of its requests is held at its bytes, every earlier answer's thought text and signature among them, where Gemini
+// bills its prompt at a fraction of that. A step that carries the last one Gemini billed, whole, is held at that bill and
+// the bytes it adds (geminiInputAfter). Shaped as agy's session: each request is the last one with its answer and the new
+// prompt appended, each answer its thought text, its words and their thought signature.
+const essay = (n) => ({ role: 'model', parts: [{ text: `Outlining essay ${n}. `.repeat(110), thought: true }, { text: `Paragraph of essay ${n}, on the history of a device. `.repeat(250), thoughtSignature: Buffer.from(`essay-${n}:`.repeat(300)).toString('base64') }] });
+const prompt = (text) => ({ role: 'user', parts: [{ text: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` }] });
+/** The session's requests: six essay asks, each after the last answer, then the one-word ask. */
+const essaySession = () => {
+  const bodies = [];
+  let contents = [];
+  for (let n = 1; n <= 7; n++) {
+    contents = [...contents, ...(n > 1 ? [essay(n - 1)] : []), prompt(n === 7 ? 'Say just the word alive.' : `Write a 2000-word essay on device ${n}. No tools.`)];
+    bodies.push(agyBody({ extra: { contents } }));
+  }
+  return bodies;
+};
+/** What Gemini bills a request as its prompt, as a stand-in: its words at 3 bytes a token (its system instruction, tools,
+ *  prompts, calls and their results, each answer's words), never its thought text or its thought signatures, which a
+ *  dogfood run's bills showed it does not count as the prompt. Never more than its bytes. */
+const geminiBill = (body) => {
+  const words = (body.contents ?? []).flatMap((c) => c.parts ?? []).map((p) => (p.thought ? '' : JSON.stringify({ ...p, thoughtSignature: undefined }))).join('');
+  return Math.ceil(Buffer.byteLength(JSON.stringify(body.systemInstruction ?? '') + JSON.stringify(body.tools ?? []) + words, 'utf8') / 3);
+};
+
+test("a step after one Gemini billed (A): a $1 run at $0.383 after six long answers sends \"Say just the word alive.\" at the last bill and the bytes it adds, where its bytes needed $0.67", async (t) => {
+  const asks = [];
+  const lines = [];
+  const { origin, post, turn } = await started(t, { asks, origin: { usage: (body) => ({ promptTokenCount: geminiBill(body), candidatesTokenCount: 3_500, totalTokenCount: geminiBill(body) + 3_500 }) }, log: (message, fields) => lines.push([message, fields]) });
+  const bodies = essaySession();
+  for (const body of bodies) assert.equal((await post(turn, body)).status, 200);
+  const alive = asks[6];
+  // The same ask with one earlier word edited carries no earlier request whole: its bytes, as every request was held before.
+  const edited = structuredClone(bodies[6]);
+  edited.contents[0].parts[0].text = edited.contents[0].parts[0].text.replace('essay', 'article');
+  assert.equal((await post(turn, edited)).status, 200);
+  const bytesBound = asks[7].inputTokensMax;
+  assert.ok(bytesBound > 100_000 && bytesBound < 130_000, `its byte bound, as the dogfood run's (~116,000): ${bytesBound}`);
+  // Now: the sixth answer's bill and the bytes of what the ask adds (that answer and the ask), with the margin.
+  const added = Buffer.byteLength(JSON.stringify(bodies[6].contents.slice(bodies[5].contents.length)), 'utf8');
+  const sent = (k) => origin.requests[k].body;
+  assert.equal(alive.inputTokensMax, geminiBill(sent(5)) + added + 16 * 2 + 256);
+  assert.ok(alive.inputTokensMax < bytesBound / 2, `${alive.inputTokensMax} against ${bytesBound}`);
+  // Judged as the run was: $0.383 spent of $1, at the gateway's prices.
+  const before = await judgedAt({ ...alive, inputTokensMax: bytesBound }, { capUsd: 1, spentUsd: 0.383 });
+  assert.ok('refuse' in before && Math.abs(before.figures.needsUsd - 0.67) < 0.03, `before: refused, needing about $0.67: ${JSON.stringify(before.figures ?? before)}`);
+  const now = await judgedAt(alive, { capUsd: 1, spentUsd: 0.383 });
+  t.diagnostic(`alive: bound ${bytesBound} by bytes (needs $${before.figures?.needsUsd}), ${alive.inputTokensMax} by the last bill (billed ${geminiBill(sent(6))}), sent with ${now.outputTokensMax} output tokens, held $${now.holdUsd?.toFixed(4)}`);
+  assert.ok(!('refuse' in now) && now.outputTokensMax >= 17_408, `now: sent: ${JSON.stringify(now)}`);
+  // Each request's bound beside what it billed, numbers only: its place, its bound, what set it, its bill.
+  const bound = lines.filter(([message]) => /input bound$/.test(message)).map(([, fields]) => fields);
+  assert.equal(bound.length, 8, JSON.stringify(lines));
+  for (const fields of bound) {
+    // A bound read from the last bill also says the bytes of thought text and signatures it counts.
+    assert.deepEqual(Object.keys(fields).sort(), fields.by === 'earlier' ? ['billed', 'bound', 'by', 'request', 'signatureBytes', 'thoughtBytes'] : ['billed', 'bound', 'by', 'request']);
+    assert.ok(Object.values(fields).every((v) => typeof v === 'number' || ['bytes', 'earlier', 'count', 'local'].includes(v)), JSON.stringify(fields));
+  }
+  // The first has no earlier bill; each next one is bounded by the last bill; the edited ask, by its bytes.
+  assert.deepEqual(bound.map((f) => f.by), ['bytes', 'earlier', 'earlier', 'earlier', 'earlier', 'earlier', 'earlier', 'bytes']);
+  const sixth = essay(6).parts;
+  assert.deepEqual(bound[6], { request: 7, bound: alive.inputTokensMax, by: 'earlier', billed: geminiBill(sent(6)), thoughtBytes: Buffer.byteLength(JSON.stringify(sixth[0].text)), signatureBytes: Buffer.byteLength(JSON.stringify(sixth[1].thoughtSignature)) });
+  for (const fields of bound) assert.ok(fields.bound >= fields.billed, `request ${fields.request}: bound ${fields.bound} under billed ${fields.billed}`);
+});
+
+test("agy's title and tool rater, sent on the session's model between a turn's steps, do not break its chain: each step reads the last bill of its own conversation", async (t) => {
+  const asks = [];
+  const lines = [];
+  const { origin, post, turn } = await started(t, { asks, origin: { usage: (body) => ({ promptTokenCount: geminiBill(body), candidatesTokenCount: 50, totalTokenCount: geminiBill(body) + 50 }) }, log: (message, fields) => lines.push([message, fields]) });
+  const [first, , second] = essaySession();
+  assert.equal((await post(turn, first)).status, 200);
+  assert.equal((await post(turn, sideBody())).status, 200);
+  assert.equal((await post(turn, second)).status, 200);
+  const added = Buffer.byteLength(JSON.stringify(second.contents.slice(first.contents.length)), 'utf8');
+  // The second step carries the first whole (four contents more): the first's bill, those bytes and the margin.
+  assert.equal(asks[2].inputTokensMax, geminiBill(origin.requests[0].body) + added + 16 * (second.contents.length - first.contents.length) + 256);
+  assert.deepEqual(lines.filter(([message]) => /input bound$/.test(message)).map(([, f]) => f.by), ['bytes', 'bytes', 'earlier']);
 });
