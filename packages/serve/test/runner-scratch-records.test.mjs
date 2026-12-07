@@ -357,15 +357,29 @@ test("a runner's start sweep removes a folder set aside and left by a killed rem
   assert.equal(existsSync(join(young, "ro", "in", "x.js")), true, "the one set aside now stays");
 });
 
+async function plantSocket(folder) {
+  const server = createServer();
+  await new Promise((resolve) => server.listen(join(folder, "sock"), resolve));
+  server.close();
+}
+
+test("a socket in a long scratch path is removed by the sweep", async (t) => {
+  const { scratch, harnesses, parents, hold } = await laid(t);
+  const folder = join(scratch, "nested-".repeat(18));
+  await mkdir(folder, { recursive: true });
+  await plantSocket(folder);
+  assert.equal((await stat(join(folder, "sock"))).isSocket(), true);
+  await sweepScratch(harnesses, 1, parents, async () => undefined, hold);
+  assert.equal(existsSync(scratch), false);
+});
+
 // R5: entries a CLI or any writer can leave in its working directory: a FIFO, a socket, a folder past PATH_MAX deep,
 // a closed folder in a read-only one in a closed one, and a read-only file. All go, and the sweep never blocks on one.
 test("a FIFO, a socket, a folder 3,000 deep, 0000 in 0555 in 0000 and a 0444 file in the scratch all go, and the sweep never blocks", { timeout: 120_000 }, async (t) => {
   const { data, scratch, harnesses, parents, hold } = await laid(t);
   await mkdir(join(harnesses, "1"), { recursive: true });
   execFileSync("mkfifo", [join(scratch, "fifo")]);
-  const server = createServer();
-  await new Promise((resolve) => server.listen(join(scratch, "sock"), resolve));
-  server.close();
+  await plantSocket(scratch);
   const deep = join(scratch, "deep");
   await mkdir(deep);
   // 3,000 deep (2 bytes a level), made one level at a time relative to the last.
