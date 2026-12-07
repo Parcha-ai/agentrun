@@ -284,7 +284,10 @@ The shadow audit: a run a promoted revision serves first is audited at 1 in `lea
 `learning.audit_every_later` (20) once that revision has served `learning.audit_later_after` (50) runs. The draw is
 sha256 of the run's id, so a claim taken again draws the same (`learn/audit.ts` auditDrawn). The served count it reads
 pages past the shadows and the agent's own runs (`learn/compile.ts` lastRunsOf), never a fixed window of newest runs.
-Only a run started over the API is drawn: one a trigger started (its checkout, the thread it answers on) is never
+Only a run whose whole context is its input is drawn (`auditableLaunch`): one started over the API, or one a schedule or
+a plain webhook started (its input holds the trigger's message, the payload and a schedule's previous result; the
+shadow carries no trigger and no origin, so it is no run of the trigger and never answers through it). One any other
+trigger started (GitHub's checkout, the email thread its tools read alone, a webhook conversation's later events) is never
 audited, counted `not_auditable` on the promotions read. And only an agent every tool of which only reads, by the rule a
 check's replay skips writes by (`auditWriterOf`: an MCP tool by its pinned `readOnlyHint`, a built-in by READ_TOOLS, the
 computer's tools among them): an agent that can call a write is never audited, and the promotions read says why
