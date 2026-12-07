@@ -22,7 +22,7 @@ import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, typ
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
-import { EPOCH_LABEL, epochOf, RUN_LABEL } from "../labels.js";
+import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, serverRequestId } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
@@ -838,7 +838,8 @@ export class HostedProvider implements ComputerProvider {
 		const name = "computer-5f3a9c1e7b2d";
 		const labels = this.#labelsOf(spec, name, "2026-11-16T04:15:29.481Z", "2026-11-17T04:05:29.481Z");
 		if (packed) {
-			const fit = this.#stored(labels, name);
+			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
+			const fit = this.#stored(required, name);
 			return "problem" in fit ? { bytes: true, why: fit.problem } : undefined;
 		}
 		const keys = Object.keys(labels);
@@ -878,6 +879,14 @@ export class HostedProvider implements ComputerProvider {
 		// Before any call to the vendor, so a machine that could never reach this server is never made or billed.
 		const dialed = this.#dialing ? this.#dialed() : undefined;
 		if (dialed !== undefined && "problem" in dialed) return this.#fail("refused", dialed.problem);
+		const server = spec.labels?.[RUN_SERVER_LABEL];
+		if (server !== undefined && this.host.facts.labels?.named) {
+			// The vendor name cannot attest a server label in the guest file.
+			const { [RUN_SERVER_LABEL]: _, ...labels } = spec.labels!;
+			spec = { ...spec, labels };
+		} else if (server !== undefined && this.host.facts.lifetime === "vendor") {
+			context = { ...context, requestId: serverRequestId(context?.requestId, server) };
+		}
 		const refusals = this.check(spec);
 		return this.#requests.create(spec, context, {
 			refuse: (code, message) => this.#fail(code, message),
@@ -940,8 +949,9 @@ export class HostedProvider implements ComputerProvider {
 	#labelDiffer(spec: ComputerSpec, name: string, labels: Record<string, string>, seen: string): string[] {
 		const asked = this.#labelsOf(spec, name, labels[DEADLINE_LABEL] ?? "", labels[MAX_LABEL] ?? "");
 		const differ = Object.entries(asked)
-			// The GPUs' label is read back as the spec's gpu, held where the user and network are (#again).
+			// The GPU is checked in read-back. A packed host may have omitted the optional server label.
 			.filter(([key, value]) => key !== DEADLINE_LABEL && key !== MAX_LABEL && key !== GPU_LABEL && labels[key] !== value)
+			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || packedRoom(this.host) === undefined)
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
@@ -1267,9 +1277,14 @@ export class HostedProvider implements ComputerProvider {
 		const lifetimeMs = runLifetimeMs(spec);
 		const deadline = new Date(now + lifetimeMs).toISOString();
 		const maxDeadline = new Date(now + this.#maxLifetimeMs).toISOString();
-		const labels = this.#labelsOf(spec, name, deadline, maxDeadline);
-		// check() packed stand-ins; these deflate a byte apart from them, so the host is never given labels that don't fit.
-		const stored = this.#stored(labels, name);
+		let labels = this.#labelsOf(spec, name, deadline, maxDeadline);
+		// Pack the actual create labels. The server marker is optional when the required labels alone fit.
+		let stored = this.#stored(labels, name);
+		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined) {
+			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
+			labels = required;
+			stored = this.#stored(labels, name);
+		}
 		if ("problem" in stored) return this.#fail("refused", `labels: ${stored.problem}`);
 		const archil = spec.mount?.kind === "archil";
 		const user = this.#userOf(spec);
