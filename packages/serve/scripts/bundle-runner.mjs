@@ -48,8 +48,10 @@ export const WORKSPACE_MAP = "workspace.json";
 /** The file name of each workspace export's entry: WORKSPACE_PREFIX + the package's name without its scope, + `.` and the
  *  subpath with each `/` a `.` for an export other than the package's root. */
 export const WORKSPACE_PREFIX = "ws-";
-/** Imports left as imports: native addons, optional or large packages loaded only when a feature asks for them. */
-const EXTERNAL = ["@lydell/node-pty", "quickjs-wasi", "*.node", "bufferutil", "utf-8-validate", "@1password/sdk", "opencode-ai", "@pydantic/monty"];
+/** Imports left as imports: native addons, optional or large packages loaded only when a feature asks for them, and the
+ *  coding-agent CLIs' packages (the Claude Agent SDK, Codex), which no image carries: each installs on first use into the
+ *  data's harnesses (harness-install.ts), and is never ours to bundle. */
+const EXTERNAL = ["@lydell/node-pty", "quickjs-wasi", "*.node", "bufferutil", "utf-8-validate", "@1password/sdk", "opencode-ai", "@pydantic/monty", "@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-agent-sdk/*", "@anthropic-ai/claude-code", "@openai/codex", "@openai/codex/*"];
 /** The workspace's packages whose exports get an entry: serve's own scope. Serve itself is not among them (its exports are
  *  the server's API and types for a harness module's author, harness-module.ts). */
 const WORKSPACE_SCOPE = "@parcha/";
