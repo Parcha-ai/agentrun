@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ACP_CODES, recipeProblems } from '@parcha/agentrun-harness-acp';
-import { FAKE, fakeEvents, fakeRecipe, openSession, scratch, streamRecords, tool, until } from './helpers.mjs';
+import { FAKE, fakeEvents, fakeRecipe, openSession, scratch, streamRecords, tool, transcript, until } from './helpers.mjs';
 
 /** A long-lived process the fake agent starts on its own: node itself, so the file it runs is node from its first
  *  instruction (no shell that execs another), with `extra` in its arguments. */
@@ -402,6 +402,7 @@ test('(ownTools refused) a watch refusal during the session write is kept for th
   assert.equal(end.status, 'failed');
   assert.match(String(end.error), new RegExp(`^${ACP_CODES.ownToolRan}: `));
   assert.ok(!fakeEvents(recipe).some((event) => event.type === 'hang'), 'the agent did not receive a prompt');
+  assert.deepEqual((await transcript(store)).at(-1), { type: 'turn', status: 'failed', error: end.error });
 });
 
 for (const [how, make] of [
