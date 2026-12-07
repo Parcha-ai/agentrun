@@ -333,12 +333,15 @@ test("--check: a running runner's heartbeat passes; a name that never ran fails 
 });
 
 test("a SIGTERM during the runner's start (it already claims runs) is its own stop: it closes once the start is done and exits 0, never ended by the signal itself", { timeout: 60_000 }, async (t) => {
-  // One run queued, so the runner holds a claim when the stop comes.
+  // One run queued, so the runner holds a claim when the stop comes. Its model request is held open and never answered,
+  // so the run can't end on its own before the stop hands it back: with no model to reach, it failed at its first request,
+  // sometimes before the signal landed, and the runner had no run to drain.
+  const fake = await fakeAnthropic({ reply: () => ({ hold: new Promise(() => {}), then: { text: "never" } }) });
+  t.after(() => fake.close());
   const dir = await serverData(t, ["run-held"]);
   // A child that runs runnerMain with a start hook: once the runner holds the run, before its stop handlers take over, it
-  // sends itself SIGTERM and waits for the signal to land (a listener of its own hears it beside the runner's), no longer:
-  // a fixed wait let the run reach its model request and fail on its own first, leaving no run to drain. Ended by the
-  // signal, the child never says its code.
+  // sends itself SIGTERM and waits for the signal to land (a listener of its own hears it beside the runner's), no longer.
+  // Ended by the signal, the child never says its code.
   const script = [
     `const { runnerMain } = await import(${JSON.stringify(new URL("../dist/runner/main.js", import.meta.url).href)});`,
     `const held = async (process) => { for (let i = 0; i < 1000 && process.runner.held().length === 0; i++) await new Promise((r) => setTimeout(r, 10)); console.log("held " + process.runner.held().map((c) => c.runId).join(",")); };`,
@@ -346,7 +349,7 @@ test("a SIGTERM during the runner's start (it already claims runs) is its own st
     `console.log("exit " + code);`,
     `process.exit(code);`,
   ].join("\n");
-  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: scratch(t, "agentrun-runner-config-"), TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_SEAL_KEY: SEAL };
+  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: scratch(t, "agentrun-runner-config-"), TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_SEAL_KEY: SEAL, ANTHROPIC_BASE_URL: fake.url, ANTHROPIC_API_KEY: PLANT.ANTHROPIC_API_KEY };
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exiting = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
   // A child a regression keeps alive is ended with the test, its pipes closed.
