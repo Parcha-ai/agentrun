@@ -131,11 +131,11 @@ function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   // The credentials each URL among them, and in every other variable of `env`, writes into itself (urlSeeds).
   const values = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.values(env).map((value) => value ?? "")];
   const inUrls = urlSeeds(values);
-  // The credential-named pairs written into them (pairSeeds: a libpq conninfo's `password=`, a JDBC URL's `;password=`),
-  // and a proxy's password written with no scheme (`user:pw@proxy:3128`). The OTLP exporter's header lists are read in
+  // The credential-named pairs written into them (pairSeeds: every prefix and piece a pair's value might end at), the
+  // exact password a libpq conninfo or a JDBC URL writes, as its driver reads it (writtenPasswords), and a proxy's password written with no scheme (`user:pw@proxy:3128`). The OTLP exporter's header lists are read in
   // their own format, split at their commas first (otlpValues), never as one pair-written value.
   const paired = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.entries(env).filter(([name]) => !OTLP_HEADER_LISTS.has(name)).map(([, value]) => value ?? "")];
-  return [...held, ...named, ...inUrls, ...pairSeeds(paired), ...values.flatMap(schemelessPassword)];
+  return [...held, ...named, ...inUrls, ...pairSeeds(paired), ...paired.flatMap(writtenPasswords), ...values.flatMap(schemelessPassword)];
 }
 
 /** The variables that hold the OTLP exporter's `key=value,key=value` header lists (otlpHeaderValues reads them). */
@@ -149,6 +149,104 @@ const schemelessPassword = (value: string): string[] => {
   const found = SCHEMELESS.exec(value.trim())?.[1];
   return found === undefined ? [] : [found, decoded(found) ?? found];
 };
+
+/** The keywords a libpq conninfo writes a password under. */
+const CONNINFO_PASSWORDS = new Set(["password", "sslpassword"]);
+
+/** libpq's whitespace (isspace in the C locale). */
+const isSpace = (c: string): boolean => c === " " || (c >= "\t" && c <= "\r");
+
+/** Each password a libpq conninfo writes (`host=db user=app password='a b\'c'`), read as libpq reads one: the whole
+ *  value is `keyword = value` pairs apart by whitespace, spaces around the `=` allowed; a value in single quotes runs to
+ *  its closing quote, one without them to the first whitespace, and a backslash in either takes the next character as
+ *  it is. At any length (the short check counts a short one). None when the value is no conninfo whole: a keyword with
+ *  no `=`, a quote never closed, an empty keyword. */
+const conninfoPasswords = (value: string): string[] => {
+  if (!value.includes("=")) return [];
+  const found: string[] = [];
+  let at = 0;
+  const skip = (): void => {
+    while (at < value.length && isSpace(value[at])) at++;
+  };
+  for (skip(); at < value.length; skip()) {
+    const start = at;
+    while (at < value.length && value[at] !== "=" && !isSpace(value[at])) at++;
+    const keyword = value.slice(start, at);
+    skip();
+    if (keyword === "" || value[at] !== "=") return [];
+    at++;
+    skip();
+    const quoted = value[at] === "'";
+    if (quoted) at++;
+    let word = "";
+    for (;;) {
+      if (at >= value.length) {
+        if (quoted) return [];
+        break;
+      }
+      const c = value[at++];
+      if (c === "\\") {
+        if (at < value.length) word += value[at++];
+      } else if (quoted ? c === "'" : isSpace(c)) break;
+      else word += c;
+    }
+    if (CONNINFO_PASSWORDS.has(keyword)) found.push(word);
+  }
+  return found;
+};
+
+/** Each password a JDBC URL writes among the properties after its first `;`
+ *  (`jdbc:sqlserver://db:1433;user=app;password=<pw>;encrypt=true`), read as the drivers that take them read one: a
+ *  property runs to the next `;`, a value in braces to its closing brace (a doubled `}}` inside is one `}`), and its
+ *  name is `password` in any case, spaces around it aside. At any length, as written and without spaces at its ends.
+ *  None for a value that is not a JDBC URL. */
+const jdbcPasswords = (value: string): string[] => {
+  const text = value.trim();
+  if (!/^jdbc:/i.test(text)) return [];
+  const found: string[] = [];
+  for (let at = text.indexOf(";"); at >= 0 && at < text.length; ) {
+    at++;
+    const equals = text.indexOf("=", at);
+    const semicolon = text.indexOf(";", at);
+    if (equals < 0) break;
+    if (semicolon >= 0 && semicolon < equals) {
+      at = semicolon;
+      continue;
+    }
+    const name = text.slice(at, equals).trim().toLowerCase();
+    let word = "";
+    let next: number;
+    if (text.slice(equals + 1).trimStart().startsWith("{")) {
+      let cursor = text.indexOf("{", equals + 1) + 1;
+      for (;;) {
+        if (cursor >= text.length) break;
+        if (text[cursor] === "}") {
+          if (text[cursor + 1] === "}") {
+            word += "}";
+            cursor += 2;
+            continue;
+          }
+          cursor++;
+          break;
+        }
+        word += text[cursor++];
+      }
+      const after = text.indexOf(";", cursor);
+      next = after < 0 ? text.length : after;
+    } else {
+      next = semicolon < 0 ? text.length : semicolon;
+      word = text.slice(equals + 1, next);
+    }
+    if (name === "password") found.push(...new Set([word, word.trim()]));
+    at = next;
+  }
+  return found;
+};
+
+/** The exact password a connection string written into `value` carries, each as its driver reads it: a libpq
+ *  conninfo's (conninfoPasswords) and a JDBC URL's `;password=` (jdbcPasswords). At any length: the held lists floor
+ *  them, and the short check counts a short one (shortSecretNames). */
+const writtenPasswords = (value: string): string[] => [...conninfoPasswords(value), ...jdbcPasswords(value)];
 
 /** The value of each credential-named `name=value` pair written into `values` (credentialPrefixes: after a space, a `;`,
  *  a `&` or the start, as a libpq conninfo or a cookie writes it; pieceValues: one after a `;`, `?`, `#` or `/` too, as a
@@ -178,22 +276,27 @@ const tooShort = (value: string): boolean => {
  *  this process holds it, every other variable of `env` named like a secret (SECRET_NAME), and every variable of `env`
  *  or launcher name that writes a short credential into itself in a form the redactor reads one in (secretsRead): a
  *  URL's password or credential parameter (urlCredentials; a user with no password beside it is a name, not a key; a
- *  password with a raw `#` or `?` in it, read as libpq reads it), its slashes JSON-escaped too, or a scheme-less proxy's
- *  password. Names alone, never a value. A server that more than one caller reaches
+ *  password with a raw `#` or `?` in it, read as libpq reads it), its slashes JSON-escaped too, a scheme-less proxy's
+ *  password, or a libpq conninfo's or a JDBC URL's password (writtenPasswords). Names alone, never a value. A server that more than one caller reaches
  *  does not start with one (server.ts startServe), nor does a runner apart from its server that counts it as serving
  *  others (runner/main.ts runnerServesOthers). */
 export const shortSecretNames = (env: NodeJS.ProcessEnv = process.env): string[] => {
   const urlShort = (value: string): boolean =>
     URL_START.test(value) && urlSpans(value).some(({ start, end }) => urlCredentials(value, start, end, { spans: new Set(), left: QUERY_BUDGET }, "keys", false).some(tooShort));
   // A credential written into a value as one reading gives it whole: a URL's (its slashes JSON-escaped too, as urlSeeds
-  // reads it) and a scheme-less proxy's password (schemelessPassword). A credential-named pair's readings (pairSeeds)
-  // are every prefix and piece its value might end at, so the redactor finds the key whatever ends it; none of them is
-  // known to be the key, so a short one among them says nothing of the key's length, and they are not counted here.
-  const writesShort = (value: string): boolean =>
-    urlShort(value) || (value.includes("\\/") && urlShort(value.replace(/\\\//g, "/"))) || schemelessPassword(value).some(tooShort);
+  // reads it), a scheme-less proxy's password (schemelessPassword), and a libpq conninfo's or a JDBC URL's password as
+  // its driver reads it (writtenPasswords). Any other credential-named pair's readings (pairSeeds) are every prefix and
+  // piece its value might end at, so the redactor finds the key whatever ends it; none of them is known to be the key,
+  // so a short one among them says nothing of the key's length, and they are not counted here. The OTLP header lists
+  // are read in their own format (otlpValues), never as a connection string.
+  const writesShort = (value: string, name = ""): boolean =>
+    urlShort(value) ||
+    (value.includes("\\/") && urlShort(value.replace(/\\\//g, "/"))) ||
+    schemelessPassword(value).some(tooShort) ||
+    (!OTLP_HEADER_LISTS.has(name) && writtenPasswords(value).some(tooShort));
   const launcher = SECRET_NAMES.filter((name) => tooShort(own(name) ?? "") || writesShort(own(name) ?? ""));
   const others = Object.entries(env)
-    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && tooShort(value ?? "")) || writesShort(value ?? "")))
+    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && tooShort(value ?? "")) || writesShort(value ?? "", name)))
     .map(([name]) => name);
   return [...new Set([...launcher, ...others])];
 };

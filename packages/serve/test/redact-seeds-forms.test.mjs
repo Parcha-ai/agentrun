@@ -83,12 +83,61 @@ test("a server that reaches more than one caller refuses to start while a key-na
   }
 });
 
-test("the short-secret check counts no credential pair's reading: each is a prefix or piece the key might end at, not the key, so a full-length key, a long conninfo password and an OTLP header value (the exporter's own cut takes a short one) stop no start", () => {
+/** A conninfo as libpq reads it, with `password` set to `written`. */
+const conninfo = (written) => `host=db.invalid user=app ${"password"}=${written} dbname=app`;
+
+test("a libpq conninfo's password is read as libpq reads it and offered to the runner's redactor alone, at any length: a short one is counted short, and the short check names the variable", () => {
+  const env = { SCRUB_PG_CONNINFO: conninfo("pw1234") };
+  assert.ok(offeredSecrets(env).includes("pw1234"), "the password alone is offered");
+  assert.deepEqual(shortSecretNames(env), ["SCRUB_PG_CONNINFO"]);
+  // libpq's sslpassword (the client key's) the same.
+  assert.deepEqual(shortSecretNames({ SCRUB_PG_CONNINFO: `host=db.invalid sslkey=app.key ${"sslpassword"}=${"pw1234"}` }), ["SCRUB_PG_CONNINFO"]);
+  // A JDBC URL's `;password=` the same, up to its `;`.
+  const jdbc = { SCRUB_JDBC: `jdbc:sqlserver://db.invalid:1433;user=app;${"password"}=${"pw1234"};encrypt=true` };
+  assert.ok(offeredSecrets(jdbc).includes("pw1234"), "the JDBC password alone is offered");
+  assert.deepEqual(shortSecretNames(jdbc), ["SCRUB_JDBC"]);
+  // A sentence that names a password is no conninfo: nothing of it is counted.
+  assert.deepEqual(shortSecretNames({ SCRUB_NOTE: `the docs say ${"password"}=abc is weak` }), []);
+});
+
+test("a server that reaches more than one caller refuses to start while a libpq conninfo writes a password shorter than 8 characters, naming the variable and never its value; one owner's own server on loopback starts", async (t) => {
+  withEnv(t, { SCRUB_PG_CONNINFO: conninfo("pw1234") });
+  await assert.rejects(
+    startServe({ data: await scratch(t), port: 0, token: TOKEN, ...SHARED }).then((server) => server.close()),
+    (error) => error.message.includes("SCRUB_PG_CONNINFO") && /shorter than 8/.test(error.message) && !error.message.includes("pw1234"),
+  );
+  const own = await startServe({ data: await scratch(t), port: 0, token: TOKEN });
+  await own.close();
+});
+
+test("a quoted conninfo password with spaces and an escaped quote is held exactly as libpq reads it, and a JDBC password in braces as the driver reads it: the redactor cuts each whole from what a run prints", () => {
+  // Short: offered exactly, and counted.
+  const short = { SCRUB_PG_CONNINFO: conninfo(`'a b\\'c d'`) };
+  assert.ok(offeredSecrets(short).includes("a b'c d"), "the quoted password is offered exactly");
+  assert.deepEqual(shortSecretNames(short), ["SCRUB_PG_CONNINFO"]);
+  // At the floor: held and cut whole.
+  const cases = [
+    [{ SCRUB_PG_CONNINFO: conninfo(`'pass word\\'s long'`) }, "pass word's long"],
+    [{ SCRUB_PG_CONNINFO: conninfo(`pass\\ word\\'s-long`) }, "pass word's-long"],
+    [{ SCRUB_JDBC: `jdbc:sqlserver://db.invalid;user=app;${"password"}={pass;word}}x-long};encrypt=true` }, "pass;word}x-long"],
+  ];
+  const missing = [];
+  for (const [env, exact] of cases) {
+    for (const [name, list] of [["runnerSecrets", runnerSecrets(env)], ["hostSecrets", hostSecrets(env)]]) if (!list.includes(exact)) missing.push(`${exact} (${name})`);
+    if (secretRedactor(offeredSecrets(env))(`the run printed ${exact} alone`) !== "the run printed [redacted] alone") missing.push(`${exact} (cut)`);
+    assert.deepEqual(shortSecretNames(env), [], exact);
+  }
+  assert.deepEqual(missing, []);
+});
+
+test("the short-secret check counts no other credential pair's reading: each is a prefix or piece the key might end at, not the key, so a full-length key in a URL query, a long conninfo password, a cookie and an OTLP header value (the exporter's own cut takes a short one) stop no start", () => {
   const env = {
     SCRUB_SERVICE_URL: `https://gateway.invalid/v1?${"api_key"}=abc/${canary(33)}`,
     SCRUB_PG_CONNINFO: `host=db.invalid user=app ${"password"}=${canary(34)} dbname=app`,
     SCRUB_COOKIE: `theme=dark; ${"session"}=${canary(35)}; lang=en`,
     OTEL_EXPORTER_OTLP_HEADERS: `x-${"api-key"}=hc${"7"}x1,Content-Type=application/json`,
+    // A header list is read as one, never as a connection string, even with a header named password.
+    OTEL_EXPORTER_OTLP_TRACES_HEADERS: `${"password"}=hc${"7"}x1`,
   };
   assert.deepEqual(shortSecretNames(env), []);
   const held = runnerSecrets(env);
