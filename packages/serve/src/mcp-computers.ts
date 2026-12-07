@@ -15,7 +15,7 @@
 // process's id with a poll line whose waits stay under the 60 s a stock Claude Code cuts a silent tool call at.
 import { ISOLATION_NEEDS } from "@parcha/agentrun-computer";
 import { CALL_GRACE_MS, CALL_MAX_MS } from "./computer-channel.js";
-import { EXEC_TAIL, ExecError, killExec, type ProcessCall, processOf, readExec, type StreamTail, WAIT_MS } from "./computer-exec.js";
+import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS } from "./computers-held.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
@@ -213,6 +213,42 @@ function execParts(rest: string): [string, string, string] {
   return [`exec:${rest}`, rest.slice(0, at), rest.slice(at + 1)];
 }
 
+/** An ended exec's result: its exit, and each stream's last bytes (EXEC_TAIL at most), as text when both streams' are
+ *  UTF-8 from their first whole character, else as base64 of the bytes as they are, each one kept. A tail is cut further
+ *  from its start, the longest first, until the answer fits MAX_TEXT whole (base64 and JSON escapes grow it), and the
+ *  note names the first byte shown of each stream not shown whole. */
+function endedValue(read: ExecRead, processId: string): Json {
+  const names = ["stdout", "stderr"] as const;
+  const asText = names.every((name) => textOf(read[name]) !== undefined);
+  // The last `keep` bytes of a stream's tail, as text from its first whole character.
+  const shownOf = (stream: StreamTail, keep: number): { from: number; bytes: Buffer } => {
+    const start = stream.tail.length - Math.min(keep, stream.tail.length);
+    const bytes = stream.tail.subarray(start);
+    const at = asText ? splitAt(bytes, stream.from + start) : 0;
+    return { from: stream.from + start + at, bytes: bytes.subarray(at) };
+  };
+  const keep = { stdout: read.stdout.tail.length, stderr: read.stderr.tail.length };
+  for (;;) {
+    const shown = { stdout: shownOf(read.stdout, keep.stdout), stderr: shownOf(read.stderr, keep.stderr) };
+    const field = (name: (typeof names)[number]) => shown[name].bytes.toString(asText ? "utf8" : "base64");
+    const left = names.filter((name) => shown[name].from > 0);
+    const value = {
+      process: processId, exitCode: read.exitCode, signal: read.signal,
+      stdout: field("stdout"), stderr: field("stderr"), stdout_bytes: read.stdout.size, stderr_bytes: read.stderr.size, encoding: asText ? "utf8" : "base64",
+      ...(left.length ? { note: `${left.map((name) => `${name} shown from byte ${shown[name].from} of ${read[name].size}`).join(" and ")}: read the rest with computers_call process.read {id: "${processId}", stream, offset}` } : {}),
+    };
+    const over = Buffer.byteLength(JSON.stringify({ ok: true, value })) - MAX_TEXT;
+    if (over <= 0) return value;
+    // The longest as it is written gives up bytes in proportion to what each of its bytes costs written, with room for
+    // the note's longer numbers.
+    const longest = names.reduce((a, b) => (JSON.stringify(value[a]).length >= JSON.stringify(value[b]).length ? a : b));
+    const written = JSON.stringify(value[longest]).length;
+    const bytes = shown[longest].bytes.length;
+    if (bytes === 0) return value;
+    keep[longest] = Math.max(0, bytes - Math.ceil(((over + 64) * bytes) / written));
+  }
+}
+
 /** The `exec:` kind of task (mcp.ts gives it to the Tasks extension). */
 export const EXEC_TASKS: TaskKind = {
   async get(rest, context) {
@@ -221,16 +257,11 @@ export const EXEC_TASKS: TaskKind = {
     // Kept as long as its computer is held: no ttl of its own.
     const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs: null, pollIntervalMs: TASK_POLL_MS };
     if (read.running) {
-      const said = (name: string, stream: StreamTail) => (stream.size === 0 ? `no ${name}` : `${name} (${stream.size} bytes) ends: ${new TextDecoder().decode(stream.tail).trim()}`);
+      // A running stream's end may be a character still being written: shown as near as it reads.
+      const said = (name: string, stream: StreamTail) => (stream.size === 0 ? `no ${name}` : `${name} (${stream.size} bytes) ends: ${(textOf(stream) ?? new TextDecoder().decode(stream.tail)).trim()}`);
       return { ...task, status: "working", statusMessage: `Running for ${Math.round((Date.now() - read.startedAt) / 1000)} s: ${read.argv.join(" ")}. ${said("stdout", read.stdout)}. ${said("stderr", read.stderr)}.` };
     }
-    const cut = (["stdout", "stderr"] as const).filter((name) => read[name].cut);
-    const value = {
-      process: processId, exitCode: read.exitCode, signal: read.signal,
-      stdout: read.stdout.tail.toString("base64"), stderr: read.stderr.tail.toString("base64"), stdout_bytes: read.stdout.size, stderr_bytes: read.stderr.size,
-      ...(cut.length ? { note: `${cut.join(" and ")} shown from its last ${EXEC_TAIL >> 10} KiB: read the rest with computers_call process.read {id: "${processId}", stream, offset}` } : {}),
-    };
-    return { ...task, status: "completed", result: callResult("exec.run", { ok: true, value }) };
+    return { ...task, status: "completed", result: ownResult({ ok: true, value: endedValue(read, processId) }) };
   },
   // A process takes no input here: a response is to no request of its, and is ignored.
   async update(rest, _responses, context) {
@@ -301,7 +332,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each, as text when UTF-8); tasks/cancel kills it. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
+      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
       inputSchema: {
         type: "object", required: ["id", "argv"],
         properties: {
