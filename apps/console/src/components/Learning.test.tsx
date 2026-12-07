@@ -893,6 +893,9 @@ describe("what the next run is given", () => {
       // down from held since, so it does not serve again.
       [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("e".repeat(16), "replaying", "2026-11-03T13:00:00Z"), record("e".repeat(16), "promote", "2026-11-03T14:00:00Z")], null, ""],
       [[promoted, record("f".repeat(16), "hold", "2026-11-03T12:00:00Z", true), record("a".repeat(16), "hold", "2026-11-03T13:00:00Z")], null, ""],
+      // A later revision being checked, or held at its check, replaces nothing: the fast-answer revision still serves.
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("e".repeat(16), "replaying", "2026-11-03T13:00:00Z")], "Fast answer", "each of its first 10 served runs audited"],
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("e".repeat(16), "replaying", "2026-11-03T13:00:00Z"), record("e".repeat(16), "hold", "2026-11-03T14:00:00Z")], "Fast answer", "each of its first 10 served runs audited"],
     ];
     for (const [promotions, word, title] of cases) {
       for (const learning of [{ answer_step_down: true }, { serve_after: 4 }]) {
