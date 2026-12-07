@@ -378,7 +378,8 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
         if (!modern) break;
         return { result: { supportedVersions: PROTOCOL_VERSIONS, capabilities: capabilities(true), instructions, ...CACHED } };
       case "tools/list":
-        return { result: { tools: tools.map(({ run: _run, ...tool }) => tool), ...(modern ? CACHED : {}) } };
+        // What a tool is made of beyond its description (run, keyed, late) is the endpoint's, never sent.
+        return { result: { tools: tools.map(({ run: _run, keyed: _keyed, late: _late, ...tool }) => tool), ...(modern ? CACHED : {}) } };
       case "tools/call": {
         if (!isObject(params) || typeof params.name !== "string") return { error: { code: -32602, message: "tools/call takes {name, arguments}" } };
         const tool = tools.find((t) => t.name === params.name);
