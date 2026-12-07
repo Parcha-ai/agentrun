@@ -13,6 +13,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { stranger } from "./fixtures/stranger.mjs";
 
 const bench = await import("../scripts/learn-bench.mjs");
+const { learningSettingIssue } = await import("../dist/learning-setting.js");
 const { metricsOf, packageOf, readJob, render, SCHEMA } = bench;
 const serve = dirname(dirname(fileURLToPath(import.meta.url)));
 const jobsDir = join(serve, "learn-bench");
@@ -87,6 +88,12 @@ test("the on arm's loop settings: the template's own (its agree_on), then the be
   assert.equal(typeof bench.learningFor, "function", "the bench sets the on arm's loop settings");
   assert.deepEqual(bench.learningFor({ agree_on: ["next_step.action"] }, { learning: {} }), { agree_on: ["next_step.action"], ...bench.LEARNING_DEFAULT });
   assert.deepEqual(bench.learningFor(true, { learning: { serve_after: 8, agree_min: 0.75 } }), { ...bench.LEARNING_DEFAULT, serve_after: 8, agree_min: 0.75 });
+  // compile_after, serve_after's old name, is read as serve_after (never beside it: a 422); under the bench's draft_after
+  // it moves the draft to it (review on #5182).
+  assert.deepEqual(bench.learningFor(true, { learning: { compile_after: 5 } }), { ...bench.LEARNING_DEFAULT, serve_after: 5 });
+  assert.deepEqual(bench.learningFor({ compile_after: 9 }, { learning: {} }), bench.LEARNING_DEFAULT, "the bench's defaults over the template's");
+  assert.deepEqual(bench.learningFor(true, { learning: { compile_after: 2 } }), { ...bench.LEARNING_DEFAULT, serve_after: 2, draft_after: 2 });
+  for (const job of [{ compile_after: 5 }, { compile_after: 2 }]) assert.equal(learningSettingIssue(bench.learningFor(true, { learning: job })), undefined, JSON.stringify(job));
   assert.ok(bench.LEARNING_DEFAULT.draft_after >= 1 && bench.LEARNING_DEFAULT.draft_after <= bench.LEARNING_DEFAULT.serve_after && bench.LEARNING_DEFAULT.serve_after < 10);
 });
 

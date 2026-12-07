@@ -134,6 +134,12 @@ test("the learned_workflow tool offers a draft no record names yet, marked a dra
   const corrected = { id: "save-fix", at: 2_000, by: { run: "run-4" }, files: ["corrections.md"] };
   const stale = learningRowsOf({ saves: [corrected, wrote], versions: [versionOf("answer", text, wrote)] });
   assert.deepEqual(await toolFlowsFor({ store: { learning: stale }, agentId: "a", log() {} }, { learning: LEARNING }, [draft], { reason: "not_promoted" }), []);
+  // A later save that changed only its README (a retire and restore, say) leaves its text dated by the save that wrote it:
+  // still older than the correction, still off the tool (review on #5182).
+  const restored = { id: "save-restore", at: 3_000, by: { person: "owner" }, files: ["workflows/answer/README.md"] };
+  const readme = { ...versionOf("answer", text, restored), body: JSON.stringify({ "workflows/answer/workflow.json": text, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers, restored\n---\n" }) };
+  const relabeled = learningRowsOf({ saves: [restored, corrected, wrote], versions: [readme, versionOf("answer", text, wrote)] });
+  assert.deepEqual(await toolFlowsFor({ store: { learning: relabeled }, agentId: "a", log() {} }, { learning: LEARNING }, [draft], { reason: "not_promoted" }), []);
   // Held at its check: off the tool, as today.
   const held = learningRowsOf({ saves: [wrote], versions: [versionOf("answer", text, wrote)] });
   await recordPromotion(held, "a", { workflow: "answer", digest: workflowDigest(draft), at: new Date().toISOString(), decided: "hold", reason: "held", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 4, agreed: 1, alone: 4 } }, () => true);
