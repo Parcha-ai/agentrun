@@ -53,6 +53,15 @@ async function until(check, what, ms = 60_000) {
 
 const RUN = { agentId: "agt_1", runId: "run_1" };
 
+/** The proxy's peer check enforced for test `t`, where it can be (Linux's /proc): whether it is. */
+function enforcePeers(t) {
+  if (process.platform !== "linux") return false;
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  return true;
+}
+
 test("Claude Code's working directory is in a folder the run's own slot owns (its uid's, under uid isolation) and the same at every claim of the run", () => {
   const host = { data: "/srv/data" };
   const cwd = claudeCwd(host, RUN);
@@ -208,6 +217,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // A runner-only variable in the server's environment: never the CLI's.
   process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
   t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
+  // The proxy refuses the key from any process but the terminals' CLIs (pty-pane-peer.test.mjs): every request the
+  // pinned CLI makes is still answered.
+  const enforced = enforcePeers(t);
   const session = await startClaudeAttach({
     runId: "run-claude-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -350,6 +362,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   await attach({ pty: "new", pick: true }, (text) => text.includes("Pane title") || /Resume|Search/.test(text));
   const picker = session.host.terminals().find((view) => view.id !== third.id);
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
+  if (enforced) assert.deepEqual(lines.filter((line) => /model_proxy\.peer/.test(line)), [], "the proxy refused none of the CLI's own requests");
 });
 
 test("a fresh claim's Claude pane passes the jail's probe: every path the jail is given is there at the probe, the shell prefix's folder too", { skip }, async (t) => {
