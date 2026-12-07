@@ -996,6 +996,37 @@ const checkAt = async (root, base) => {
   await copyScript(root);
   return spawnSync(process.execPath, [join(root, 'scripts/changes.mjs'), '--check', ...(base ? ['--base', base] : [])], { cwd: root, encoding: 'utf8' });
 };
+
+test('--check requires backup advice in the release notes for new runner-breaking Postgres migrations', () => repo(async (root, git) => {
+  const migrations = join(root, 'packages/serve/src/store/postgres/migrations');
+  await mkdir(migrations, { recursive: true });
+  await writeFile(join(root, 'packages/serve/package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
+  await writeFile(join(migrations, '0040_old.sql'), '-- runners: breaking\nSELECT 1;\n');
+  const note = join(root, 'changes/pg-backup.md');
+  const advice = 'Back up your Postgres store before upgrading: this release applies 0042_breaking.sql.';
+  await writeFile(note, fragment('@parcha/agentrun-serve', 'breaking', advice));
+  await commitAll(git, 'install the prior schema and an unrelated draft fragment');
+  const base = (await git('rev-parse', 'HEAD')).stdout.trim();
+
+  await writeFile(join(migrations, '0041_additive.sql'), 'SELECT 1;\n-- runners: breaking\n');
+  await commitAll(git, 'add an additive migration');
+  assert.equal((await checkAt(root, base)).status, 0);
+
+  await writeFile(join(migrations, '0042_breaking.sql'), '-- Change the runner floor.\n\n-- runners: breaking\nSELECT 1;\n');
+  await commitAll(git, 'add a runner-breaking migration');
+  const missing = await checkAt(root, base);
+  assert.equal(missing.status, 1, missing.stdout);
+  assert.ok(missing.stderr.includes(advice), missing.stderr);
+  assert.doesNotMatch(missing.stderr, /004[01]_/);
+
+  await writeFile(note, fragment('@parcha/agentrun-serve', 'fix', `Runner upgrade.\n\n${advice}`));
+  await commitAll(git, 'write the advice outside the breaking notes');
+  assert.equal((await checkAt(root, base)).status, 1);
+  await writeFile(note, fragment('@parcha/agentrun-serve', 'breaking', `Runner upgrade.\n\n${advice}`));
+  await commitAll(git, 'put the advice in the breaking notes');
+  const ready = await checkAt(root, base);
+  assert.equal(ready.status, 0, ready.stderr);
+}));
 /** The kernel changelog `log` committed (the release that folded it), then the fragment re-added: what `--check` says, with and without a base. */
 const reAdded = async (root, git, log, body = keychainText) => {
   await writeFile(join(root, 'packages/run-adapters/CHANGELOG.md'), log);
