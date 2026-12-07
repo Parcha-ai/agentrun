@@ -416,20 +416,24 @@ test("a stop whose end the journal refuses never leaves the run stopped with its
 
 test("a wait on a refused end's release never takes the next claim's try for that release: a claim and its refusal that land between the wait's reads leave it waiting for the release they make", { timeout: LONG_TEST_MS }, async (t) => {
   let holdClaims = null;
+  let atHold = () => {};
   let counted = () => {};
   const { server, clock, now, events } = await runOf(t, {
     onEnd: async () => {
       throw new Error("the journal refused the end (a test's refusal)");
     },
-    onClaim: () => holdClaims,
+    onClaim: () => (holdClaims && atHold(), holdClaims),
     onRetry: (tries) => counted(tries),
   });
   await server.command("run-1", { kind: "stop" });
   await releasedAfter(server, 1);
   // The runner's next claim is held until the read below reads the stop row, and that read waits until the claim's try is
-  // counted: the claim and its refusal land between the read's two reads, as a loaded box made them land in CI.
+  // counted: the claim and its refusal land between the read's two reads, as a loaded box made them land in CI. The clock
+  // moves only once a claim waits at the hold: the runner polls one claim at a time, so none that passed before the hold
+  // can claim on the moved clock ahead of the read.
   let letClaim;
   holdClaims = new Promise((resolve) => (letClaim = resolve));
+  const held = new Promise((resolve) => (atHold = resolve));
   const second = new Promise((resolve) => (counted = (tries) => tries === 2 && resolve()));
   let raced = false;
   const racing = new Proxy(server, {
@@ -444,6 +448,7 @@ test("a wait on a refused end's release never takes the next claim's try for tha
       };
     },
   });
+  await held;
   clock.skewMs += BACKOFF_MS;
   const seen = await releasedAt(racing, 2);
   assert.ok(seen === false || seen.backoffUntil === now() + 2 * BACKOFF_MS, `the release before read as the second try's: ${JSON.stringify(seen)}`);
