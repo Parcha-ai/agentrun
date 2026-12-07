@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { importBranch, openImport } from './release-website.mjs';
+import { importBranch, importTag, openImport } from './release-website.mjs';
 
 const exec = promisify(execFile);
 const git = (cwd, ...args) => exec('git', ['-c', 'gc.auto=0', ...args], { cwd }).then(out => out.stdout.trim());
@@ -43,7 +43,13 @@ function github(routes) {
   return { calls, fetchImpl };
 }
 
-const open = '/repos/Parcha-ai/agentrun-website/pulls?head=Parcha-ai%3Arelease%2Fv0.1.0-beta.44-content&state=open';
+const open = '/repos/Parcha-ai/agentrun-website/pulls?state=open&base=main&per_page=100&page=1';
+const bot = 'agentrun-website-import[bot]';
+/** An open pull request as GitHub lists it: an import of `tag` unless `ref` says otherwise. */
+const pull = (number, tag, { user = bot, ref = `release/${tag}-content`, repo = 'Parcha-ai/agentrun-website' } = {}) => ({
+  number, html_url: `https://github.com/Parcha-ai/agentrun-website/pull/${number}`, user: { login: user }, head: { ref, repo: { full_name: repo } }, base: { ref: 'main' },
+});
+const commit = (author, committer = author) => ({ author: { login: author }, committer: { login: committer } });
 const routes = (more = {}) => ({
   [`GET ${open}`]: [200, []],
   'GET /users/agentrun-website-import%5Bbot%5D': [200, { id: 4242, login: 'agentrun-website-import[bot]' }],
@@ -56,6 +62,14 @@ test('the import\'s branch is named for the tag', () => {
   assert.equal(importBranch('v0.1.0-beta.44'), 'release/v0.1.0-beta.44-content');
   assert.throws(() => importBranch('main'), /not a release tag/);
   assert.throws(() => importBranch('v0.1.0-beta.44; rm'), /not a release tag/);
+});
+
+test('an open pull request is an import when it is release/<tag>-content in the website itself, against main', () => {
+  assert.equal(importTag(pull(1, 'v0.1.0-beta.9')), 'v0.1.0-beta.9');
+  assert.equal(importTag(pull(1, 'v0.1.0-beta.9', { ref: 'release/main-content' })), undefined);
+  assert.equal(importTag(pull(1, 'v0.1.0-beta.9', { ref: 'fix/release/v0.1.0-beta.9-content' })), undefined);
+  assert.equal(importTag(pull(1, 'v0.1.0-beta.9', { repo: 'someone/agentrun-website' })), undefined, 'not from a fork');
+  assert.equal(importTag({ ...pull(1, 'v0.1.0-beta.9'), base: { ref: 'next' } }), undefined);
 });
 
 test('a website that already has the tag (nothing changed) is a notice, and nothing is pushed or opened', async (t) => {
@@ -101,9 +115,9 @@ test('a re-run is a notice: the branch exists already, or a pull request for it 
   assert.equal(await git(origin, 'rev-parse', 'refs/heads/release/v0.1.0-beta.44-content'), before, 'the branch is not moved');
 
   const { work: other } = await website(t, async work => writeFile(join(work, 'release.json'), '{"tag":"v0.1.0-beta.44"}\n'));
-  const pull = github(routes({ [`GET ${open}`]: [200, [{ html_url: 'https://github.com/Parcha-ai/agentrun-website/pull/69' }]] }));
-  assert.equal(await run(other, pull.fetchImpl), '::notice::website import skipped: https://github.com/Parcha-ai/agentrun-website/pull/69 is open for it already');
-  assert.ok(!pull.calls.some(call => call.method === 'POST'));
+  const again = github(routes({ [`GET ${open}`]: [200, [pull(69, tag, { user: 'someone' })]] }));
+  assert.equal(await run(other, again.fetchImpl), '::notice::website import skipped: https://github.com/Parcha-ai/agentrun-website/pull/69 is open for it already');
+  assert.ok(!again.calls.some(call => call.method !== 'GET'));
 });
 
 test('a failed write is said with GitHub\'s answer', async (t) => {
@@ -112,4 +126,117 @@ test('a failed write is said with GitHub\'s answer', async (t) => {
   await assert.rejects(run(work, fake.fetchImpl), /GitHub answered 422 to the pull request: Validation Failed/);
   assert.equal(fake.calls.filter(call => call.method === 'POST').length, 1, 'sent once');
   assert.equal(JSON.parse(await readFile(join(work, 'release.json'), 'utf8')).tag, 'v0.1.0-beta.44');
+});
+
+/** A website whose import of `tag` changed its tree, and whose main records `main` (content/release.json) when given. */
+const changed = (t, main) => website(t, async (work, origin) => {
+  if (main) {
+    await mkdir(join(work, 'content'), { recursive: true });
+    await writeFile(join(work, 'content', 'release.json'), JSON.stringify({ tag: main }));
+    await git(work, 'add', '-A');
+    await git(work, '-c', 'user.name=someone', '-c', 'user.email=someone@example.com', 'commit', '-q', '-m', 'release');
+    await git(work, 'push', '-q', origin, 'main');
+    await writeFile(join(work, 'content', 'release.json'), JSON.stringify({ tag }));
+  }
+  await writeFile(join(work, 'release.json'), `{"tag":"${tag}"}\n`);
+});
+
+test('a release older than the one on the website\'s main opens nothing: a late run never takes the docs back', async (t) => {
+  const { work, origin } = await changed(t, 'v0.1.0-beta.45');
+  const fake = github(routes());
+  assert.equal(await run(work, fake.fetchImpl), '::notice::website import skipped: the website\'s main has the newer v0.1.0-beta.45');
+  assert.deepEqual(fake.calls, []);
+  assert.equal(await git(origin, 'branch', '--list', 'release/*'), '');
+
+  const { work: same } = await changed(t, 'v0.1.0-beta.43');
+  const opened = github(routes());
+  assert.match(await run(same, opened.fetchImpl), /^Opened /, 'an older main imports as before');
+});
+
+test('a release older than an import the bot has open opens nothing', async (t) => {
+  const { work, origin } = await changed(t);
+  const fake = github(routes({ [`GET ${open}`]: [200, [pull(71, 'v0.1.0-beta.46'), pull(72, 'v0.1.0-beta.45'), pull(73, 'v0.1.0-beta.50', { user: 'someone' })]] }));
+  assert.equal(await run(work, fake.fetchImpl), '::notice::website import skipped: https://github.com/Parcha-ai/agentrun-website/pull/71 imports the newer v0.1.0-beta.46');
+  assert.ok(!fake.calls.some(call => call.method !== 'GET'));
+  assert.equal(await git(origin, 'branch', '--list', 'release/*'), '');
+});
+
+test('once the import is open, the bot\'s older imports are closed as superseded; anyone else\'s, and any holding someone else\'s commit, stay open', async (t) => {
+  const { work } = await changed(t);
+  const pulls = [
+    pull(60, 'v0.1.0-beta.42'),
+    pull(61, 'v0.1.0-beta.9'),
+    pull(62, 'v0.1.0-beta.43'),
+    pull(63, 'v0.1.0-beta.41', { user: 'someone' }),
+    pull(64, 'v0.1.0-beta.40', { ref: 'docs/typo' }),
+  ];
+  const fake = github(routes({
+    [`GET ${open}`]: [200, pulls],
+    'GET /repos/Parcha-ai/agentrun-website/pulls/60/commits?per_page=100': [200, [commit(bot)]],
+    'GET /repos/Parcha-ai/agentrun-website/pulls/61/commits?per_page=100': [200, [commit(bot), commit(bot)]],
+    'GET /repos/Parcha-ai/agentrun-website/pulls/62/commits?per_page=100': [200, [commit(bot), commit('sam-franchesko[bot]')]],
+    'POST /repos/Parcha-ai/agentrun-website/issues/60/comments': [201, {}],
+    'POST /repos/Parcha-ai/agentrun-website/issues/61/comments': [201, {}],
+    'PATCH /repos/Parcha-ai/agentrun-website/pulls/60': [200, { state: 'closed' }],
+    'PATCH /repos/Parcha-ai/agentrun-website/pulls/61': [200, { state: 'closed' }],
+  }));
+  assert.equal(await run(work, fake.fetchImpl), [
+    `Opened https://github.com/Parcha-ai/agentrun-website/pull/70: content: import AgentRun ${tag}`,
+    'Closed https://github.com/Parcha-ai/agentrun-website/pull/61 (v0.1.0-beta.9): superseded',
+    'Closed https://github.com/Parcha-ai/agentrun-website/pull/60 (v0.1.0-beta.42): superseded',
+    '::notice::https://github.com/Parcha-ai/agentrun-website/pull/62 imports the older v0.1.0-beta.43 but holds commits from someone else, so it is left open: carry its fix forward, then close it',
+  ].join('\n'));
+  const writes = fake.calls.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`);
+  assert.deepEqual(writes, [
+    'POST /repos/Parcha-ai/agentrun-website/pulls',
+    'POST /repos/Parcha-ai/agentrun-website/issues/61/comments',
+    'PATCH /repos/Parcha-ai/agentrun-website/pulls/61',
+    'POST /repos/Parcha-ai/agentrun-website/issues/60/comments',
+    'PATCH /repos/Parcha-ai/agentrun-website/pulls/60',
+  ], 'the comment before the close, and nothing sent to #62, #63 or #64');
+  const comment = fake.calls.find(call => call.path.endsWith('/issues/60/comments'));
+  assert.match(comment.body.body, /^Superseded by #70, which imports AgentRun v0\.1\.0-beta\.44\./);
+  assert.deepEqual(fake.calls.find(call => call.method === 'PATCH').body, { state: 'closed' });
+  assert.ok(fake.calls.every(call => call.auth === 'Bearer app-token' || call.method === 'GET'));
+});
+
+test('a failed close is a warning, the next one is still tried, and a re-run closes what is left', async (t) => {
+  const { work } = await changed(t);
+  const failing = github(routes({
+    [`GET ${open}`]: [200, [pull(60, 'v0.1.0-beta.42'), pull(61, 'v0.1.0-beta.43')]],
+    'GET /repos/Parcha-ai/agentrun-website/pulls/60/commits?per_page=100': [200, [commit(bot)]],
+    'GET /repos/Parcha-ai/agentrun-website/pulls/61/commits?per_page=100': [200, [commit(bot)]],
+    'POST /repos/Parcha-ai/agentrun-website/issues/60/comments': [403, { message: 'Resource not accessible by integration' }],
+    'POST /repos/Parcha-ai/agentrun-website/issues/61/comments': [201, {}],
+    'PATCH /repos/Parcha-ai/agentrun-website/pulls/61': [200, { state: 'closed' }],
+  }));
+  assert.equal(await run(work, failing.fetchImpl), [
+    `Opened https://github.com/Parcha-ai/agentrun-website/pull/70: content: import AgentRun ${tag}`,
+    '::warning::https://github.com/Parcha-ai/agentrun-website/pull/60 (v0.1.0-beta.42) was not closed: GitHub answered 403 to the comment on #60: Resource not accessible by integration',
+    'Closed https://github.com/Parcha-ai/agentrun-website/pull/61 (v0.1.0-beta.43): superseded',
+  ].join('\n'));
+  assert.ok(!failing.calls.some(call => call.path === '/repos/Parcha-ai/agentrun-website/pulls/60' && call.method === 'PATCH'), 'not closed without its comment');
+
+  const { work: rerun } = await changed(t);
+  const again = github(routes({
+    [`GET ${open}`]: [200, [pull(70, tag), pull(60, 'v0.1.0-beta.42')]],
+    'GET /repos/Parcha-ai/agentrun-website/pulls/60/commits?per_page=100': [200, [commit(bot)]],
+    'POST /repos/Parcha-ai/agentrun-website/issues/60/comments': [201, {}],
+    'PATCH /repos/Parcha-ai/agentrun-website/pulls/60': [200, { state: 'closed' }],
+  }));
+  assert.equal(await run(rerun, again.fetchImpl), [
+    '::notice::website import skipped: https://github.com/Parcha-ai/agentrun-website/pull/70 is open for it already',
+    'Closed https://github.com/Parcha-ai/agentrun-website/pull/60 (v0.1.0-beta.42): superseded',
+  ].join('\n'));
+  assert.ok(!again.calls.some(call => call.path === '/repos/Parcha-ai/agentrun-website/pulls' && call.method === 'POST'), 'no second pull request');
+});
+
+test('every open pull request is read, a page at a time', async (t) => {
+  const { work } = await changed(t);
+  const filler = Array.from({ length: 100 }, (_, i) => pull(100 + i, 'v0.1.0-beta.1', { ref: `feature/${i}` }));
+  const fake = github(routes({
+    [`GET ${open}`]: [200, filler],
+    'GET /repos/Parcha-ai/agentrun-website/pulls?state=open&base=main&per_page=100&page=2': [200, [pull(71, 'v0.1.0-beta.46')]],
+  }));
+  assert.equal(await run(work, fake.fetchImpl), '::notice::website import skipped: https://github.com/Parcha-ai/agentrun-website/pull/71 imports the newer v0.1.0-beta.46');
 });
