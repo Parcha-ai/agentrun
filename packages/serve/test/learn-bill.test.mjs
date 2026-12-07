@@ -582,3 +582,34 @@ test("money rule: an audit's shadow is on the served run's bill, never on the mo
   assert.equal(cost.bill.booked_usd, 3 + 10 * 0.85 + 2, "the booked total: by hand, the served runs and both shadows");
   assert.equal((await runAllInOverStore(store, "two-draws-served-3")).shadow_usd, 1, "GET /runs/{id} keeps the shadow on the run it audits");
 });
+
+test("money rule: a check the served run started on its own model key is on its bill, never on the money rule's served side, so its replays don't stop a workflow that still saves", async (t) => {
+  const clock = { now: Date.parse(at(0)) };
+  const { store } = await storeOn(t, { clock });
+  await store.agents.create({ id: "checked", name: "Learns" }, { id: "rev-checked", kind: "agentic", body: { instructions: "Go.", learning: true } });
+  let minute = 0;
+  const end = async (id, cost, metrics, { body = LEARNS, round } = {}) => {
+    clock.now = Date.parse(at((minute += 1)));
+    await store.runs.create({ id, agentId: "checked", revisionId: "rev-checked" }, { body });
+    const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+    await store.runs.update(claim, { state: "ended", costUsd: cost, metrics }, round ? { also: [{ table: "learning_proposals", row: { turn: {}, proposal: round } }] } : undefined);
+  };
+  const SERVED_C = { path: "workflow", workflow: "answer", workflow_digest: C };
+  // A replay of B's check on an earlier input, paid on the served run's own key (`replay.paid_by`): its cost is that run's.
+  const replay = (id, paidBy) => end(id, 0.8, { path: "replay", workflow: "answer", workflow_digest: B, replay: { of: "hand-1", paid_by: paidBy, outcome: "answered" } }, { body: { ...LEARNS, replay: { of: "hand-1", workflow: "answer", digest: B, paid_by: paidBy } } });
+  for (let i = 1; i <= 3; i++) await end(`hand-${i}`, 1, { path: "agent" });
+  // 10 served runs at $0.85 (job $0.80, look-back $0.05: 85% of by hand); served-4's round started a check of B on its
+  // own key, two replays at $0.80 each: $1.60 on its bill, enough to put the served mean at $1.01 were it counted.
+  for (let i = 1; i <= 10; i++) {
+    await end(`served-${i}`, 0.85, SERVED_C, { round: kept({ job: 0.8, look: 0.05, error: "no draft" }) });
+    if (i === 4) for (const id of ["replay-a", "replay-b"]) await replay(id, "served-4");
+  }
+  const cost = await agentCostOverStore(store, "checked");
+  const [one] = cost.workflows;
+  assert.deepEqual([one.workflow, one.served, one.by_hand, one.state, one.reason], ["answer", { runs: 10, mean_usd: 0.85 }, { runs: 3, mean_usd: 1 }, "serving", null], "served is the job and its look-back: the check's replays are left out");
+  assert.equal((await costStopOverStore(store, "checked"))("answer", C), false, "a launch's read serves it too");
+  // The check stays on the bill: the run that paid for it carries its replays.
+  const paid = cost.runs.find((run) => run.run_id === "served-4");
+  assert.deepEqual([paid.cost_usd, paid.check_usd, paid.total_usd], [0.8, 1.6, 2.45], "its job, and the look-back with the check's replays in its all-in");
+  assert.equal((await runAllInOverStore(store, "served-4")).check_usd, 1.6, "GET /runs/{id} keeps the check on the run that paid for it");
+});
