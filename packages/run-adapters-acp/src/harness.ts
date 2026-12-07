@@ -47,8 +47,10 @@ export const PROMPT_STREAM = "acp.prompt";
  *  folder's setgid bit, a umask of 002, a host that lays a run's folders group-writable) is made this user's alone
  *  (0700) through the same descriptor, then held to the same check. Nothing another user put in it while it was
  *  writable is kept: every folder the agent is given in it (its work, home and temporary folders) is removed and made
- *  again after this check, and nothing else in it is read. `uid`: this process's (a parameter for tests). */
-export function privateSessionDir(base: string, uid: number | undefined = process.getuid?.()): string | undefined {
+ *  again after this check, and nothing else in it is read. Every look after the open is through the one descriptor,
+ *  never the name again. `uid`: this process's effective uid; `fchmod`: the call that changes its mode (both parameters
+ *  for tests: another owner, a change the kernel refuses). */
+export function privateSessionDir(base: string, uid: number | undefined = process.geteuid?.(), fchmod: (fd: number, mode: number) => void = fchmodSync): string | undefined {
   let fd: number;
   try {
     fd = openSync(base, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
@@ -61,7 +63,7 @@ export function privateSessionDir(base: string, uid: number | undefined = proces
     if (uid !== undefined && st.uid !== uid) return "another user's";
     if ((st.mode & 0o077) !== 0) {
       try {
-        fchmodSync(fd, 0o700);
+        fchmod(fd, 0o700);
         st = fstatSync(fd);
       } catch {
         return "writable by others";
