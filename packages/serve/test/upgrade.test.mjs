@@ -150,7 +150,7 @@ const lineWith = (err, words) => {
 // earlier version's ~/.agentrun stops this one. The refusal gives the old folder moved aside whole, then the command the
 // person ran on a new, empty folder (one not there yet); it never says to delete it.
 test("started by npx @parcha/agentrun on an earlier version's data, the refusal names moving the old folder aside, then the command on a new folder", { timeout: 20_000 }, async (t) => {
-  const data = join(await scratch(t), ".agentrun");
+  const data = join(await scratch(t), "delete", "rm", ".agentrun");
   await oldHome(data, "old");
   await mkdir(`${data}-new`, { recursive: true });
   await mkdir(`${data}-earlier`, { recursive: true });
