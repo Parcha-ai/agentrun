@@ -137,6 +137,10 @@ test('a holder with a changed layout on the next scan is refused', async (t) => 
   assert.equal(verdict.ok, false);
   assert.equal(verdict.step, 'pid-chain');
   assert.equal(verdict.rescans, 1);
+});
+
+test('a refused holder records the checks made during the scan', async (t) => {
+  const verdict = await checked(t, 'restart-on-rescan');
   assert.deepEqual(verdict.childChecks, [{
     pid: CHILD, start: '200', imageEqual: true, layoutReadable: true, layoutEqual: false,
     cmdlineBytes: 'fixture parent\0'.length, allCloseOnExec: true, userNs: true, kept: true,
