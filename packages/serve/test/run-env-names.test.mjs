@@ -168,7 +168,6 @@ const NOT_FOR_RUN = {
   AGENTRUN_VIEWER_FD: "the live viewer's descriptor: childEnv sets it for the run (browser-live.ts VIEWER_FD_ENV), never from the runner's",
   AGENTRUN_PANE_BRIDGE: "a pane's tool bridge: its driver sets it for the pane's own process (pane-bridge.ts), never from the runner's",
   AGENTRUN_PANE_RUNNER_CWD: "a pane's working folder: its driver sets it for the pane's own process (claude-attach.ts, agy-attach.ts), never from the runner's",
-  AGENTRUN_MCP_COMPUTERS: "the server's MCP endpoint's computer tools (cli.ts, mcp-computers.ts): env-switch.ts, which a run's code loads, only names it",
   AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
   AGENTRUN_STORE_POOL_SIZE: "the store's own: run-env.ts runEnv keeps every AGENTRUN_STORE_* to the runner (RUNNER_ONLY) before childEnv",
   AGENTRUN_STORE_SCHEMA: "as AGENTRUN_STORE_POOL_SIZE",
