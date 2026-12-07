@@ -31,6 +31,8 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
   const epoch = await endedRun(store, { browser: true });
   const sealKey = randomBytes(32);
   await putSealedKey(store, sealKey, "KERNEL_API_KEY", KEY);
+  await putSealedKey(store, sealKey, "BROWSERBASE_API_KEY", KEY);
+  await putSealedKey(store, sealKey, "BROWSERBASE_PROJECT_ID", "fixture-project");
   await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, KEY);
   await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   await writeKept(store.settings, RUN, { provider: "e2b", id: "kept", name: "kept", kind: "desktop", epoch, until: clock.now + 1000, folder: "archil", disk: DISK });
@@ -53,6 +55,7 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
   const browserDeletes = [];
   const planeVendor = async (vendor, env) => {
     assert.equal(env.KERNEL_API_KEY, KEY);
+    if (vendor === "browserbase") throw new Error(`Plane factory refused for ${KEY}.`);
     return {
       id: vendor,
       capabilities: () => ({}),
@@ -64,7 +67,8 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
   const logs = [];
   const { runs, agents, settings, computerLedger, sealedKeys } = store;
   const computerIntervals = { ended: async (provider, id) => void intervalsEnded.push([provider, id]) };
-  const end = runEndComputers({ store: { runs, agents, settings, computerLedger, sealedKeys, computerIntervals }, computers: optionsFor(computer), env: {}, sealKey, mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch }, planeVendor, log: (line) => logs.push(line), retryMs: 0 });
+  const cleanupStore = { runs, agents, settings, computerLedger, sealedKeys, computerIntervals };
+  const end = runEndComputers({ store: cleanupStore, computers: optionsFor(computer), env: {}, sealKey, mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch }, planeVendor, log: (line) => logs.push(line), retryMs: 0 });
   await end({ runId: RUN, epoch });
   assert.deepEqual(deletes, ["kept", "old", "old"], "retry by code despite the messages");
   assert.deepEqual(browserDeletes, ["browser"]);
@@ -78,8 +82,23 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
     `run ${RUN} is over, but its computers could not be let go: on e2b, the release of run "${RUN}"'s computers below epoch ${epoch + 1} is incomplete: it released none, and could not release old (epoch ${epoch}): Try again for [redacted].`,
   ]));
   await t.test("plane release", () => assert.deepEqual(logs.filter((line) => line.includes("browser sessions on")), [
+    `run ${RUN} is over, but its browser sessions on browserbase could not be let go: Plane factory refused for [redacted].`,
     `run ${RUN} is over, but its browser sessions on kernel could not be let go: the release of run "${RUN}"'s computers below epoch ${epoch + 1} is incomplete: it released none, and could not release browser (epoch ${epoch}): Plane refused for [redacted].`,
   ]));
+  await t.test("computer construction throws before the release", async (t) => {
+    const timeoutMs = 12_345;
+    const cut = new AbortController();
+    const timeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, "timeout", (ms) => ms === timeoutMs ? cut.signal : timeout(ms));
+    const computers = optionsFor(computer);
+    computers.providers.e2b = async () => {
+      setImmediate(() => cut.abort());
+      throw new Error(`Computer factory refused for ${KEY}.`);
+    };
+    const said = [];
+    await runEndComputers({ store: cleanupStore, computers, log: (line) => said.push(line), timeoutMs })({ runId: RUN, epoch });
+    assert.deepEqual(said, [`run ${RUN} is over, but its computers could not be let go: Computer factory refused for [redacted]. (asked until its bound)`]);
+  });
 });
 
 test("janitor log redaction preserves the typed outcome and raw repeat decisions", { timeout: 30_000 }, async (t) => {
