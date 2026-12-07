@@ -3,7 +3,10 @@
 // for all of them. A claim another runner took is answered Fenced on its own; the others renew in the same transaction.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { Fenced, openPostgresStore } from "../dist/store/index.js";
+import { until } from "./runner-support.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { client, farLink, postgresOnly, schemaOf } from "./store-target.mjs";
 
@@ -101,6 +104,42 @@ test("renewMany renews the other claims while a run row is locked", postgresOnly
   const [renewed] = await runner.store.renewMany([held], { leaseMs: 30_000 });
   assert.equal(renewed.kind, "renewed", "the next batch renews the unlocked row");
   assert.equal(renewed.until, clock.now + 30_000);
+});
+
+test("a journaled run renews across short commits on consecutive ticks", postgresOnly("concurrent journal commits"), async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  const { store: runner } = await storeOn(t, { file, clock, role: "runner" });
+  for (const id of ["chatty", "peer"]) await queued(store, id);
+  const chatty = await runner.claim("chatty", "runner-a");
+  const peer = await runner.claim("peer", "runner-a");
+  const journal = runner.journal(chatty);
+  const writer = await client(schemaOf(file));
+  try {
+    await writer.query(`CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(73190); RETURN NEW; END $$;
+      CREATE TRIGGER hold_commit AFTER UPDATE OF list_mark ON runs
+      FOR EACH ROW EXECUTE FUNCTION hold_commit()`);
+    const { rows: [{ pid }] } = await writer.query("SELECT pg_backend_pid() AS pid");
+    for (let tick = 1; tick <= 4; tick++) {
+      const id = await journal.mintId();
+      const entry = { type: "entry", value: { id, conversationId: 1, kind: "message" } };
+      await writer.query("SELECT pg_advisory_lock(73190)");
+      const commit = commitWrites(journal, tick === 1 ? [{ type: "conversation", value: { id: 1 } }, entry] : [entry], BACKGROUND_CONTEXT);
+      commit.catch(() => undefined);
+      await until(async () => (await writer.query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", [pid])).rowCount, "the journal holds the run row");
+      clock.now += 10_000;
+      const untilAt = clock.now + 30_000;
+      const batch = runner.renewMany([chatty, peer], { leaseMs: 30_000 });
+      batch.catch(() => undefined);
+      await until(async () => (await store.runs.get(peer.runId)).claimedUntil === untilAt, "the unlocked peer renews before the commit");
+      await writer.query("SELECT pg_advisory_unlock(73190)");
+      await commit;
+      assert.deepEqual((await batch).map(({ kind, until }) => [kind, until]), [["renewed", untilAt], ["renewed", untilAt]], `tick ${tick}: both leases move`);
+      assert.equal((await store.runs.get(chatty.runId)).epoch, chatty.epoch);
+    }
+  } finally {
+    await writer.end();
+  }
 });
 
 // SQLite bounds how deep one statement's expression may be (1,000). A renew whose statement grew with its batch failed at
