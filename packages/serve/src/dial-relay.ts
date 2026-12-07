@@ -10,8 +10,8 @@
 // presence: runner/presence.ts), which the presence renews; its incarnation is the presence's, one per runner process.
 // The server's attach upgrade looks a token up, sees another runner owns it, and opens a socket to that
 // runner's listener (computer-attach.ts relayDial) with the proxy's proofs (live-reach.ts relayProofHeaders): signed with
-// the server's Ed25519 key, which a runner with the public key alone checks, and an HMAC under the seal key for a runner
-// without it.
+// the server's Ed25519 or ML-DSA-65 key, which a runner with the public keys alone checks, and an HMAC under the seal key
+// for a runner without them.
 // The listener answers nothing without a good, fresh proof it has not taken before, for this token, this runner and
 // this incarnation, on loopback too, and its attach routes take only a token whose row names this runner and
 // incarnation. A paired box's token, which never expires, reaches it as its SHA-256 alone (live-reach.ts
@@ -205,7 +205,7 @@ export async function startRunnerRelay(options: RunnerRelayOptions): Promise<Run
     },
     ...(options.timing ? { timing: options.timing } : {}),
   });
-  // The server's public key where this runner has it (AGENTRUN_RELAY_PUBLIC_KEY), and then no HMAC proof: else the HMAC
+  // The server's public keys where this runner has them (AGENTRUN_RELAY_PUBLIC_KEY), and then no HMAC proof: else the HMAC
   // under the seal key, as a runner older than the signed proofs checks it.
   const proven = relayProofs(relayCheckOf(options.env, options.sealKey), now);
   const deny = (socket: Duplex, status: string, words = "", headers: Record<string, string> = {}) => {

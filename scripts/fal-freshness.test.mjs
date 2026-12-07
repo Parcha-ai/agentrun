@@ -166,7 +166,7 @@ test('the report: what is listed keeps the issue open, a check not configured is
   assert.match(listed.text, /refused under a cap until its rate is decided: `fal-ai\/veo3\.1\/ultra`\./);
   assert.match(listed.text, /Refused as whole families, by decision: `ideogram\/v4` \(2\)\./);
   assert.match(listed.text, /3 image, video or audio models/);
-  assert.match(listed.text, /Not checked \(no FAL_KEY\)\./);
+  assert.match(listed.text, /Skipped \(no FAL_KEY\)\./);
   assert.match(listed.text, /fal lists 3 image, video and audio models that the table does not name/);
   assert.doesNotMatch(listed.text, /fal prices/);
 
@@ -200,4 +200,26 @@ test('the issue: opened or rewritten while anything is listed or a check failed,
   assert.equal(failed.action, 'update', 'a failed check never closes it');
   assert.match(failed.body, /could not finish/);
   assert.match(issuePlan({ behind: true, failed: true, text: 't', runUrl }).body, /More may be listed once they pass\./);
+});
+
+test('with FAL_KEY set, the script runs the price check: serve, which it imports, takes secret-named variables out of the environment', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'fal-freshness-'));
+  const catalog = join(dir, 'catalog.json');
+  writeFileSync(catalog, JSON.stringify({ read_at: '2026-12-07T06:41:00.000Z', models: [{ id: 'fal-ai/flux/schnell', category: 'text-to-image' }] }));
+  // fal's pricing API, faked in the child before the script loads: it says whether a key was sent, never the key.
+  const fake = `globalThis.fetch = async (url, init) => { if (String(url).startsWith(${JSON.stringify(FAL_PRICING)})) process.stderr.write('pricing asked, keyed: ' + /^Key ./.test(init?.headers?.authorization ?? '') + '\\n'); return new Response(JSON.stringify({ prices: [], has_more: false }), { status: 200, headers: { 'content-type': 'application/json' } }); };`;
+  const run = (env) => spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(fake)}`, new URL('./fal-freshness.mjs', import.meta.url).pathname, '--catalog', catalog], { encoding: 'utf8', env: { PATH: process.env.PATH, ...env } });
+  const keyed = run({ FAL_KEY: 'fal-test-key' });
+  assert.equal(keyed.status, 0, keyed.stderr);
+  assert.match(keyed.stderr, /pricing asked, keyed: true/);
+  assert.doesNotMatch(keyed.stdout, /Skipped \(no FAL_KEY\)/);
+  assert.ok(!keyed.stdout.includes('fal-test-key') && !keyed.stderr.includes('fal-test-key'), 'the key is never printed');
+  const bare = run({});
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.match(bare.stdout, /Skipped \(no FAL_KEY\)\./);
+  assert.doesNotMatch(bare.stderr, /pricing asked/);
 });

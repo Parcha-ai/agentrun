@@ -1,19 +1,13 @@
-// Red 1, the lead's repro from #1933's read: two commits stored in ONE storage call mixed their steps in the
-// old live adapter (run_end before the answer, a duplicate message_start, a fake 'interrupted' row). The live view reads the
-// store commit by commit (journal.commitsAfter), each commit's own writes, so a group commit streams as its commits in
-// their own order.
-//
-// Made deterministic: a real pi run's storage calls are recorded as pi made them, then stored again in a second run's
-// journal with every two calls merged into ONE storage call (pi's group commit, each batch its own commit). The second
-// run's stream must be the first run's: the same events, in the same order.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { collect, liveWorld, RUN, settled, shape, until } from "./live-support.mjs";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { liveWorld, RUN, SCRIPT } from "./live-support.mjs";
 
-const { watchRun } = await import("../dist/live/stream.js");
+const deps = { serverSecrets: () => [], sealKey: undefined, keyEnv: () => ({}) };
 
-/** Passes the run's storage calls through, keeping a copy of each call's batches. */
+/** Record the batches Pi wrote so the same run can be replayed with a different grouping. */
 function recording(calls) {
   return (journal) =>
     new Proxy(journal, {
@@ -29,39 +23,42 @@ function recording(calls) {
     });
 }
 
-test("commits stored together in one storage call stream as their own commits, in order: no run_end before the answer, no message started twice, no interrupted call", async (t) => {
-  const script = [{ call: "read" }, { say: "done" }];
-  // The first run, as pi stores it, one storage call at a time; its stream is the reference.
+test("the first timeline read after a fast tool shows its call and result in order, with or without grouped commits", { timeout: 40_000 }, async (t) => {
   const first = await liveWorld(t);
-  const firstStream = await watchRun(first.server, RUN, { pollMs: 20 });
-  t.after(() => firstStream.stop());
-  const expected = collect(firstStream);
   const calls = [];
-  await first.run(script, { journal: recording(calls) });
-  await first.ended("ended");
-  await until(() => settled(expected.types()), "the first run's stream to its end");
+  await first.run(SCRIPT, { journal: recording(calls) });
+  const ended = await first.ended("ended");
 
-  // The same commits in a second run's journal, every two storage calls stored as one.
   const second = await liveWorld(t);
-  const secondStream = await watchRun(second.server, RUN, { pollMs: 20 });
-  t.after(() => secondStream.stop());
-  const got = collect(secondStream);
   const claim = await second.server.claim(RUN, "replayer", { leaseMs: 60_000 });
+  assert.ok(claim);
   const journal = second.server.journal(claim);
   let grouped = 0;
   for (let at = 0; at < calls.length; at += 2) {
     const batches = [...calls[at], ...(calls[at + 1] ?? [])];
-    if (batches.length > 1) grouped += 1;
+    if (batches.length > 1) grouped++;
+    const end = batches.flat().find((write) => write.type === "entry" && write.value.kind === KINDS.end);
+    if (end) journal.stage({ run: { state: "ended", summary: ended.summary }, effect: Number(end.value.id) });
     const result = await journal.commit(batches, () => {}, ctx);
-    assert.equal(result.stored, batches.length, `storage call ${at / 2}: every batch stored`);
+    assert.equal(result.stored, batches.length, "every batch stored");
   }
-  assert.ok(grouped > 0, "storage calls that each carried more than one commit (the case this checks)");
-  await until(() => settled(got.types()), "the grouped run's stream to its end");
+  assert.ok(grouped > 0, "the replay stored multiple batches per write");
+  assert.equal((await second.row()).state, "ended", "the replay includes the terminal write");
+  const commits = (store) => store.readJournal(RUN).commitsAfter(0, 100, ctx);
+  const [before, after] = await Promise.all([commits(first.server), commits(second.server)]);
+  const entries = ({ commits }) => commits.map((commit) => [commit.seq, commit.entries.map((entry) => entry.id)]);
+  assert.deepEqual(entries(after), entries(before), "the grouped journal keeps its individual commits");
 
-  const types = shape(got.events());
-  const answer = types.lastIndexOf("message_end:assistant");
-  assert.ok(answer >= 0 && answer < types.indexOf("run_end"), `the answer's message_end before run_end: ${JSON.stringify(types)}`);
-  assert.equal(types.filter((type) => type === "message_start:assistant").length, types.filter((type) => type === "message_end:assistant").length, `each assistant message started once: ${JSON.stringify(types)}`);
-  assert.equal(JSON.stringify(got.events()).includes("interrupted"), false, "no call reads interrupted");
-  assert.deepEqual(types, shape(expected.events()), "the same events as the run stored one commit per call");
+  const expected = await servedTimelineRows(deps, first.server, RUN, ctx);
+  const actual = await servedTimelineRows(deps, second.server, RUN, ctx);
+  const visible = (rows) => rows.filter((row) => row.tool_name === "read" || row.kind === "final_answer").map((row) => [row.kind, row.tool_use_id, row.tool_status, row.text]);
+  const read = expected.find((row) => row.kind === "tool_use" && row.tool_name === "read");
+  assert.ok(read?.tool_use_id, "the first read after the run can still see the call");
+  assert.deepEqual(visible(expected), [
+    ["tool_use", read.tool_use_id, null, null],
+    ["tool_result", read.tool_use_id, "success", null],
+    ["final_answer", null, null, "done"],
+  ]);
+  const content = (rows) => rows.map((row) => [row.kind, row.summary, row.text, row.tool_use_id, row.tool_status]);
+  assert.deepEqual(content(actual), content(expected), "grouping changes neither row order nor visible outcome");
 });
