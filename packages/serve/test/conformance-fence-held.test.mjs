@@ -10,12 +10,12 @@ const claimed = { runner: "runner-process", at: 1_000, type: "claimed", claim: {
 const lost = { runner: "runner-process", at: WENT_ON + 5, type: "claim-lost", runId: "run-1", epoch: 1, why: "not-renewed" };
 
 test("a write the old loop tried once it went on, refused by the fence by name, keeps the fence", () => {
-  fenceHeld([claimed, { at: WENT_ON + 3, type: "commit-refused", epoch: 1, name: "Fenced" }, lost], WENT_ON);
+  assert.equal(fenceHeld([claimed, { at: WENT_ON + 3, type: "commit-refused", epoch: 1, name: "Fenced" }, lost], WENT_ON), undefined);
 });
 
 test("a loop the runner stopped before any write, its claim said lost once it went on, keeps the fence (a loaded box's order)", () => {
   // CI's order on a loaded runner: the lapsed lease is seen and the loop stopped before its intent is committed.
-  fenceHeld([claimed, lost], WENT_ON);
+  assert.equal(fenceHeld([claimed, lost], WENT_ON), undefined);
 });
 
 /** #1979's CI, node 24 (job 128921560458), the runner process's own events as the failing check printed them: its first
@@ -61,7 +61,7 @@ const revived = { at: WENT_ON + 4, type: "claim-revived", epoch: 1 };
 const resumedCommit = { at: WENT_ON + 4, type: "commit-landed", epoch: 1 };
 
 test("a successful revival authorizes a following commit of the same epoch, even in the same millisecond", () => {
-  fenceHeld([...resumed, revived, resumedCommit], WENT_ON);
+  assert.equal(fenceHeld([...resumed, revived, resumedCommit], WENT_ON), claimed.claim.epoch);
 });
 
 test("a takeover unseen by the old runner can never authorize its commit without a confirmed revival", () => {
