@@ -87,8 +87,8 @@ import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
-import { isWorkflowRevision } from "./workflow-loop.js";
+import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
@@ -97,9 +97,10 @@ import { logLine } from "../print.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded, RunProcessGone } from "./loop-contract.js";
 import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
-import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
+import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
+import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { serialize } from "node:v8";
@@ -420,6 +421,15 @@ async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId
   }
 }
 
+/** Whether a claim's start stops short of `step`: its runner lost the claim (runner.ts loseClaim) or is closing, and
+ *  aborted the claim's signal at once. Read in memory, never from the store, before each costly step of the start, so a
+ *  claim this runner no longer holds starts no process, takes no keys and mounts nothing. Said once on the log. */
+function startLetGo(signal: AbortSignal, runId: string, step: string, log: (line: string) => void): boolean {
+  if (!signal.aborted) return false;
+  log(`run ${runId}: its claim was let go before ${step}, so its start goes no further and no process is started`);
+  return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // What crosses: data alone.
 
@@ -642,6 +652,8 @@ export async function storeCall(store: object, method: string, args: unknown[], 
   }
   if (method === "readJournal") return journalRead(store as Store, args, cap);
   if (method === "settings.remove") return removeOwnRow((store as Store).settings, args[0] as string, bound, log);
+  // The claim's own flush: its journal's lazy commits proven held (Store.flush's claim).
+  if (method === "flush") return void (await (store as Store).flush(bound.claim));
   const path = method.split(".");
   let target: unknown = store;
   for (const part of path.slice(0, -1)) target = (target as Record<string, unknown>)[part];
@@ -915,7 +927,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // none; its sessions still open at the claim's release end there.
   const handedSignIns = new Map<string, { readonly ref: string; readonly save: boolean }>();
   let planes: Promise<PlaneBrowsers> | undefined;
-  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor) })));
+  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { store, redact: cut, signIn: (vendor) => handedSignIns.get(vendor) })));
   const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.()];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
   const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;
@@ -1004,7 +1016,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const began = stepNow();
         const ws = await (made === undefined
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log }));
+          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         return ws;
@@ -1500,10 +1512,54 @@ export interface ChildLoopsOptions {
   /** The runs' GenAI tracing: this runner's (otel/tracer.ts), from its OTEL_* env, by default. A run's process posts its
    *  trace's calls here (tracePosts) and exports nothing itself. A test gives its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
+  /** The oom_score_adj each run's process raises itself to as it starts (oom-score.ts): by default the runner's own
+   *  raised by RUN_OOM_SCORE_RAISE (none where the runner's can't be read); false for none. */
+  readonly oomScore?: number | false;
+  /** How many processes of the runner's cgroup the kernel's OOM kill has ended (memory-pressure.ts oomKills, by default):
+   *  a run's process killed by SIGKILL while that count rose is a run the OOM kill ended, said so on its timeline. */
+  readonly oomKills?: () => number | undefined;
 }
 
-/** The node and module a run's process starts with. */
-export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
+/** The words a run ends in when the kernel's OOM kill took its process: the machine's, never the run's own failure. */
+export const OOM_KILLED =
+  "ended by the platform: this run's machine ran out of memory, and the kernel ended this run's process to free it (an OOM kill). Its runner and the other runs on it go on.";
+
+/** How long a run's process whose channel closed is waited for to exit, to read whether the OOM kill took it, ms. */
+const OOM_EXIT_WAIT_MS = 2_000;
+
+/** How long after its spawn a run's process's score is read (checkOomScore), ms: past its first line. */
+const OOM_SCORE_CHECK_MS = 5_000;
+
+/** The runners (their child loops' options) that said already a run's score did not hold. */
+const scoreTold = new WeakSet<ChildLoopsOptions>();
+
+/** Reads `child`'s oom_score_adj OOM_SCORE_CHECK_MS after its spawn and, the first time one under `score` is read for
+ *  this runner, says so on its log: the OOM kill may then take the runner, and only its end at 92% keeps it. */
+function checkOomScore(options: ChildLoopsOptions, child: ChildProcess, score: number): void {
+  if (scoreTold.has(options)) return;
+  const timer = setTimeout(() => {
+    if (scoreTold.has(options) || child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+    const now = oomScoreOf(child.pid);
+    if (now === undefined || now >= score) return;
+    scoreTold.add(options);
+    options.log(`runner: a run's process scores ${now} for the OOM kill, not the ${score} it was raised to: it can't write its own oom_score_adj (a node its user can't read starts non-dumpable, its /proc files root's). The kernel's OOM kill may take this runner and every run on it; its end at ${MEMORY_END_PCT}% of the memory limit is what keeps them`);
+  }, OOM_SCORE_CHECK_MS);
+  timer.unref?.();
+}
+
+/** The oom_score_adj a run's process takes under `options` (ChildLoopsOptions.oomScore), or undefined for none. */
+const runScoreOf = (options: ChildLoopsOptions): number | undefined => {
+  if (options.oomScore === false) return undefined;
+  if (options.oomScore !== undefined) return options.oomScore;
+  const own = oomScoreOf();
+  return own === undefined ? undefined : runOomScore(own);
+};
+
+/** A run's process's young generation cap: memory-claim.ts, which weighs the process by it. */
+export { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib };
+
+/** The node and module a run's process starts with, its young generation capped (runSemiSpaceMib). */
+export const childArgv = (env: NodeJS.ProcessEnv = process.env): string[] => [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,
@@ -1718,7 +1774,20 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let hold: SlotHold | undefined;
   /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
   let endedFor: string | undefined;
-  const walk = options.walk ?? (() => treeRows(undefined, undefined, undefined, (line) => log(`runner: a run's process tree read for its kill: ${line}; the kill may miss those processes`)));
+  /** The cgroup's count of OOM kills as the run's process was spawned (ChildLoopsOptions.oomKills). */
+  let oomKillsAtSpawn: number | undefined;
+  /** Whether the run's process was the kernel's OOM kill's: it exited on SIGKILL (waited for a moment, as its channel may
+   *  close first) while the cgroup's count of OOM kills rose past the one at its spawn. */
+  const oomKilled = async (): Promise<boolean> => {
+    if (oomKillsAtSpawn === undefined || !exited) return false;
+    let timer: NodeJS.Timeout | undefined;
+    const how = await Promise.race([exited, new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), OOM_EXIT_WAIT_MS)))]);
+    clearTimeout(timer);
+    if (how?.signal !== "SIGKILL") return false;
+    const now = (options.oomKills ?? oomKills)();
+    return now !== undefined && now > oomKillsAtSpawn;
+  };
+  const walk = options.walk ??(() => treeRows(undefined, undefined, undefined, (line) => log(`runner: a run's process tree read for its kill: ${line}; the kill may miss those processes`)));
   /** Kills the run's process and every process it started: under process isolation its group, and every process and
    *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
    *  the tools that CLI starts are in that CLI's group, and an orphan is the run's process's child, its subreaper), all
@@ -1849,6 +1918,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           ready();
           throw new ClaimRefused("project_mode_fidelity: This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
         }
+        // A claim lost during its reads (a slow store) opens no keys and takes no slot: nothing is written for it.
+        if (startLetGo(loopDeps.signal, claim.runId, "its keys were opened", log)) {
+          ready();
+          return { state: "interrupted" };
+        }
         const savedGateway = savedGatewayIn(claimEnv);
         // What the run's provider says of the server's own model key, told by its process (`keyHeard` below), kept by this
         // runner (key-refusals.ts): its writer made before the claim opens its keys, so it names the key the run sends.
@@ -1949,6 +2023,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
           await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
           mark("runner.scratch", at);
+          if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return { state: "interrupted" };
           // The run's uploads and opening message, placed by the runner before its process starts (their hold is the
           // server's alone), then given to the slot with its folders. Its Archil claim and workspace open are steps of their
           // own inside it (heldFor: claim.archil, workspace.open).
@@ -1964,14 +2039,27 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             extra = { TMPDIR: tmp, HOME: scratch };
             argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", ...(viewer ? ["--keep-fd", String(VIEWER_FD)] : []), "--", ...argv];
           }
+          // Nothing is awaited from here to the spawn: a claim still held now is held when its process starts.
+          if (startLetGo(loopDeps.signal, claim.runId, "its process was spawned", log)) return { state: "interrupted" };
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}) });
+          // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
+          // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
+          const score = runScoreOf(options);
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) });
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
           at = stepNow();
+          oomKillsAtSpawn = (options.oomKills ?? oomKills)();
           child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          // Under process isolation the runner raises it too, now, before the process has started anything: the run's
+          // process is the runner's own uid's. A slot's is another uid's (and the helper's, with its file capabilities, no
+          // one's to write): there the process's own first line is the one. A process that starts non-dumpable (a node its
+          // user can't read, as the image's) has root's /proc files, which neither it nor the runner can write: the score
+          // is checked once its first line has run, and a raise that did not hold is said once on the runner's log.
+          if (score !== undefined && isolation.kind !== "uid" && child.pid !== undefined) raiseOomScore(score, child.pid);
+          if (score !== undefined && child.pid !== undefined) checkOomScore(options, child, score);
           // The spawn call alone; the process's own start to its first line is its `child.import` (run-child.ts).
           mark("child.spawn", at);
           // The process holds the viewer's socket now: the runner's own copy goes, so only the run's viewer takes its
@@ -2021,6 +2109,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
+              case "asked":
+                // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
+                return void loopDeps.modelAsked?.();
               case "live":
                 latest = (args[0] ?? undefined) as HeldState | undefined;
                 keeps = args[1] === true;
@@ -2087,9 +2178,13 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
             // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
             if (endedFor !== undefined) throw new PlatformEnded(endedFor);
+            // Killed by the kernel's OOM kill (SIGKILL, from no one of the runner's, while the cgroup's count of OOM kills
+            // rose): the machine's cause, in its words, for good, as an end for memory is.
+            if (stopping === undefined && (error instanceof ChannelClosed || (error as { died?: boolean }).died) && (await oomKilled())) throw new PlatformEnded(OOM_KILLED);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
-            // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
-            if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
+            // with why (runner.ts: a loop that threw), as for a loop of its own that threw; or, while the runner closes,
+            // hands the run back (RunProcessGone).
+            if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new RunProcessGone(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
             throw error;
           }
         } finally {
@@ -2148,6 +2243,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     processes(): RunProcesses | undefined {
       if (isolation.kind === "uid") return hold !== undefined && !hold.settled ? { uid: slotId(hold.slot) } : undefined;
       return child?.pid !== undefined && child.exitCode === null && child.signalCode === null ? { root: child.pid } : undefined;
+    },
+    // The run's process, the root of the tree the claim reserve reads as it starts: under uid isolation too (the helper
+    // execs into the run's process, so the tree under it is the run's).
+    processRoot(): number | undefined {
+      return child?.pid !== undefined && child.exitCode === null && child.signalCode === null ? child.pid : undefined;
     },
     async endFor(cause: string): Promise<void> {
       if (endedFor !== undefined || !started) return;

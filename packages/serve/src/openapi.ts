@@ -23,6 +23,7 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { LEARN_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
+import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
@@ -2160,6 +2161,38 @@ const RUN_LEARNING = {
   ],
   description: "The run's learning whole. Null for a run that does not learn.",
 };
+/** receipt/1: a run's learning receipt (learning-receipt.ts), on the run read. */
+const RECEIPT_WORKFLOW = { type: "string", description: "The learned workflow, by name, cut of the host's secrets as the learning reads cut names." };
+const RECEIPT_ITEM_USD = { type: ["number", "null"], minimum: 0 };
+const LEARNING_RECEIPT = {
+  oneOf: [
+    closed({
+      text: { type: "string", description: "What learning did on the run, in one line a person reads, made of `items` in order: `Learned 1 correction.`, `17 more runs until I write my workflow.`, ``Served by my workflow `triage`: $0.04 instead of $0.61 by hand.``, ``Called my draft workflow `triage` (not checked yet).``, ``My workflow `triage` is held: 3 of 10 audits disagreed; recompiling.``, `Learning is off for this agent.`; `Nothing new learned on this run.` for no item. Dollars in cents (`under $0.01` for less)." },
+      items: {
+        type: "array",
+        description: "The facts the text is made of, in its order. Counts, workflow names and dollars only: never a correction's words, an input or an answer, so a purge of a run leaves nothing of its content here.",
+        items: {
+          oneOf: [
+            closed({ kind: { const: "off" }, why: { enum: ["agent", "server", "use", "other_disk"], description: "`agent`, its definition says `learning: false`; `server`, this server's learning is off and its agent learns; `use`, its start asked `learning: \"use\"` (it used what its agent learned and kept nothing); `other_disk`, it ran on a disk of its own, which learns nothing." } }, "The run learned nothing by design. The only item when present."),
+            closed({ kind: { const: "dropped" }, reason: { enum: ["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"], description: "Its learning's `reason`." } }, "Its learning kept nothing for this reason."),
+            closed({ kind: { const: "corrections_added" }, count: { ...COUNT, minimum: 1, description: "How many lines of its owner's words its rounds added to corrections.md, every round counted (a follow-up's or a grade's round too)." } }, "Its owner's corrections kept: their count, never their words."),
+            closed({ kind: { const: "workflow_compiled" }, workflow: { ...NULL_STRING, description: "The workflow its compile turn wrote; null when no draft passed and none was named." }, kept: { type: "boolean", description: "true when a draft passed its checks and was saved (it serves once its promotion check passes); false when every draft failed them." } }, "Its end-of-run turn wrote the agent's job as a learned workflow, or a revision of one."),
+            closed({ kind: { const: "workflow_served" }, workflow: RECEIPT_WORKFLOW, served_usd: { ...RECEIPT_ITEM_USD, description: "The run's own spend (`cost.usd`), what the workflow cost it; null when unknown or only a bound." }, by_hand_usd: { ...RECEIPT_ITEM_USD, description: "The agent's cost by hand as the money rule reads it (GET /agents/{agent_id}/learning/cost `workflows[].by_hand`): the mean job's own cost of its runs on the `agent` path; null when there are none." } }, "A learned workflow ran first and answered the run alone (`path` `workflow`)."),
+            closed({ kind: { const: "workflow_handed_back" }, workflow: RECEIPT_WORKFLOW }, "A learned workflow ran first and handed the run back to the agent (`path` `handed_back`)."),
+            closed({ kind: { const: "workflow_called" }, workflow: RECEIPT_WORKFLOW, checked: { type: "boolean", description: "Whether the revision it called is the one its promotion check passed (the workflow's champion); false for a draft not checked yet, or one held." } }, "The agent called one of its learned workflows itself (`workflow_calls`, caller `agent`), one item per workflow."),
+            closed({ kind: { const: "workflow_checking" }, workflow: RECEIPT_WORKFLOW }, "The workflow that takes the run's input is still in its promotion check (`first_choice` `not_promoted`), so the agent answered it."),
+            closedWith({ kind: { const: "workflow_held" }, workflow: RECEIPT_WORKFLOW, reason: { enum: ["audits", "check", "correction", "draft_failed", "unchecked", "cost", "no_by_hand_cost"], description: "`audits`, its audits disagreed (`disagreed` of `of` rows); `check`, its promotion check fell under the bar (`agreed` of `of` inputs); `correction`, a correction merged after it was promoted; `draft_failed`, its draft failed its checks; `unchecked`, nothing to check it on; `cost`, the money rule stopped it (`served_usd` a run, at or over `by_hand_usd`, as the run's claim read them); `no_by_hand_cost`, the money rule stopped it with no cost by hand to hold it to." }, recompiling: { type: "boolean", description: "Whether a revision of it is asked (its hold is not a stop); false for a stop and for the money rule, which asks none." } }, { agreed: COUNT, disagreed: COUNT, of: COUNT, served_usd: { type: "number", minimum: 0 }, by_hand_usd: { type: "number", minimum: 0 } }),
+            closed({ kind: { const: "runs_until" }, what: { enum: ["compile"], description: "`compile`: the agent's job is written as a learned workflow once it has its `learning.compile_after` completed runs of its own." }, n: { ...COUNT, minimum: 1, description: "How many more completed runs of its own caller's that takes, counting the runs up to this one." } }, "The agent has no learned workflow yet: how far it is from the next threshold."),
+            closed({ kind: { const: "learning_cost_usd" }, usd: { ...RECEIPT_ITEM_USD, description: "The run's `cost.learning_usd`; null while it is unknown (its audit's shadow still at work, say). Absent when it is 0." } }, "What learning spent for the run."),
+          ],
+        },
+      },
+    }),
+    { type: "null" },
+  ],
+  description: "On the run read alone (GET /runs/{run_id}), never a list's: what learning did on the run, in one line and as the facts it is made of, derived by the server from the run's records (its learning, path, workflow calls and first choice, its agent's promotion records, the money rule's two sides and its learning cost), so it is the same on every harness. Null while the run is not settled (not ended, or its end-of-run turn still at work), for a workflow's run, an imported run, a check's replay and an audit's shadow, for a run whose words are withheld, and for a run of an agent that does not learn (no `learning` in its definition). An agent whose definition says `learning: false`, or that learns on a server whose learning is off, reads `off`.",
+  "x-agentrun-serve": "receipt/1",
+};
 const LEARNING_DIFF = closed({
   base: { ...NULL_STRING, description: "A merged run's merge's parent; else the commit the run started from (its seed)." },
   head: { ...NULL_STRING, description: "A merged run's merge commit; null when it merged nothing." },
@@ -2765,7 +2798,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Fifteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_list and computers_release. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Sixteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_list and computers_release. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -3242,6 +3275,30 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [HELD_ID],
       requestBody: { required: true, content: { "application/json": { schema: COMPUTER_CALL_BODY } } },
       responses: { "200": json(COMPUTER_CALL_ANSWER, "The computer's answer."), ...errors(401, 404, 409, 422, 429, 500, 503) },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held/{id}/exec": {
+    post: {
+      operationId: "execHeldComputer", tags: ["computers"], summary: "Start a command in the background on a held computer",
+      description: `Starts \`argv\` on the computer in the background (the protocol's process.start, sent through POST /computers/held/{id}/call's handler as the caller's call) and answers at once with its process's id and pid, for work longer than one exec.run waits on (a build, a training job, a server). The computer stays held while it runs, with no call needed: when \`hold_minutes\` pass with no call, the hold asks the computer which processes its owner started this way still run, and starts its count again while one does; after the last one ends, it is held \`hold_minutes\` once more, so the result can be read. The computer's lifetime still bounds it (24 hours at most, less on a provider whose own cap is shorter), and it is billed meanwhile. Follow it with POST /computers/held/{id}/call: process.wait {id, timeoutMs} for its end (keep timeoutMs under what your client waits on one request), process.read {id, stream, offset} for its output, process.signal {id, signal} to stop it. A body field not right is 422 input_invalid naming it, and nothing is started; the computer's refusal of process.start is 424 upstream_failed in its words, its error in \`details.computer_error\`. 404 for any run that is not a computer POST /computers/held started; 409 computer_not_live once it is let go.`,
+      parameters: [HELD_ID],
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: closedWith({ argv: { type: "array", minItems: 1, items: { type: "string" }, description: "The program and its arguments, never a shell string: [\"sh\", \"-c\", \"...\"] for a shell." } }, {
+              cwd: { type: "string", minLength: 1, description: "Where it runs, absolute or from the user's home. Absent: the computer's own." },
+              env: { type: "object", additionalProperties: { type: "string" }, description: "Variables added to its environment." },
+            }),
+          },
+        },
+      },
+      responses: {
+        "200": json(closed({ id: ref("schemas/Id"), process_id: { type: "string", description: "The process's id on the computer: the `id` process.wait, process.read and process.signal take." }, pid: { type: ["integer", "null"], description: "Its pid on the computer, when the computer says it." } }), "Started."),
+        ...errors(401, 404, 409, 422, 429, 500, 503),
+        "424": { description: "`upstream_failed`: the computer refused process.start, in its words; its error is in `details.computer_error`. Nothing was started.", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
       ...HELD_MARK,
     },
   },
@@ -4590,18 +4647,6 @@ const RUN_FIELDS: Record<string, Json> = {
     description: "How many of the run's tool calls its spend cap's wrap-up refused, each call once: once what the run keeps back to answer no longer fits under `max_cost_usd`, every tool call its model makes is refused, unrun, and the model answers. 0 for a run with no cap or never near it. Its end-of-run learning turn's calls are not counted. Sent with `stopped_for`.",
     "x-agentrun-serve": "stoppedfor/1",
   },
-  queued_for: {
-    oneOf: [
-      closed({
-        kind: { const: "usage_limit", description: "The backend's usage limit holds the start: on the hosted API, the account's daily allowance of the checks a start's input is judged with." },
-        since: { type: "string", format: "date-time", description: "When the backend first held the start." },
-        retry_at: { type: "string", format: "date-time", description: "When the backend tries the start again on its own. A start it holds again then reads a later `retry_at`." },
-      }, "The backend holds the run's start until `retry_at`, then starts it on its own; nothing is held or charged for the run meanwhile, and a cancel ends it as any queued run's."),
-      { type: "null" },
-    ],
-    description: "Why a `queued` run has not started yet, told apart by `kind`: `usage_limit` when a backend's usage limit holds its start. Null or absent for every other run. This server holds no start for a usage limit, so it never sends it.",
-    "x-agentrun-serve": "queuedfor/1",
-  },
 };
 /** What a run waits on, one field for every kind, told apart by `kind`: a question it asked a person, or a tool call
  *  that waits for approval. */
@@ -4986,6 +5031,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       }, "The learning work this run started beside its turn, what a caller that handed the run its own model key (`model_key`) revokes it on: once the run is terminal (`completed`, `failed`, `stopped`, `cancelled`) and `state` is not `running`, nothing of the run or of a child it started sends that key again. A child spends on a copy of the run's key sealed for it alone, erased by the write that ends it, within its share of what the run's cap left at the run's end. Always on a run's view (GET /runs/{run_id}, and each answer that returns the run), never on run lists or webhooks."),
       "x-agentrun-serve": "learningwork/1",
     },
+    learning_receipt: LEARNING_RECEIPT,
     ...RUN_PATH,
   },
   InputIssue: {
@@ -6187,7 +6233,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       oneOf: [
         closed({
           run_id: { type: "string" }, agent_id: { type: "string" },
-          state: { enum: ["ended", "stopped", "failed"], description: "The run's state as its row kept it: only a run that is not live is purged." },
+          state: { enum: [...FINAL_RUN_STATES], description: "The run's state as its row kept it: only a run that is not live is purged." },
           started_at: { type: "string", format: "date-time" }, ended_at: { type: ["string", "null"], format: "date-time" },
           cost_usd: { type: ["number", "null"], minimum: 0, description: "What it cost, as `/usage` sums it: its known cost, else its upper bound." },
           cost_upper_bound: { type: "boolean", description: "`cost_usd` is an upper bound, not a known cost." },

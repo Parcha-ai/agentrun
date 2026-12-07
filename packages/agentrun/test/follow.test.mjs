@@ -383,6 +383,25 @@ test("a run a person stopped (pending kind stopped) is said to be stopped; one i
   ]);
 });
 
+test("an ended run's learning receipt is one line on stderr after it, its JSON on stdout as the server sent it; a run with none adds no line", async (t) => {
+  const env = { ...keptEnv(), AGENTRUN_BOXES: "none" };
+  const cli = cliOf({ ...env, AGENTRUN_API_KEY: "fake-test-key" }, []);
+  const said = [];
+  for (const learning_receipt of [{ text: "Learned 1 correction. 17 more runs until I write my workflow.", items: [] }, null]) {
+    const run = { run_id: "r1", status: "completed", state: "idle", pending: null, result: { final_answer: "42" }, learning_receipt };
+    const base = await loopback(t, (req, res) => {
+      const timeline = new URL(req.url, "http://host").pathname.endsWith("/timeline");
+      const body = timeline ? { run_id: "r1", status: "completed", state: "idle", reset: false, rows: [], drop: [], next_after: 1, unchanged: false, has_more: false, final: true } : run;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+    });
+    const waited = await cli(["runs", "wait", "r1", "--base-url", base]);
+    assert.equal(waited.code, 0, waited.err);
+    assert.deepEqual(waited.json(), run, "stdout is the run as the server sent it");
+    said.push(waited.err);
+  }
+  assert.deepEqual(said, ["Learned 1 correction. 17 more runs until I write my workflow.\n", ""]);
+});
+
 test("backoff: the client's own delay doubles up to its cap; the server's retry is the floor, above that cap too", () => {
   assert.deepEqual([1, 2, 3, 4].map((tries) => backoff(tries)), [500, 1000, 2000, 4000]);
   assert.equal(backoff(20), 30_000, "capped");

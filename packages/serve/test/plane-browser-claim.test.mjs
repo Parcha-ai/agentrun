@@ -20,7 +20,7 @@ const { heldRedactor } = await import("../dist/runner/redact.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 const { FAUX_VENDOR_API_ENV } = await import("../dist/tools.js");
-const { planeBrowserKeys, planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
+const { claimPlaneBrowsers, planeBrowserKeys, planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
 const { planeBrowser, claimBrowserProvider } = await import("../dist/browser-computer.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
@@ -45,7 +45,7 @@ function fakeVendors(t, { seed = [] } = {}) {
   const kernel = [];
   const sessions = new Map();
   const add = (id, labels) => sessions.set(id, { id, status: "RUNNING", connectUrl: `wss://connect.browserbase.com/?signingKey=signed-${id}`, userMetadata: labels, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), endedAt: null, proxyBytes: 0 });
-  for (const one of seed) add(one.id, { agentrun_run: one.run, agentrun_epoch: String(one.epoch) });
+  for (const one of seed) add(one.id, { agentrun_run: one.run, agentrun_epoch: String(one.epoch), ...(one.server ? { agentrun_run_server: one.server } : {}) });
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     const { hostname, pathname } = new URL(String(url));
@@ -78,8 +78,9 @@ function fakeVendors(t, { seed = [] } = {}) {
 
 /** The runner's side (heldFor) for a claim of run-own, whose revision binds the browser, exposed on one end of a channel
  *  as the runner exposes it (run-child-host.ts), and the run's process's stand-in on the other; every frame kept. */
-async function across(t, { claimed = {} } = {}) {
+async function across(t, { claimed = {}, serverId } = {}) {
   const { store } = await storeOn(t);
+  if (serverId) await store.settings.put("server_id", { v: 1, id: serverId });
   for (const [name, value] of Object.entries(SAVED)) await putSealedKey(store, SEAL_KEY, name, value);
   await store.agents.create({ id: "agent-own", name: "agent-own" }, { id: "rev-own", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" }, { body: launchBody({ input: { content: "Browse." }, title: "Browse", place: { mode: "runner" } }) });
@@ -97,10 +98,35 @@ async function across(t, { claimed = {} } = {}) {
   const child = new Channel(childEnd);
   runner.expose("held", (method, args) => side.held[method](...args));
   t.after(() => (runner.close(), child.close()));
-  return { held: child.remote("held"), side, claim, frames: () => Buffer.concat(frames).toString("latin1") };
+  return { held: child.remote("held"), side, store, claim, frames: () => Buffer.concat(frames).toString("latin1") };
 }
 
 const CLAIM = { runId: "run-1", epoch: 1 };
+const SERVER = "0123456789ab";
+const OTHER_SERVER = "fedcba987654";
+
+for (const route of ["runner channel", "claim-local plane"]) {
+  test(`the ${route} marks new browser sessions for its store and keeps finding legacy sessions`, { timeout: 60_000 }, async (t) => {
+    const { asked, sessions } = fakeVendors(t, { seed: [
+      { id: "legacy", run: "run-own", epoch: 1 },
+      { id: "elsewhere", run: "run-own", epoch: 1, server: OTHER_SERVER },
+    ] });
+    const { held, store, claim } = await across(t, { serverId: SERVER });
+    const revision = { kind: "agentic", body: { tools: ["browser"] } };
+    const plane = route === "runner channel" ? await held.planeBrowsers() : await claimPlaneBrowsers({ store, sealKey: SEAL_KEY }, revision, claim, {});
+    const browser = await plane.open("browserbase");
+    const mine = await browser.open("tag-1", 60);
+    assert.equal(sessions.get(mine).userMetadata.agentrun_run_server, SERVER);
+    assert.equal(await browser.running("legacy"), true);
+    assert.equal(await browser.running("elsewhere"), false);
+    await browser.close("elsewhere");
+    assert.ok(asked.every(({ path }) => path !== "/v1/sessions/elsewhere"), "the vendor was never asked about the other store's session by id");
+    const swept = await browser.releaseUnheld(() => ({ ids: new Set([mine]), tags: new Set() }));
+    assert.deepEqual(swept.released.map(({ id }) => id), ["legacy"]);
+    assert.equal(sessions.get("elsewhere").status, "RUNNING");
+    await browser.close(mine);
+  });
+}
 
 test("a run's process is handed which vendors' keys its runner holds and open(), nothing else", { timeout: 60_000 }, async (t) => {
   fakeVendors(t);
@@ -306,13 +332,16 @@ test("a run's process that asks a session end past the vendor's longest lifetime
   assert.deepEqual(idle.deleted, [`${none}:delete`, `${far}:delete`], "deleted at the vendor's longest lifetime (72 h), not the run's ask");
 });
 
-test("once a run is final, its run end deletes the run's plane browser sessions still at the vendor, on the runner's keys, and no other run's", { timeout: 60_000 }, async (t) => {
+test("server-scoped run end deletes the run's own plane browser sessions on the runner's keys", { timeout: 60_000 }, async (t) => {
   const seed = [
     { id: "sess-left", run: "run-b", epoch: 1 },
+    { id: "sess-here", run: "run-b", epoch: 1, server: "0123456789ab" },
+    { id: "sess-there", run: "run-b", epoch: 1, server: "fedcba987654" },
     { id: "sess-of-another-run", run: "run-other", epoch: 1 },
   ];
   const { asked } = fakeVendors(t, { seed });
   const { store } = await storeOn(t);
+  await store.settings.put("server_id", { v: 1, id: "0123456789ab" });
   await store.agents.create({ id: "agent-b", name: "b" }, { id: "rev-b", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
   await store.agents.create({ id: "agent-r", name: "r" }, { id: "rev-r", kind: "agentic", body: { instructions: "Read.", tools: ["read"] } });
   await store.runs.create({ id: "run-b", agentId: "agent-b", revisionId: "rev-b" });
@@ -324,7 +353,7 @@ test("once a run is final, its run end deletes the run's plane browser sessions 
   const claim = await store.claim("run-b", "runner-1", { leaseMs: 60_000 });
   await end({ runId: "run-b", epoch: claim.epoch });
   const released = asked.filter((call) => call.method === "POST" && /^\/v1\/sessions\/[^/]+$/.test(call.path)).map((call) => call.path.split("/").at(-1));
-  assert.deepEqual(released, ["sess-left"], `the run's session left at the vendor is deleted, no other run's: ${said.join(" | ")}`);
+  assert.deepEqual(released, ["sess-left", "sess-here"], `the run's session left at the vendor is deleted, no other run's: ${said.join(" | ")}`);
 });
 
 test("a run's end whose plane vendor never answers a delete is answered at its bound, the sessions left said in the log", { timeout: 60_000 }, async (t) => {

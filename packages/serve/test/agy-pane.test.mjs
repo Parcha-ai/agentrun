@@ -531,7 +531,8 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   await until(() => term.written.includes(`BANG-${root}`), "the ! line's answer from the sandbox", 30_000).catch((error) => { throw fail(error); });
   // An @ path to the runner's file, and a turn that says hello.
   await type(`Hello. Read @${marker} and then say hello`);
-  await until(() => term.written.includes("Hello from the pane"), "the answer", 120_000).catch((error) => { throw fail(error); });
+  // As the screen shows it: agy may draw one line in pieces, its cursor moved between them, so the bytes need not hold it.
+  await until(async () => (await rendered(term.written)).includes("Hello from the pane"), "the answer", 120_000).catch((error) => { throw fail(error); });
 
   const sent = model.requests.map((r) => r.body).join("\n");
   assert.ok(model.requests.length > 0);

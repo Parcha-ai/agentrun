@@ -306,9 +306,8 @@ export async function runGraph(given: GraphInput) {
       const start = open.get(`${line.path}\n${line.tool}\n${line.label}`)?.shift();
       if (!start) continue;
       const effect = effects[placeOf.get(start)!]!;
-      // An error is stored whole up to 64 KB (app.ts), longer ones cut and marked; one of a log from before, cut at 2000.
-      // Whole, as logged (up to 64 KB, app.ts); `error_cut` marks one stored cut, for the server to hold its tail back
-      // (graph-served.ts, which also takes one of exactly 2000 characters, from a log made before, as cut).
+      // Copy the error as logged and mark truncation for the served graph, which also recognizes legacy errors cut
+      // to exactly 2,000 characters.
       Object.assign(effect, { status: line.status, output: line.output ?? null, error: line.error ?? null, ...(line.error_truncated === true ? { error_cut: true } : {}), endedAt: line.at });
     }
   }

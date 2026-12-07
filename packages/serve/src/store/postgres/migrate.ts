@@ -175,7 +175,7 @@ async function createSchema(client: pg.ClientBase, schema: string): Promise<void
 /** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). A
  *  schema at a version this build does not know is refused (SchemaVersionUnknown), and so is an applied file whose text
  *  changed since. Answers the version it leaves. */
-export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn()): Promise<number> {
+export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void): Promise<number> {
   schemaName(schema);
   const known = migrations.at(-1)!.version;
   await client.query("BEGIN");
@@ -202,7 +202,19 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
         throw new Error(`${placeOf(schema)} applied ${file(row.version, row.name, row.sha256)} where this build has ${file(mine.version, mine.name, mine.sha256)}: an applied migration is never edited, renumbered or renamed, a change is a new file`);
       }
     }
-    for (const migration of migrations.slice(top ?? 0)) {
+    const pending = migrations.slice(top ?? 0);
+    if (warn && top !== null && pending.length > 0) {
+      const breaking = pending.filter((migration) => migration.version <= LAST_UNMARKED || (migration.breaking ?? marksBreaking(migration.sql)));
+      if (breaking.length > 0) {
+        const files = breaking.map(({ version, name }) => `${String(version).padStart(4, "0")}_${name}.sql`).join(", ");
+        try {
+          warn(`${placeOf(schema)} is at migration ${top} and is applying runner-breaking migrations ${files}: a runner from an earlier release can't use the store after this. To go back, restore a backup taken before this upgrade.`);
+        } catch {
+          // The notice is advisory.
+        }
+      }
+    }
+    for (const migration of pending) {
       if (migration.check !== undefined) {
         const refusals = (await client.query(migration.check)).rows.map((row: { refusal?: unknown }) => String(row.refusal));
         if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${String(migration.version).padStart(4, "0")}_${migration.name}.sql, so nothing was applied: ${refusals.join("; ")}`);
