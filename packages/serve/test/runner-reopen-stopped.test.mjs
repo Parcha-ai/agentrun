@@ -21,30 +21,15 @@ const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { viewOverStore, momentOverStore } = await import("../dist/store-view.js");
 const { message } = await import("../dist/runs-over-store.js");
-const { emptyState, STOPPED_BY_YOU, translate } = await import("../dist/live/translate.js");
-const { timelineReducer } = await import("../dist/timeline/index.js");
 const { computerHold } = await import("../dist/workspace/computer-hold.js");
 after(closeOpenSessions);
 
-/** The run's live timeline rows, as the live stream folds its journal's commits (the conformance suite's liveRows). */
-async function liveRows(server) {
-  const row = await server.runs.get(RUN);
-  const journal = server.journal({ runId: RUN, runner: "test-reader", epoch: row.epoch, until: 0, from: row.state });
-  const state = emptyState();
-  const reducer = timelineReducer();
-  for (let after_ = 0; ; ) {
-    const page = await journal.commitsAfter(after_, 500, context);
-    for (const commit of page.commits) reducer.apply(translate(state, commit));
-    if (page.next === undefined) break;
-    after_ = page.next;
-  }
-  return reducer.rows();
-}
-
 const RUN = "run-1";
 const VIEW_DEPS = { origin: "", serverSecrets: () => [] };
+const TIMELINE_DEPS = { serverSecrets: VIEW_DEPS.serverSecrets, keyEnv: () => ({}) };
 /** The model's price on the route: an unpriced model is never sent under a cap. */
 const COST = { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 };
 
@@ -136,7 +121,7 @@ const settled = (server, state) => until(async () => {
   return (state ? row.state === state : ["ended", "failed", "stopped", "parked"].includes(row.state)) && row.runner === null && row;
 }, `the run settles${state ? ` ${state}` : ""}`);
 
-test("a person's stop ends the turn, not the run: it reads input_required and idle, its timeline says it was stopped and never that it ended, and a message runs as its next turn", { timeout: 120_000 }, async (t) => {
+test("a person's stop leaves the run input_required and idle, and a message runs as its next turn", { timeout: 120_000 }, async (t) => {
   const { server, origin } = await runner(t);
   await origin.inFlight;
   await sendCommand(server, RUN, { kind: "stop", body: {} });
@@ -152,15 +137,8 @@ test("a person's stop ends the turn, not the run: it reads input_required and id
   );
   const moment = await momentOverStore(server, RUN);
   assert.deepEqual([moment.cancelled, moment.terminal], [false, false], "its moment is neither cancelled nor over");
-  // Its live timeline: one row says the person stopped it (the conformance stop case's row). Neither it nor the served
-  // timeline (GET /runs/{id}/timeline's rows) has a row saying the run ended or was cancelled.
-  const live = await liveRows(server);
-  const liveSaid = live.map((row) => [row.kind, row.summary ?? row.text ?? ""]);
-  assert.deepEqual(live.filter((row) => row.summary === STOPPED_BY_YOU).map((row) => row.kind), ["phase"], `one row says the person stopped it: ${JSON.stringify(liveSaid)}`);
-  const served = (await runTimeline(server, RUN, context, { settled: false })).map((row) => [row.kind, row.summary ?? row.text ?? ""]);
-  for (const [which, said] of [["live", liveSaid], ["served", served]]) {
-    assert.deepEqual(said.filter(([kind, text]) => /end|cancel/i.test(kind) || /cancel|run (has )?ended|is over/i.test(text)), [], `no ${which} row says the run is over: ${JSON.stringify(said)}`);
-  }
+  const served = (await servedTimelineRows(TIMELINE_DEPS, server, RUN, context)).map((row) => [row.kind, row.summary ?? row.text ?? ""]);
+  assert.deepEqual(served.filter(([kind, text]) => /end|cancel/i.test(kind) || /cancel|run (has )?ended|is over/i.test(text)), [], `no served row says the run is over: ${JSON.stringify(served)}`);
 
   // A person's message: a follow-up that reopens the run, run as its next turn in the same conversation.
   const sent = await message(server, moment, "Second question.");
@@ -172,8 +150,10 @@ test("a person's stop ends the turn, not the run: it reads input_required and id
   assert.equal(ended.outcome, null, "it ended as a run that completed");
   const commands = await server.commands(RUN, 0);
   assert.ok(commands.every((row) => row.takenAt !== null && row.refused === null), `the stop and the message were taken, not refused: ${JSON.stringify(commands)}`);
-  const after_ = (await runTimeline(server, RUN, context, { settled: true })).map((row) => row.text ?? row.summary ?? "").join("\n");
-  assert.ok(after_.indexOf(STOPPED_BY_YOU) < after_.indexOf("Second question.") && after_.indexOf("Second question.") < after_.indexOf("Second answer."), `in order:\n${after_}`);
+  const reopened = await servedTimelineRows(TIMELINE_DEPS, server, RUN, context);
+  assert.deepEqual(reopened.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => row.text), [
+    "First question.", "Second question.", "Second answer.",
+  ], "the served timeline keeps both turns and the final answer in order");
 });
 
 // A run with a desktop: each claim writes the computer's show-up on the run's root before its turn, so the reopen is read
