@@ -32,10 +32,15 @@ function missing(code = 'ENOENT') {
 // Each read of the process directory starts a scan.
 async function checked(t, scenario) {
   let scans = 0;
+  // close-after-link: the child closes the socket in a microtask queued by the very read that finds it, before anything
+  // that waits on a promise could judge it.
+  let closed = false;
+  let scheduled = false;
+  const closeAfterLink = scenario === 'close-after-link';
   const mixed = scenario === 'mixed';
   const inExec = () => scenario === 'exec-window' && scans === 2;
-  const released = () => ((scenario === 'release' || mixed) && scans > 1) || (scenario === 'exec-window' && scans > 2);
-  const changed = () => scenario === 'changed' || inExec() || released();
+  const released = () => (closeAfterLink && closed) || ((scenario === 'release' || mixed) && scans > 1) || (scenario === 'exec-window' && scans > 2);
+  const changed = () => closeAfterLink || scenario === 'changed' || inExec() || released();
   const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
   function owns(pid) {
     if (pid === PIN.pid) return true;
@@ -78,12 +83,15 @@ async function checked(t, scenario) {
   }
   intercept(fsp, 'readFile', async (path) => contents(path));
   intercept(fs, 'readFileSync', contents);
+  // The walk lists /proc off the event loop (fs/promises); either listing starts a scan.
+  function listed() {
+    scans++;
+    const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
+    return pids.map(String);
+  }
+  intercept(fsp, 'readdir', async (path) => (path === '/proc' ? listed() : missing()));
   intercept(fs, 'readdirSync', (path) => {
-    if (path === '/proc') {
-      scans++;
-      const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
-      return pids.map(String);
-    }
+    if (path === '/proc') return listed();
     if (path.endsWith('/fd')) return owns(Number(path.split('/')[2])) ? ['8'] : [];
     return missing();
   });
@@ -91,7 +99,13 @@ async function checked(t, scenario) {
     const [, , pid, entry, fd] = path.split('/');
     if (entry === 'exe') return executable(Number(pid));
     if (entry === 'ns') return 'user:[fixture]';
-    if (entry === 'fd' && fd === '8' && owns(Number(pid))) return LINK;
+    if (entry === 'fd' && fd === '8' && owns(Number(pid))) {
+      if (closeAfterLink && Number(pid) === CHILD && !scheduled) {
+        scheduled = true;
+        queueMicrotask(() => { closed = true; });
+      }
+      return LINK;
+    }
     return missing();
   });
   intercept(fsp, 'readlink', async (path) => executable(Number(path.split('/')[2])));
@@ -160,6 +174,15 @@ test('another child keeps its normal settle time after the first child lets go',
   assert.equal(verdict.ok, true);
   assert.equal(verdict.step, 'pinned');
   assert.equal(verdict.rescans, 6);
+});
+
+test('a child that runs another program, read holding the socket, is judged at that read: a close queued right after it does not let it through', async (t) => {
+  const verdict = await checked(t, 'close-after-link');
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.step, 'pid-chain');
+  assert.equal(verdict.rescans, undefined);
+  assert.equal(verdict.childChecks?.[0]?.pid, CHILD);
+  assert.equal(verdict.childChecks?.[0]?.kept, true);
 });
 
 // Measure the spawn call on the client side, including the time until the new program has started.

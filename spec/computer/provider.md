@@ -9,7 +9,7 @@ each member promises. The types are the authority for names and shapes.
 
 ## Every call answers a result
 
-Every call answers `{ ok: true, value }` or `{ ok: false, error: { code, message, vendor? } }`. An expected failure,
+Every call answers `{ ok: true, value }` or `{ ok: false, error: { code, message, vendor?, goneReason? } }`. An expected failure,
 such as a refusal, a computer that is gone or a vendor that said no, is a result, never a throw.
 - `message` is words a person can act on. It never holds a key, a token, a secret, or a URL that is a bearer.
 - `code` is what a caller acts on: `gone`, `refused`, `timeout`, `aborted`, `not_found`, `invalid`, `unsupported`,
@@ -25,6 +25,8 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 - `vendor` is the code for a failure the vendor answered with (its API, its CLI, its device). The error's `vendor` field
   then names which vendor: its descriptor's id (`daytona`, `phone-harness`, ...). One code serves every vendor, so a new
   vendor never edits the error type. An error passed up in new words keeps its code, and with code `vendor`, its vendor.
+- A hosted connection reports confirmed machine deletion as `gone` with `goneReason: "provider_deleted"`. An unqualified
+  `gone` can indicate connection loss. Rewording a `gone` error preserves its reason while its code stays `gone`.
 
 ## Members
 

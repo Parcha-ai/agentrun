@@ -167,6 +167,8 @@ export interface ComputerCapabilities {
 	kind: ComputerKind;
 	/** Who ends a computer at its deadline: the vendor, or our janitor by label. */
 	lifetime: "vendor" | "janitor";
+	/** Listing for recovery with ownership labels: bulk across runs with an empty filter, or scoped to one run. */
+	listing?: "bulk" | "scoped";
 	/** The network forms it makes: of its descriptor's network (the forms all its configurations make), its own. */
 	network: NetworkForm[];
 	/** With network "allow": what an allowlist may hold and which ports it opens. */
@@ -449,6 +451,9 @@ export interface CallContext {
 	signal?: AbortSignal;
 }
 
+/** A bulk recovery list can ignore foreign names and nonterminal run hashes before reading any guest. */
+export type BulkRecoveryFilter = { serverId: string; runHashes: ReadonlySet<string> };
+
 /** One value Settings offers for a picked key (keyChoices): the value saved, and the words a person picks it by. */
 export interface KeyChoice {
 	value: string;
@@ -521,6 +526,8 @@ export type ReleaseHow = "stop" | "delete" | "detach";
  */
 export interface ReleaseContext extends CallContext {
 	claim?: ComputerClaim;
+	/** Scoped recovery can make one release request under its current terminal-run check. */
+	oneAttempt?: boolean;
 }
 
 /** A live connection to a computer's daemon. */
@@ -555,6 +562,12 @@ export interface ComputerProvider {
 	attach(ref: { id: string } | { labels: Record<string, string> }, context?: AttachContext): Promise<Result<AttachedComputer>>;
 	/** Every computer this provider made that carries all of these labels: the janitor's view. */
 	list(labels: Record<string, string>, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	listForBulkRecovery?(filter: BulkRecoveryFilter, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	/** A complete active list for exactly this run, or a failure, in at most two requests. Providers exposing this
+	 *  method must honor oneAttempt on release and bound confirmation reads to seven requests. */
+	listForRecovery?(runId: string, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	/** Scoped recovery looks back this far from a run's end. Defaults to the provider's maximum lifetime. */
+	readonly recoveryLookbackMs?: number;
 	/** Reads the network back; with a policy, sets it, or refuses in words when it cannot. Never wider than asked. */
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */

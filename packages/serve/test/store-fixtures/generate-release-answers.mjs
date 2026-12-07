@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { mock } from "node:test";
@@ -18,12 +18,14 @@ async function get(server, path) {
   return { status: response.status, body: await response.text() };
 }
 
-async function record(version, data) {
+async function record(version, data, backup) {
   const { raw } = await import("../store-target.mjs");
-  const db = await raw(join(data, "store.sqlite"));
+  const file = join(data, "store.sqlite");
+  if (backup) await copyFile(backup, file);
+  const db = await raw(file);
   let rows;
   try {
-    await db.exec(await readFile(join(fixtures, `store-v${version}.sql`), "utf8"));
+    if (!backup) await db.exec(await readFile(join(fixtures, `store-v${version}.sql`), "utf8"));
     rows = await db.all("SELECT id, purged_at FROM runs ORDER BY id");
   } finally {
     await db.close();
@@ -59,11 +61,14 @@ async function record(version, data) {
 
 if (isMainThread) {
   const output = resolve(process.argv[2] ?? fixtures);
+  const [version, file] = process.argv.slice(3);
+  assert.ok(version === undefined ? file === undefined : versions.includes(version) && file, "restore needs a fixture version and backup file");
+  const restore = file ? { version, file: resolve(file) } : undefined;
   const work = await mkdtemp(join(tmpdir(), "agentrun-release-answers-"));
   try {
     // The recorder owns its store and home, even when invoked from a configured server or a Postgres test shell.
     const worker = new Worker(new URL(import.meta.url), {
-      workerData: { work, output },
+      workerData: { work, output, restore },
       env: { PATH: process.env.PATH ?? "", HOME: work, TMPDIR: work, AGENTRUN_TELEMETRY: "0", AGENTRUN_BOXES: "none" },
     });
     const [status] = await once(worker, "exit");
@@ -72,14 +77,14 @@ if (isMainThread) {
     await rm(work, { recursive: true, force: true });
   }
 } else {
-  const { work, output } = workerData;
+  const { work, output, restore } = workerData;
   await mkdir(output, { recursive: true });
   mock.timers.enable({ apis: ["Date"], now: fixtureTime });
   try {
-    for (const version of versions) {
+    for (const version of restore ? [restore.version] : versions) {
       const data = join(work, `store-v${version}`);
       await mkdir(data);
-      const answers = await record(version, data);
+      const answers = await record(version, data, restore?.file);
       await writeFile(join(output, `answers-v${version}.json`), answers);
     }
   } finally {

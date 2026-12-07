@@ -26,6 +26,7 @@ export const ENTRIES = {
   manifest: "export ./manifest",
   "template-source": "export ./template-source",
   cli: "launcher/agentrun-serve runs it",
+  "runner/bin": "the runner on its own: `agentrun-serve -- node dist/runner/bin.js --data D`",
   // What the server starts by path (serveFile in src/), each a worker or a process of its own.
   "cut-worker": "serveFile",
   "export-worker": "serveFile",
@@ -36,6 +37,7 @@ export const ENTRIES = {
   "runner/code-wasm-worker": "serveFile",
   "runner/conformance/child": "serveFile",
   "runner/run-child": "serveFile",
+  "runner/run-child-oom": "serveFile: a run's process takes it by --import before run-child's chunks (run-child-host.ts childArgv)",
   "runner/run-cut-worker": "serveFile",
   secrets: "serveFile",
   "store/sqlite/worker": "serveFile",
@@ -84,7 +86,9 @@ export async function stage(root = PACKAGE, out) {
   const dist = join(root, "dist");
   for (const entry of manifest.files) {
     if (!existsSync(join(root, entry))) continue;
-    cpSync(join(root, entry), join(out, entry), { recursive: true, filter: (source) => !(source.startsWith(`${dist}/`) && isScript(source) && statSync(source).isFile() && compiled(root, source)) });
+    // The runner's bundle (scripts/bundle-runner.mjs) is never packed: it carries its dependencies' code, which the
+    // package installs beside it, and the image bundles it from the laid package (docker/Dockerfile's layout stage).
+    cpSync(join(root, entry), join(out, entry), { recursive: true, filter: (source) => source !== join(dist, "runner-bundle") && !(source.startsWith(`${dist}/`) && isScript(source) && statSync(source).isFile() && compiled(root, source)) });
   }
   const missing = [...Object.keys(ENTRIES), ...Object.keys(ALONE)].filter((entry) => !existsSync(join(dist, `${entry}.js`)));
   if (missing.length) throw new Error(`pack-stage: the build left no ${missing.map((entry) => `dist/${entry}.js`).join(", ")}: build the package first`);

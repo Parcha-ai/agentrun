@@ -99,24 +99,55 @@ const broughtBy = (computer: unknown): readonly string[] => {
   return kind === "browser" ? ["browser"] : kind === "desktop" || kind === "phone" ? COMPUTER_TOOLS : [];
 };
 
-/** The first tool agent revision `revision` can call (its grants, and what its computer brings) that is not read-only by
- *  the rule a check's replay skips a write by (learn/replay-calls.ts toolClassOf: an MCP tool by its pinned annotations,
- *  readOnlyHint, a built-in by READ_TOOLS); undefined when every one only reads. An agent that can call one is never
- *  audited: its shadow, a second run of the agent on the same input, could do that write again. */
+/** The built-ins a shadow may call with nothing changed outside its own run: the audit's own list, by what each tool does
+ *  (tool-list.ts TOOL_LIST), never the replay's READ_TOOLS (which tools a check's call node may run live, another
+ *  question: a replay's live file read would read the replay run's folder, not the graded run's).
+ *    read             reads a file in the run's own work/ (in a sandbox, an image in the run's own box too).
+ *    web_fetch        reads a public page.
+ *    web_search       reads a search's results.
+ *    pdf_pages        draws a document's pages into the run's own work/.
+ *    llm              one model completion, no tools.
+ *    email_search     searches mailboxes opened read-only (EXAMINE): no flag changes (email/mail.ts).
+ *    email_read       reads a message with BODY.PEEK: it stays as unread as it was (email/tools.ts).
+ *    calendar_events  reads the calendar's iCal address.
+ *  Every other built-in can change something outside the run, or reach a person: write, edit, web_save and fal write
+ *  files or spend; bash and its background tools run commands; email_draft, email_send and email_file change the
+ *  mailbox; browser and a computer's tools act on a live page or screen; ask_person asks a person; subagent,
+ *  learned_workflow, tools_call and codemode call other tools. A name not listed is a write. */
+export const AUDIT_READ_TOOLS: readonly string[] = ["read", "web_fetch", "web_search", "pdf_pages", "llm", "email_search", "email_read", "calendar_events"];
+
+/** The first tool agent revision `revision` can call (its grants, and what its computer brings) that is not read-only:
+ *  an MCP tool by its pinned annotations, readOnlyHint (learn/replay-calls.ts toolClassOf), a built-in by
+ *  AUDIT_READ_TOOLS; undefined when every one only reads. An agent that can call one is never audited: its shadow, a
+ *  second run of the agent on the same input, could do that write again. */
 export function auditWriterOf(revision: { readonly body: unknown; readonly mcpPin: unknown } | undefined): string | undefined {
   const body = revision?.body as { tools?: unknown; computer?: unknown } | undefined;
   const granted = Array.isArray(body?.tools) ? body.tools.filter((tool): tool is string => typeof tool === "string") : [];
   const annotations = pinAnnotations(revision?.mcpPin as McpPin | null | undefined);
-  return [...granted, ...broughtBy(body?.computer)].find((tool) => toolClassOf(tool, annotations) !== "read");
+  const reads = (tool: string) => (tool.startsWith("mcp:") ? toolClassOf(tool, annotations) === "read" : AUDIT_READ_TOOLS.includes(tool));
+  return [...granted, ...broughtBy(body?.computer)].find((tool) => !reads(tool));
 }
 
 /** What the promotions read says of an agent never audited (auditWriterOf names `tool`). */
 export const auditsOffWords = (tool: string): string => `audits off: ${toolWord(tool)} can write`;
 
-/** Whether a served run's launch can be audited: started over the API (no trigger, no origin of its first message) with no
- *  uploaded files. A triggered run's context (a GitHub event's checkout, the thread it answers on) is never rebuilt for a
- *  shadow, which could answer there too: its served run is not auditable (its record's metrics.not_auditable). */
-export const auditableLaunch = (launch: Pick<RunLaunch, "trigger" | "inputOrigin" | "files">): boolean => !launch.trigger && !launch.inputOrigin && !launch.files?.length;
+/** The trigger kinds whose run's whole context is its input (triggers.ts firedInput: the trigger's message, the payload,
+ *  when it fired; a schedule's previous result, trigger-targets.ts): nothing run-side reads more of them. */
+export const INPUT_TRIGGERS: readonly string[] = ["schedule", "webhook"];
+
+/** Whether a served run's launch can be audited: its whole context is its recorded input, which its shadow is given, and it
+ *  was handed no files. One started over the API (no trigger, no origin of its first message), or one a schedule or a
+ *  webhook started (INPUT_TRIGGERS, by the origin its launch reads back naming that trigger: run-launch.ts
+ *  keepInputOrigin, the label every trigger context keys off), never a webhook conversation's (its later events reach the
+ *  run as messages: attrs.conversation). Its shadow carries no trigger and no origin (runner/audit.ts startAudit): it is
+ *  no run of the trigger and never answers through it. Any other trigger's context is never rebuilt for a shadow (a GitHub
+ *  event's checkout, the email thread its tools read alone): its served run is not auditable (metrics.not_auditable). */
+export function auditableLaunch(launch: Pick<RunLaunch, "trigger" | "inputOrigin" | "files">): boolean {
+  if (launch.files?.length) return false;
+  if (!launch.trigger) return !launch.inputOrigin;
+  const origin = launch.inputOrigin;
+  return origin?.kind === "trigger" && origin.trigger_id === launch.trigger.id && INPUT_TRIGGERS.includes(origin.source) && launch.trigger.attrs?.conversation === undefined;
+}
 
 const isLine = (value: unknown): value is LedgerLine => {
   if (value === null || typeof value !== "object") return false;

@@ -5,11 +5,14 @@
 // CLI starts again. So a call a park held (it never started) runs once its approval is in, under the id the model gave
 // it. A call that ran to its end before the CLI recorded its result (a read beside a call the gate parked: the park let
 // the session go before the CLI wrote the read's result) is settled with the outcome the records hold, read back through
-// the bridge's memo: never run again, never asked again. A call that was cut off (an intent with no end, or an end the
-// records mark interrupted) is the CLI's own recovery as before: it is never run again here, and a crash after an intent
-// lands takes that path, so settling is safe to repeat. A gate that parks again rejects out of here with nothing written
-// and nothing settled.
+// the bridge's memo: never run again, never asked again. A replay-safe call cut off before its end in the turn a crash or
+// a lapse left open (the process died, or its lease lapsed while the result was on its way to the store) was released by
+// the drive's open (`kernel.retry`): it runs again through the bridge, as pi's does, and its result is settled, so the
+// model reads the call's result and never an "interrupted" in its place. A call that is never replayed and was cut off
+// (an end the records mark interrupted), and one a stop cut (its turn ended interrupted), are the CLI's own recovery as
+// before: never run again here. A gate that parks again rejects out of here with nothing written and nothing settled.
 import type { DriveContext } from '../kernel/index.js';
+import { openTurn } from './records.js';
 import { type ToolBridge, toolKey } from './tools.js';
 
 /** A tool use the CLI's transcript left with no result: its id, the host tool it calls and its input. */
@@ -31,6 +34,18 @@ export function unstartedCalls(ctx: DriveContext, dangling: readonly DanglingCal
   return dangling.filter((call) => !effects.has(toolKey(call.callId)));
 }
 
+/** The dangling calls the drive released to run again (replay-safe, cut off before their end: `kernel.retry`) in the turn
+ *  a crash or a lapse left open. A call a stop cut ended its turn (interrupted) with it: never run again, it is the CLI's
+ *  to answer interrupted. */
+export function releasedCalls(ctx: DriveContext, dangling: readonly DanglingCall[]): DanglingCall[] {
+  const state = ctx.state();
+  const open = new Set(openTurn(state)?.calls.map((effect) => effect.key) ?? []);
+  return dangling.filter((call) => {
+    const key = toolKey(call.callId);
+    return state.effects.get(key)?.status === 'pending' && open.has(key);
+  });
+}
+
 /** The dangling calls whose end the drive's records hold: completed, or failed of their own accord (not cut off). */
 export function endedCalls(ctx: DriveContext, dangling: readonly DanglingCall[]): DanglingCall[] {
   const effects = ctx.state().effects;
@@ -41,9 +56,10 @@ export function endedCalls(ctx: DriveContext, dangling: readonly DanglingCall[])
 }
 
 /**
- * Each dangling call that never reached its intent through `bridge` (gate, intent, call, result), and each one whose end
- * the records hold read back through it (its memo: nothing runs, nothing is asked), then `settle`d into the CLI's
- * transcript, one call after another in the transcript's order. A call cut off is left as it is.
+ * Each dangling call that never reached its intent, and each replay-safe one the drive released, through `bridge` (gate,
+ * intent, call, result), and each one whose end the records hold read back through it (its memo: nothing runs, nothing
+ * is asked), then `settle`d into the CLI's transcript, one call after another in the transcript's order. A call that is
+ * never replayed and was cut off is left as it is.
  */
 export async function resumeUnstartedCalls(
   ctx: DriveContext,
@@ -51,7 +67,7 @@ export async function resumeUnstartedCalls(
   dangling: readonly DanglingCall[],
   settle: (call: DanglingCall, outcome: CallOutcome) => Promise<void>,
 ): Promise<void> {
-  const taken = new Set([...unstartedCalls(ctx, dangling), ...endedCalls(ctx, dangling)]);
+  const taken = new Set([...unstartedCalls(ctx, dangling), ...releasedCalls(ctx, dangling), ...endedCalls(ctx, dangling)]);
   for (const call of dangling) {
     if (!taken.has(call)) continue;
     const result = await bridge.call(call.tool, call.args, call.callId);

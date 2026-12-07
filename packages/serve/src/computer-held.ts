@@ -18,6 +18,11 @@
 // claim of the run lays (its tools', a key handed with it), in a run's own process too (run-child-host.ts: no model key,
 // no saved gateway key), routes no subagent tier and takes no learning step. Every other blocker still refuses the create.
 //
+// A computer held with no agent (hold.agent false) is one POST /v2/computers/held made (computers-held.ts): never a
+// create body's. Its hold is refused in NO_AGENT's words from its create, and its computer holds no run's folder in either
+// mode on any provider (resolve-computer.ts noFolder): its claim takes no Archil disk, opens the local Workspace and writes
+// nothing in it, so its run's files are none. Bytes reach its computer only through its owner's calls.
+//
 // Like the take-over (computer-commands.ts), it runs over the one store: the server writes command rows, the run's
 // runner applies them to the computer it holds (runner/held-run.ts), and commits what came of each to the run's journal.
 // The server reads the journal, never anything in its own memory.
@@ -81,6 +86,10 @@ export function holdOf(body: Record<string, unknown>, kind: ComputerKind): { min
  *  start and every message: 409 agent_not_runnable, in the words, fields and details its create would have answered.
  *  Read from its launch, never checked again: a key saved since runs a new run, never this one. */
 export const heldRefused = (refused: HeldRefusal): ApiError => new ApiError("agent_not_runnable", refused.message, { fields: [...refused.fields], details: { ...refused.details } });
+
+/** The refusal a computer held with no agent (run-launch.ts hold.agent false: POST /v2/computers/held) answers every
+ *  start and message in, as hold.refused: its agent never starts, so its claim opens no MCP and no model key either. */
+export const NO_AGENT: HeldRefusal = { message: "This computer has no agent: it was started with POST /v2/computers/held for its owner's calls alone, so nothing starts on it. Start a run of an agent to run one.", fields: [], details: { reason: "no_agent" } };
 
 /** Where a held computer is. */
 export type HeldState = "waiting" | "started" | "ended" | "released";

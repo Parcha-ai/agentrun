@@ -34,7 +34,20 @@ test("the store's worker flags: this process's, less those for command-line code
   const { workerExecArgv } = await import("../dist/store/sqlite/connection.js");
   assert.equal(typeof workerExecArgv, "function", "workerExecArgv is there");
   assert.deepEqual(workerExecArgv(["--input-type=module", "-e", "code", "--max-old-space-size=512"]), ["--max-old-space-size=512"]);
-  assert.deepEqual(workerExecArgv(["--conditions=dev", "--eval", "x", "-p", "1", "--print=2", "--eval=3"]), ["--conditions=dev"]);
-  // With no command-line code, nothing is given: the worker inherits this process's flags as Node gives them.
+  assert.deepEqual(workerExecArgv(["--input-type=commonjs", "--conditions=dev", "--eval", "x", "-p", "1", "--print=2", "--eval=3"]), ["--conditions=dev"]);
+  // With no --input-type, nothing is given: the worker inherits this process's flags as Node gives them. `-e` alone too,
+  // as the launcher starts a runner (`node --max-semi-space-size=4 -e '…'`): a list holding that V8 flag is refused.
   assert.equal(workerExecArgv(["--max-old-space-size=512", "--stack-trace-limit=10"]), undefined);
+  assert.equal(workerExecArgv(["--max-semi-space-size=4", "-e", "code"]), undefined);
+});
+
+test("a store opens under node -e with a V8 flag, as the launcher starts a runner", (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "store-launcher-flags-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const code = `import(${JSON.stringify(STORE)}).then(async ({ openSqliteStore }) => { const store = await openSqliteStore({ dataDir: ${JSON.stringify(dir)}, role: "server" }); console.log(JSON.stringify((await store.agents.get("none")) ?? null)); await store.close(); })`;
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const ran = spawnSync(process.execPath, ["--max-semi-space-size=4", "-e", code], { env, encoding: "utf8", timeout: 60_000 });
+  assert.equal(ran.status, 0, `the store opened under those flags: ${ran.stderr.slice(0, 400)}`);
+  assert.equal(ran.stdout.trim(), "null", "and read through its worker");
 });
