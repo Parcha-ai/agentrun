@@ -708,7 +708,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 				// A recorded legacy create must keep its key and its original labels, even if its POST never landed.
 				const key = requestKeyOf(request);
 				const name = computerNameFor(request);
-				const legacy = (await this.#ledger.list()).some((one) => one.id === pendingId(key) || (one.request === undefined && one.name === name));
+				const legacy = this.#requests.ended(name) ||
+					(await this.#ledger.list()).some((one) => one.id === pendingId(key) || (one.request === undefined && one.name === name));
 				if (legacy) {
 					const { [RUN_SERVER_LABEL]: _, ...labels } = spec.labels!;
 					spec = { ...spec, labels };
