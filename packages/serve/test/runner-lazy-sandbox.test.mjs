@@ -208,9 +208,9 @@ const ARCHIL = { diskId: "dsk-0000000000000005", region: "aws-us-east-1", s3Url:
 const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's stream failed: the connection closed" } };
 
 /** A Mode 2 pi run on a synced sandbox (the run's folder pushed into each new one from a fake Archil disk), to its rest.
- *  The folder push of the first `failing` sandboxes gets no answer. `events`:
+ *  The folder push of the first `failing` sandboxes gets no answer. `fetchOf`: wraps the scripted model's fetch. `events`:
  *  each create, release and command, in order, by sandbox. */
-async function syncedRun(t, { failing }) {
+async function syncedRun(t, { failing, fetchOf = (origin) => origin }) {
   const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
   await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(run.server, ARCHIL);
@@ -247,7 +247,7 @@ async function syncedRun(t, { failing }) {
       return { ok: true, value: undefined };
     },
   };
-  const fetch = scriptedOrigin([{ call: "bash", args: { command: "echo once" } }, { say: "done" }]);
+  const fetch = fetchOf(scriptedOrigin([{ call: "bash", args: { command: "echo once" } }, { say: "done" }]));
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
   const computerDeps = { ...run.computerDeps, providers: { daytona: () => provider }, log: () => {} };
   const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
@@ -272,6 +272,14 @@ test("a folder push that gets no answer on the new sandbox either ends the run i
   assert.deepEqual(run.events, ["create c1", "release c1", "create c2", "release c2"]);
   assert.match(run.row.summary, /^Daytona could not start a sandbox computer: /);
   assert.equal(run.view.error?.message, run.row.summary);
+});
+
+test("a run its provider's refusal ended serves the provider's words", { timeout: 120_000 }, async (t) => {
+  const refusal = { type: "error", error: { type: "invalid_request_error", message: "this model takes no tools" } };
+  const run = await syncedRun(t, { failing: 0, fetchOf: () => async () => new Response(JSON.stringify(refusal), { status: 400, headers: { "content-type": "application/json" } }) });
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.deepEqual(run.events, []);
+  assert.match(run.view.error?.message ?? "", /this model takes no tools/, JSON.stringify([run.row.summary, run.view.error]));
 });
 
 /** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */

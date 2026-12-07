@@ -49,6 +49,12 @@ export const CUT_BY_CAP = /^the run's \$\d+(\.\d+)? cap stopped the model( at \d
  *  and never finished, which its read serves as the answer, cut as it came. */
 export const cutAnswerEnd = (summary: string | null | undefined): boolean => typeof summary === "string" && (CUT_AT_LIMIT.test(summary) || CUT_BY_CAP.test(summary));
 
+/** A run's failed end when its turn gave no answer and no error of its own (pi's, whose model error is its journal's
+ *  alone): it says nothing of why, so the run's read serves the model error the run ended on (store-view.ts). */
+export const noAnswerEnd = (status: "failed" | "interrupted"): string => `the run gave no answer (${status})`;
+const NO_ANSWER_ENDS: ReadonlySet<string> = new Set([noAnswerEnd("failed"), noAnswerEnd("interrupted")]);
+export const isNoAnswerEnd = (summary: string): boolean => NO_ANSWER_ENDS.has(summary);
+
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
 export type EndOfRunKept = Readonly<Record<string, string | number | boolean | null>>;
