@@ -464,6 +464,7 @@ export async function releaseConfirmed(o: {
 	confirm: ReleaseConfirm;
 	sleep: (ms: number) => Promise<void>;
 	stillRunning: string;
+	oneAttempt?: boolean;
 }): Promise<Result<void>> {
 	let failure: Result<never> | undefined;
 	for (let attempt = 0; attempt < 2; attempt++) {
@@ -473,6 +474,7 @@ export async function releaseConfirmed(o: {
 			failure = undefined;
 			break;
 		}
+		if (o.oneAttempt) return asked;
 		failure = asked;
 	}
 	for (let poll = 0; ; poll++) {
