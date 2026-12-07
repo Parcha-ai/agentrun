@@ -576,8 +576,9 @@ export interface StartDeps {
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
    *  shareShortOf, its words and its figures); undefined when it can, or when that cannot be said. `rateOf`: on a run with
    *  rates (its limits' rateOfLimits), whether or not it brings a key, its budget is the host's dollars and the request is
-   *  priced at its provider's rate. */
-  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json, rateOf?: (provider: string | undefined) => number): Promise<ShareShort | undefined>;
+   *  priced at its provider's rate. `pane`: the CLI a pane run runs (attach-clis.ts), whose first request is priced as its
+   *  pane sends it. */
+  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json, rateOf?: (provider: string | undefined) => number, pane?: string): Promise<ShareShort | undefined>;
   /** The revision a run starts on, its MCP tools pinned: one that grants an MCP tool and was saved with no pin (before
    *  pins were made at save, or an inline agent's version stored then) is pinned once, at its first run (server.ts
    *  pinFirst), from the servers its agent's (`agent`) workspace reaches; any other as it is. */
@@ -1152,7 +1153,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A run whose model budget (its cap, and no more than its own model key holds under its limits) cannot pay for one of its
   // harness's requests at the least output it is sent with: refused at its start, never at its first step.
   // On a run with rates, at its provider's rate, on the server's keys as on its own.
-  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input, rateOfLimits(limits)) : undefined;
+  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input, rateOfLimits(limits), pane) : undefined;
   // Its details name the refusal (MODEL_BUDGET_SHORT) and its figures as numbers, so a caller says what to change in
   // its own words without reading these.
   if (short !== undefined) {
