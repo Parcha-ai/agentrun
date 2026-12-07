@@ -302,13 +302,26 @@ test("a file that is not UTF-8 text is refused when it holds a non-ASCII held va
   assert.deepEqual(passed, [], "binary files written with a held value's form in them");
 });
 
-test("a file that is not UTF-8 text whose decodings come to more than the redactor reads is refused, as such a text is: nothing is written", async () => {
+test("a long file that holds a percent escape is read whole, not refused: text past a request's read budget is cut in place, and binary bytes that hold no value are written as they are", async () => {
   const { ws, file } = await opened();
-  // Base64 of more text than READ_BUDGET, after a byte no UTF-8 text holds: its decodings are past what is read, so
-  // whether it holds a value is never known, and it is refused rather than written unread.
-  const bytes = Buffer.concat([Buffer.from([0xff, 0]), Buffer.from(Buffer.from("plain words, no value. ".repeat(50_000)).toString("base64"))]);
-  await assert.rejects(ws.write("media/big.bin", bytes), (error) => error.code === "REFUSED" && /^the file being written is not UTF-8 text and holds a value the runner keeps secret/.test(error.message));
-  assert.equal(file("media/big.bin"), undefined, "nothing was written");
+  // Over a megabyte, with one escape: its percent decoding alone is as long as the file.
+  const filler = "a line of plain words, nothing held in it\n".repeat(30_000);
+  await ws.write("long/report.md", `${filler}see https://example.invalid/a%20b\nraw ${CANARY} here.\n${filler}`);
+  const text = Buffer.from(file("long/report.md")).toString("utf8");
+  assert.ok(text.includes("raw [redacted] here.") && text.includes("a%20b"), "cut in place, the escape kept");
+  assert.ok(!text.includes(CANARY));
+  const binary = Buffer.concat([Buffer.from([0, 0xff]), randomBytes(1_200_000), Buffer.from("%41"), randomBytes(1024)]);
+  await ws.write("long/blob.bin", binary);
+  assert.ok(Buffer.from(file("long/blob.bin")).equals(binary), "written byte for byte");
+});
+
+test("a file that is not UTF-8 text whose decodings, nested again and again, come to more than the redactor reads for its length is refused: nothing is written", async () => {
+  const { ws, file } = await opened();
+  // An escape's "%" escaped as "%25" thousands of times over: each decoding peels one level, so they come to far more
+  // than the file's length, and whether the last holds a value is never read.
+  const bytes = Buffer.concat([Buffer.from([0xff, 0]), Buffer.from(`k=%${"25".repeat(6_000)}41`)]);
+  await assert.rejects(ws.write("media/nested.bin", bytes), (error) => error.code === "REFUSED" && /^the file being written is not UTF-8 text and holds a value the runner keeps secret/.test(error.message));
+  assert.equal(file("media/nested.bin"), undefined, "nothing was written");
 });
 
 test("a file that is not UTF-8 text is refused when it holds a held value as UTF-16 (little- or big-endian), partly percent-encoded, or percent-encoded twice", async () => {

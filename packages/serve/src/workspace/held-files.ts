@@ -25,7 +25,7 @@
 // in neither. Reads, stats, lists, greps, removes and exec go as they are: exec must, since a checkout hands a token's
 // header to its command on stdin (pr-checkout.ts).
 import { fail, type FolderMeta, type Result } from "@parcha/agentrun-computer";
-import { bytesHold, HeldLeft, type Redact, requestCut } from "../runner/redact.js";
+import { bytesHold, fileReadBudget, HeldLeft, type Redact, requestCut } from "../runner/redact.js";
 import type { FolderStore } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
@@ -66,7 +66,7 @@ function textOf(data: Uint8Array): string | undefined {
 
 /** The cuts of one redactor for what a run writes: `path` when a path holds a held value, `data` for what is written. */
 function heldCuts(redact: Redact) {
-  const text = requestCut(redact, { keep: false, left: "throw" });
+  const text = requestCut(redact, { keep: false, left: "throw", readBudget: fileReadBudget });
   const bytes = bytesHold(redact);
   const none = (): boolean => redact.heldValues?.().length === 0;
   /** `cut(of)`, or undefined when it holds a value no cut in place covers. */

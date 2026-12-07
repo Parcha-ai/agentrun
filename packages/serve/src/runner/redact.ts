@@ -99,10 +99,13 @@ export function mustSeed(redact: Redact): void {
  *  decodings come to more than READ_BUDGET characters. Its forms are found again only when the values change (a claim
  *  holds more). With `left: "throw"`, a text it would put as "[redacted]" whole throws HeldLeft instead (a file,
  *  refused rather than replaced). A redactor that does not know its values cuts `text` with itself, whole (with `left:
- *  "throw"`, a text it changes throws HeldLeft). `keep: false` keeps no cut (a file's text, cut once as it is written). */
-export function requestCut(redact: Redact, options: { readonly keep?: boolean; readonly left?: "redact" | "throw" } = {}): (text: string) => string {
+ *  "throw"`, a text it changes throws HeldLeft). `keep: false` keeps no cut (a file's text, cut once as it is written).
+ *  `readBudget`: how many characters of decodings a text of a given length is read for (READ_BUDGET unless given; a
+ *  file's is fileReadBudget, which grows with it). */
+export function requestCut(redact: Redact, options: { readonly keep?: boolean; readonly left?: "redact" | "throw"; readonly readBudget?: (length: number) => number } = {}): (text: string) => string {
   const keep = options.keep !== false;
   const throws = options.left === "throw";
+  const budgetOf = options.readBudget ?? (() => READ_BUDGET);
   let values: readonly string[] = [];
   let shortest = Infinity;
   let left: (text: string) => boolean = () => false;
@@ -132,7 +135,7 @@ export function requestCut(redact: Redact, options: { readonly keep?: boolean; r
     if (values.length === 0 || text.length < shortest) return text;
     const known = kept.get(text);
     if (known !== undefined) return known;
-    const cut = cutOf(text, values, left, Math.max(PIECE_MIN, Math.min(BINARY_PIECE_MIN, shortest)));
+    const cut = cutOf(text, values, left, Math.max(PIECE_MIN, Math.min(BINARY_PIECE_MIN, shortest)), budgetOf(text.length));
     if (cut === undefined && throws) throw new HeldLeft();
     const out = cut ?? "[redacted]";
     if (keep && text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
@@ -151,14 +154,14 @@ export function requestCut(redact: Redact, options: { readonly keep?: boolean; r
 /** `text` as requestCut sends it, over `values` and their whole-text matcher `left`: undefined (sent as "[redacted]"
  *  whole, or refused) when it holds more percent escapes than PERCENT_CAP (read before anything else, so a text of
  *  millions is never read), when a held value stands in it after its in-place cuts, when a decoding of it holds one
- *  (decodedReads, each read with `left`), or when its decodings come to more than READ_BUDGET characters; else its
+ *  (decodedReads, each read with `left`), or when its decodings come to more than `budget` characters; else its
  *  in-place cut. `binaryMin`: the shortest printable run read from decoded binary bytes (decodedReads). */
-function cutOf(text: string, values: readonly string[], left: (text: string) => boolean, binaryMin: number): string | undefined {
+function cutOf(text: string, values: readonly string[], left: (text: string) => boolean, binaryMin: number, budget: number): string | undefined {
   if (escapesOver(text, PERCENT_CAP)) return undefined;
   const spans = merged(heldSpans(text, values));
   const cut = spans.length ? cutAt(text, spans) : text;
   if (left(cut)) return undefined;
-  const reads = decodedReads(cut, READ_BUDGET, binaryMin);
+  const reads = decodedReads(cut, budget, binaryMin);
   return reads === undefined || reads.some(left) ? undefined : cut;
 }
 
@@ -167,6 +170,12 @@ function cutOf(text: string, values: readonly string[], left: (text: string) => 
 export const PERCENT_CAP = 262_144;
 /** The most characters of decodings requestCut reads for one text (decodedReads): past it the text is "[redacted]". */
 export const READ_BUDGET = 1_000_000;
+/** The characters of decodings a file of `length` characters is read for (requestCut's readBudget, bytesHold): READ_BUDGET
+ *  and eight times its length. A file is a whole text, often far longer than a request's strings, and one percent escape
+ *  makes its percent decoding as long as itself, so a fixed budget would refuse every long file that holds one. Plain
+ *  decodings come to a few times a text's length at most; only decodings nested again and again (an escape's `%`
+ *  escaped as `%25` over and over) come to more, and such a file is refused. */
+export const fileReadBudget = (length: number): number => READ_BUDGET + 8 * length;
 /** The shortest piece of decoded text read: a held value is MIN_SECRET characters or more in every form. */
 const PIECE_MIN = MIN_SECRET;
 /** The shortest run of printable ASCII read from decoded binary bytes when every form of every held value is this long or
@@ -342,7 +351,7 @@ export class HeldLeft extends Error {
  *  - as UTF-16, little- or big-endian (a Windows text file, a registry export);
  *  - in its percent-encoded or base64 runs decoded again and again (decodedReads: partly percent-encoded, encoded
  *    twice, base64 of a percent-encoded value), each read for the value as it stands; bytes whose decodings come to more
- *    than READ_BUDGET characters count as holding one, as requestCut refuses such a text.
+ *    than fileReadBudget characters count as holding one, as requestCut refuses such a text.
  *  Not the whole-text matcher requestCut runs on text: on bytes that are no text it costs about 50 ms a kilobyte. A
  *  redactor that does not know its values: whether it changes them. */
 export function bytesHold(redact: Redact): (latin1: string) => boolean {
@@ -359,7 +368,7 @@ export function bytesHold(redact: Redact): (latin1: string) => boolean {
     });
     if (wide.some((form) => latin1.includes(form))) return true;
     const plain = [...new Set([...values, ...spelled])];
-    const reads = decodedReads(latin1);
+    const reads = decodedReads(latin1, fileReadBudget(latin1.length));
     return reads === undefined || reads.some((read) => plain.some((value) => read.includes(value)));
   };
 }
