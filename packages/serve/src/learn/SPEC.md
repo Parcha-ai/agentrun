@@ -285,9 +285,10 @@ The shadow audit: a run a promoted revision serves first is audited at 1 in `lea
 sha256 of the run's id, so a claim taken again draws the same (`learn/audit.ts` auditDrawn). The served count it reads
 pages past the shadows and the agent's own runs (`learn/compile.ts` lastRunsOf), never a fixed window of newest runs.
 Only a run started over the API is drawn: one a trigger started (its checkout, the thread it answers on) is never
-audited, counted `not_auditable` on the promotions read. And only an agent every tool of which only reads, by the rule a
-check's replay skips writes by (`auditWriterOf`: an MCP tool by its pinned `readOnlyHint`, a built-in by READ_TOOLS, the
-computer's tools among them): an agent that can call a write is never audited, and the promotions read says why
+audited, counted `not_auditable` on the promotions read. And only an agent every tool of which only reads
+(`auditWriterOf`: an MCP tool by its pinned `readOnlyHint`, a built-in by the audit's own list AUDIT_READ_TOOLS, never
+the replay's READ_TOOLS: the file read, the web reads, pdf_pages, llm, email_search, email_read and calendar_events; the
+computer's tools are writes): an agent that can call a write is never audited, and the promotions read says why
 (`audits_off`, "audits off: <tool> can write"), since a shadow would do that write a second time. A drawn run, at its
 end (`runner/audit.ts` withAudit, before the end commits, the workflow read from its journal), first appends a started
 record to the audit ledger (`{source: "started", run, shadow_run, workflow, digest, promoted_at, turn, at}`, `turn` the id
