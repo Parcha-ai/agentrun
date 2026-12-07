@@ -255,8 +255,18 @@ export interface ProviderPolicy {
    *  (agy), one that ends it in the cut's words. Its usage must be the provider's, as it came: the answer is booked from
    *  what this returns. `cut.again`: what its figure grows by when the step is asked again with more input (CapCutAgain:
    *  agy keeps the cut answer whole in its history, and its person sends the prompt again), for a policy whose words name
-   *  the cap that sends that (capCutAgain); `request.body`: the body its client sent. Absent: the answer goes as it came. */
-  capCutAnswer?(response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown> }): Response;
+   *  the cap that sends that (capCutAgain); `request.body`: the body its client sent; `request.cutSaid`: told the cut's
+   *  figures, in numbers, as the answer is ended in its words (the run's log line, CapCutSaid). Absent: the answer goes as
+   *  it came. */
+  capCutAnswer?(response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown>; cutSaid?: (said: CapCutSaid) => void }): Response;
+}
+
+/** A cut answer's figures as its policy ended it in the cut's words (ProviderPolicy.capCutAnswer): the output it
+ *  reported at the cut, when it did, the run's cap, and the cap the words name. */
+export interface CapCutSaid {
+  readonly outputTokens?: number;
+  readonly capUsd: number;
+  readonly raiseToUsd: number;
 }
 
 /** A cap's refusal as the proxy read it from the admission's error (ProviderPolicy.capRefusalAnswer). */
@@ -735,6 +745,13 @@ export interface ModelProxyHooks {
   note?(model: string, request?: NoteRequest): string | undefined;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
+  /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
+   *  measures nothing of the request (no input bound, no provider or local token count, no comparison with the session's
+   *  last billed request; a host's note still goes, unmeasured) and keeps no earlier body; `beforeRequest` is asked with no
+   *  `inputTokensMax`.
+   *  A run without a cap holds nothing, so those figures would only cost the runner CPU that grows with the transcript.
+   *  Absent: measured, as before. */
+  measures?(): boolean;
   /** The host's cut of what a request carries (ModelPort.cutRequest): every string of the body its policy shaped (each
    *  value, each object's name, and a number's digits) passes through it before anything reads the body (cutBody), so
    *  the provider is sent, and the request is measured, counted and booked on, the cut body alone. A cut that throws
@@ -1866,7 +1883,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       say(`model proxy (${policy.id}): the body could not be serialized`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return refuseChecked(500, "the body could not be serialized");
     }
-    let inputTokensMax = inputTokensMaxOf(policy, body, sent, say);
+    /** Whether the host has a cap to judge this request against (`ModelProxyHooks.measures`). Without one nothing below
+     *  measures the body: no input bound, no count, no comparison with the session's last billed request. */
+    const measuring = hooks.measures?.() ?? true;
+    let inputTokensMax = measuring ? inputTokensMaxOf(policy, body, sent, say) : undefined;
     /** Its byte bound, kept: a note adds to the bound what it adds to this. */
     const byteBound = inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
@@ -1994,7 +2014,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // (policy.inputAfter), when that is below its bound so far.
     // The session's last billed request on this model, of this request's conversation where the policy names one.
     let billedKey = asked;
-    try {
+    // Read only for a measured request: an unmeasured one neither reads nor keeps a billed body.
+    if (measuring) try {
       const conversation = host === undefined ? policy.conversationOf?.(body) : undefined;
       if (typeof conversation === "string") billedKey = `${asked}\u0000${conversation}`;
     } catch (error) {
@@ -2078,11 +2099,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         try {
           const withNote = policy.addNote(body, note);
           const withNoteSent = JSON.stringify(withNote);
-          const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
-          if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
-          if (inputTokensMax !== undefined) {
-            inputTokensMaxWithoutNote = inputTokensMax;
-            inputTokensMax += grown - byteBound;
+          // Measured only for a host with a cap (`measuring`): without one the note goes as it is, unmeasured.
+          if (measuring) {
+            const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
+            if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
+            if (inputTokensMax !== undefined) {
+              inputTokensMaxWithoutNote = inputTokensMax;
+              inputTokensMax += grown - byteBound;
+            }
           }
           plain = body;
           plainSent = sent;
@@ -2139,7 +2163,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           say(`model proxy (${policy.id}): the cap's refusal could not be put in the client's words; it is refused as it is`, { error: String((failed as Error)?.message ?? failed).slice(0, 200) });
         }
         if (answer) {
-          say(`model proxy (${policy.id}): refused, answered in the client's words`, { status: 200, method: String(req.method ?? "").slice(0, 16), path: String(req.url ?? "").slice(0, 200), code: SPEND_CAP_REACHED, reason: words.slice(0, 200) });
+          // Its figures in numbers first, and the input it was judged at (its bound, and what asking again adds), so the
+          // line reads whole however a host shortens it; the words last.
+          const figures = capFiguresOf(error);
+          say(`model proxy (${policy.id}): refused, answered in the client's words`, {
+            status: 200, code: SPEND_CAP_REACHED, request: ownIndex, bound: inputTokensMax, by: boundBy, ...(inputTokensAgain === undefined ? {} : { again: inputTokensAgain }),
+            ...(figures ? { spentUsd: figures.spentUsd, needsUsd: figures.needsUsd, leastCapUsd: figures.leastCapUsd } : {}),
+            method: String(req.method ?? "").slice(0, 16), path: String(req.url ?? "").slice(0, 200), reason: words,
+          });
           res.writeHead(200, { "content-type": answer.contentType, connection: "close" });
           res.end(answer.body);
           return;
@@ -2405,7 +2436,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut && policy.capCutAnswer) {
         try {
-          upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plain ?? body });
+          // The cut, in numbers only, in the run's log: the request, the output limit the cap set, the output at the cut,
+          // the cap and the cap the words name.
+          const cutSaid = (said: CapCutSaid) => {
+            const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+            say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
+          };
+          upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plain ?? body, cutSaid });
         } catch (error) {
           say(`model proxy (${policy.id}): the cap's cut could not be put in the client's words; the answer goes as it came`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
@@ -2780,7 +2817,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const read = !unread && Number.isSafeInteger(billedInput) && billedInput > 0;
         turnSpan.open({ ...(read ? { inputTokens: billedInput, outputTokens: usage.output } : inputTokensMax === undefined ? {} : { inputTokens: inputTokensMax }), ...(calls === undefined ? {} : { calls }) });
       }
-      if (answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
+      if (measuring && answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
         billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(noteSent && plain ? { clientBody: plain } : {}) });
         if (billed.size > BILLED_KEPT) billed.delete(billed.keys().next().value as string);

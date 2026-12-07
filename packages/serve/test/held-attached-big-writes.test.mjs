@@ -15,10 +15,12 @@ import { join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const host = await import("../dist/runner/run-child-host.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
-const { heldRedactor } = await import("../dist/runner/redact.js");
+const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { runKey } = await import("../dist/workspace/paths.js");
@@ -67,7 +69,7 @@ const netOf = (answers) => ({
  * computer over the local folder `scratch`, its /workspace), with the mount check under EPOCH, then the computer's mount
  * takes the disk's write delegation for the run's folder, as a FUSE mount's does.
  */
-async function heldRun(t) {
+async function heldRun(t, redact = heldRedactor((text) => text)) {
   const { store } = await storeOn(t);
   await saveArchilSettings(store, DISK);
   await storeAgentDisk(store, AGENT, { diskId: DISK.diskId });
@@ -82,7 +84,7 @@ async function heldRun(t) {
   let pieced = 0;
   const gate = { get size() { return slots.size; }, get busy() { return slots.busy; }, get waiting() { return slots.waiting; }, take: (signal) => { pieced += 1; return slots.take(signal); } };
   const bigs = runBigWrites({ gate, piece: PIECE });
-  const side = host.heldFor(deps, reads, heldRedactor((text) => text), () => {}, bigs);
+  const side = host.heldFor(deps, reads, redact, () => {}, bigs);
   const [runnerEnd, childEnd] = duplexPair();
   const runner = host.runChannel(runnerEnd, () => {}, saveSlots(4), { bigs, maxFrame: FRAME });
   runner.expose("held", (method, args) => side.held[method](...args));
@@ -91,7 +93,7 @@ async function heldRun(t) {
   t.after(async () => { setHeld(undefined); child.close(); runner.close(); await side.release(); rmSync(scratch, { recursive: true, force: true }); });
   setHeld(child.remote("held"));
   const claim = await archilWhereHeld({ signal: new AbortController().signal });
-  const ws = (await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claim, log: () => {} })).workspace;
+  const ws = (await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claim, log: () => {} })).workspace;
   const computer = fakeComputer(scratch);
   return {
     disk, ws, computer, scratch,
@@ -295,3 +297,27 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.equal(disk.calls.some((call) => call.op === "putObject" && call.key.startsWith(`${KEY}/out`)), false, "and nothing on the disk's file API");
   });
 }
+
+test("in a run's own process whose runner holds a value, a text past the frame with the value across each piece's boundary lands cut, with and without a computer; split across two appends it never lands", { timeout: 60_000 }, async (t) => {
+  const HELD = "not-a-secret-canary-scrub-big";
+  const run = await heldRun(t, heldRedactor(secretRedactor([HELD])));
+  const text = Buffer.alloc(3 * FRAME + 7, "x");
+  for (let at = 99; at < text.length; at += 100) text[at] = 10;
+  // The value at the start, and across the first three boundaries of the runner's pieces.
+  for (const at of [3, PIECE - 10, 2 * PIECE - 5, 3 * PIECE - 1]) Buffer.from(HELD).copy(text, at);
+  const before = run.pieced();
+  await run.ws.write("big/a.txt", text);
+  assert.ok(run.pieced() > before, "the write was pulled in pieces");
+  const onDisk = Buffer.from(run.disk.files.get(`${ROOT}/big/a.txt`));
+  assert.equal(onDisk.includes(Buffer.from(HELD)), false, "the disk holds the value");
+  assert.equal(onDisk.toString("latin1").split("[redacted]").length - 1, 4, "each place it stood is cut");
+  // Split across two appends, before the mount takes the folder over.
+  await run.ws.write("s/f.txt", "head\n");
+  await run.ws.append("s/f.txt", HELD.slice(0, 14));
+  await assert.rejects(run.ws.append("s/f.txt", HELD.slice(14)), (error) => error.code === "REFUSED");
+  assert.equal(Buffer.from(run.disk.files.get(`${ROOT}/s/f.txt`)).includes(Buffer.from(HELD)), false, "two appends joined to the value on the disk");
+  const attached = await run.attach();
+  await attached.write("media/a.txt", text);
+  const inComputer = readFileSync(join(run.scratch, "media", "a.txt"));
+  assert.equal(inComputer.includes(Buffer.from(HELD)), false, "the computer holds the value");
+});

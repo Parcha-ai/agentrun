@@ -164,10 +164,12 @@ interface TcpRow {
   readonly inode: string;
 }
 
-/** Every row of this network namespace's TCP tables. */
+/** Every row of this network namespace's TCP tables. A host of thousands of sockets writes thousands of rows: they are
+ *  read in slices, the event loop let run between them (SCAN_SLICE_MS), as a walk of /proc is. */
 async function tcpRows(): Promise<TcpRow[]> {
   const little = endianness() === "LE";
   const rows: TcpRow[] = [];
+  const turn = slicer();
   for (const table of ["/proc/self/net/tcp", "/proc/self/net/tcp6"]) {
     let text: string;
     try {
@@ -175,7 +177,13 @@ async function tcpRows(): Promise<TcpRow[]> {
     } catch {
       continue;
     }
-    for (const line of text.split("\n").slice(1)) {
+    const lines = text.split("\n");
+    for (let at = 1; at < lines.length; at += 1) {
+      if (at % SCAN_LINKS === 0) {
+        const due = turn();
+        if (due) await due;
+      }
+      const line = lines[at]!;
       // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
       const f = line.trim().split(/\s+/);
       if (f.length < 10) continue;
@@ -259,6 +267,40 @@ function holdsIn(dir: string, link: string): boolean | undefined | null {
   return false;
 }
 
+/** holdsIn, for a walk: the same reads, the event loop let run between slices of a long table (`turn`). `held` is called
+ *  on the read that finds `link`, in the same synchronous step, before anything else can run: a holder is judged as it
+ *  was read, not after an await that lets it close the socket first. */
+async function holdsInSliced(dir: string, link: string, turn: () => Promise<void> | undefined, held: () => void): Promise<boolean | undefined | null> {
+  // Before each table too: a process of hundreds of threads has as many short tables, read one after another.
+  const due = turn();
+  if (due) await due;
+  let fds: string[];
+  try {
+    fds = readdirSync(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === "EACCES" || code === "EPERM" ? undefined : null;
+  }
+  for (let at = 0; at < fds.length; at += 1) {
+    if (at % SCAN_LINKS === SCAN_LINKS - 1) {
+      const due = turn();
+      if (due) await due;
+    }
+    let target: string;
+    try {
+      target = readlinkSync(`${dir}/${fds[at]}`);
+    } catch {
+      // Closed while it was read.
+      continue;
+    }
+    if (target === link) {
+      held();
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Whether `pid` has exited and holds nothing open (a zombie, or dead), from its state in /proc/<pid>/stat. */
 function exited(pid: number): boolean {
   try {
@@ -269,29 +311,51 @@ function exited(pid: number): boolean {
   }
 }
 
-/** The processes a scan reads before it lets the event loop run: each read is a short system call, so a few dozen
- *  processes take well under a millisecond, and a host of thousands still answers its other connections between them. */
-const SCAN_CHUNK = 32;
+/** The most a walk of /proc reads before it lets the event loop run, in milliseconds. Each read is a short system call,
+ *  but a host of a thousand processes of the user, each with dozens of open files, takes over a second to walk: the
+ *  proxy's host (a terminal pane's pty host among them) shares the loop, and runs between slices. */
+const SCAN_SLICE_MS = 4;
+
+/** How many links of one fd table a walk reads between looks at the clock: a process with thousands of open files is
+ *  read a slice at a time too. */
+const SCAN_LINKS = 64;
+
+/** The walk's turn: a promise that lets the event loop run once SCAN_SLICE_MS has passed since it last did, else
+ *  undefined (await it only when it is a promise: an await of undefined runs no I/O, only the microtasks). */
+function slicer(): () => Promise<void> | undefined {
+  let since = performance.now();
+  return () => {
+    if (performance.now() - since < SCAN_SLICE_MS) return undefined;
+    return new Promise<void>((resolve) => setImmediate(() => {
+      since = performance.now();
+      resolve();
+    }));
+  };
+}
 
 /** The most processes treeOf reads. */
 const TREE_MAX = 4096;
 
 /** `roots` and the processes below them, breadth first, from each thread's /proc/<pid>/task/<tid>/children (a child is
  *  listed under the thread that started it). Only `roots` where the kernel doesn't list children. Like holdersOf, it
- *  lets the event loop run after each SCAN_CHUNK processes. */
-async function treeOf(roots: readonly number[]): Promise<number[]> {
+ *  lets the event loop run every SCAN_SLICE_MS (`turn`). */
+async function treeOf(roots: readonly number[], turn: () => Promise<void> | undefined): Promise<number[]> {
   const seen = new Set<number>();
   const queue = [...roots];
   for (let at = 0; at < queue.length && seen.size < TREE_MAX; at += 1) {
     const pid = queue[at]!;
     if (seen.has(pid)) continue;
     seen.add(pid);
-    if (seen.size % SCAN_CHUNK === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const due = turn();
+    if (due) await due;
     let tids: string[] = [];
     try {
       tids = readdirSync(`/proc/${pid}/task`);
     } catch {}
     for (const tid of tids) {
+      // Between threads too: a process of hundreds of threads is as many reads.
+      const next = turn();
+      if (next) await next;
       try {
         for (const child of readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8").split(" ")) {
           if (/^\d+$/.test(child)) queue.push(Number(child));
@@ -306,8 +370,8 @@ async function treeOf(roots: readonly number[]): Promise<number[]> {
 
 /** The processes of `uid` that hold socket `inode`, and those whose open files can't be read. `threads`: each thread's own
  *  table read too (a thread started without CLONE_FILES has one), for when the answer rests on what can't be seen. Read
- *  with plain system calls, a chunk of processes at a time: one asynchronous call per open file would queue tens of
- *  thousands of them on libuv's few threads. `first` (the session's pins) and the processes below them are read before
+ *  with plain system calls, the event loop let run every SCAN_SLICE_MS, within one process's table too: one asynchronous
+ *  call per open file would queue tens of thousands of them on libuv's few threads. `first` (the session's pins) and the processes below them are read before
  *  any other: they are the ones a copy of the socket goes to (a child holds every descriptor of its parent's from fork),
  *  and a walk of every process of a busy host takes long enough for one read late in it to have let go already. */
 async function holdersOf(
@@ -323,37 +387,40 @@ async function holdersOf(
   const kept: number[] = [];
   let pids: number[];
   try {
-    pids = readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map(Number);
+    // Listed off the event loop: on a host of a couple thousand processes, the list alone takes ~10 ms of system time.
+    pids = (await readdir("/proc")).filter((name) => /^\d+$/.test(name)).map(Number);
   } catch {
     return { holders, unreadable, kept };
   }
-  const tree = await treeOf(first);
+  const turn = slicer();
+  const tree = await treeOf(first, turn);
   const early = new Set(tree);
   pids = [...tree, ...pids.filter((pid) => !early.has(pid))];
-  // A holder is judged by keptNow as soon as it is read holding the socket: one that lets go of it later in the walk was
-  // still read with it.
+  // A holder is judged by keptNow as soon as it is read holding the socket, in the same synchronous step as that read
+  // (holdsInSliced's `held`): one that lets go of it later in the walk, or the moment after, was still read with it.
   const holding = (pid: number) => {
     holders.push(pid);
     if (keptNow(pid)) kept.push(pid);
   };
-  const one = (pid: number) => {
+  const one = async (pid: number) => {
     if (!runsAs(pid, uid)) return;
-    const held = holdsIn(`/proc/${pid}/fd`, link);
+    const held = await holdsInSliced(`/proc/${pid}/fd`, link, turn, () => holding(pid));
     // A zombie's files are closed: it can't be read, and it holds nothing.
     if (held === undefined && !exited(pid)) return void unreadable.push(pid);
-    if (held) return void holding(pid);
+    if (held) return;
     if (!threads || held === null) return;
     let tids: string[] = [];
     try {
       tids = readdirSync(`/proc/${pid}/task`);
     } catch {}
     for (const tid of tids) {
-      if (tid !== String(pid) && holdsIn(`/proc/${pid}/task/${tid}/fd`, link)) return void holding(pid);
+      if (tid !== String(pid) && await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn, () => holding(pid))) return;
     }
   };
-  for (let at = 0; at < pids.length; at += SCAN_CHUNK) {
-    for (const pid of pids.slice(at, at + SCAN_CHUNK)) one(pid);
-    if (at + SCAN_CHUNK < pids.length) await new Promise<void>((resolve) => setImmediate(resolve));
+  for (const pid of pids) {
+    const due = turn();
+    if (due) await due;
+    await one(pid);
   }
   return { holders, unreadable, kept };
 }

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
-import { checkLifetime, computerNameFor as nameOf, pullTar, readFile, sweep } from "../dist/index.js";
+import { checkLifetime, computerNameFor as nameOf, failAs, pullTar, readFile, sweep } from "../dist/index.js";
 import { TREE_COPY_BYTES } from "../dist/hosted/download.js";
 import { HostError } from "../dist/host.js";
 import { MAX_READ_BYTES } from "../dist/surface/index.js";
@@ -78,6 +78,7 @@ test("capabilities come from the host's descriptor (network, mounts, the kind's 
 	assert.deepEqual(provider.capabilities(), {
 		kind: "desktop",
 		lifetime: "vendor",
+		listing: "bulk",
 		network: ["none"],
 		// The probe from inside is the network's truth: no hosted vendor's read-back is held.
 		networkReadBack: false,
@@ -95,6 +96,7 @@ test("capabilities come from the host's descriptor (network, mounts, the kind's 
 	assert.equal(provider.version, VERSION);
 	assert.equal(typeof provider.extend, "function", "extend with a vendor timer");
 	assert.equal(typeof setup({}, { facts: { lifetime: "janitor" } }).provider.extend, "function", "extend with the janitor's label: the host's extend either way");
+	assert.equal(setup({}, { facts: { labels: { named: true } } }).provider.capabilities().listing, undefined, "name-only hosts do not advertise recovery listing");
 	assert.equal(setup({}, { timer: "none" }).provider.extend, undefined, "no extend where the host has none");
 	assert.throws(() => setup({ maxLifetimeMs: 25 * HOUR }), /at most 86400000 ms, the longest Fakehost keeps a computer/);
 	assert.throws(() => setup({ daemonUser: "0:0" }), /root or in root's group/);
@@ -2043,26 +2045,36 @@ const turns = async (n = 50) => {
 	for (let i = 0; i < n; i++) await new Promise((done) => setImmediate(done));
 };
 
-test("a computer deleted while its connection is idle: the next call answers not_found in the adapter's words, after one read of the machine", async () => {
-	const { provider, fake } = setup();
-	const ref = made(await create(provider));
-	const connected = made(await provider.connect(ref));
-	fake.vanish(ref.id, "end");
-	await turns();
-	const gets = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
-	const before = gets();
-	const shot = await connected.client.call("exec.run", { argv: ["true"], timeoutMs: 5_000 });
-	assert.equal(shot.error?.code, "not_found", JSON.stringify(shot));
-	assert.match(shot.error.message, DELETED);
-	assert.doesNotMatch(shot.error.message, /stream/);
-	// Every later call says the same, with no second read: the stream ended once.
-	const again = await connected.client.call("files.stat", { path: "/proc/self/cwd" });
-	assert.deepEqual(again, shot);
-	assert.equal(gets() - before, 1, "the machine is read once");
-	await connected.close();
+test("a computer deleted while its connection is idle answers confirmed gone under either vendor wording", async () => {
+	for (const words of ["machine not found", "the instance has been withdrawn"]) {
+		const { provider, fake } = setup({}, { onStep(step, machine) {
+			if (step === "get" && machine?.deleted) throw new HostError("not_found", words);
+		} });
+		const ref = made(await create(provider));
+		const connected = made(await provider.connect(ref));
+		fake.vanish(ref.id, "end");
+		await turns();
+		const gets = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
+		const before = gets();
+		const shot = await connected.client.call("exec.run", { argv: ["true"], timeoutMs: 5_000 });
+		assert.equal(shot.error?.code, "gone", JSON.stringify(shot));
+		assert.equal(shot.error.goneReason, "provider_deleted");
+		assert.match(shot.error.message, DELETED);
+		assert.doesNotMatch(shot.error.message, /stream/);
+		const again = await connected.client.call("files.stat", { path: "/proc/self/cwd" });
+		assert.deepEqual(again, shot);
+		assert.equal(gets() - before, 1, "the machine is read once");
+		await connected.close();
+	}
 });
 
-test("a computer deleted during a call in flight: that call and every other in flight settle not_found in the adapter's words, before their timeouts", async () => {
+test("passing up a confirmed deletion in new words keeps its reason while the code is gone", () => {
+	const gone = { code: "gone", goneReason: "provider_deleted", message: "original" };
+	assert.deepEqual(failAs(gone, "reworded").error, { ...gone, message: "reworded" });
+	assert.deepEqual(failAs(gone, "different failure", "not_found").error, { code: "not_found", message: "different failure" });
+});
+
+test("a computer deleted during a call in flight settles every call with confirmed gone before their timeouts", async () => {
 	const { provider, fake } = setup();
 	const ref = made(await create(provider));
 	const connected = made(await provider.connect(ref));
@@ -2071,14 +2083,15 @@ test("a computer deleted during a call in flight: that call and every other in f
 	fake.vanish(ref.id, "end");
 	const settled = await Promise.all(running);
 	for (const one of settled) {
-		assert.equal(one.error?.code, "not_found", JSON.stringify(one));
+		assert.equal(one.error?.code, "gone", JSON.stringify(one));
+		assert.equal(one.error.goneReason, "provider_deleted");
 		assert.match(one.error.message, DELETED);
 	}
 	assert.deepEqual(settled[0], settled[1], "one answer for every call in flight");
 	await connected.close();
 });
 
-test("a call in flight whose transport hangs ends at its own timeoutMs (and the answer's slack), not at the transport's death; a deleted computer then ends every other call waiting, and later ones, not_found", async (t) => {
+test("a hung call times out at its own deadline; confirmed deletion then ends the other calls as gone", async (t) => {
 	for (const deleted of [true, false]) {
 		const { provider, fake } = setup();
 		const ref = made(await create(provider));
@@ -2101,7 +2114,8 @@ test("a call in flight whose transport hangs ends at its own timeoutMs (and the 
 		assert.equal(answer.error?.code, "timeout", JSON.stringify(answer));
 		assert.match(answer.error.message, /exec\.run had no answer within 75 s \(its own timeout of 70 s, and 5 s for the answer to come\)/);
 		if (deleted) {
-			assert.equal(other?.error?.code, "not_found", `the other call waiting: ${JSON.stringify(other)}`);
+			assert.equal(other?.error?.code, "gone", `the other call waiting: ${JSON.stringify(other)}`);
+			assert.equal(other.error.goneReason, "provider_deleted");
 			assert.match(other.error.message, DELETED);
 			const later = await connected.client.call("exec.run", { argv: ["true"], timeoutMs: 1_000 });
 			assert.deepEqual(later, other, "a later call says the same");
@@ -2114,7 +2128,7 @@ test("a call in flight whose transport hangs ends at its own timeoutMs (and the 
 	}
 });
 
-test("a computer the vendor reads as going once its stream ended (Agent37 reads a deleted instance so) is deleted too: not_found in the adapter's words", async () => {
+test("a computer the vendor reads as going once its stream ended is confirmed gone", async () => {
 	const { provider, fake } = setup();
 	const ref = made(await create(provider));
 	const connected = made(await provider.connect(ref));
@@ -2123,7 +2137,8 @@ test("a computer the vendor reads as going once its stream ended (Agent37 reads 
 	for (const bridge of m.bridges) bridge.exit(255);
 	await turns();
 	const after = await connected.client.call("exec.run", { argv: ["true"], timeoutMs: 1_000 });
-	assert.equal(after.error?.code, "not_found", JSON.stringify(after));
+	assert.equal(after.error?.code, "gone", JSON.stringify(after));
+	assert.equal(after.error.goneReason, "provider_deleted");
 	assert.match(after.error.message, DELETED);
 	await connected.close();
 });
@@ -2138,6 +2153,7 @@ test("a computer the vendor reads failed once its stream ended (gone with a why)
 	await turns();
 	const after = await connected.client.call("exec.run", { argv: ["true"], timeoutMs: 1_000 });
 	assert.equal(after.error?.code, "gone", JSON.stringify(after));
+	assert.equal(after.error.goneReason, undefined);
 	assert.match(after.error.message, /the daemon's stream (ended|closed)/);
 	await connected.close();
 });
@@ -2197,7 +2213,7 @@ test("a connection closed by its caller is not a deleted computer: no read-back,
 	assert.equal(fake.calls.filter(([name]) => name === "get").length, gets, "no read of the machine");
 });
 
-test("a stream that ends on a computer still running keeps the stream's words: only a deleted computer is not_found", async () => {
+test("a stream that ends on a computer still running keeps the stream's words", async () => {
 	const { provider, fake } = setup();
 	const ref = made(await create(provider));
 	const connected = made(await provider.connect(ref));

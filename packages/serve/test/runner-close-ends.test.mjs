@@ -160,6 +160,44 @@ test("a loop a stop row stops, still going at the end of the close's window, has
   assert.ok(seen.aborted !== null && seen.aborted - startedAt >= 4_900, `its signal was kept whole for its end, then aborted at the window's end: ${seen.aborted === null ? "never" : seen.aborted - startedAt} ms`);
 });
 
+test("at the end of the close's window, a loop still going is told to kill its processes now (Loop.killNow); one that ended in its stop is not", async (t) => {
+  const { server, runners: [store] } = await stores({ runners: 1 });
+  // run-hung never ends on its stop (a stopped process); run-quick ends as soon as it is told to stop.
+  const kills = [];
+  const made = [];
+  const delivered = [];
+  const createLoop = (deps) => {
+    delivered.push(deps.delivered);
+    let runId;
+    let end;
+    // Its signal's abort (a shutdown's stop aborts it) ends neither: a run's process ends only when it exits.
+    const ended = new Promise((resolve) => (end = resolve));
+    return {
+      start: (claim) => {
+        runId = claim.runId;
+        made.push(runId);
+        return ended;
+      },
+      command: async () => ({ taken: true }),
+      stop: async () => {
+        if (runId === "run-quick") end({ state: "interrupted" });
+      },
+      killNow: () => void kills.push({ runId, at: Date.now() }),
+    };
+  };
+  // No computer provider (cleanupMs 0), a 1 s release margin: the window is the lease less its margin, 5 s.
+  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING, leaseMs: 8_000, stopMarginMs: 3_000, cleanupMs: 0, releaseMarginMs: 1_000 });
+  t.after(() => runner.close());
+  await queue(server, "run-hung");
+  await queue(server, "run-quick");
+  await until(() => made.length === 2, "both runs claimed");
+  await Promise.all(delivered);
+  const startedAt = Date.now();
+  await runner.close();
+  assert.deepEqual(kills.map((kill) => kill.runId), ["run-hung"], `only the loop still going was killed: ${JSON.stringify(kills)}`);
+  assert.ok(kills[0].at - startedAt >= 4_500, `killed at the window's end, not before: ${kills[0].at - startedAt} ms`);
+});
+
 test("a close whose read of the stop rows never answers is bounded by the stop margin: the run is stopped for a shutdown and released, its cancel left for the next claim", async (t) => {
   const { server, runners: [store] } = await stores({ runners: 1 });
   const faux = fauxLoops({ turns: 1_000, turnMs: 20 });

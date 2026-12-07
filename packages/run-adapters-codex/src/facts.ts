@@ -14,8 +14,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   wire: "openai-responses",
   // A message that comes mid-turn waits for the turn's end.
   steer: false,
-  // A call that started is never run again (the harness answers it from the log); only the model calls again.
-  rerunsStarted: false,
+  // A call that started and ended is answered from the log on a resume, never run again. One cut off before its end runs
+  // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is
+  // answered interrupted. So rerunsStarted is not false.
   // An answer its output limit cut ends the turn: the harness ends it there, before Codex asks for the answer again.
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process, which

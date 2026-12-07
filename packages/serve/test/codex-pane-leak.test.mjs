@@ -125,6 +125,16 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   let n = 0;
   const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
   const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
+  // A hosted box's exec-server runs as a user whose shell is sh and says so in its environment info, so Codex runs the
+  // model's commands there as `/bin/sh -c`. This one runs as this machine's user: its answer is put as a hosted box's.
+  // Whatever this user's shell is; saidSh counts the answers that now say sh.
+  const SH = '"shell":{"name":"sh","path":"/bin/sh"}';
+  let saidSh = 0;
+  const asHosted = (line) => {
+    const out = line.replace(/"shell":\{[^{}]*\}/, SH);
+    if (out.includes(`"environmentInfo":{${SH}`)) saidSh++;
+    return out;
+  };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -132,7 +142,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
         const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
-        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wake()));
+        // exec-server's stdout, line by line, as a hosted box's.
+        let partial = "";
+        const hosted = params.argv.includes("exec-server")
+          ? (d) => { const lines = (partial + d.toString("utf8")).split("\n"); partial = lines.pop(); return lines.length ? Buffer.from(lines.map((line) => `${asHosted(line)}\n`).join("")) : Buffer.alloc(0); }
+          : (d) => d;
+        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, hosted(d)])), wake()));
         child.on("exit", () => ((p.exited = true), wake()));
         procs.set(id, p);
         return { ok: true, value: { id } };
@@ -340,6 +355,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     const own = await ask("thread/start", { cwd: "/workspace" });
     ok(own, "thread/start");
     const done = await turn(own.result.thread.id, [{ type: "text", text: "KEYCMD please", text_elements: [] }]);
+    assert.ok(saidSh > 0, "the box said its shell is sh, as a hosted box's does");
     assert.equal(done?.params.turn.status, "completed");
     const value = fx.values.github;
     const answered = requests.at(-1);

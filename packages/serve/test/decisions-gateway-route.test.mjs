@@ -163,6 +163,9 @@ test("3. a run with no model key of its own on the gateway route is refused in w
   assert.equal(failed.message, jevNoRunKey);
   assert.deepEqual({ code: failed.detail?.code, unsent: failed.detail?.unsent }, { code: "configuration", unsent: true }, "a configuration failure, nothing sent");
   assert.ok(!JSON.stringify(journal).includes(SERVER_KEY), "the server's key is not in the run's record");
+  const probe = await fetch(gw.url);
+  assert.equal(probe.status, 404, "the fixture answered a bare request to its root");
+  await probe.arrayBuffer();
   assert.deepEqual(gw.requests, [], "nothing was sent to the gateway: no request on the server's key");
   // The provider alone: no reader laid (a claim with no key holder), and a reader that answers none (a run whose launch
   // holds no key yet, or no longer).

@@ -11,9 +11,19 @@ export function applyPage(held: TimelineRow[], page: TimelinePage): TimelineRow[
   return [...byId.values()].sort((a, b) => a.seq - b.seq);
 }
 
+/** Remove the wrapper around a standalone harness diagnostic in a displayed tool result. */
+function displayedResult(text: string | null): string | null {
+  const trimmed = text?.trim();
+  if (!trimmed?.startsWith("<harness>")) return text;
+  const lines = trimmed.split("\n");
+  if (lines[0].trim() !== "<harness>") return text;
+  const end = lines.findIndex((line) => line.trim() === "</harness>");
+  return end === lines.length - 1 ? lines.slice(1, end).join("\n").replace(/\r$/, "") : text;
+}
+
 /** What a row opens to on the timeline: a call's input, a result's output, or else its own text. */
 export const rowDetail = (row: TimelineRow): string | null =>
-  (row.kind === "tool_use" ? row.tool_input_preview : row.kind === "tool_result" ? row.tool_result_preview : row.text) ?? null;
+  (row.kind === "tool_use" ? row.tool_input_preview : row.kind === "tool_result" ? displayedResult(row.tool_result_preview) : row.text) ?? null;
 /** A call refused before it ran (the server's `refused` mark: a tool set to deny, a person's deny, a call held for an
  *  approval the run ended without): it never ran, so it never failed. */
 export const rowRefused = (row: TimelineRow) => row.refused === true;
@@ -61,7 +71,7 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
     const result = r.kind === "tool_use" && r.tool_use_id ? results.get(r.tool_use_id) : undefined;
     if (result) {
       const ok = result.tool_status !== "failed";
-      const parts = [r.tool_input_preview, result.tool_result_preview].filter(Boolean);
+      const parts = [r.tool_input_preview, rowDetail(result)].filter(Boolean);
       // A result with no status (`tool_status: null`) is a call that has not run yet: one parked for the owner's
       // approval (a finished result is "success" or "failed"). The time to that row is no run of the tool's: no duration.
       const ran = result.tool_status !== null;

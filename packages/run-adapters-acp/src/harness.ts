@@ -14,7 +14,7 @@
 //     permission request for a tool of the agent's own through the host's gate, both journaled.
 // ACP's own report of a tool call (its status, its content) is never trusted: what ran is what the bridge recorded.
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, mkdirSync, openSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
@@ -40,6 +40,44 @@ export const SESSION_RESTARTED = "This turn starts a new session of the agent, g
 /** One record per session/prompt sent (written just before it): the turns a plan-billed run counts. */
 export const PROMPT_STREAM = "acp.prompt";
 /** Our tools' calls as the MCP server took them (`seen`, before the gate) and as they ended (`answered`). */
+/** Why `base` is not a session directory this user alone holds, in the words its refusal says ("not a directory",
+ *  "another user's", "writable by others"); undefined when it is one. It is opened as a directory without following a
+ *  link (O_DIRECTORY | O_NOFOLLOW) and looked at through that descriptor: a link, a file or nothing there is not a
+ *  directory, and another user's is refused as it stands. This user's own that its group or others can write (a parent
+ *  folder's setgid bit, a umask of 002, a host that lays a run's folders group-writable) is made this user's alone
+ *  (0700) through the same descriptor, then held to the same check. Nothing another user put in it while it was
+ *  writable is kept: every folder the agent is given in it (its work, home and temporary folders) is removed and made
+ *  again after this check, and nothing else in it is read. Every look after the open is through the one descriptor,
+ *  never the name again. `uid`: this process's effective uid; `fchmod`: the call that changes its mode (both parameters
+ *  for tests: another owner, a change the kernel refuses). */
+export function privateSessionDir(base: string, uid: number | undefined = process.geteuid?.(), fchmod: (fd: number, mode: number) => void = fchmodSync): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(base, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+  } catch {
+    return "not a directory";
+  }
+  try {
+    let st = fstatSync(fd);
+    if (!st.isDirectory()) return "not a directory";
+    if (uid !== undefined && st.uid !== uid) return "another user's";
+    if ((st.mode & 0o077) !== 0) {
+      try {
+        fchmod(fd, 0o700);
+        st = fstatSync(fd);
+      } catch {
+        return "writable by others";
+      }
+    }
+    if (!st.isDirectory()) return "not a directory";
+    if (uid !== undefined && st.uid !== uid) return "another user's";
+    if ((st.mode & 0o022) !== 0) return "writable by others";
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export const CALL_STREAM = "acp.call";
 /** The permission requests for the agent's own tools: `asked` before the gate is, `answered` with what it said. */
 export const PERMISSION_STREAM = "acp.permission";
@@ -727,13 +765,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (absent.length) throw new Error(`${ACP_CODES.keyMissing}: ${recipe.label ?? recipe.id} runs on ${absent.join(" and ")}, which this host does not hold; the agent was not started`);
     mkdirSync(base, { recursive: true, mode: 0o700 });
     // Under work "fresh", nothing in the session's directory may be another user's to plant: it is a real directory
-    // (no link), this user's, and no one else can write it.
+    // (no link), this user's, and no one else can write it (privateSessionDir).
     if (fresh) {
-      const st = lstatSync(base);
-      const uid = process.getuid?.();
-      if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o022) !== 0) {
-        throw new Error(`${ACP_CODES.workNotPrivate}: ${recipe.label ?? recipe.id} starts only in a session directory that is this user's own and no one else can write; ${JSON.stringify(base)} is ${!st.isDirectory() ? "not a directory" : uid !== undefined && st.uid !== uid ? "another user's" : "writable by others"}, so the agent was not started`);
-      }
+      const why = privateSessionDir(base);
+      if (why !== undefined) throw new Error(`${ACP_CODES.workNotPrivate}: ${recipe.label ?? recipe.id} starts only in a session directory that is this user's own and no one else can write; ${JSON.stringify(base)} is ${why}, so the agent was not started`);
     }
     // Everything the agent kept goes: what it starts with is the session's records, never an earlier process's files
     // (under work "fresh", its work directory too).
@@ -1142,17 +1177,20 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const pastLimit = new Promise<"past limit">((resolve) =>
         turn.stop.signal.addEventListener("abort", () => void (turn.limitHit && (limitTimer = setTimeout(() => resolve("past limit"), LIMIT_STOP_MS))), { once: true }),
       );
+      const refusedBeforePrompt = tripped;
       try {
-        const asked = agent.agent.connection.agent.request("session/prompt", { sessionId: agent.sessionId, prompt });
-        asked.catch(() => {});
-        const result = await unlessAborted(Promise.race([asked, pastLimit]), ctx.signal);
-        if (result === "past limit") {
-          log("acp: the agent went on past the plan's limit after session/cancel; its process is ended", { waitedMs: LIMIT_STOP_MS });
-          // Its store is taken before its process ends: a recipe with a credential loses its HOME with it.
-          mirrorInto(agent, journal);
-          await agent.dispose();
-          if (runtime === agent) runtime = undefined;
-        } else answer = result;
+        if (!refusedBeforePrompt) {
+          const asked = agent.agent.connection.agent.request("session/prompt", { sessionId: agent.sessionId, prompt });
+          asked.catch(() => {});
+          const result = await unlessAborted(Promise.race([asked, pastLimit]), ctx.signal);
+          if (result === "past limit") {
+            log("acp: the agent went on past the plan's limit after session/cancel; its process is ended", { waitedMs: LIMIT_STOP_MS });
+            // Its store is taken before its process ends: a recipe with a credential loses its HOME with it.
+            mirrorInto(agent, journal);
+            await agent.dispose();
+            if (runtime === agent) runtime = undefined;
+          } else answer = result;
+        }
       } catch (error) {
         failure = error;
       } finally {
@@ -1172,7 +1210,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         return { status: "interrupted" };
       }
       let outcome: Outcome;
-      if (turn.limitHit) outcome = { status: "failed", error: turn.limitHit };
+      const refusal = turn.limitHit ?? refusedBeforePrompt;
+      if (refusal) outcome = { status: "failed", error: refusal };
       else if (failure !== undefined) {
         // An agent that says why on its way out: its stderr is read once it has ended.
         await stderrRead(agent.agent);

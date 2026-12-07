@@ -67,6 +67,15 @@ async function fakeSentry(t, status = 200) {
   return { port, requests, events, otlp, dsn: `http://${KEY}@127.0.0.1:${port}/42` };
 }
 
+// Keep the port reserved while every connection is closed before it gets an HTTP response.
+async function unansweredSentry(t) {
+  const server = createServer();
+  server.on("connection", (socket) => socket.destroy());
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return `http://${KEY}@127.0.0.1:${server.address().port}/42`;
+}
+
 const attrs = (list = []) => Object.fromEntries(list.map(({ key, value }) => [key, value.stringValue ?? value.intValue]));
 
 test("a DSN's OTLP endpoint and header: https://<key>@<host>/<project> is https://<host>/api/<project>/integration/otlp and x-sentry-auth=sentry sentry_key=<key>; a path before the project stays before /api; anything else is none", () => {
@@ -232,14 +241,8 @@ test("the server's crash with SENTRY_DSN (its CLI's last resort): said with its 
 });
 
 test("a Sentry that is down holds a crash's exit no longer than its bound", { timeout: 60_000 }, async (t) => {
-  // A port that was open and is closed: nothing listens on it.
-  const closed = await new Promise((resolve) => {
-    const server = createServer().listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-  const down = await crash({ SENTRY_DSN: `http://${KEY}@127.0.0.1:${closed}/42`, OTEL_SDK_DISABLED: "true" }, "the loop died");
+  const dsn = await unansweredSentry(t);
+  const down = await crash({ SENTRY_DSN: dsn, OTEL_SDK_DISABLED: "true" }, "the loop died");
   assert.equal(down.code, 1);
   assert.match(down.stderr, /an error nothing handled, so the runner exits/);
   assert.ok(down.ms < 10_000, `exited in ${down.ms} ms`);
@@ -296,11 +299,8 @@ test("sentry-check says what Sentry answered when it refuses the issue, and exit
   assert.match(refused.stderr, /Sentry answered 401/);
   assert.ok(!`${refused.stdout}${refused.stderr}`.includes(KEY));
 
-  const closed = createServer();
-  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
-  const port = closed.address().port;
-  await new Promise((resolve) => closed.close(resolve));
-  const down = await sentryCheck({ SENTRY_DSN: `http://${KEY}@127.0.0.1:${port}/42` });
+  const dsn = await unansweredSentry(t);
+  const down = await sentryCheck({ SENTRY_DSN: dsn });
   assert.equal(down.code, 1);
   assert.match(down.stderr, /no answer from Sentry/);
   assert.ok(down.ms < 10_000, `exited in ${down.ms} ms`);

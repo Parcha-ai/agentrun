@@ -41,7 +41,7 @@ function storeFailure(error: unknown): RecoveryError {
 
 /** What joins a journal key to an effect id in a document key: U+0001. pi-durable 1.8 refuses a document key holding NUL
  *  (U+0000), the separator before it; a store that kept keys joined by NUL has them rewritten to this one (Postgres
- *  migration 0041, the SQLite store's upgrade from version 18), so a run started before still opens. */
+ *  migration 0043, the SQLite store's upgrade from version 18), so a run started before still opens. */
 export const EFFECT_KEY_SEPARATOR = "\u0001";
 
 /** An effect's key in `agentrun.effects` (and a map item's in `agentrun.items`, a state's in `agentrun.states`): its

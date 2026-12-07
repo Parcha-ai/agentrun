@@ -48,8 +48,8 @@ export const cursorFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   wire: "plan",
   // ACP has no steer: a message mid-turn waits for the turn's end.
   steer: false,
-  // A call Cursor started is never run again: one cut off is reported interrupted, never repeated.
-  rerunsStarted: false,
+  // A call Cursor started and the log ended is answered from it on a resume. One cut off before its end runs again only
+  // when it is replay-safe (resumeUnstartedCalls); one that may not run twice is reported interrupted, never repeated.
   // An answer cut at the output limit (stopReason max_tokens) ends the turn.
   recoversCutAnswers: 0,
   // One run's memory: Cursor's own processes (its launcher, its node and its worker) peaked at 454 MiB resident, summed,

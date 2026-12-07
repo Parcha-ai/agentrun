@@ -881,6 +881,35 @@ describe("what the next run is given", () => {
     expect(chip.getAttribute("title")).toContain("The previous revision keeps serving meanwhile");
     expect(chip.getAttribute("title")).toContain("the agent takes the runs only when none serves");
   });
+  it("says, only when the agent opted into answer_step_down, whether its fast-answer revision is checked, serves or fell back", async () => {
+    const record = (digest: string, decided: "promote" | "hold" | "replaying", at: string, step?: true) => ({ workflow: "check-refunds", digest, at, decided, reason: decided, ...(step ? { step_down: { from: "a".repeat(16) } } : {}) });
+    const promoted = record("a".repeat(16), "promote", "2026-11-03T10:00:00Z");
+    const cases: [Promotions["promotions"], string | null, string][] = [
+      [[promoted, record("f".repeat(16), "replaying", "2026-11-03T11:00:00Z", true)], "Fast answer: checking", "The revision that answers on the agent's model serves meanwhile"],
+      [[promoted, record("f".repeat(16), "replaying", "2026-11-03T11:00:00Z", true), record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true)], "Fast answer", "each of its first 10 served runs audited"],
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("f".repeat(16), "hold", "2026-11-03T13:00:00Z", true)], "Fast answer held", "serves again"],
+      [[promoted], null, ""],
+      // History: a later revision of the workflow (a person's edit) checked and promoted since; or the revision it stepped
+      // down from held since, so it does not serve again.
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("e".repeat(16), "replaying", "2026-11-03T13:00:00Z"), record("e".repeat(16), "promote", "2026-11-03T14:00:00Z")], null, ""],
+      [[promoted, record("f".repeat(16), "hold", "2026-11-03T12:00:00Z", true), record("a".repeat(16), "hold", "2026-11-03T13:00:00Z")], null, ""],
+      // A later revision being checked, or held at its check, replaces nothing: the fast-answer revision still serves.
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("e".repeat(16), "replaying", "2026-11-03T13:00:00Z")], "Fast answer", "each of its first 10 served runs audited"],
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("e".repeat(16), "replaying", "2026-11-03T13:00:00Z"), record("e".repeat(16), "hold", "2026-11-03T14:00:00Z")], "Fast answer", "each of its first 10 served runs audited"],
+    ];
+    for (const [promotions, word, title] of cases) {
+      for (const learning of [{ answer_step_down: true }, { serve_after: 4 }]) {
+        const t = await open(agent(true, { learning } as never), { learning: async () => view({ workflows: [flow()] }), promotions: async () => ({ agent: "refunds", promotions, serving: [] }) as Promotions });
+        const chip = [...t.card("check-refunds")!.querySelectorAll("[title]")].find((one) => one.textContent?.startsWith("Fast answer"));
+        if (word === null || !("answer_step_down" in learning)) expect(chip, `${word} ${JSON.stringify(learning)}`).toBeUndefined();
+        else {
+          expect(chip?.textContent).toBe(word);
+          expect(chip!.getAttribute("title")).toContain(title);
+        }
+        act(() => root?.unmount()); document.body.innerHTML = "";
+      }
+    }
+  });
   it("says the next run gets nothing when learning is off, for the agent or on this server", async () => {
     const t = await open(agent(false));
     expect(t.host.querySelector('section[aria-label="What the next run is given"]')!.textContent).toContain("Learning is off: the next run gets no corrections or workflows.");
@@ -900,6 +929,14 @@ describe("the loop on the Learning tab", () => {
     expect(stage.textContent).toContain("1 of 5 completed runs: a workflow compiles at 5");
     const byDefault = await open(agent(true), { runs, loop });
     expect(byDefault.host.querySelector('[data-testid="stage-compiled"]')!.textContent).toContain("1 of 20 completed runs: a workflow compiles at 20");
+  });
+  it("early: counts to serve_after, and to an opt-in draft_after with when its draft is checked", async () => {
+    const runs = [runOf("run-ok", "kith.com", null)];
+    const loop = async () => ({ agent: "refunds", completed_runs: 1, compiles: [] }) as LearningLoop;
+    const serve = await open(agent(true, { learning: { serve_after: 5 } }), { runs, loop });
+    expect(serve.host.querySelector('[data-testid="stage-compiled"]')!.textContent).toContain("1 of 5 completed runs: a workflow compiles at 5");
+    const early = await open(agent(true, { learning: { draft_after: 3, serve_after: 6 } }), { runs, loop });
+    expect(early.host.querySelector('[data-testid="stage-compiled"]')!.textContent).toContain("1 of 3 completed runs: a draft compiles at 3 and is offered to the agent as a tool; it is checked once the agent has 6 runs of its own");
   });
   it("the compile count is the server's, never the runs on the tab's one page: 150 of 200 with 50 runs read", async () => {
     const runs = Array.from({ length: 50 }, (_, i) => runOf(`run-${i}`, `in-${i}`, null));

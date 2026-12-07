@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import v8 from "node:v8";
 import vm from "node:vm";
+import { secretShapes } from "../dist/learn/secrets.js";
 import * as secretCut from "../dist/secret-cut.js";
 import { SECRET_SHAPES, shapeSpans } from "../dist/redact/match.js";
 
@@ -52,6 +53,10 @@ test("SCRUB_RULES: unique ids, a known kind each, restorable fixed by kind", () 
   for (const id of ["sk-key", "github-token", "aws-access-key", "jwt", "private-key-block", "bearer-token", "url-password", "url-credential", "secretlint", "held-value", "env-dump", "env-file", "ssh-file", "secret-assign", "sshpass", "mysql-password", "password-flag", "auth-header", "curl-user", "home-path", "email", "private-ip"]) {
     assert.ok(ids.includes(id), `rule ${id}`);
   }
+});
+
+test("known format names follow the matcher order", () => {
+  assert.deepEqual(secretShapes(`${GHP}\n${AKIA}`), ["AWS access key id", "GitHub token"]);
 });
 
 test("format: a known key is cut whole, not restorable, its shape a public prefix and a length", async () => {

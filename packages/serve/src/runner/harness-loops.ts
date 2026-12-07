@@ -2,9 +2,6 @@ import { envGatewayInForce, readSavedGateway, savedGatewayIn, savedGatewayMarked
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { mustHold } from "./redact.js";
 import { envValue } from "../key-meta.js";
-import { createSdkLoop } from "./sdk-loop.js";
-import { createNativeLoop } from "./native-loop.js";
-import { createPaneLoop } from "./pane-loop.js";
 // The runner's dispatch switch (design 2.1: "the runner takes every run"): which loop a claimed run runs, by its revision
 // and the harness its launch names. The runner holds one dispatch loop (dispatch.ts) for every run; at the claim the
 // dispatch reads the launch and asks this switch for the run's inner loop:
@@ -14,6 +11,9 @@ import { createPaneLoop } from "./pane-loop.js";
 //     module adds with no adapter facts of its own, on its runner's adapter;
 //   - a CLI harness (claude-agent, codex, opencode) runs on the adapter loop with its own adapter;
 //   - anything else fails the run in words (the dispatch's UnknownHarness).
+// Each loop but the adapter loop, and the CLI spec, is imported at the claim that runs on it, never with this module: a
+// run's own process (run-child.ts) loads only the loop its run runs on, not the workflow, SDK, native and pane loops and
+// what they import.
 import { harnessOf, planRecipeOf } from "../harness-table.js";
 import { harnessKeysSaved, RECIPE_SIGN_IN_PERSON_ONLY } from "../harness-keys.js";
 import type { SealedKeys, Settings } from "../store/index.js";
@@ -30,11 +30,7 @@ import { savedModelKeys, withModelKeys } from "./claim-secrets.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { noServerKeyFor } from "../run-model-key.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { cliRunSpecFromLaunch } from "./cli-run-spec.js";
-import { askRouteOf } from "./sdk-ask.js";
 import { ClaimRefused, type LoopFactory } from "./loop-contract.js";
-import { createWorkflowLoop, isWorkflowRevision } from "./workflow-loop.js";
-import { workflowSpecOf } from "./workflow-spec.js";
 import { storeSettings } from "./adapter-run-spec.js";
 import { claimPlane, overCeilings } from "../tool-plane.js";
 import { SECRET_NAMES } from "../secrets.js";
@@ -43,6 +39,10 @@ import { sealedKeyNames } from "../server-keys.js";
 import { toolingOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
+
+/** Whether a revision runs on the workflow loop (the runner's dispatch picks it by the revision's kind): a workflow
+ *  revision does, an agentic one does not. */
+export const isWorkflowRevision = (revision: { readonly kind: string }): boolean => revision.kind === "workflow";
 
 /** A claimed run whose harness this host's memory never holds: its message is the host's words (neverFits). A claim
  *  refused for good, so a parked run it wakes fails too, never retried as a resume (runner.ts finish). */
@@ -180,6 +180,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // The run's trace as the adapter loop's: in a run's own process, posted to its runner (deps.tracing). A test's Archil
     // fakes (the disk's file API and the control plane) as an agentic run's spec takes them, so no test's Mode 2 workflow
     // claim reaches Archil.
+    const [{ createWorkflowLoop }, { workflowSpecOf }] = await Promise.all([import("./workflow-loop.js"), import("./workflow-spec.js")]);
     return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
@@ -187,18 +188,21 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   // An SDK's or a native job's calls are made past the run's gate, which alone keeps its tool quotas (tool-quotas.ts): a
   // launch holding both (written by hand; a start refuses them) never runs.
   if (launch.toolQuotas?.length && (launch.sdk || launch.cli_learning || launch.native)) throw new Error("This run's tool quotas are kept by its gate, which its calls would not pass: it was not run.");
-  if (launch.sdk || launch.cli_learning) return createSdkLoop(launch, deps, async (claim) => {
-    if (launch.cli_learning) throw new Error("Connected CLI capture has no workflow execution bridge.");
-    const { env, off } = await sdkCompileEnv(deps, claim);
-    if (off) {
-      deps.log?.(off);
-      throw new Error(off);
-    }
-    return askRouteOf(launch.learning!.model, env, (model) => deps.routeOf(model, env, "default", PI_WIRES));
-  });
-  if (launch.native) return createNativeLoop(launch, deps);
+  if (launch.sdk || launch.cli_learning) {
+    const [{ createSdkLoop }, { askRouteOf }] = await Promise.all([import("./sdk-loop.js"), import("./sdk-ask.js")]);
+    return createSdkLoop(launch, deps, async (claim) => {
+      if (launch.cli_learning) throw new Error("Connected CLI capture has no workflow execution bridge.");
+      const { env, off } = await sdkCompileEnv(deps, claim);
+      if (off) {
+        deps.log?.(off);
+        throw new Error(off);
+      }
+      return askRouteOf(launch.learning!.model, env, (model) => deps.routeOf(model, env, "default", PI_WIRES));
+    });
+  }
+  if (launch.native) return (await import("./native-loop.js")).createNativeLoop(launch, deps);
   // A pane (pane-loop.ts): a person's own CLI session, its loop of its own; its agent is the CLI's, never a harness's.
-  if (launch.pane) return createPaneLoop(launch, deps);
+  if (launch.pane) return (await import("./pane-loop.js")).createPaneLoop(launch, deps);
   // The harness's own entry decides which spec builds the run, by what the entry gives and never the harness's name: an
   // entry with an adapter's facts and serve's own adapter for it (the CLI harnesses) runs the CLI spec (cli-run-spec.ts);
   // any other (pi, or a harness module's entry that gives only the required members) runs the run spec
@@ -217,9 +221,9 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // A run that learns supplies its own end-of-run step (reflect + proposal over its store) from its spec builder now,
     // (adapter-run-spec.ts / cli-run-spec.ts endOfRun). The spec is the loop's only source of a step; a run that
     // does not learn supplies none. The same for the pi and the CLI spec.
-    return createAdapterLoop((claim, adapterRun) =>
+    return createAdapterLoop(async (claim, adapterRun) =>
       entry?.facts && entry.adapter
-        ? cliRunSpecFromLaunch(launch, adapterRun, deps, claim)
+        ? (await import("./cli-run-spec.js")).cliRunSpecFromLaunch(launch, adapterRun, deps, claim)
         : adapterRunSpecFromLaunch(launch, adapterRun, deps, claim, runner), { ...deps.modelRetry, ...(deps.tracing ? { tracing: deps.tracing } : {}), ...(deps.log ? { log: deps.log } : {}) });
   }
   return undefined;

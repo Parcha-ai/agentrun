@@ -536,7 +536,8 @@ syncBuiltinESMExports();
   assert.ok((await lstat(join(harnessModule, 'node_modules/@parcha/agentrun-harness-acp'))).isDirectory(), 'The harness module must install the ACP adapter package, not a workspace symlink');
   const harnessModuleOutput = await harnessModuleCommand(['test']);
   assert.match(harnessModuleOutput, /ℹ fail 0/);
-  assert.match(harnessModuleOutput, /ℹ pass 25/);
+  // 27: the goose facts no longer rule out replay-safe-rerun and fault-restarts-bounded (a CLI reruns a replay-safe cut call).
+  assert.match(harnessModuleOutput, /ℹ pass 27/);
   receipt.harnessModule.status = 'passed';
   receipt.checks.push('The harness module example installed from the tarballs, typechecked against the installed harness and conformance types, and passed the conformance suite on the installed fake ACP agent.');
   console.log('Harness module example: installed packages, typecheck and the conformance suite on the fake ACP agent passed.');

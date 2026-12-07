@@ -141,9 +141,8 @@ export interface WorkflowHostHooks {
 /** A paused run's words, its row's summary while it waits for a resume. */
 export const PAUSED_WORDS = "Paused.";
 
-/** Whether a revision runs on the workflow loop (the runner's dispatch picks it by the revision's kind): a workflow
- *  revision does, an agentic one does not. */
-export const isWorkflowRevision = (revision: { readonly kind: string }): boolean => revision.kind === "workflow";
+// Whether a revision runs on this loop is the dispatch switch's to say (harness-loops.ts isWorkflowRevision), which
+// imports this module only for a run that does.
 
 /** What a claim's spec is built from beside the claim: the runner's one redactor (LoopDeps.redact), which holds the keys
  *  the claim opens from the store (redact.ts holdClaimed). */

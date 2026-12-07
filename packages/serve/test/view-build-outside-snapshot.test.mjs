@@ -292,10 +292,12 @@ for (const name of ["running", "running-unheld-browser", "native-remote", "looki
 test("no transaction is open while a view's timeline renders, and the common case renders it once and reads the journal once", async (t) => {
   const expected = { queued: 1, completed: 1, parked: 1, running: 1, failed: 1, triggered: 1, long: 1, "long-held": 2, structured: 2, "structured-long": 2 };
   for (const name of Object.keys(CORPUS)) {
-    const { store, seen } = counted(await corpusRun(t, name));
-    const renders = await rendersOf(seen, () => viewOverStore(store, "run-1", depsOf(name === "long-held" ? [KEY] : [])));
-    assert.deepEqual(renders, Array(expected[name]).fill(0), `${name}: one entry per render, each the snapshots open while it rendered`);
-    assert.equal(seen.journals, 1, `${name}: the journal is read once`);
+    await t.test(name, async (scenario) => {
+      const { store, seen } = counted(await corpusRun(scenario, name));
+      const renders = await rendersOf(seen, () => viewOverStore(store, "run-1", depsOf(name === "long-held" ? [KEY] : [])));
+      assert.deepEqual(renders, Array(expected[name]).fill(0), `${name}: one entry per render, each the snapshots open while it rendered`);
+      assert.equal(seen.journals, 1, `${name}: the journal is read once`);
+    });
   }
 });
 
@@ -305,26 +307,30 @@ for (const name of Object.keys(CORPUS)) {
   test(`the Timeline's oracle (${name}): its rows built outside the snapshot are byte-equal to the rows built inside one, calls whole or not, with no read missed`, async (t) => {
     const deps = timelineDeps(name === "long-held" ? [KEY] : []);
     for (const calls of [false, true]) {
-      const before = await corpusRun(t, name);
-      const old = await oldPath(() => servedTimelineRows(deps, before, "run-1", context, calls));
-      const fresh = await corpusRun(t, name);
-      const { value: now, misses } = await missesOf(() => servedTimelineRows(deps, fresh, "run-1", context, calls));
-      assert.deepEqual(misses, [], "every read the rows' build made was read ahead");
-      assert.equal(JSON.stringify(now), JSON.stringify(old));
-      if (name !== "queued") assert.ok(now.length > 0, "rows are served");
-      if (name === "triggered") {
-        assert.ok(now.some((row) => row.trigger?.name === "Morning digest"), "the trigger on its own entry named as it is now");
-        assert.ok(now.some((row) => row.trigger?.name === "Hook relay"), "the trigger a marker named, named as it is now");
-      }
+      await t.test(calls ? "whole calls" : "regular calls", async (scenario) => {
+        const before = await corpusRun(scenario, name);
+        const old = await oldPath(() => servedTimelineRows(deps, before, "run-1", context, calls));
+        const fresh = await corpusRun(scenario, name);
+        const { value: now, misses } = await missesOf(() => servedTimelineRows(deps, fresh, "run-1", context, calls));
+        assert.deepEqual(misses, [], "every read the rows' build made was read ahead");
+        assert.equal(JSON.stringify(now), JSON.stringify(old));
+        if (name !== "queued") assert.ok(now.length > 0, "rows are served");
+        if (name === "triggered") {
+          assert.ok(now.some((row) => row.trigger?.name === "Morning digest"), "the trigger on its own entry named as it is now");
+          assert.ok(now.some((row) => row.trigger?.name === "Hook relay"), "the trigger a marker named, named as it is now");
+        }
+      });
     }
   });
 }
 
 test("no transaction is open while the Timeline's rows render", async (t) => {
   for (const name of Object.keys(CORPUS)) {
-    const { store, seen } = counted(await corpusRun(t, name));
-    const renders = await rendersOf(seen, () => servedTimelineRows(timelineDeps(name === "long-held" ? [KEY] : []), store, "run-1", context));
-    assert.ok(renders.length >= 1 && renders.every((open) => open === 0), `${name}: the snapshots open at each render: ${renders}`);
+    await t.test(name, async (scenario) => {
+      const { store, seen } = counted(await corpusRun(scenario, name));
+      const renders = await rendersOf(seen, () => servedTimelineRows(timelineDeps(name === "long-held" ? [KEY] : []), store, "run-1", context));
+      assert.ok(renders.length >= 1 && renders.every((open) => open === 0), `${name}: the snapshots open at each render: ${renders}`);
+    });
   }
   const { store, seen } = counted(await corpusRun(t, "completed"));
   const old = await rendersOf(seen, () => oldPath(() => servedTimelineRows(timelineDeps([]), store, "run-1", context)));
@@ -351,15 +357,17 @@ const NOT_ENDED = new Set(["queued", "parked", "running", "running-unheld-browse
 
 test("a running run's spend is summed once per view read, with no transaction open, and never for the Timeline's rows", async (t) => {
   for (const name of Object.keys(CORPUS)) {
-    const held = name === "long-held" ? [KEY] : [];
-    const { store, seen } = counted(await corpusRun(t, name));
-    const view = await spendsOf(seen, () => viewOverStore(store, "run-1", depsOf(held)));
-    // A running run reads its spend so far (readRun); one that ended reads its stored cost and sums none.
-    assert.deepEqual(view, NOT_ENDED.has(name) ? [0] : [], `${name}: the view's sums, each the snapshots open as it summed`);
-    const rows = await spendsOf(seen, () => servedTimelineRows(timelineDeps(held), store, "run-1", context));
-    assert.deepEqual(rows, [], `${name}: the Timeline's rows sum no spend`);
-    const heal = await spendsOf(seen, () => healedOverStore(store, "run-1"));
-    assert.ok(heal.every((open) => open === 0), `${name}: the heal's sums, each the snapshots open as it summed: ${heal}`);
+    await t.test(name, async (scenario) => {
+      const held = name === "long-held" ? [KEY] : [];
+      const { store, seen } = counted(await corpusRun(scenario, name));
+      const view = await spendsOf(seen, () => viewOverStore(store, "run-1", depsOf(held)));
+      // A running run reads its spend so far (readRun); one that ended reads its stored cost and sums none.
+      assert.deepEqual(view, NOT_ENDED.has(name) ? [0] : [], `${name}: the view's sums, each the snapshots open as it summed`);
+      const rows = await spendsOf(seen, () => servedTimelineRows(timelineDeps(held), store, "run-1", context));
+      assert.deepEqual(rows, [], `${name}: the Timeline's rows sum no spend`);
+      const heal = await spendsOf(seen, () => healedOverStore(store, "run-1"));
+      assert.ok(heal.every((open) => open === 0), `${name}: the heal's sums, each the snapshots open as it summed: ${heal}`);
+    });
   }
 });
 
@@ -401,11 +409,13 @@ for (const [build, read] of Object.entries(OUTSIDE)) {
     try {
       let built = 0;
       for (const name of Object.keys(CORPUS)) {
-        const { store, seen } = counted(await corpusRun(t, name));
-        const open = starts(seen);
-        await read(store);
-        assert.ok(open.every((count) => count === 0), `${name}: the snapshots open as it built: ${open}`);
-        built += open.length;
+        await t.test(name, async (scenario) => {
+          const { store, seen } = counted(await corpusRun(scenario, name));
+          const open = starts(seen);
+          await read(store);
+          assert.ok(open.every((count) => count === 0), `${name}: the snapshots open as it built: ${open}`);
+          built += open.length;
+        });
       }
       assert.ok(built > 0, `the corpus builds a ${build} at least once`);
       const { store, seen } = counted(await corpusRun(t, "completed"));
@@ -422,14 +432,16 @@ for (const [build, read] of Object.entries(OUTSIDE)) {
 // the read-ahead takes the same early return, so a polled long run is never scanned for an answer it does not change.
 test("a run's cost given its view's absorbed figure: byte-equal to the old path, no read missed, and no more journal reads", async (t) => {
   for (const name of Object.keys(CORPUS)) {
-    const old = counted(await corpusRun(t, name));
-    const before = await oldPath(() => runCostOverStore(old.store, "run-1", null, 0));
-    const now = counted(await corpusRun(t, name));
-    const { value: after, misses } = await missesOf(() => runCostOverStore(now.store, "run-1", null, 0));
-    assert.deepEqual(misses, [], `${name}: every read the build made was read ahead`);
-    assert.equal(JSON.stringify(after), JSON.stringify(before), `${name}: the cost`);
-    assert.ok(now.seen.journals <= old.seen.journals, `${name}: the journal reads, ${now.seen.journals} against the old path's ${old.seen.journals}`);
-    if (name === "running") assert.equal(now.seen.journals, 0, "a run at work reads no journal");
+    await t.test(name, async (scenario) => {
+      const old = counted(await corpusRun(scenario, name));
+      const before = await oldPath(() => runCostOverStore(old.store, "run-1", null, 0));
+      const now = counted(await corpusRun(scenario, name));
+      const { value: after, misses } = await missesOf(() => runCostOverStore(now.store, "run-1", null, 0));
+      assert.deepEqual(misses, [], `${name}: every read the build made was read ahead`);
+      assert.equal(JSON.stringify(after), JSON.stringify(before), `${name}: the cost`);
+      assert.ok(now.seen.journals <= old.seen.journals, `${name}: the journal reads, ${now.seen.journals} against the old path's ${old.seen.journals}`);
+      if (name === "running") assert.equal(now.seen.journals, 0, "a run at work reads no journal");
+    });
   }
 });
 
@@ -719,18 +731,20 @@ test("each view reads ahead in its own snapshot: a view after a write sees the w
 // An unchanged run read again takes the rows its last read rendered (store-reads/journal.ts rendersKept): the same bytes.
 test("a run read again unchanged: its view and its Timeline's rows are byte-equal, and the rows render nothing again", async (t) => {
   for (const name of Object.keys(CORPUS)) {
-    const held = name === "long-held" ? [KEY] : [];
-    const store = await corpusRun(t, name);
-    const view = await viewOverStore(store, "run-1", depsOf(held));
-    const rows = await servedTimelineRows(timelineDeps(held), store, "run-1", context);
-    const again = await rendersOf({ open: 0 }, async () => {
-      assert.equal(JSON.stringify(await viewOverStore(store, "run-1", depsOf(held))), JSON.stringify(view), `${name}: the view`);
+    await t.test(name, async (scenario) => {
+      const held = name === "long-held" ? [KEY] : [];
+      const store = await corpusRun(scenario, name);
+      const view = await viewOverStore(store, "run-1", depsOf(held));
+      const rows = await servedTimelineRows(timelineDeps(held), store, "run-1", context);
+      const again = await rendersOf({ open: 0 }, async () => {
+        assert.equal(JSON.stringify(await viewOverStore(store, "run-1", depsOf(held))), JSON.stringify(view), `${name}: the view`);
+      });
+      // A structured answer's Whole (unredacted, never kept) is rendered for each read; the run's rows are not.
+      assert.equal(again.length, name.startsWith("structured") ? 1 : 0, `${name}: the view's renders read again: ${again.length}`);
+      const rowsAgain = await rendersOf({ open: 0 }, async () => {
+        assert.equal(JSON.stringify(await servedTimelineRows(timelineDeps(held), store, "run-1", context)), JSON.stringify(rows), `${name}: the rows`);
+      });
+      assert.deepEqual(rowsAgain, [], `${name}: the rows read again render nothing`);
     });
-    // A structured answer's Whole (unredacted, never kept) is rendered for each read; the run's rows are not.
-    assert.equal(again.length, name.startsWith("structured") ? 1 : 0, `${name}: the view's renders read again: ${again.length}`);
-    const rowsAgain = await rendersOf({ open: 0 }, async () => {
-      assert.equal(JSON.stringify(await servedTimelineRows(timelineDeps(held), store, "run-1", context)), JSON.stringify(rows), `${name}: the rows`);
-    });
-    assert.deepEqual(rowsAgain, [], `${name}: the rows read again render nothing`);
   }
 });

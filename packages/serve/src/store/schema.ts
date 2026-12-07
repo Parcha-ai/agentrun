@@ -122,12 +122,12 @@ export const EFFECT_KEY_KINDS = ['"agentrun.effects"', '"agentrun.items"', '"age
  *  text. The run of escaped backslashes before it is group 1. */
 const ESCAPED_NUL = /(?<!\\)((?:\\\\)*)\\u0000/;
 const ESCAPED_SEPARATOR = /(?<!\\)(?:\\\\)*\\u0001/;
-/** Whether a key kept as JSON text holds U+0001, which effectKeyUpgrade joins with (the check Postgres migration 0041 runs
+/** Whether a key kept as JSON text holds U+0001, which effectKeyUpgrade joins with (the check Postgres migration 0043 runs
  *  first). */
 export const holdsEffectKeySeparator = (text: string): boolean => ESCAPED_SEPARATOR.test(text);
 /** `text` (a document's key_value or record, JSON text) with the NUL that joined its journal key and effect id (its one
  *  NUL: effectKey refused one in either part) written as U+0001, EFFECT_KEY_SEPARATOR; the same as Postgres migration
- *  0041's regexp_replace. */
+ *  0043's regexp_replace. */
 export const rekeyedText = (text: string): string => text.replace(ESCAPED_NUL, "$1\\u0001");
 /** Version 18 → 19 on SQLite (the server's open, sqlite/store.ts, after splitUpgrade), given each workflow document whose
  *  key holds NUL (EFFECT_KEY_KINDS, family 1): its key_value and record rewritten (rekeyedText), and the version, so a run
@@ -450,8 +450,24 @@ export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     from_state TEXT NOT NULL,
     journal_from INTEGER NOT NULL,
     claimed_at INTEGER NOT NULL,
+    died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')),
+    fault TEXT CHECK (fault IS NULL OR fault = 'store'),
     PRIMARY KEY (run_id, epoch)
   ) STRICT`;
+/** How the claim's run process died when its runner handed the run back to be resumed from its journal (store
+ *  AttemptDeath, the release's `died`, in the release's transaction); null for every other claim. A claim counts the
+ *  run's earlier ones (Claim.deaths) in its own transaction, so a run whose process dies every time ends after
+ *  RUN_DEATH_RESUMES across every runner (run-death.ts). In RUN_ATTEMPTS, and added at a server open to a run_attempts
+ *  table an earlier build of this version made, nullable, as RUNS_FETCH_GROUP is. A runner writes it at a death's
+ *  hand-back and reads it at each claim, so a runner of this build waits for the server that adds it. */
+export const RUN_ATTEMPTS_DIED = "ALTER TABLE run_attempts ADD COLUMN died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone'))";
+/** Why the claim handed its run back when that was no death (store AttemptFault, the release's `fault`, in the release's
+ *  transaction): `store`, the store failed the run's step with a fault a retry can mend (store/fault.ts); null for every
+ *  other claim. A claim counts its turn's earlier ones (Claim.storeFaults) with its deaths, so a turn the store keeps
+ *  failing ends after RUN_STORE_FAULT_RESUMES across every runner (run-death.ts). Added as RUN_ATTEMPTS_DIED is: in
+ *  RUN_ATTEMPTS, and at a server open to a table an earlier build of this version made; a runner of this build waits for
+ *  the server that adds it. */
+export const RUN_ATTEMPTS_FAULT = "ALTER TABLE run_attempts ADD COLUMN fault TEXT CHECK (fault IS NULL OR fault = 'store')";
 
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the

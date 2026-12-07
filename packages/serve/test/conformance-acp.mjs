@@ -92,7 +92,7 @@ const subject = (name, mode) => ({
   createLoop: (setup) => createAdapterLoop(acpSpec(setup, mode), { restartLimit: MAX_RESTARTS }),
   // The runner process the process cases start imports this module and runs the same subject there.
   process: { module: import.meta.url, export: mode.export },
-  // What the adapter declares (steer false, rerunsStarted false, recoversCutAnswers 0): the suite derives the cases those
+  // What the adapter declares (steer false, recoversCutAnswers 0): the suite derives the cases those
   // rule out.
   facts: acpFacts(TEST_ID),
 });
