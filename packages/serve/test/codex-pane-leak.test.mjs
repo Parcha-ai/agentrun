@@ -63,8 +63,16 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   t.after(() => delete process.env.AGENTRUN_LEAK_TEST_MARK);
   const holder = spawn("sleep", ["600"], { env: { ...process.env, AGENTRUN_LEAK_TEST_MARK: ENV_MARK }, stdio: "ignore" });
   t.after(() => holder.kill("SIGKILL"));
-  assert.ok(readFileSync(`/proc/${holder.pid}/environ`, "utf8").includes(ENV_MARK), "the runner process's environ holds the marker");
   const environ = `/proc/${holder.pid}/environ`;
+  // spawn returns once the exec has closed the child's close-on-exec files, a little before the kernel records where
+  // its new environment lies: read in that window, /proc environ is empty (about 1 read in 1000). Read until it is not.
+  const startedBy = Date.now() + 5_000;
+  let held = readFileSync(environ, "utf8");
+  while (held === "" && Date.now() < startedBy) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    held = readFileSync(environ, "utf8");
+  }
+  assert.ok(held.includes(ENV_MARK), "the runner process's environ holds the marker");
   const ran = (name) => existsSync(join(runner, name));
 
   // The stand-in model: every request kept. A request whose last words ask for a command is answered with one (the
@@ -117,6 +125,16 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   let n = 0;
   const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
   const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
+  // A hosted box's exec-server runs as a user whose shell is sh and says so in its environment info, so Codex runs the
+  // model's commands there as `/bin/sh -c`. This one runs as this machine's user: its answer is put as a hosted box's.
+  // Whatever this user's shell is; saidSh counts the answers that now say sh.
+  const SH = '"shell":{"name":"sh","path":"/bin/sh"}';
+  let saidSh = 0;
+  const asHosted = (line) => {
+    const out = line.replace(/"shell":\{[^{}]*\}/, SH);
+    if (out.includes(`"environmentInfo":{${SH}`)) saidSh++;
+    return out;
+  };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -124,7 +142,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
         const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
-        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wake()));
+        // exec-server's stdout, line by line, as a hosted box's.
+        let partial = "";
+        const hosted = params.argv.includes("exec-server")
+          ? (d) => { const lines = (partial + d.toString("utf8")).split("\n"); partial = lines.pop(); return lines.length ? Buffer.from(lines.map((line) => `${asHosted(line)}\n`).join("")) : Buffer.alloc(0); }
+          : (d) => d;
+        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, hosted(d)])), wake()));
         child.on("exit", () => ((p.exited = true), wake()));
         procs.set(id, p);
         return { ok: true, value: { id } };
@@ -332,6 +355,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     const own = await ask("thread/start", { cwd: "/workspace" });
     ok(own, "thread/start");
     const done = await turn(own.result.thread.id, [{ type: "text", text: "KEYCMD please", text_elements: [] }]);
+    assert.ok(saidSh > 0, "the box said its shell is sh, as a hosted box's does");
     assert.equal(done?.params.turn.status, "completed");
     const value = fx.values.github;
     const answered = requests.at(-1);
