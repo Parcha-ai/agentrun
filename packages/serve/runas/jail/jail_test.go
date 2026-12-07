@@ -128,6 +128,17 @@ func TestHelper(t *testing.T) {
 		}
 		_, err = syscall.Mmap(-1, 0, int(size), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
 		out["write"] = answer(err)
+		// The same writable size shared (MAP_SHARED, and MAP_SHARED_VALIDATE, 0x03), every page touched where it maps.
+		for name, flags := range map[string]int{"shared": syscall.MAP_SHARED | syscall.MAP_ANON, "shared-validate": 0x03 | syscall.MAP_ANON} {
+			shared, err := syscall.Mmap(-1, 0, int(size), syscall.PROT_READ|syscall.PROT_WRITE, flags)
+			if err == nil {
+				for i := 0; i < len(shared); i += os.Getpagesize() {
+					shared[i] = 1
+				}
+				_ = syscall.Munmap(shared)
+			}
+			out[name] = answer(err)
+		}
 		said, _ := json.Marshal(out)
 		fmt.Printf("%s\n", said)
 	case "mlock":
@@ -991,7 +1002,8 @@ func TestTheProgramInheritsNoLockedMemoryOrPriority(t *testing.T) {
 
 // The program's writable memory is bounded (RLIMIT_DATA, 4 GiB by default, --data to set it) and its address space
 // capped well above it (RLIMIT_AS, 16 GiB): a reservation no one may touch costs nothing against the first, so V8's
-// reservations fit, while a mapping it may write, or a reservation it makes writable, counts as it is made.
+// reservations fit, while a mapping it may write, or a reservation it makes writable, counts as it is made. RLIMIT_DATA
+// counts private writable mappings alone, so a shared anonymous one (which it would not count) is refused outright.
 func TestTheProgramsWritableMemoryIsBoundedNotItsReservations(t *testing.T) {
 	self, err := os.Executable()
 	if err != nil {
@@ -1013,16 +1025,17 @@ func TestTheProgramsWritableMemoryIsBoundedNotItsReservations(t *testing.T) {
 	if fmt.Sprint(got["data"]) != fmt.Sprint(pair(defaultData)) || fmt.Sprint(got["as"]) != fmt.Sprint(pair(defaultMemory)) {
 		t.Errorf("limits by default: RLIMIT_DATA %v, RLIMIT_AS %v, want %d and %d", got["data"], got["as"], uint64(defaultData), uint64(defaultMemory))
 	}
-	if got["reserve"] != "ok" || got["protect"] != "ok" || got["write"] != "ok" {
-		t.Errorf("512 MiB under the defaults: %v, want each ok", got)
+	eperm := syscall.EPERM.Error()
+	if got["reserve"] != "ok" || got["protect"] != "ok" || got["write"] != "ok" || got["shared"] != eperm || got["shared-validate"] != eperm {
+		t.Errorf("512 MiB under the defaults: %v, want each private one ok and each shared one %q", got, eperm)
 	}
 	enomem := syscall.ENOMEM.Error()
 	got = read("--data", strconv.Itoa(256<<20))
 	if fmt.Sprint(got["data"]) != fmt.Sprint(pair(256<<20)) {
 		t.Errorf("RLIMIT_DATA with --data 256 MiB: %v", got["data"])
 	}
-	if got["reserve"] != "ok" || got["protect"] != enomem || got["write"] != enomem {
-		t.Errorf("512 MiB under --data 256 MiB: %v, want the reservation ok, and made writable or mapped writable %q", got, enomem)
+	if got["reserve"] != "ok" || got["protect"] != enomem || got["write"] != enomem || got["shared"] != eperm || got["shared-validate"] != eperm {
+		t.Errorf("512 MiB under --data 256 MiB: %v, want the reservation ok, made writable or mapped writable %q, and mapped shared %q", got, enomem, eperm)
 	}
 }
 
