@@ -673,7 +673,8 @@ const GEMINI_UNBILLED_FIELDS: ReadonlySet<string> = new Set(["generationConfig",
  * The most input tokens a Gemini `generateContent` `body` can be billed for, from `earlier`, the session's last request
  * on the same model whose answer reported its whole prompt (`promptTokenCount`, its cached part in it): that bill, the
  * bytes of the contents `body` adds after all of `earlier`'s, and the local count's margin for each added content and the
- * request (`LOCAL_COUNT_MARGIN`). Undefined, so the request keeps its byte bound, when `body` is not `earlier` with
+ * request (`LOCAL_COUNT_MARGIN`); or, where it is less, the same with only the bytes Gemini reads of what it adds (no
+ * thought text, no thought signature), a quarter more (`GEMINI_VISIBLE_MARGIN`). Undefined, so the request keeps its byte bound, when `body` is not `earlier` with
  * contents added: any field that bills input (its system instruction, its tools, its tool config, any other but
  * `generationConfig` and `safetySettings`) differs in any byte, or any of `earlier`'s contents is edited, dropped or moved;
  * and when an added content carries an image or a file (`inlineData`, `fileData`), in its parts or a tool result's, which
@@ -689,7 +690,35 @@ const GEMINI_UNBILLED_FIELDS: ReadonlySet<string> = new Set(["generationConfig",
 export function geminiInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   const added = geminiAdded(earlier, body);
   if (added === undefined) return undefined;
-  return earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + LOCAL_COUNT_MARGIN.perItem * added.length + LOCAL_COUNT_MARGIN.perRequest;
+  const margin = LOCAL_COUNT_MARGIN.perItem * added.length + LOCAL_COUNT_MARGIN.perRequest;
+  const every = earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + margin;
+  const visible = Math.ceil(GEMINI_VISIBLE_MARGIN * (earlier.inputTokens + Buffer.byteLength(JSON.stringify(geminiVisible(added)), "utf8") + margin));
+  return Math.min(every, visible);
+}
+
+/**
+ * The margin on a Gemini step's bound by what it adds that Gemini reads (`geminiInputAfter`): the last bill, the visible
+ * bytes added and the local count's margin, a quarter more. Gemini bills no thought text and no thought signature that a
+ * request carries back in its history, so they are not counted: on agy's sessions (the pinned build, through the gateway)
+ * a step's bill grew by about its visible bytes or less, its signatures (to 221,250 bytes after a cut) and its thought
+ * text adding next to nothing. The quarter covers what that reading could miss, on the whole figure; a step whose every
+ * byte is below it keeps that, so the bound is never looser than counting them all.
+ */
+export const GEMINI_VISIBLE_MARGIN = 1.25;
+
+/** `added` as Gemini reads it for a prompt: each part's thought signature taken out, and a thought part's text emptied. */
+function geminiVisible(added: readonly unknown[]): unknown[] {
+  return added.map((content) => {
+    if (!plain(content)) return content;
+    return {
+      ...content,
+      parts: list(content.parts).map((part) => {
+        if (!plain(part)) return part;
+        const { thoughtSignature: _signature, ...rest } = part;
+        return rest.thought === true && typeof rest.text === "string" ? { ...rest, text: "" } : rest;
+      }),
+    };
+  });
 }
 
 /** Of the contents a Gemini `body` adds after `earlier` (`geminiInputAfter`), the bytes of its thought text (parts marked
