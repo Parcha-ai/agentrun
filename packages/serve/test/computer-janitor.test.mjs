@@ -225,6 +225,32 @@ test("the vendor sweep rechecks the terminal run after marking a kept computer",
   assert.deepEqual(daytona.released, []);
 });
 
+test("hash ownership and Render recovery share one run listing per sweep", async () => {
+  const orgo = provider("orgo", [{ name: "mine-by-hash", labels: { "agentrun.run.hash": runHash("run-mine"), "agentrun.epoch": "1" }, deadline: PAST }]);
+  const render = provider("render", [], { lifetime: "vendor" });
+  const configured = computers([orgo, render], { ORGO_KEY: "k", RENDER_KEY: "k" });
+  let hashes;
+  configured.providers.render = async (options) => {
+    render.made.list = async () => {
+      hashes = await options.recoveryRunHashes();
+      return { ok: true, value: [] };
+    };
+    return render.made;
+  };
+  const db = store();
+  const list = db.runs.list;
+  let reads = 0;
+  db.runs.list = async () => {
+    reads++;
+    return list();
+  };
+
+  await sweepServerComputers({ store: db, computers: configured, now: () => NOW });
+  assert.deepEqual(orgo.released, [["mine-by-hash", "delete"]]);
+  assert.deepEqual(hashes, new Set([runHash("run-mine")]));
+  assert.equal(reads, 1);
+});
+
 test("the janitor sweeps at its start and then on its interval; a failing provider is said once and the others are swept", async (t) => {
   const failing = provider("modal", theThree(), { failing: true });
   const orgo = provider("orgo", theThree());
