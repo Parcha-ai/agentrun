@@ -33,6 +33,7 @@ import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
+import { npmEnv } from "../harness-install.js";
 import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
@@ -178,7 +179,8 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
 /** The pinned Codex on the runner, fetched and checked as the box's is, kept under `cache` across sessions. */
 export async function runnerCodex(cache: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("bash", ["-c", boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache))], { timeout: 300_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+    // npm's environment (harness-install.ts npmEnv), never the runner's whole one: the script runs npm, node and tar.
+    execFile("bash", ["-c", boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache))], { timeout: 300_000, maxBuffer: 1 << 20, env: npmEnv(process.env) }, (error, stdout, stderr) => {
       if (error) reject(new Error(`Codex ${ATTACH_CODEX_VERSION} on the runner: ${String(stderr).trim().slice(-400) || error.message}`));
       else resolve(String(stdout).trim());
     });
