@@ -360,6 +360,7 @@ __all__ = [
     "EnrollRemoteConnectorResponse",
     "EnsureWorkspaceDiskResponse",
     "EnsureWorkspaceDiskResponseWorkspaceDisk",
+    "EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem",
     "ExecHeldComputerBody",
     "ExecHeldComputerResponse",
     "ExternalRef",
@@ -397,6 +398,7 @@ __all__ = [
     "FireTriggerResponseError",
     "ForgetSignInResponse",
     "ForgetSignInResponseRemovedItem",
+    "FsResource",
     "GetAgentArchilResponse",
     "GetAgentArchilResponseArchilDisk",
     "GetAgentLearningResponse",
@@ -698,6 +700,7 @@ __all__ = [
     "GetWorkspaceArchilResponseSecret",
     "GetWorkspaceDiskResponse",
     "GetWorkspaceDiskResponseWorkspaceDisk",
+    "GetWorkspaceDiskResponseWorkspaceDiskAgentsItem",
     "GetWrappedResponse",
     "GetWrappedResponseCache",
     "GetWrappedResponseCacheBreaks",
@@ -981,6 +984,8 @@ __all__ = [
     "ListTriggersResponseTriggersItemTarget2Input",
     "ListWebhookDeliveriesResponse",
     "ListWebhookDeliveriesResponseAttemptsItem",
+    "ListWorkspaceDiskFilesResponse",
+    "ListWorkspaceDiskFilesResponseFilesItem",
     "LocalResource",
     "McpOAuthClientResponse",
     "McpServersResource",
@@ -1525,6 +1530,8 @@ __all__ = [
     "WebhookResource",
     "WorkflowsResource",
     "WriteHomeFileResponse",
+    "WriteWorkspaceDiskFileBody",
+    "WriteWorkspaceDiskFileResponse",
 ]
 
 
@@ -2594,20 +2601,6 @@ class DiscoverNativeResponseTargetsItemCapabilities(TypedDict):
     usage: bool
 
 
-class EnsureWorkspaceDiskResponse(TypedDict):
-    on: bool
-    workspace_disk: EnsureWorkspaceDiskResponseWorkspaceDisk | None
-    made: bool
-    created: list[str]
-
-
-class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
-    disk_id: str
-    pending: bool
-    folders: list[str]
-    desk: str
-
-
 class ForgetSignInResponse(TypedDict):
     key: str
     removed: list[ForgetSignInResponseRemovedItem]
@@ -2940,18 +2933,6 @@ class GetSourceSyncResponseToolConnectionsItem(_GetSourceSyncResponseToolConnect
 class GetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
     name: str
     auth: str
-
-
-class GetWorkspaceDiskResponse(TypedDict):
-    on: bool
-    workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
-
-
-class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
-    disk_id: str
-    pending: bool
-    folders: list[str]
-    desk: str
 
 
 ListAgentsResponse: TypeAlias = "AgentList"
@@ -5180,6 +5161,78 @@ class ListFilesResponse(TypedDict):
 
 
 UploadFileResponse: TypeAlias = "File"
+
+
+class GetWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
+
+
+class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+    agents: list[GetWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class GetWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
+    agent_id: str
+    folder: str
+    instructions: str
+
+
+class ListWorkspaceDiskFilesResponse(TypedDict):
+    files: list[ListWorkspaceDiskFilesResponseFilesItem]
+    complete: bool
+    truncated: bool
+
+
+class _ListWorkspaceDiskFilesResponseFilesItemRequired(TypedDict):
+    path: str
+    size_bytes: int
+    modified_at: Timestamp
+
+
+class ListWorkspaceDiskFilesResponseFilesItem(_ListWorkspaceDiskFilesResponseFilesItemRequired, total=False):
+    content_type: str | None
+    unreadable: Literal[True]
+
+
+class EnsureWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: EnsureWorkspaceDiskResponseWorkspaceDisk | None
+    made: bool
+    created: list[str]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+    agents: list[EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
+    agent_id: str
+    folder: str
+    instructions: str
+
+
+class WriteWorkspaceDiskFileBody(TypedDict):
+    content: str
+
+
+class _WriteWorkspaceDiskFileResponseRequired(TypedDict):
+    path: str
+    size_bytes: int
+    modified_at: Timestamp
+
+
+class WriteWorkspaceDiskFileResponse(_WriteWorkspaceDiskFileResponseRequired, total=False):
+    content_type: str | None
+    unreadable: Literal[True]
 
 
 class ListHarnessKeysResponse(TypedDict):
@@ -13587,14 +13640,12 @@ OPERATIONS: dict[str, Operation] = {
     "deleteAgentArchil": Operation(method="DELETE", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "disconnectNative": Operation(method="POST", path="/agents/{agent_id}/native/disconnect", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "discoverNative": Operation(method="POST", path="/native/discover", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "forgetSignIn": Operation(method="DELETE", path="/agents/{agent_id}/sign-ins/{key}", path_params=("agent_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getAgent": Operation(method="GET", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=True),
     "getAgentArchil": Operation(method="GET", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLearningLoop": Operation(method="GET", path="/agents/{agent_id}/learning/loop", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getNative": Operation(method="GET", path="/agents/{agent_id}/native", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSourceSync": Operation(method="GET", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listAgents": Operation(method="GET", path="/agents", path_params=(), multi_segment=(), query=("limit", "cursor", "archived"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningAudits": Operation(method="GET", path="/agents/{agent_id}/learning/audits", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listLearningPromotions": Operation(method="GET", path="/agents/{agent_id}/learning/promotions", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13643,6 +13694,11 @@ OPERATIONS: dict[str, Operation] = {
     "getFile": Operation(method="GET", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listFiles": Operation(method="GET", path="/files", path_params=(), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "uploadFile": Operation(method="PUT", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/octet-stream",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "writeWorkspaceDiskFile": Operation(method="PUT", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=OperationBody(required=True, types=("application/json", "application/octet-stream", "*/*")), answer="json", secret=False, public_fields=(), tagged=False),
     "listHarnessKeys": Operation(method="GET", path="/settings/harness-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "deleteHomeFile": Operation(method="DELETE", path="/agents/{agent_id}/home/files/{path}", path_params=("agent_id", "path"), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "listHomeFiles": Operation(method="GET", path="/agents/{agent_id}/home/files", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13855,10 +13911,6 @@ class AgentsResource(Group):
         """Discover existing native projects on this source machine without running a model (POST /native/discover)."""
         return self._call("discoverNative", (), body, None, timeout=timeout)
 
-    def ensure_workspace_disk(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
-        """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""
-        return self._call("ensureWorkspaceDisk", (), None, None, timeout=timeout)
-
     def forget_sign_in(self, agent_id: str, key: str, *, timeout: float | None = None) -> ForgetSignInResponse:
         """Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key})."""
         return self._call("forgetSignIn", (agent_id, key), None, None, timeout=timeout)
@@ -13882,10 +13934,6 @@ class AgentsResource(Group):
     def get_source_sync(self, agent_id: str, *, timeout: float | None = None) -> GetSourceSyncResponse:
         """Read source sync and managed Move readiness (GET /agents/{agent_id}/source)."""
         return self._call("getSourceSync", (agent_id,), None, None, timeout=timeout)
-
-    def get_workspace_disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
-        """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
-        return self._call("getWorkspaceDisk", (), None, None, timeout=timeout)
 
     def list(self, *, limit: int | None = None, cursor: str | None = None, archived: bool | None = None, timeout: float | None = None) -> ListAgentsResponse:
         """List agents (GET /agents)."""
@@ -14094,6 +14142,34 @@ class FilesResource(Group):
     def upload(self, file_id: str, body: RawBody, *, body_type: str | None = None, timeout: float | None = None) -> UploadFileResponse:
         """Send a reserved file's bytes (PUT /files/{file_id})."""
         return self._call("uploadFile", (file_id,), body, None, timeout=timeout, body_type=body_type)
+
+
+class FsResource(Group):
+    """client.fs: one method per operation."""
+
+    @overload
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: Literal[False] = False, timeout: float | None = None) -> bytes: ...
+    @overload
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: Literal[True], timeout: float | None = None) -> StreamedResponse: ...
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
+        """EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path})."""
+        return self._call("readWorkspaceDiskFile", (path,), None, {"download": download}, timeout=timeout, stream=stream)
+
+    def disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
+        """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
+        return self._call("getWorkspaceDisk", (), None, None, timeout=timeout)
+
+    def ls(self, *, under: str | None = None, timeout: float | None = None) -> ListWorkspaceDiskFilesResponse:
+        """EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files)."""
+        return self._call("listWorkspaceDiskFiles", (), None, {"under": under}, timeout=timeout)
+
+    def setup(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
+        """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""
+        return self._call("ensureWorkspaceDisk", (), None, None, timeout=timeout)
+
+    def write(self, path: str, body: WriteWorkspaceDiskFileBody | RawBody, *, body_type: str | None = None, timeout: float | None = None) -> WriteWorkspaceDiskFileResponse:
+        """EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path})."""
+        return self._call("writeWorkspaceDiskFile", (path,), body, None, timeout=timeout, body_type=body_type)
 
 
 class HarnessKeysResource(Group):
@@ -14826,6 +14902,7 @@ class Resources:
     computers: ComputersResource
     connectors: ConnectorsResource
     files: FilesResource
+    fs: FsResource
     harness_keys: HarnessKeysResource
     home: HomeResource
     learning: LearningResource
@@ -14852,6 +14929,7 @@ class Resources:
         self.computers = ComputersResource(call)
         self.connectors = ConnectorsResource(call)
         self.files = FilesResource(call)
+        self.fs = FsResource(call)
         self.harness_keys = HarnessKeysResource(call)
         self.home = HomeResource(call)
         self.learning = LearningResource(call)

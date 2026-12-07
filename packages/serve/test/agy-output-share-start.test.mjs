@@ -30,6 +30,48 @@ test("agy on Gemini 4 Neon: $0.25 for model requests cannot pay for one request 
   assert.equal(await shareShortOf(env, "agy", AGY, 0.5), undefined, "refused at 32,768 tokens before ($0.55)");
 });
 
+// An agy pane's first prompt goes with agy's own system prompt and tools (AGY_PANE_BASE_INPUT_TOKENS, measured on its
+// pinned build, its tool prompt in it), at HIGH whatever the revision says (a pane runs `<model>-high`), with its title
+// request beside it at its own least (AGY_TITLE: 3,072 output tokens at LOW), on the pane's route (agyPricedRoute).
+test("an agy pane run's start counts its first prompt as its pane sends it, agy's own prompt and tools and its title beside it, at the pane's price: $0.30 is refused at $0.37 (it was let start and its first prompt refused), $0.37 starts", async (t) => {
+  const env = await envOf(t);
+  const short = await shareShortOf(env, "agy", AGY, 0.3, "", undefined, "agy");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
+  assert.equal(short?.message, "This run's budget for model requests ($0.30) cannot pay for its first prompt on gemini-4-neon: agy sends it with room for at least 17,408 output tokens, beside its title request, which costs up to $0.37 there. Give the run at least $0.37 for model requests.");
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.37, "", undefined, "agy"), undefined);
+  // $0.37: 17,408 output tokens and 7,508 of input at $16.50 and $3.30 a million ($0.312), and the title's 3,072 and 800
+  // ($0.053): what a fresh dogfood run needed on its first prompt ($0.32 beside the title's hold).
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.3), undefined, "a headless run's start is as it was");
+  assert.equal((await shareShortOf(env, "agy", { ...AGY, thinking: "low" }, 0.3, "", undefined, "agy"))?.leastUsd, 0.37, "a pane runs HIGH whatever the revision says");
+  // On the pane's route: its price is the one the pane's cap holds each request at.
+  const dear = { ...env, AGENT_MODEL_PRICE: "6.6,33,0.66,0" };
+  assert.equal((await shareShortOf(dear, "agy", AGY, 0.3, "", undefined, "agy"))?.leastUsd, 0.74);
+});
+
+// A pi agent can run in an agy pane: its requests are agy's there, so its start is checked as agy's pane's (it was not
+// checked at all: pi's policy shares no output).
+test("a pi agent's run in an agy pane is checked as the pane sends its first prompt: $0.30 is refused at $0.37, as an agy agent's", async (t) => {
+  const env = await envOf(t);
+  const short = await shareShortOf(env, "pi", AGY, 0.3, "", undefined, "agy");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
+  assert.equal(await shareShortOf(env, "pi", AGY, 0.37, "", undefined, "agy"), undefined);
+});
+
+// The pane's driver runs its launch's model (runner/pane-drivers.ts agyDriver: launch.model, as the server resolves it), so
+// a pi agent naming no model, whose host's pi default is Gemini 4 Hydrogen, runs Hydrogen there: priced at Hydrogen's
+// least, never at agy's own default's (Neon's $0.37).
+test("an agy pane's start check prices the model its launch runs: a pi agent launched on Gemini 4 Hydrogen starts at $0.20 and is refused at $0.10 for $0.19", async (t) => {
+  const env = await envOf(t);
+  const hydrogen = { provider: "agent-model", modelId: "gemini-4-hydrogen" };
+  const bare = { instructions: "Answer." };
+  assert.equal(await shareShortOf(env, "pi", bare, 0.2, "", undefined, "agy", hydrogen), undefined, "Neon's $0.37 refused it before");
+  const short = await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", hydrogen);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.1, leastUsd: 0.19 });
+  assert.match(short?.message ?? "", /on gemini-4-hydrogen:/);
+  // A launch model the pane cannot price says nothing here (the run's other checks name it), never another model's figure.
+  assert.equal(await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", { provider: "agent-model", modelId: "no-such-model" }), undefined);
+});
+
 const revisionOf = () => ({ id: "r1", agentId: "a1", kind: "agentic", body: { instructions: "Answer.", harness: "agy", model: "gemini-4-neon", tools: [], skills: {} }, createdAt: 0 });
 const entryOf = () => ({ agent: { id: "a1", name: "Agent one", description: null, currentRevision: "r1", createdAt: 0, archivedAt: null }, revision: revisionOf(), version: 1, revisions: 1, sizes: new Map() });
 const startDeps = (env, asked) => ({

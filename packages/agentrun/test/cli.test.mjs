@@ -394,6 +394,19 @@ test("header parameters are flags; a required one is checked; a raw body goes as
   assert.equal(server.requests.at(-1).headers["content-type"], "application/octet-stream");
   assert.equal((await run(env, ["agents", "create", "--body", "{}", "--body-type", "text/plain", ...at], { extra })).code, 2, "a type the route does not take");
 
+  // A file's write on the workspace disk takes JSON too (a browser's {content}), and --body is still the file's bytes:
+  // Markdown that is not JSON goes as it is; a field flag builds the JSON body.
+  writeFileSync(join(dir, "AGENTS.md"), "# Use pnpm\n");
+  const wrote = await run(env, ["fs", "write", "desk/AGENTS.md", "--body", `@${join(dir, "AGENTS.md")}`, ...at], { extra });
+  assert.equal(wrote.code, 0, wrote.err);
+  assert.equal(server.requests.at(-1).url, "/v2/workspace/disk/files/desk/AGENTS.md");
+  assert.equal(server.requests.at(-1).headers["content-type"], "application/octet-stream");
+  assert.equal(server.requests.at(-1).body.toString(), "# Use pnpm\n");
+  const fielded = await run(env, ["fs", "write", "desk/AGENTS.md", "--content", "Use bun.", ...at], { extra });
+  assert.equal(fielded.code, 0, fielded.err);
+  assert.equal(server.requests.at(-1).headers["content-type"], "application/json");
+  assert.deepEqual(JSON.parse(server.requests.at(-1).body.toString()), { content: "Use bun." });
+
   const big = '{ "input": {"n": 9007199254740993} }';
   assert.equal((await run(env, ["runs", "start", "a", "--body", big, ...at], { extra })).code, 0);
   assert.equal(server.requests.at(-1).body.toString(), big);
