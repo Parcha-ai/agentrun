@@ -194,10 +194,13 @@ export async function attributionProblems(root, { shipped } = {}) {
 }
 
 /** The `files` field of a manifest as a predicate on package-relative paths (enough for the fields this repo uses:
- *  plain paths and directories), plus what npm packs whatever `files` says. A changelog ships only when `files` names it. */
+ *  plain paths and directories, and `!path` for a path under one of them that npm leaves out), plus what npm packs
+ *  whatever `files` says. A changelog ships only when `files` names it. */
 export function shippedBy(manifest) {
   const entries = ['package.json', ...(manifest.files ?? [])];
-  return (path) => entries.some((entry) => path === entry || path.startsWith(`${entry.replace(/\/$/, '')}/`) || /^(?:README|LICENSE|NOTICE)(?:\.[a-z]+)?$/i.test(path));
+  const under = (path, entry) => path === entry || path.startsWith(`${entry.replace(/\/$/, '')}/`);
+  const left = entries.filter((entry) => entry.startsWith('!')).map((entry) => entry.slice(1));
+  return (path) => /^(?:README|LICENSE|NOTICE)(?:\.[a-z]+)?$/i.test(path) || (entries.some((entry) => under(path, entry)) && !left.some((entry) => under(path, entry)));
 }
 
 /** Whether a package directory carries durable-harness code (it holds UPSTREAM.json). */

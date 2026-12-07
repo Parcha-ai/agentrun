@@ -253,10 +253,15 @@ RUN node /tmp/lay/packages/serve/docker/lay-packages.mjs /tmp/packed /src \
       $(node --input-type=module -e 'console.log((await import("/tmp/lay/scripts/pack-packages.mjs")).PACKED_DIRECTORIES.join(" "))') \
  && rm -rf /tmp/packed /tmp/lay
 COPY packages/serve/docker packages/serve/docker
-COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/
-# dial-conformance.mjs asks scripts/is-main.mjs whether it is the command: the one file of the repository's scripts/ the
-# image keeps.
+COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/
+# dial-conformance.mjs and bundle-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
+# repository's scripts/ the image keeps.
 COPY scripts/is-main.mjs scripts/
+# The runner's own bundle (bundle-runner.mjs: the runner and a run's process, their dependencies and the workspace's
+# packages in it), bundled from the serve package as its archive laid it and the dependencies installed beside it, into
+# its dist/runner-bundle/. The image's runners start from it (docker/start.sh). No package ships it: it holds code the
+# image already carries under node_modules.
+RUN node packages/serve/scripts/bundle-runner.mjs && test -f packages/serve/dist/runner-bundle/bin.js
 COPY --from=computerd /src/packages/computer/dist/computerd-fixture-linux-amd64 packages/computer/dist/
 COPY --from=phoned /src/packages/computer/dist/phoned.jar packages/computer/dist/
 RUN find /src/packages /src/scripts ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
@@ -460,7 +465,9 @@ VOLUME ["/data"]
 # The launcher hands the secrets over its pipe; tini is PID 1; docker/start.sh runs the command. `server-and-runner` and
 # the server's options: the server with --no-runner and a runner beside it, each a process of its own, so the runner's
 # journal writes never queue the API's reads; one ending ends the container, non-zero. Any other command (`runner ...`,
-# `reset-password ...`, server options alone) is that one process, as given.
+# `reset-password ...`, server options alone) is that one process, as given. A runner, either way, starts from the
+# runner's own bundle (dist/runner-bundle/bin.js, which the layout stage bundles), and its runs' processes from the
+# same bundle; AGENTRUN_RUNNER_BUNDLE=0 starts it as `agentrun-serve runner` instead.
 ENTRYPOINT ["/opt/agentrun/packages/serve/launcher/agentrun-serve", "--", "/usr/bin/tini", "--", "/bin/sh", "/opt/agentrun/packages/serve/docker/start.sh"]
 # SIGTERM reaches both. The runner gives a busy run 6 s to finish its turn, so a stop (about 1.5 s more) ends inside
 # Docker's default 10 s grace; a turn cut off resumes at the next start.
