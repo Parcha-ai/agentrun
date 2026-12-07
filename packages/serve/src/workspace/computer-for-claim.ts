@@ -517,7 +517,7 @@ const failed = providerError;
  *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
  *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
  *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
-export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { readonly browser: ClaimBrowser; release(): Promise<void> } {
+export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, createLabels = spec.labels): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
   if (lifetime === undefined) throw new TypeError("a run's browser needs lifetimeMs: the claim's spec carries none");
@@ -610,7 +610,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
         creating.set(label, (creating.get(label) ?? 0) + 1);
         // Each open is its own request: a session closed and opened again under one tag is a new one.
         const created = await provider
-          .create({ ...spec, lifetimeMs, labels: { ...spec.labels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) })
+          .create({ ...spec, lifetimeMs, labels: { ...createLabels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) })
           .finally(() => {
             const left = (creating.get(label) ?? 1) - 1;
             if (left > 0) creating.set(label, left);
@@ -1498,6 +1498,12 @@ export async function computerForClaim(
     if (image === undefined) throw ownWords(`${entry.label} names no image for its ${kind} computer and prepares none`);
     return { ...asked, image, labels: runLabels(launch.runId, launch.epoch), ...(gpu ? { gpu } : {}) };
   };
+  /** Only create has the server marker. Lookups by run and epoch must still reach older computers. */
+  const createLabelsOf = async (provider: ComputerProvider): Promise<Record<string, string>> => {
+    const settings = store.settings;
+    const server = provider.capabilities().lifetime === "vendor" && settings?.putIfAbsent ? await serverIdOf({ settings }) : undefined;
+    return runLabels(launch.runId, launch.epoch, server);
+  };
   /** How a sandbox of `provider` this claim holds is started again once its provider lost it (lostAware): made from
    *  `specNow` (the lost one's spec, or for one taken back from the park this claim's own, read when it is needed), under
    *  this claim's labels and its own request (the claim's, then which new one), so a retry of it under this epoch finds
@@ -1523,8 +1529,9 @@ export async function computerForClaim(
         mount = await deps.workspace.mountSpec();
       }
       const call = deps.signal ? { signal: deps.signal } : {};
+      const labels = await createLabelsOf(provider);
       const ahead = await meter?.before(entry.id, figuresOf(spec));
-      const created = await provider.create({ ...spec, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) });
+      const created = await provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) });
       if (!created.ok) {
         void ahead?.drop();
         throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
@@ -1612,7 +1619,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, gpu)), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            fresh = await providerLaunch(provider, launch, spec, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) });
+            fresh = await providerLaunch(provider, launch, { ...spec, labels: await createLabelsOf(provider) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) });
           } catch (error) {
             throw await lazy.failure(error);
           }
@@ -1843,7 +1850,7 @@ export async function computerForClaim(
         // released, by id and when, are the browser's sweptOlder.
         const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
-        const opened = claimBrowser(provider, spec);
+        const opened = claimBrowser(provider, spec, await createLabelsOf(provider));
         madeBy = entry;
         const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
@@ -1881,7 +1888,8 @@ export async function computerForClaim(
         // janitor's pass is left to wait for, and the run's end removes the row (forgetEnded).
         const ended = givenBack;
         const keptGone = !pairedRow && ended && store.settings ? { id: ended.id, gone: async () => void (await finishedKept(store.settings!, launch.runId, ended)) } : undefined;
-        const fresh = await saying(providerLaunch(provider, launch, spec, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }));
+        const creating = pairedRow ? spec : { ...spec, labels: await createLabelsOf(provider) };
+        const fresh = await saying(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const { releasedOlder } = fresh;
