@@ -424,10 +424,11 @@ for (const legacy of [false, true]) test(legacy
   assert.equal(requests.length, 2, "one job request and one look-back request before takeover");
 
   const outcomes = [];
+  const answers = [];
   const resumed = piAdapterSpec({ script, tools: { slow: { ...tool, run: async () => "found" } }, hooks: quiet }, { fetch });
   await start(loopWith(resumed, {}, { endOfRun: async (input) => {
     outcomes.push({ outcome: input.outcome, cut: input.cut });
-    if (!input.cut) await input.ask(prompt, { origin: "reflect", deadlineMs: 30_000 });
+    if (!input.cut) answers.push(await input.ask(prompt, { origin: "reflect", deadlineMs: 30_000 }));
   } }), "runner-b");
   const row = await until((run) => ["ended", "failed"].includes(run.state) && run.runner === null, "the takeover did not finish");
   const ends = endsOf();
@@ -442,6 +443,7 @@ for (const legacy of [false, true]) test(legacy
     assert.equal(row.state, kept[0].end.state);
     assert.equal(row.endedAt, kept[0].endedAt);
     assert.deepEqual(ends[0], kept[0].end);
+    assert.deepEqual(answers, [{ ended: true, answer: "A note" }], "the in-flight look-back finishes");
     assert.equal(requests.length, 3, "only the in-flight reflection continues");
     assert.ok(requests.slice(1).every((request) => JSON.stringify(request.messages).includes(prompt)), "no second job turn");
   }
