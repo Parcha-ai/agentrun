@@ -375,6 +375,29 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
 });
 
+for (const first of ["short", "long"]) test(`scoped recovery uses each provider's horizon with the ${first} provider first`, async () => {
+  const hour = 60 * 60_000;
+  const short = provider("browserbase", [], { lifetime: "vendor", listing: "scoped" });
+  const long = provider("kernel", [], { lifetime: "vendor", listing: "scoped" });
+  short.made.recoveryLookbackMs = 24 * hour;
+  const visits = { browserbase: [], kernel: [] };
+  for (const [account, maxLifetimeMs] of [[short, 6 * hour], [long, 72 * hour]]) {
+    const capabilities = account.made.capabilities;
+    account.made.capabilities = () => ({ ...capabilities(), maxLifetimeMs });
+    account.made.listForRecovery = async (runId) => {
+      visits[account.made.id].push(runId);
+      return { ok: true, value: [] };
+    };
+  }
+  const recent = { ...RUNS["run-mine"], startedAt: NOW - 12 * hour, endedAt: NOW - 12 * hour };
+  const older = { ...recent, id: "run-older", startedAt: NOW - 30 * hour, endedAt: NOW - 30 * hour };
+  const db = store({ [recent.id]: recent, [older.id]: older });
+  db.runs.list = async ({ state }) => state === "ended" ? [recent, older] : [];
+  const configured = computers(first === "short" ? [short, long] : [long, short], { BROWSERBASE_KEY: "fake", KERNEL_KEY: "fake" });
+  await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: configured, now: () => NOW });
+  assert.deepEqual(visits, { browserbase: [recent.id], kernel: [recent.id, older.id] });
+});
+
 test("a rate-limited scoped list ends the provider's pass without a release", async () => {
   const { account, configured, here } = sharedAccount("kernel", 1, { lifetime: "vendor", listing: "scoped" });
   const first = { ...await here.runs.get("run-mine"), startedAt: 2 };

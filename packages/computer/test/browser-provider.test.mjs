@@ -157,6 +157,41 @@ test("Kernel recovery won't delete from an incomplete list or retry a refused mu
 	assert.deepEqual(calls, ["GET", "GET"]);
 });
 
+test("Browserbase recovery lists both live statuses for one run and one project", async () => {
+	const calls = [];
+	const projectId = "fixture-project";
+	const vendor = VENDORS.browserbase;
+	const provider = await vendor.make({ fetch: async (input) => {
+		const query = new URL(input).searchParams;
+		const status = query.get("status");
+		calls.push([status, query.get("q")]);
+		const mine = { id: "mine", projectId, status, userMetadata: { agentrun_run: "run-1" } };
+		return Response.json([mine, { ...mine, id: "elsewhere", projectId: "other-project" }, { ...mine, id: "other-run", userMetadata: { agentrun_run: "run-2" } }, { ...mine, id: "unknown-project", projectId: undefined }]);
+	} }, { projectId });
+	const listed = value(await provider.listForRecovery("run-1"), "recovery list");
+	assert.deepEqual(listed.map(({ ref }) => ref.id), ["mine"]);
+	assert.deepEqual(calls, ["PENDING", "RUNNING"].map((status) => [status, "user_metadata['agentrun_run']:'run-1'"]));
+	assert.equal((await provider.listForRecovery("run with spaces")).ok, false);
+	assert.equal(calls.length, 2, "an unqueryable run sends no request");
+	const gateway = await vendor.make({ fetch: async () => assert.fail("the gateway's project is unknown") }, { projectId, env: { BROWSERBASE_BASE_URL: BROWSERBASE_URL } });
+	assert.equal(gateway.listForRecovery, undefined);
+});
+
+test("Browserbase recovery leaves a partial status list unusable and sends a refused release only once", async () => {
+	const calls = [];
+	const provider = await VENDORS.browserbase.make({ fetch: async (input, { method }) => {
+		const status = new URL(input).searchParams.get("status");
+		calls.push(status ?? method);
+		return status === "PENDING" ? Response.json([]) : Response.json({}, { status: 429 });
+	} }, { projectId: "fixture-project" });
+	const released = await provider.release({ id: "fixture", name: "fixture" }, "delete", { oneAttempt: true });
+	assert.equal(released.error.code, "limit");
+	assert.deepEqual(calls.splice(0), ["POST"]);
+	const listed = await provider.listForRecovery("run-1");
+	assert.equal(listed.error.code, "limit");
+	assert.deepEqual(calls, ["PENDING", "RUNNING"]);
+});
+
 test("a browser is a kind: linux, daemon none, Core cdp; its groups are the protocol's", () => {
 	assert.deepEqual(KIND_SHAPES.browser, { os: ["linux"], daemon: ["none"] });
 	assert.deepEqual(kindRefusals({ kind: "browser", os: "linux", daemon: "none" }), []);
