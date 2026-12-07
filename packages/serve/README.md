@@ -3475,7 +3475,9 @@ run's journal and timeline before the command starts, and each grant or refusal 
 the sandbox, whose stdio the runner relays: the relay finds the same syntax in each command Codex starts there, and in a
 person's `!command` and a view's command (the session's front), and does the same. Where the sandbox's shell is sh, as a
 hosted box's is, a command that uses `agentrun-secret` runs under bash, since sh takes no function of that name; every
-other command runs as Codex sent it.
+other command runs as Codex sent it. A command whose keys 1Password has not answered in 30 s is refused, so it holds up
+no command after it, and an answer after that gives no command a value: each name shows on the timeline as refused
+(`1Password answered after its command was refused at its deadline`), never granted.
 
 What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
 every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's
