@@ -541,3 +541,31 @@ gradeRow), so a promotion of the same digest after the reset is never held by wh
 admitted (its check reserved, its inbox and run row made) in the same queue (`sdk/runs.ts`): a start whose seed was read
 before the reset is refused (`503 unavailable`, start it again), so no check of a draft the reset deleted is reserved.
 The runs themselves, their costs and what each kept stay.
+
+## Receipt
+
+Every settled run of a learning agent reads a receipt on its run read (`GET /runs/{id}` `learning_receipt`,
+`learning-receipt.ts`): `{ text, items }`, one line a person reads of what learning did on that run and the facts it is
+made of. The server derives it at read time from what the run's records already hold, so it reads the same on every
+harness, and nothing is stored for it:
+
+- the run's learning rounds (`store-reads/learning.ts` roundsOf): the corrections its rounds kept, every round counted
+  (`corrections_added`, a count), and its compile turn's draft (`workflow_compiled`, kept or failed);
+- its record's path, workflow calls and first choice (pathViewOf): served by a workflow that ran first
+  (`workflow_served`, the run's `cost.usd` against the money rule's by-hand mean), handed back
+  (`workflow_handed_back`), the agent's own call (`workflow_called`, `checked` when the revision it called is its
+  workflow's champion), a workflow still in its check (`workflow_checking`);
+- why none served when one was there to: a hold from the promotion records (`workflow_held`: its audits, its check, a
+  correction, a failed draft, nothing to check it on; `recompiling` unless it stopped), or the money rule's stop (its
+  two sides, `workflowCostsOf`);
+- with no learned workflow yet, how far the agent is from the next threshold (`runs_until`): `learning-setting.ts`
+  thresholdOf is the one read of it (today compile_after), over its caller's completed runs started up to the run read
+  (lastOwnRuns `upTo`), so an older run reads the same later;
+- its learning cost (`cost.learning_usd`), said when it is not $0, unknown while its audit's shadow is at work;
+- `off` alone, for an agent whose definition says `learning: false`, one that learns on a server whose learning is off,
+  a `use` run, and one on a disk of its own.
+
+It is null while the run is not settled (not ended, or its end-of-run turn at work), for a workflow's run, an imported
+run, a replay and a shadow, a withheld run, and a run of an agent with no `learning`. It carries counts, workflow names
+(cut as the learning reads cut them) and dollars, never a correction's words, an input or an answer: a run's purge
+leaves nothing of its content here.

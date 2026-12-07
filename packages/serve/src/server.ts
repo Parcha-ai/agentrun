@@ -208,6 +208,7 @@ import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
 import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, learningSpendOverStore, runLearningEnd } from "./store-reads/learning.js";
 import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
+import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "./learning-receipt.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
 import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
@@ -3075,8 +3076,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runRead = async (runId: string, origin: string): Promise<Record<string, unknown> | undefined> => {
     const read = await runViewOverStore(store, runId, runReadDepsFor(origin));
     if (!read) return undefined;
-    const { view, absorbedAtWork } = read;
-    return { ...view, ...(await runComputerRead(store, runId, view, { context: ctx })), ...(await allInViewOf(runId, view, absorbedAtWork)) };
+    const { view, absorbedAtWork, withheld } = read;
+    const whole = { ...view, ...(await runComputerRead(store, runId, view, { context: ctx })), ...(await allInViewOf(runId, view, absorbedAtWork)) };
+    return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole) };
+  };
+  /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own
+   *  fields and its records, its learning cost the read's `cost.learning_usd`; workflow names cut as the learning reads
+   *  cut them. Null when it has none, and when the agent's learning can't be shown here (learningShown's 403). */
+  const learningReceiptOf = async (runId: string, whole: Record<string, unknown>): Promise<Receipt | null> => {
+    const agentId = typeof whole.agent_id === "string" ? whole.agent_id : undefined;
+    if (agentId === undefined) return null;
+    try {
+      const receipt = await receiptOverStore(store, runId, whole as ReceiptView, { learning, shown: () => learningShown(agentId) });
+      return withLearningCost(receipt, (whole.cost as { learning_usd?: number | null } | undefined)?.learning_usd);
+    } catch (error) {
+      if (error instanceof ApiError) return null;
+      throw error;
+    }
   };
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):
