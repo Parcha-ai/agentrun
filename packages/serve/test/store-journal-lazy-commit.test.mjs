@@ -8,7 +8,8 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { commandRow, runRow, scratchConnection } from "./store-support.mjs";
-import { onPostgres, postgresOnly } from "./store-target.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
+import { onPostgres, postgresOnly, raw } from "./store-target.mjs";
 
 const { Fenced, RunStorage } = await import("../dist/store/index.js");
 const context = BACKGROUND_CONTEXT;
@@ -112,4 +113,46 @@ test("a database crash that lost a lazy commit fences the claim's next commit, b
   await db.exec(`DELETE FROM pi_entries WHERE run_id = 'run-lost-commit' AND id = ${Number(lost)}`, `DELETE FROM pi_record_ids WHERE run_id = 'run-lost-commit' AND id = ${Number(lost)}`, `UPDATE pi_metadata SET next_seq = ${Number(seq) - 1} WHERE run_id = 'run-lost-commit'`);
   await assert.rejects(commitWrites(storage, [{ type: "entry", value: { id: await storage.mintId(), conversationId: ROOT, kind: "message" } }], context), Fenced);
   assert.equal(Number((await db.get("SELECT COUNT(*) AS n FROM pi_entries WHERE run_id = ?", "run-lost-commit")).n), 0, "nothing landed after the loss");
+});
+
+test("a claim whose lazy commit was lost stays fenced when its journal is closed and opened again: the reopened journal's commit and the claim's flush are Fenced", PG, async (t) => {
+  const { store, file } = await storeOn(t);
+  const db = await raw(file);
+  t.after(() => db.close());
+  await queued(store, "run-reopen");
+  const claim = await store.claim("run-reopen", "runner-a", { leaseMs: 30_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }], context);
+  const lost = await journal.mintId();
+  await commitWrites(journal, [{ type: "entry", value: { id: lost, conversationId: ROOT, kind: "message" } }], context);
+  const { next_seq: seq } = await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-reopen");
+  await db.exec(`DELETE FROM pi_entries WHERE run_id = 'run-reopen' AND id = ${Number(lost)}; DELETE FROM pi_record_ids WHERE run_id = 'run-reopen' AND id = ${Number(lost)}; UPDATE pi_metadata SET next_seq = ${Number(seq) - 1} WHERE run_id = 'run-reopen'`);
+  // Closed before any flush proved it: the claim's flush, the journal closed, still proves the loss.
+  await journal.close(context);
+  await assert.rejects(store.flush(claim), (error) => error instanceof Fenced && error.runId === "run-reopen", "the claim's flush after the close is Fenced");
+  // Reopened under the same claim: it carries the loss, so neither its commit nor the flush goes through.
+  const reopened = store.journal(claim);
+  assert.notEqual(reopened, journal, "a fresh journal");
+  await assert.rejects(commitWrites(reopened, [{ type: "entry", value: { id: await reopened.mintId(), conversationId: ROOT, kind: "message" } }], context), Fenced);
+  await assert.rejects(store.flush(claim), Fenced);
+  // Closed again after the loss was found: still fenced on the next reopen.
+  await reopened.close(context);
+  const again = store.journal(claim);
+  await assert.rejects(commitWrites(again, [{ type: "entry", value: { id: await again.mintId(), conversationId: ROOT, kind: "message" } }], context), Fenced);
+  assert.equal(Number((await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-reopen")).next_seq), Number(seq) - 1, "nothing landed after the loss");
+  await again.close(context);
+});
+
+test("a claim's journal closed and reopened with every commit held commits and flushes as before", PG, async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store, "run-clean");
+  const claim = await store.claim("run-clean", "runner-a", { leaseMs: 30_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }], context);
+  await store.flush(claim);
+  await journal.close(context);
+  const reopened = store.journal(claim);
+  await commitWrites(reopened, [{ type: "entry", value: { id: await reopened.mintId(), conversationId: ROOT, kind: "message" } }], context);
+  await store.flush(claim);
+  await reopened.close(context);
 });

@@ -47,6 +47,16 @@ import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../
 /** A run's claim, as the journal is opened under it: the run and the epoch its claim holds. */
 export type JournalClaim = Pick<Claim, "runId" | "epoch">;
 
+/** What a claim's journal was told it stored, shared by every journal of that claim (the store keeps it across a close
+ *  and a reopen, until the claim is released). `seq`: the journal's next seq once its last stored commit returned: the
+ *  store holds every seq below it, unless the database lost a lazy commit in a crash of its own. `unproven`: a lazy commit
+ *  returned since the last proof that the store holds them all (RunStorage.landed). `lost`: the database lost a commit
+ *  the journal was told it stored: every commit and proof of the claim after it is Fenced. */
+export type JournalLanding = { seq: number | undefined; unproven: boolean; lost: boolean };
+
+/** A claim's landing before its journal's first commit. */
+export const newLanding = (): JournalLanding => ({ seq: undefined, unproven: false, lost: false });
+
 /** The store's connection as the journal uses it (sqlite/connection.ts StoreConnection, on SQLite or Postgres): reads, and
  *  one interactive transaction per commit. Its dialect (store/dialect.ts) when it names one; a connection that names none
  *  is SQLite's, as every connection was before there were two. */
@@ -209,13 +219,9 @@ export class RunStorage implements Journal {
   /** Ids this journal minted and has not yet written: the only ones a staged take may name as its effect. */
   readonly #minted = new Set<number>();
   #closed = false;
-  /** The journal's next seq once its last stored commit returned: the store holds every seq below it, unless the database
-   *  lost a lazy commit in a crash of its own. */
-  #landedSeq: number | undefined;
-  /** A lazy commit returned since the last proof that the store holds them all (landed). */
-  #unproven = false;
-  /** The database lost a commit this journal was told it stored: every commit and proof after it is Fenced. */
-  #lost = false;
+  /** What this claim's journal was told it stored (JournalLanding): the store hands the same one to the claim's journal
+   *  when it is reopened, so a loss found before a close still fences the claim after it. */
+  readonly #landing: JournalLanding;
   #closing: Promise<void> | undefined;
   #admittedReads = 0;
   /** Commits asked for and not yet settled: close waits for them. */
@@ -224,7 +230,8 @@ export class RunStorage implements Journal {
 
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
    *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string) {
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding()) {
+    this.#landing = landing;
     this.#db = db;
     this.#where = where;
     this.#dialect = db.dialect ?? SQLITE;
@@ -366,8 +373,8 @@ export class RunStorage implements Journal {
       // A seq this journal was told it stored is gone: the database crashed and lost lazy commits of it (it is the claim's
       // alone, under the journal key). What the run's process holds is ahead of the store, so the claim writes no more:
       // the run goes on from what the store holds, on its next claim, as after a crash of SQLite's host.
-      if (this.#lost || (this.#landedSeq !== undefined && Number(metadata.next_seq) < this.#landedSeq)) {
-        this.#lost = true;
+      if (this.#landing.lost || (this.#landing.seq !== undefined && Number(metadata.next_seq) < this.#landing.seq)) {
+        this.#landing.lost = true;
         throw new Fenced(this.#runId, this.#epoch);
       }
       if (Number.isNaN(this.#nextId)) this.#nextId = Number(metadata.next_id);
@@ -426,10 +433,10 @@ export class RunStorage implements Journal {
         if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }
     }, { lazy });
-    if (landedSeq !== undefined) this.#landedSeq = Math.max(this.#landedSeq ?? 0, landedSeq);
+    if (landedSeq !== undefined) this.#landing.seq = Math.max(this.#landing.seq ?? 0, landedSeq);
     // Only Postgres's lazy commit can be lost while this process lives (SQLite's is lost only with its host, this process
     // with it): there the next flush proves it held.
-    if (lazy && seqs.length > 0 && this.#dialect.name === "postgres") this.#unproven = true;
+    if (lazy && seqs.length > 0 && this.#dialect.name === "postgres") this.#landing.unproven = true;
     this.#nextId = Math.max(this.#nextId, candidateNextId);
     // Ids written now are no longer fresh: a take staged after this cannot name them.
     for (const [index, writes] of batches.entries()) {
@@ -460,17 +467,18 @@ export class RunStorage implements Journal {
    * last proof.
    */
   async landed(flush: () => Promise<void>): Promise<void> {
-    if (this.#lost) throw new Fenced(this.#runId, this.#epoch);
-    const expected = this.#unproven ? this.#landedSeq : undefined;
+    const landing = this.#landing;
+    if (landing.lost) throw new Fenced(this.#runId, this.#epoch);
+    const expected = landing.unproven ? landing.seq : undefined;
     await flush();
     if (expected === undefined) return;
     const metadata = await this.#read.get<{ next_seq: number | string }>(`SELECT next_seq FROM ${T.metadata} WHERE run_id = ?`, this.#runId);
     if (metadata === undefined || Number(metadata.next_seq) < expected) {
-      this.#lost = true;
+      landing.lost = true;
       throw new Fenced(this.#runId, this.#epoch);
     }
     // Proven up to `expected`; a lazy commit that returned meanwhile is proven by the next flush.
-    if (this.#landedSeq === expected) this.#unproven = false;
+    if (landing.seq === expected) landing.unproven = false;
   }
 
   /**
