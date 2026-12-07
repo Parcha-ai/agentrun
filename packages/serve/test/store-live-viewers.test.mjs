@@ -12,7 +12,10 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { computerViewerLink } from "../dist/browser-live.js";
+import { openComputerView } from "../dist/computer-live.js";
 import { StoreConstraint } from "../dist/store/store.js";
+import { fakeHold, fakeWatch } from "./computer-live-support.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 
@@ -107,6 +110,75 @@ test("a drop by kind leaves the other kind; a drop with no kind clears all; a st
   await store.liveViewers.drop(claim);
   assert.equal((await rawRows(file, "run-1")).length, 1, "a stale epoch drops nothing");
 });
+
+test("a viewer drop with the wrong ID leaves the replacement row", async (t) => {
+  const { store, clock, file } = await storeOn(t);
+  await queued(store, "run-1");
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 1_000 });
+  await store.liveViewers.put(claim, viewer("run-1", "main", { kind: "desktop", id: "old-view" }));
+  await store.liveViewers.put(claim, viewer("run-1", "main", { kind: "desktop", id: "replacement-view" }));
+  await store.liveViewers.put(claim, viewer("run-1", "main", { kind: "phone", id: "replacement-view" }));
+
+  const before = await rawRows(file, "run-1");
+  assert.deepEqual(before.map((row) => row.kind), ["desktop", "phone"]);
+  await store.liveViewers.drop(claim, "desktop", "main", "old-view");
+  assert.deepEqual(await rawRows(file, "run-1"), before, "a wrong viewer ID changes no rows");
+
+  clock.now += 1_001;
+  await store.liveViewers.drop(claim, "desktop", "main", "replacement-view");
+  assert.deepEqual(await rawRows(file, "run-1"), [before[1]], "the exact view can close after its lease expires");
+});
+
+test("a released claim cannot drop a viewer by its ID", async (t) => {
+  const { store, file } = await storeOn(t);
+  await queued(store, "run-1");
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const old = viewer("run-1", "main", { kind: "desktop" });
+  await store.liveViewers.put(claim, old);
+  await store.release(claim);
+
+  const before = await rawRows(file, "run-1");
+  assert.equal(before.length, 1, "the old row is still stored until reclaim");
+  await store.liveViewers.drop(claim, old.kind, old.tag, old.id);
+  assert.deepEqual(await rawRows(file, "run-1"), before, "an exact ID cannot bypass the run's epoch fence");
+});
+
+for (const [kind, input] of [["desktop", "desktop"], ["phone", "android"]]) {
+  test(`closing a ${kind} view leaves a replacement put during the drop`, async (t) => {
+    const { store, clock, file } = await storeOn(t);
+    const other = await storeOn(t, { file, clock, role: "runner" });
+    await queued(store, "run-1");
+    const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+    const tag = "main";
+    const dropping = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const viewStore = { liveViewers: {
+      ...store.liveViewers,
+      async drop(...args) {
+        dropping.resolve();
+        await resume.promise;
+        await store.liveViewers.drop(...args);
+      },
+    } };
+    const result = await openComputerView({ store: viewStore, sealKey: KEY, claim, kind, input, tag, watch: fakeWatch().watch, hold: fakeHold().hold });
+    assert.equal(result.ok, true);
+    const [old] = await rawRows(file, claim.runId);
+    const id = randomBytes(16).toString("base64url");
+    const token = randomBytes(32).toString("base64url");
+    assert.notEqual(old.viewer_id, id);
+    const closing = result.view.close("ended");
+    try {
+      await Promise.race([dropping.promise, closing.then(() => assert.fail("close returned before reaching the store's drop"))]);
+      const sealed = sealColumn(KEY, sealedAt.liveViewer(claim.runId, kind, tag), token);
+      assert.equal(await other.store.liveViewers.put(claim, { kind, tag, port: old.port, id, sealed }), true);
+    } finally {
+      resume.resolve();
+      await closing;
+    }
+    assert.deepEqual((await rawRows(file, claim.runId)).map((row) => row.viewer_id), [id], "the old close leaves the replacement in the store");
+    assert.deepEqual(await computerViewerLink(store, KEY, claim.runId, async () => true), { kind, viewer: `/v2/runs/${claim.runId}/computer/live/v/${id}#t=${token}` });
+  });
+}
 
 test("a stale epoch's put is refused: false, and nothing of it written", async (t) => {
   const { store, file } = await storeOn(t);
