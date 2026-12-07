@@ -160,6 +160,9 @@ test("an in-place restore cannot reuse a pending backup of the previous store", 
   const previousCopy = identity(backup);
   const restored = oldStore(t);
   const before = catalog(restored.file);
+  // The offline restore leaves the interrupted database's WAL and shared-memory file behind.
+  rmSync(`${file}-wal`, { force: true });
+  rmSync(`${file}-shm`, { force: true });
   renameSync(restored.file, file);
   assert.notEqual(identity(file).ino, previousFile.ino);
   await assert.rejects(async () => (await openSqliteStore({ dataDir: dir })).close(),

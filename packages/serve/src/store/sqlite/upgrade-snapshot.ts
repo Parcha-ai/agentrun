@@ -7,7 +7,7 @@ const release = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/;
 const isRelease = (value: unknown): value is string => typeof value === "string" && release.test(value);
 const isInode = (value: unknown): value is string => typeof value === "string" && /^\d+$/.test(value);
 const installedVersion = (): string => JSON.parse(readFileSync(serveFile("package.json"), "utf8")).version;
-type Marker = { complete?: string; inode?: string; pending?: { version: string; inode?: string } };
+type Marker = { complete?: string; inode?: string; pending?: { version: string; inode?: string; source?: string } };
 
 function absent(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -34,6 +34,7 @@ function readMarker(file: string): Marker {
       || (marker.complete !== undefined && !isRelease(marker.complete))
       || (marker.inode !== undefined && (marker.complete === undefined || !isInode(marker.inode)))
       || (marker.pending !== undefined && (!isRelease(marker.pending?.version)
+        || (marker.pending.source !== undefined && !isInode(marker.pending.source))
         || (marker.pending.inode !== undefined && !isInode(marker.pending.inode))))) {
       throw new Error("invalid upgrade marker");
     }
@@ -92,16 +93,20 @@ export async function prepareUpgradeSnapshot(db: Pick<SqliteExecutor, "exec">, f
   const marker = readMarker(markerFile);
   if (marker.complete === version && marker.inode === sourceInode && !marker.pending) return () => retainTwo(dir);
 
-  const attempt: Marker = { complete: marker.complete, inode: marker.inode, pending: { version } };
+  const attempt: Marker = { complete: marker.complete, inode: marker.inode, pending: { version, source: sourceInode } };
   if (!existing) writeMarker(markerFile, attempt);
   else {
     const backup = join(dir, `pre-${version}.db`);
     const temp = `${backup}.tmp`;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const saved = marker.pending;
-      const expected = saved?.version === version ? saved.inode : undefined;
-      const published = expected !== undefined && inode(backup) === expected;
+      const saved = marker.pending?.version === version ? marker.pending : undefined;
+      const expected = saved?.inode;
+      const copyInode = saved && inode(backup);
+      if (saved && saved.source !== sourceInode && copyInode !== undefined) {
+        throw new Error(`the pending upgrade belongs to the previous store at ${dbPath}. Keep ${backup} and restore into a clean data directory`);
+      }
+      const published = saved?.source === sourceInode && expected !== undefined && copyInode === expected;
       if (expected !== undefined && !published && inode(temp) !== expected) throw new Error("the pending copy is missing");
       if (!published) writeMarker(markerFile, attempt);
       rmSync(temp, { force: true });
@@ -112,7 +117,7 @@ export async function prepareUpgradeSnapshot(db: Pick<SqliteExecutor, "exec">, f
         sync(temp);
         sync(dir);
         // The pending inode distinguishes this publication from a backup left by a previous installation of this version.
-        writeMarker(markerFile, { ...attempt, pending: { version, inode: String(lstatSync(temp, { bigint: true }).ino) } });
+        writeMarker(markerFile, { ...attempt, pending: { version, source: sourceInode, inode: String(lstatSync(temp, { bigint: true }).ino) } });
         renameSync(temp, backup);
       }
       sync(dir);
