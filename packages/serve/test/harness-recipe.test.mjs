@@ -1975,20 +1975,16 @@ test("a run's process on its owner's sign-in, its run stopped while queued: a tr
   try {
     for (let row = await server.store.runs.get(person.run_id); !(row.state === "stopped" && row.runner === null); row = await server.store.runs.get(person.run_id)) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal((await server.store.runs.get(person.run_id)).outcome, "stopped");
+    assert.equal(origin.messages().length, 0, "the queued stop sent no request before the reopen");
     const before = (await server.store.runAttempts.forRun(person.run_id)).length;
-    const heard = origin.messages().length;
     const message = await server.store.runs.reopen(person.run_id, { kind: "steer", body: TRIGGER_MESSAGE });
     const { claims, row, run } = await claimsAfterRow(server.store, person.run_id, message.id, before, runner.beats);
     assert.equal(claims, 1, `claimed once for the message, never again: ${claims} claims; the row ${JSON.stringify(row)}; ${lines.join("\n")}`);
     assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
     assert.equal(run.runner, null, JSON.stringify(run));
     assert.notEqual(run.state, "running", JSON.stringify(run));
-    // A known gap, not this case's: the reopen's claim sends the launch's own input to the vendor, and the run ends ended
-    // with no outcome, not at the stop it had. Once that is fixed, these hold and the todo comes off.
-    await t.test("a run stopped while queued ends stopped and the vendor hears nothing (fixed by the queued-stop reopen change)", { todo: "a refused reopen of a run stopped while queued still works the launch's input" }, () => {
-      assert.equal(origin.messages().length, heard, "no turn of it reached the vendor");
-      assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"], JSON.stringify(run));
-    });
+    assert.deepEqual(origin.messages().map(({ body }) => body.messages), [], "the refused reopen sent no request to the vendor");
+    assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"], JSON.stringify(run));
   } finally {
     await runner();
   }
