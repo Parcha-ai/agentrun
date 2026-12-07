@@ -472,6 +472,26 @@ async function imageOf(pid: number): Promise<string | undefined> {
 
 const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.start === b.start;
 
+// The first five settle waits total 43 ms.
+const SAME_PROGRAM_RESCANS = 5;
+
+/** Check the executable and process name, then confirm the child and its parent are still the same processes. */
+function sameProgram(child: ProcessPin, parent: ProcessPin): boolean {
+  const childProc = `/proc/${child.pid}`;
+  const parentProc = `/proc/${parent.pid}`;
+  try {
+    if (readlinkSync(`${childProc}/exe`) !== readlinkSync(`${parentProc}/exe`)) return false;
+    const childExe = statSync(`${childProc}/exe`, { bigint: true });
+    const parentExe = statSync(`${parentProc}/exe`, { bigint: true });
+    if (childExe.dev !== parentExe.dev || childExe.ino !== parentExe.ino) return false;
+    if (readFileSync(`${childProc}/comm`, "latin1") !== readFileSync(`${parentProc}/comm`, "latin1")) return false;
+    const now = statNow(child.pid);
+    return now?.ppid === parent.pid && now.start === child.start && statNow(parent.pid)?.start === parent.start;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether the client of `conn` is the session's: see the header. `pins`: the session's own processes, the exact ones that
  * call the proxy. `uid`: the user the proxy runs as. `runUid`: the user the session's processes run as, when that is
@@ -494,6 +514,12 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     const held = (await Promise.all(found.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined);
     return { held, stranger: held.length < found.length || held.some((pin) => !live.some((own) => samePin(own, pin))) };
   };
+  let rescanLimit = SETTLE_MS.length;
+  const sameProgramChild = (child: ProcessPin, parent: ProcessPin): boolean => {
+    if (!sameProgram(child, parent)) return false;
+    rescanLimit = SAME_PROGRAM_RESCANS;
+    return true;
+  };
   /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
    *  exec'd yet: only the pin's code has run in it), is in the middle of its exec (midExec), or has let go of the socket
    *  since, or is gone. A child that runs another program and still holds the socket kept it across exec: it is refused
@@ -504,9 +530,10 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
       const stat = await statOf(pid);
       if (!stat) continue;
       if (live.some((own) => samePin(own, { pid, start: stat.start }))) continue;
-      if (!live.some((own) => own.pid === stat.ppid)) return false;
+      const parent = live.find((own) => own.pid === stat.ppid);
+      if (!parent) return false;
       const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
-      if (its !== undefined && its === parents) continue;
+      if ((its !== undefined && its === parents) || sameProgramChild({ pid, start: stat.start }, parent)) continue;
       let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
       if (holds === true) {
         if (midExec(execProbe(pid, `socket:[${inode}]`))) continue;
@@ -525,9 +552,11 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
    *  milliseconds on, time enough for it to have let go. */
   const keptNow = (pid: number): boolean => {
     const stat = statNow(pid);
-    if (!stat || live.some((own) => samePin(own, { pid, start: stat.start })) || !live.some((own) => own.pid === stat.ppid)) return false;
+    if (!stat || live.some((own) => samePin(own, { pid, start: stat.start }))) return false;
+    const parent = live.find((own) => own.pid === stat.ppid);
+    if (!parent) return false;
     const its = imageNow(pid);
-    if (its !== undefined && its === imageNow(stat.ppid)) return false;
+    if ((its !== undefined && its === imageNow(stat.ppid)) || sameProgramChild({ pid, start: stat.start }, parent)) return false;
     if (midExec(execProbe(pid, `socket:[${inode}]`))) return false;
     // Its exec may have closed the socket since it was read: only one that holds it still kept it.
     return holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`) === true;
@@ -539,7 +568,9 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
       const seen = await holdersOf(uid, inode, threads, live.map((pin) => pin.pid), keptNow);
       const judged = await judge(seen.holders);
       if (seen.kept.length > 0) return { seen, held: judged.held, stranger: true };
-      if (!judged.stranger || rescans >= SETTLE_MS.length || !(await pinsChildren(seen.holders))) return { seen, ...judged };
+      const canRescan = judged.stranger && rescans < rescanLimit && await pinsChildren(seen.holders);
+      // The child check can lower the limit.
+      if (!canRescan || rescans >= rescanLimit) return { seen, ...judged };
       await pause(SETTLE_MS[rescans++]!);
     }
   };
