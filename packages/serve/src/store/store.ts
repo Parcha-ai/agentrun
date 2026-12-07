@@ -2204,8 +2204,8 @@ export interface LiveViewers {
    *  stale (its epoch moved on, or its lease ran out), and nothing written. */
   put(claim: Claim, viewer: { kind: ViewerKind; tag: string; host?: string; port: number; id: string; sealed: Uint8Array }): Promise<boolean>;
   /** The runner's drop, fenced by its claim's epoch: with no kind every row of the run; a kind with no tag that kind's
-   *  rows; a kind and a tag that one row. */
-  drop(claim: Claim, kind?: ViewerKind, tag?: string): Promise<void>;
+   *  rows; a kind and a tag that one row. With an expected viewer ID, the kind and tag must match that exact viewer. */
+  drop(claim: Claim, kind?: ViewerKind, tag?: string, expectedId?: string): Promise<void>;
   /** The server's read: the run's rows, newest first, only those of its epoch, under a live claim, by its runner (a runner
    *  that died, or a claim lost, names no viewer), each carrying its kind. */
   of(runId: string): Promise<LiveViewerRow[]>;
