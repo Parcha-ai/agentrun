@@ -43,7 +43,7 @@ test("each run's process starts where its runner started from, unless the runner
   // The V8 flag and the OOM score's import are run-child-argv.test.mjs's; here, which files.
   const tsc = (argv) => {
     assert.equal(argv[0], process.execPath);
-    assert.deepEqual(argv.slice(2).map((arg) => relative(PACKAGE, arg)), ["--import", "dist/runner/run-child-oom.js", "--import", "dist/secrets.js", "dist/runner/run-child.js"]);
+    assert.deepEqual(argv.slice(2).map((arg) => (arg === "--import" ? arg : relative(PACKAGE, arg))), ["--import", "dist/runner/run-child-oom.js", "--import", "dist/secrets.js", "dist/runner/run-child.js"]);
   };
   const bundled = (argv, folder) => {
     assert.equal(argv[0], process.execPath);
