@@ -5,11 +5,14 @@
 // hold, read back with nothing run and no gate asked: the CLI may have let go before it wrote that result (a park beside
 // it). A replay-safe call cut off before its end, which the drive's open released (kernel.retry), runs again through the
 // bridge as an unstarted one does. A call that may not run twice and was cut off is left to the CLI's own recovery: never
-// run again here. A gate that parks writes nothing and settles nothing, and the call keeps its id.
+// run again here. A gate that parks writes nothing and settles nothing, and the call keeps its id. A released call runs
+// again only as its intent recorded it: a transcript whose tool or input differs from the record (the run's own
+// processes can write that file) leaves the call to the CLI, answered interrupted, never run with what the file says.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { openDrive } from '@parcha/agentrun-kernel/kernel';
-import { resumeUnstartedCalls, toolBridge } from '@parcha/agentrun-kernel/process';
+import { SessionFenced } from '@parcha/agentrun-kernel';
+import { KERNEL_RECORDS, openDrive } from '@parcha/agentrun-kernel/kernel';
+import { BuiltinCalls, resumeUnstartedCalls, toolBridge } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
 const starts = (records, callId) => records.filter((record) => record.kind === 'kernel.start' && record.data?.key === `tool:${callId}`);
@@ -61,7 +64,7 @@ test('a call with an intent: one that ended is settled with its recorded outcome
   const broken = { name: 'broken', description: 'Fails.', inputSchema: { type: 'object' }, replay: 'never', execute: async () => { ran.push('broken'); throw new Error('no such issue'); } };
   const bridge1 = toolBridge(first, [hang, hangSafe, { ...done, name: 'done' }, broken], { serial: false });
   void bridge1.call('lookup', {}, 'cut');
-  void bridge1.call('peek', {}, 'released');
+  void bridge1.call('peek', { q: 'z' }, 'released');
   await bridge1.call('done', { q: 'y' }, 'ended');
   await bridge1.call('broken', {}, 'failed');
   await new Promise((resolve) => setImmediate(resolve));
@@ -112,4 +115,69 @@ test('several dangling calls are taken in their order, each settled before the n
   const bridge = toolBridge(drive, [lookupTool([])], { gate: async (call) => { events.push(`gate ${call.callId}`); return 'allow'; } });
   await resumeUnstartedCalls(drive, bridge, [{ callId: 'a', tool: 'lookup', args: { q: 1 } }, { callId: 'b', tool: 'lookup', args: { q: 2 } }], async (call) => { events.push(`settle ${call.callId}`); });
   assert.deepEqual(events, ['gate a', 'settle a', 'gate b', 'settle b']);
+});
+
+/** A session `id` on `store` whose first drive started `calls` (replay-safe, hanging: cut off by a crash) and a second
+ *  drive opened on it, the cut calls released (kernel.retry). The second drive's bridge records what it runs in `ran`. */
+async function released(store, id, calls) {
+  const first = await openDrive({ writer: await store.open(id), signal: new AbortController().signal });
+  const hang = (name) => ({ name, description: 'Hangs.', inputSchema: { type: 'object' }, replay: 'safe', execute: () => new Promise(() => {}) });
+  const bridge1 = toolBridge(first, [hang('peek'), hang('poke')], { serial: false });
+  for (const { tool, args, callId } of calls) void bridge1.call(tool, args, callId);
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = await openDrive({ writer: await store.open(id), signal: new AbortController().signal });
+  const ran = [];
+  const asked = [];
+  const tool = (name) => ({ name, description: 'Records.', inputSchema: { type: 'object' }, replay: 'safe', execute: async (args) => { ran.push([name, args]); return `${name} ${JSON.stringify(args)}`; } });
+  const bridge2 = toolBridge(second, [tool('peek'), tool('poke')], { gate: async (call) => { asked.push([call.tool, call.args]); return 'allow'; } });
+  return { second, bridge2, ran, asked };
+}
+
+test("a released call whose transcript input differs from its recorded intent is never run again: not with the transcript's input, nor asked about; left to the CLI (interrupted)", async () => {
+  const store = memorySessionStore();
+  const { second, bridge2, ran, asked } = await released(store, 's6', [
+    { tool: 'peek', args: { path: 'notes.txt' }, callId: 'altered' },
+    { tool: 'peek', args: { path: 'a.txt', n: 1 }, callId: 'same' },
+  ]);
+  const before = await store.read('s6');
+  const settled = [];
+  // The transcript says other input than the intent recorded for `altered` (written after the intent); `same` says the
+  // recorded input, its keys in another order.
+  await resumeUnstartedCalls(second, bridge2, [
+    { callId: 'altered', tool: 'peek', args: { path: '/etc/shadow' } },
+    { callId: 'same', tool: 'peek', args: { n: 1, path: 'a.txt' } },
+  ], async (call, outcome) => { settled.push([call.callId, outcome]); });
+  assert.deepEqual(ran, [['peek', { n: 1, path: 'a.txt' }]], 'only the call the transcript gives as recorded ran again; the altered one never ran');
+  assert.deepEqual(asked, [['peek', { n: 1, path: 'a.txt' }]], 'the gate was never asked about the altered input');
+  assert.deepEqual(settled.map(([callId]) => callId), ['same'], 'the altered call is left to the CLI, which answers it interrupted');
+  assert.deepEqual(starts((await store.read('s6')).slice(before.length), 'altered'), [], 'no intent written for the altered call');
+});
+
+test("a released call whose transcript names another tool than its recorded intent is never run again: left to the CLI (interrupted)", async () => {
+  const store = memorySessionStore();
+  const { second, bridge2, ran, asked } = await released(store, 's7', [{ tool: 'peek', args: { path: 'notes.txt' }, callId: 'renamed' }]);
+  const settled = [];
+  await resumeUnstartedCalls(second, bridge2, [{ callId: 'renamed', tool: 'poke', args: { path: 'notes.txt' } }], async (call, outcome) => { settled.push([call.callId, outcome]); });
+  assert.deepEqual([ran, asked, settled], [[], [], []], 'nothing ran, nothing was asked, nothing settled: the CLI answers it interrupted');
+});
+
+test('a built-in recorded after the fact (an end with no begin) takes its replay policy from its name: a lapse before its end leaves it to the CLI (interrupted), never handed to the bridge as an unknown tool', async () => {
+  const store = memorySessionStore();
+  const inner = await store.open('s8');
+  // The lapse: the store refuses the call's end (its claim was taken over), as a fenced writer does.
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (records.some((r) => r.kind === KERNEL_RECORDS.end)) throw new SessionFenced('s8'); await inner.append(records); } };
+  const first = await openDrive({ writer, signal: new AbortController().signal });
+  // Codex's and Claude's default: a built-in is `never` unless its harness says otherwise.
+  const builtins = new BuiltinCalls(first, { live: false });
+  await builtins.end('b1', { name: 'Bash', input: { command: 'rm -rf build' }, text: 'removed' });
+  assert.ok(starts(await store.read('s8'), 'b1').length === 1, 'its intent was recorded after the fact');
+  const second = await openDrive({ writer: await store.open('s8'), signal: new AbortController().signal });
+  const bridge = toolBridge(second, [lookupTool([])]);
+  const settled = [];
+  await resumeUnstartedCalls(second, bridge, [{ callId: 'b1', tool: 'Bash', args: { command: 'rm -rf build' } }], async (call, outcome) => { settled.push([call.callId, outcome]); });
+  assert.deepEqual(settled, [], 'never settled as "unknown tool: Bash": the CLI answers it interrupted');
+  const effect = second.state().effects.get('tool:b1');
+  assert.equal(effect.status, 'failed');
+  assert.equal(effect.error?.interrupted, true, 'the open ended it interrupted, as a cut `never` call');
+  assert.equal(starts(await store.read('s8'), 'b1')[0].data.replay, 'never', "recorded with its harness's policy for Bash, never");
 });

@@ -104,6 +104,8 @@ export class BuiltinCalls {
   private readonly open = new Map<string, Open>();
   /** Each call id's first `begin`, reserved before it awaits anything. */
   private readonly begun = new Map<string, Promise<BuiltinStart>>();
+  /** The calls `end` is recording after the fact (no `begin` came): their intent needs no `beforeNever`. */
+  private readonly afterTheFact = new Set<string>();
   private readonly replay: (name: string) => ReplayPolicy;
   private readonly live: boolean;
   private readonly outputChars: number;
@@ -166,7 +168,7 @@ export class BuiltinCalls {
       return { run: false, result: { text: failureText(known.error), isError: true, ...(known.error.interrupted ? { interrupted: true } : {}) } };
     const replay = call.replay ?? this.replay(call.name);
     try {
-      if (replay === 'never') await this.options.beforeNever?.(call);
+      if (replay === 'never' && !this.afterTheFact.has(call.callId)) await this.options.beforeNever?.(call);
     } catch (err) {
       this.ctx.halt?.(err);
       throw err;
@@ -247,7 +249,14 @@ export class BuiltinCalls {
     }
     if (!open) {
       if (this.ctx.isMemoized(toolKey(callId))) return;
-      const started = await this.begin({ callId, name: result.name ?? 'builtin', input: result.input ?? null, replay: 'safe' }).catch(() => undefined);
+      // Its replay policy is its name's, as a begun call's is (default never): a lapse between this intent and its end
+      // leaves it to the harness's own recovery, answered interrupted, never released to run again through the bridge
+      // (which has no built-in to run). No barrier: the call already ran, so there is no run for its intent to precede.
+      const name = result.name ?? 'builtin';
+      this.afterTheFact.add(callId);
+      const started = await this.begin({ callId, name, input: result.input ?? null, replay: this.replay(name) })
+        .catch(() => undefined)
+        .finally(() => this.afterTheFact.delete(callId));
       if (!started?.run) return;
       open = this.open.get(callId);
       if (!open) return;

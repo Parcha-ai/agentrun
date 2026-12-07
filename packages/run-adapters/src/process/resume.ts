@@ -8,7 +8,9 @@
 // the bridge's memo: never run again, never asked again. A replay-safe call cut off before its end in the turn a crash or
 // a lapse left open (the process died, or its lease lapsed while the result was on its way to the store) was released by
 // the drive's open (`kernel.retry`): it runs again through the bridge, as pi's does, and its result is settled, so the
-// model reads the call's result and never an "interrupted" in its place. A call that is never replayed and was cut off
+// model reads the call's result and never an "interrupted" in its place. It runs again only as its intent recorded it:
+// the transcript is a file the run's own processes can write, so one whose tool or input differs from the record is
+// left to the CLI, answered interrupted, never run with what the file says. A call that is never replayed and was cut off
 // (an end the records mark interrupted), and one a stop cut (its turn ended interrupted), are the CLI's own recovery as
 // before: never run again here. A gate that parks again rejects out of here with nothing written and nothing settled.
 import type { DriveContext } from '../kernel/index.js';
@@ -34,15 +36,26 @@ export function unstartedCalls(ctx: DriveContext, dangling: readonly DanglingCal
   return dangling.filter((call) => !effects.has(toolKey(call.callId)));
 }
 
+/** `value` as JSON with each object's keys in order, so two inputs that differ only in key order read the same. A
+ *  missing input reads as `{}`, as the bridge and the transcripts give a call with none. */
+function canonical(value: unknown): string {
+  const sorted = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(sorted) : v !== null && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])])) : v;
+  return JSON.stringify(sorted(value ?? {})) ?? 'null';
+}
+
 /** The dangling calls the drive released to run again (replay-safe, cut off before their end: `kernel.retry`) in the turn
- *  a crash or a lapse left open. A call a stop cut ended its turn (interrupted) with it: never run again, it is the CLI's
- *  to answer interrupted. */
+ *  a crash or a lapse left open, each as its intent recorded it: the transcript's tool and input must be the recorded
+ *  ones (its step `tool.<name>` and its input), else it is not run again. The transcript is a file the run's processes
+ *  can write; the intent is the drive's own record, of the call the gate let through. A call a stop cut ended its turn
+ *  (interrupted) with it: never run again, it is the CLI's to answer interrupted. */
 export function releasedCalls(ctx: DriveContext, dangling: readonly DanglingCall[]): DanglingCall[] {
   const state = ctx.state();
   const open = new Set(openTurn(state)?.calls.map((effect) => effect.key) ?? []);
   return dangling.filter((call) => {
     const key = toolKey(call.callId);
-    return state.effects.get(key)?.status === 'pending' && open.has(key);
+    const recorded = state.effects.get(key);
+    return recorded?.status === 'pending' && open.has(key) && recorded.name === `tool.${call.tool}` && canonical(recorded.input) === canonical(call.args);
   });
 }
 
