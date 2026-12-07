@@ -1,5 +1,6 @@
 // A light read of a run's journal (store.readJournal(runId, { light: true }), journal/light-record.ts), the read a run's
-// GET makes: each string of a call's input longer than 64 KiB comes as its first and last 16 KiB, cut where neither an
+// GET makes: each string of a call's input longer than LIGHT_STRING_MAX bytes comes as its first and last LIGHT_STRING_KEEP
+// bytes (sized for the longest held key in its widest stored form: light-record.ts), cut where neither an
 // escape nor a UTF-8 sequence is split, so it still parses and each end is the string's own. Nothing else is cut: a
 // message, a call's output, another record's long string. A whole read is unchanged.
 import assert from "node:assert/strict";
@@ -33,7 +34,7 @@ function mixed(n) {
 
 test("a call's long input string reads as its two ends, each the string's own, whatever bytes the cut lands on", () => {
   for (const shift of [0, 1, 2, 3, 4, 5, 6, 7]) {
-    const content = "x".repeat(shift) + mixed(200 * KIB);
+    const content = "x".repeat(shift) + mixed(LIGHT_STRING_MAX);
     const record = { id: 9, conversationId: ROOT, kind: KINDS.callStart, data: { callId: "c1", tool: "write", input: { path: "a.txt", content } } };
     const text = JSON.stringify(record);
     for (const raw of [text, new Uint8Array(Buffer.from(text))]) {
@@ -42,8 +43,8 @@ test("a call's long input string reads as its two ends, each the string's own, w
       const parts = partsOf(light.data.input.content);
       assert.ok(parts, `shift ${shift}: cut`);
       assert.ok(content.startsWith(parts.head) && content.endsWith(parts.tail), `shift ${shift}: each end is the string's own`);
-      assert.ok(bytesOf(parts.head) <= LIGHT_STRING_KEEP && bytesOf(parts.head) > LIGHT_STRING_KEEP - 8, `shift ${shift}: the head is the first 16 KiB, to a whole character`);
-      assert.ok(bytesOf(parts.tail) <= LIGHT_STRING_KEEP && bytesOf(parts.tail) > LIGHT_STRING_KEEP - 8, `shift ${shift}: the tail is the last 16 KiB, to a whole character`);
+      assert.ok(bytesOf(parts.head) <= LIGHT_STRING_KEEP && bytesOf(parts.head) > LIGHT_STRING_KEEP - 8, `shift ${shift}: the head is the first LIGHT_STRING_KEEP bytes, to a whole character`);
+      assert.ok(bytesOf(parts.tail) <= LIGHT_STRING_KEEP && bytesOf(parts.tail) > LIGHT_STRING_KEEP - 8, `shift ${shift}: the tail is the last LIGHT_STRING_KEEP bytes, to a whole character`);
       assert.equal(bytesOf(parts.head) + parts.unread + bytesOf(parts.tail), bytesOf(content), "the bytes not read are the rest");
     }
   }
@@ -69,8 +70,8 @@ test("only a call's input is cut: a message, a call's output, a short input and 
 test("a value split across the end of one long input string and the start of the next is still read whole across the cut", () => {
   const held = "sk-HELD-" + "q".repeat(4 * KIB);
   const half = held.length / 2;
-  const first = "a".repeat(100 * KIB) + held.slice(0, half);
-  const second = held.slice(half) + "b".repeat(100 * KIB);
+  const first = "a".repeat(LIGHT_STRING_MAX) + held.slice(0, half);
+  const second = held.slice(half) + "b".repeat(LIGHT_STRING_MAX);
   const record = { id: 9, conversationId: ROOT, kind: KINDS.callStart, data: { callId: "c1", tool: "run", input: { argv: [first, second] } } };
   const [a, b] = JSON.parse(lightRecord(JSON.stringify(record))).data.input.argv.map(partsOf);
   assert.ok((a.tail + b.head).includes(held), "the tail of the first and the head of the second hold it, as the whole strings do");
@@ -96,7 +97,7 @@ async function writtenRun(server, runId, content) {
 
 test("a light read of a run's journal cuts its calls' long inputs and nothing else; a whole read is as written", async () => {
   const { server } = await stores({ runners: 0 });
-  const content = mixed(300 * KIB);
+  const content = mixed(2 * LIGHT_STRING_MAX);
   await writtenRun(server, "run-light", content);
   const whole = await journalRecords(server.readJournal("run-light"), context);
   const light = await journalRecords(server.readJournal("run-light", { light: true }), context);
@@ -113,11 +114,22 @@ test("a light read of a run's journal cuts its calls' long inputs and nothing el
   assert.deepEqual(others(light), others(whole), "every other entry as written");
 });
 
-/** `store` with every journal read whole (readJournal's `light` dropped), its snapshots' too: the view as it read before. */
+/** Each store's whole-read stand-in for its origin: a store of its own to what keeps figures by origin (cap.ts spentKept),
+ *  so a whole read sums for itself, never taking the light read's figure. */
+const wholeOrigins = new WeakMap();
+
+/** `store` with every journal read whole (readJournal's `light` dropped), its snapshots' too: the view as it read before.
+ *  Its origin is one of its own (wholeOrigins), whole too. */
 function wholeReads(store) {
   return new Proxy(store, {
     get(target, key) {
       if (key === "readJournal") return (runId) => target.readJournal(runId);
+      if (key === "origin") {
+        const origin = Reflect.get(target, key, target);
+        if (origin === target) return wholeReads(target);
+        if (!wholeOrigins.has(origin)) wholeOrigins.set(origin, wholeReads(origin));
+        return wholeOrigins.get(origin);
+      }
       if (key === "snapshot") return (read) => target.snapshot((inner) => read(wholeReads(inner)));
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
@@ -131,7 +143,7 @@ test("a run's GET answer, its spend and its cost are the same from a light read 
   await queue(server, "run-view");
   const claim = await server.claim("run-view", "runner-a", { leaseMs: 60_000 });
   const journal = server.journal(claim);
-  const content = mixed(300 * KIB);
+  const content = mixed(2 * LIGHT_STRING_MAX);
   const answer = `Done. ${mixed(100 * KIB)}`;
   const id = () => journal.mintId();
   const assistant = async (content, stopReason) => ({ type: "entry", value: { id: await id(), conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason, content, usage: { cost: { total: 0.01 } }, timestamp: 0 }] } });

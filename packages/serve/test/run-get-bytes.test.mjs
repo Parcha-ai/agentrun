@@ -8,14 +8,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { follow, serve } from "./support.mjs";
+import { LIGHT_STRING_KEEP } from "../dist/store/journal/light-record.js";
 
 const FAT = new URL("./fixtures/faux-fat-writes.mjs", import.meta.url).pathname;
 const MIB = 1024 * 1024;
 const COUNT = 48;
-/** The most of the journal the view and its cost may read. Each reads every input cut to its two ends of 16 KiB, the
- *  call's entry and its task's: 2 reads × 48 calls × 2 records × 32 KiB is 6 MiB; twice that leaves room for the rest of
- *  the run's records. A read of the whole journal by each is over 190 MiB here. */
-const READ_MAX = 12 * MIB;
+/** The most of the journal the view and its cost may read. Each reads every input cut to its two ends
+ *  (LIGHT_STRING_KEEP each, sized for the longest held key: light-record.ts), the call's entry and its task's: 2 reads ×
+ *  48 calls × 2 records × 2 ends, about 26 MiB; twice that leaves room for the rest of the run's records. A read of the
+ *  whole journal by each is over 190 MiB here. */
+const READ_MAX = 2 * (2 * COUNT * 2 * 2 * LIGHT_STRING_KEEP);
 
 /** `store` counting the bytes (as JSON) of what every journal read hands back, its snapshots' reads too. */
 function counted(store, seen) {

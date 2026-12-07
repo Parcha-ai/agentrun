@@ -26,7 +26,7 @@ import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 
 /** How a reader that never needs a call's input whole reads a run's journal (Store.readJournal): light, each string of a
- *  call's input longer than 64 KiB read as its two ends (store/journal/light-record.ts). A run's view shows no input whole
+ *  call's input longer than LIGHT_STRING_MAX read as its two ends (store/journal/light-record.ts). A run's view shows no input whole
  *  (a row's preview, a question, a waiting call's summary are all far shorter; an answer, a message or a result is never
  *  cut), and its spend reads no input at all. So a GET of a run whose tools wrote big files reads in time that follows its
  *  calls, not the bytes they wrote. One object, so a read-ahead keys the reads it makes and the build's alike. */

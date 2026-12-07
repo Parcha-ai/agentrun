@@ -5,14 +5,25 @@
 // does not walk it byte by byte in JavaScript) and its middle never becomes a JavaScript string.
 //
 // Only a call's input is cut (LIGHT_FIELDS: an `agentrun.call.start` entry's `data`, a `pi.tool` task's `input`): a
-// message, an answer, a result and every other record read whole. What a view shows of an input is far less than what
-// is kept: a row's preview (500 characters), a question (2000). The head and the tail kept are long enough that a held
-// value split across two of the input's strings (timeline.ts argsHeld) is still found, up to LIGHT_STRING_KEEP bytes.
+// message, an answer, a result and every other record read whole. The cut runs before a held value is cut from what it
+// shows, so each end kept must hold every held value a whole read would find there:
+// - the head: a value that starts inside the widest text a row shows (CAPS.text) must end inside it, for the redactor
+//   (key-refusal.ts redacted) to find it whole, as it reads the shown text, the longest value's widest form (six-fold, its
+//   characters as \uXXXX) and 16 more;
+// - the tail: a value split across two strings (timeline.ts argsHeld) needs its part in the first string inside its tail.
+// As stored, a value's character written as \uXXXX text is seven bytes (its backslash escaped) and any other character six
+// at most, so LIGHT_STRING_KEEP is seven bytes for each character of the longest key taken (MAX_KEY), the widest text
+// shown and 16, and a string is cut only past four times that: what is not read is at least half of it.
 
-/** A string of a call's input longer than this, in bytes as stored (UTF-8, JSON escapes included), is read cut. */
-export const LIGHT_STRING_MAX = 64 * 1024;
+import { MAX_KEY } from "../../run-key-max.js";
+import { CAPS } from "../../timeline/timeline.js";
+
+/** The bytes as stored that hold any character of a call's input at most, a held value's written as \uXXXX text. */
+const STORED_BYTES_PER_CHARACTER = 7;
 /** What is read of each end of a cut string, in bytes as stored. */
-export const LIGHT_STRING_KEEP = 16 * 1024;
+export const LIGHT_STRING_KEEP = STORED_BYTES_PER_CHARACTER * (MAX_KEY + CAPS.text + 16);
+/** A string of a call's input longer than this, in bytes as stored (UTF-8, JSON escapes included), is read cut. */
+export const LIGHT_STRING_MAX = 4 * LIGHT_STRING_KEEP;
 
 /** The records whose strings may be cut: a record of `kind` whose top-level `key` holds them (a call's input). */
 export const LIGHT_FIELDS: readonly { readonly kind: string; readonly key: string }[] = [
