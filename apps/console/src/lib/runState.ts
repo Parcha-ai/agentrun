@@ -1,3 +1,4 @@
+import { when } from "./format";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
 
 export type Tone = "active" | "success" | "warning" | "error" | "muted";
@@ -93,4 +94,28 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     canMessage: messageMode !== null,
     messageMode,
   };
+}
+
+/** Why a queued run has not started, from its read's `queued_for` (sent by a backend that holds a start, never by
+ *  serve): the badge's label and the Report tab's words, or null for a run nothing holds. */
+export function heldStart(run: Pick<Run, "status" | "queued_for">): { label: string; title: string; note: string } | null {
+  const held = run.status === "queued" ? run.queued_for : null;
+  if (!held) return null;
+  return {
+    label: "Usage limit",
+    title: "Waiting for the usage limit",
+    note: `The usage limit holds its start until ${when(held.retry_at)}, then it starts on its own. Nothing is charged while it waits.`,
+  };
+}
+
+/** How long past its `retry_at` a held run is read again: the backend tries the start then, and a start it holds again
+ *  reads a later `retry_at`, with the run's status and state unchanged, so no timeline page moves it. */
+export const HELD_REREAD_SLACK_MS = 15_000;
+
+/** In how many milliseconds to read a held queued run again (its `queued_for.retry_at` plus the slack, at once when that
+ *  has passed), or null for a run nothing holds. A read that finds it held still, at the same time, waits the slack
+ *  again. */
+export function heldRereadIn(run: Pick<Run, "status" | "queued_for"> | null, now: number): number | null {
+  const retryAt = run?.status === "queued" ? Date.parse(run.queued_for?.retry_at ?? "") : NaN;
+  return Number.isNaN(retryAt) ? null : Math.max(retryAt - now, 0) + HELD_REREAD_SLACK_MS;
 }

@@ -32,6 +32,18 @@ export const Working: Story = story(agenticWorking);
 export const WorkingWorkflow: Story = story(workflowWorking);
 export const WorkingAfterRestart: Story = story("run.working.idle.1");
 export const Queued: Story = story("run.queued.working.1");
+// A queued run whose start the backend's usage limit holds (`queued_for`, which only a backend that holds starts sends).
+export const QueuedForUsageLimit: Story = {
+  render: () => {
+    const f = runFixture("run.queued.working.1");
+    const run: Run = { ...f.run, queued_for: { kind: "usage_limit", since: "2026-12-07T07:47:00Z", retry_at: "2026-12-07T08:12:00Z" } };
+    return (
+      <Shell active="runs">
+        <RunDetail run={run} agentName={f.agentName} messages={messageFeatures} harnessSteers rows={f.page.rows} files={f.files} actions={{ onStop: noop, onCancel: noop }} onMessage={noop} />
+      </Shell>
+    );
+  },
+};
 export const InputRequired: Story = story("run.input_required.waiting.1");
 export const Stopped: Story = story("run.input_required.idle.1");
 export const Cancelled: Story = story("run.cancelled.idle.1");
