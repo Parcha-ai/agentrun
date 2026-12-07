@@ -43,8 +43,7 @@ function backstop() {
   const jail = readFileSync(new URL("../runas/jail/main.go", import.meta.url), "utf8");
   const found = jail.match(/^\s*defaultMemory\s*=\s*(\d+)\s*<<\s*(\d+)\s*$/m);
   assert.ok(found, "runas/jail/main.go says defaultMemory = N << M");
-  // Lowered by 1 GiB, red first: the check must catch a backstop too close to the host's peak.
-  return Number(found[1]) * 2 ** Number(found[2]) - GiB;
+  return Number(found[1]) * 2 ** Number(found[2]);
 }
 
 /** One Worker's address space on this Node, started as the host's engines start theirs (under
