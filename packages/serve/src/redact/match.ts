@@ -1,10 +1,9 @@
 // The one matcher served text is redacted with (learn/secrets.ts redactSecrets and redactLearned run on it): the secret
 // and bank shapes as scanners, the held values' forms found as they stand, and the whole-text check over the views a
-// value can hide in (whitespace gone, NFKC, percent-decoded, folded, a JSON text's strings joined). Nothing here reads attacker text with a
-// backtracking regex: each shape is a prefix found with indexOf, then runs of a character class read forward, and a
-// start inside a run already read is not read again. So a text costs time in proportion to its length, whatever it
-// repeats. The few bank shapes that stay regexes are tried only at their words, each reading a bounded head and one
-// run of digits.
+// value can hide in (whitespace gone, NFKC, percent-decoded, folded, a JSON text's strings joined). Shape scans start
+// at known prefixes. A scan of an unbounded run advances past it. A format regex reads only a bounded run of that
+// format's characters. The money regexes only start at their named words, each reading a bounded head and one run of
+// digits. The work grows in proportion to the length of the text.
 //
 // The whole-text check reads the text as it came, never the text after its cut: a cut can hide part of a held value
 // (a credential parameter's value cut in place, the rest of the held value past a line break), and the rest would then
@@ -560,28 +559,36 @@ export const FORMAT_SHAPES = SHAPE_ROWS
   .filter((row): row is RuntimeFormat => row.scan === "fixed" || row.scan === "run" || row.scan === "named")
   .map((row) => ({ id: row.id, cut: row.scan === "named" && row.cut === "label" ? "label" : "format", shape: formatShape(row) } as const));
 
-const CREDENTIAL_CHAR = only(`${ALNUM}_-./+=`);
-const credentialShapes: readonly Shape[] = CREDENTIAL_FORMATS.map((row) => ({
-  kind: row.name,
-  credential: row.id,
-  prefixes: row.prefixes,
-  scan(text, at, prefix) {
-    scanned.chars += 3;
-    const previous = text.charCodeAt(at - 1);
-    if (ALNUM_CLASS(previous) && !(text[at - 2] === "\\" && "nrt".includes(text[at - 1]!))) return none(at + 1);
-    const from = at + prefix.length;
-    const limit = Math.min(text.length, from + row.look);
-    let stop = from;
-    while (stop < limit && CREDENTIAL_CHAR(text.charCodeAt(stop))) stop++;
-    const tail = text.slice(from, stop);
-    scanned.chars += 2 * tail.length + 1;
-    const match = row.tail.exec(tail);
-    if (!match) return none(at + 1);
-    const to = from + match[0].length;
-    const end = row.extend ? run(text, to, PART) : to;
-    return { start: at, end, next: row.extend ? end : at + 1 };
-  },
-}));
+const CREDENTIAL_BODY = {
+  alnum: ALNUM_CLASS,
+  base64: only(`${ALNUM}+/=`),
+  dotted: only(`${ALNUM}_-.`),
+  signed: only(`${ALNUM}_-+/=`),
+};
+const credentialShapes: readonly Shape[] = CREDENTIAL_FORMATS.map((row) => {
+  const chars = row.body ? CREDENTIAL_BODY[row.body] : PART;
+  return {
+    kind: row.name,
+    credential: row.id,
+    prefixes: row.prefixes,
+    scan(text, at, prefix) {
+      scanned.chars += 3;
+      const previous = text.charCodeAt(at - 1);
+      if (ALNUM_CLASS(previous) && !(text[at - 2] === "\\" && "nrt".includes(text[at - 1]!))) return none(at + 1);
+      const from = at + prefix.length;
+      const limit = Math.min(text.length, from + row.look);
+      let stop = from;
+      while (stop < limit && chars(text.charCodeAt(stop))) stop++;
+      const tail = text.slice(from, stop);
+      scanned.chars += 2 * tail.length + 1;
+      const match = row.tail.exec(tail);
+      if (!match) return none(at + 1);
+      const to = from + match[0].length;
+      const end = row.extend ? run(text, to, PART) : to;
+      return { start: at, end, next: row.extend ? end : at + 1 };
+    },
+  };
+});
 
 const credentialByPrefix = new Map(credentialShapes.flatMap((shape) => shape.prefixes.map((prefix) => [prefix, shape] as const)));
 const credentialPrefixes = new RegExp(literalPrefixes([...credentialByPrefix.keys()].sort((a, b) => b.length - a.length)), "g");
@@ -690,8 +697,9 @@ export function shapeKinds(text: string, shapes: readonly Shape[]): string[] {
   const kinds: string[] = [];
   let credentials: ReturnType<typeof credentialSpans> | undefined;
   for (const shape of shapes) {
+    if (kinds.includes(shape.kind)) continue;
     const has = shape.credential ? (credentials ??= credentialSpans(text)).has(shape.credential) : spansOf(text, lower, shape, true).length > 0;
-    if (has && !kinds.includes(shape.kind)) kinds.push(shape.kind);
+    if (has) kinds.push(shape.kind);
   }
   return kinds;
 }
