@@ -30,6 +30,7 @@ import { GraphLegend, WorkflowGraph } from "@/workflow-ui/components/WorkflowGra
 import { type Agent, harnessLabel, runsWhere } from "@/lib/agentForm";
 import { type Client, ClientError, problemOf } from "@/lib/client";
 import { cost, runEnded, soFar, when, runTitle } from "@/lib/format";
+import { isPersonWaitStatus, isQueuedOrWorking } from "@/lib/run-status";
 import { waitingOf } from "@/lib/learning";
 import { appendRuns } from "@/lib/idempotency";
 import { freeRequestsNote, harnessDefault, type HarnessInfo, modelLabel, NO_MODEL_YET } from "@/lib/models";
@@ -367,7 +368,7 @@ function ConnectedAgentSettings({ agent, native, v2, onAgent, stale, onRefresh }
   </div>;
 }
 
-const isLiveRun = (run: Run) => !run.imported_from && ["queued", "working", "paused", "input_required"].includes(run.status);
+const isLiveRun = (run: Run) => !run.imported_from && (isQueuedOrWorking(run.status) || isPersonWaitStatus(run.status));
 type RunHistory = {
   runs: Run[] | null; cursor: string | null; reading: boolean; more: boolean; error: Problem | null;
   refresh: () => void; loadMore: () => void; reloadLatest: (() => void) | null;

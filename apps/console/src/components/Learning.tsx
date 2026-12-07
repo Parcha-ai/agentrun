@@ -4,7 +4,8 @@ import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useStat
 import { workflowGraph } from "@dsl/graph";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
-import { problem, ProblemCard } from "@/components/learningProblem";
+import { ProblemCard } from "@/components/Problem";
+import { problem } from "@/lib/problem";
 import { NativeLearningSwitch } from "@/components/NativeAgent";
 import { CostPerRun } from "@/components/CostPerRun";
 import { LearningBill, useAudits } from "@/components/LearningBill";

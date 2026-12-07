@@ -393,10 +393,12 @@ A runner says it is ready in one line once it can claim runs, then what memory i
 
 ```
 Runner runner-1 ready: store sqlite schema v<N>, <N> loops
-Runner runner-1 memory: <N> MiB for runs, each weighed by its harness
+Runner runner-1 memory: <N> MiB for runs, each weighed by its harness; memory.oom.group <0|1|unknown>
 ```
 
-The memory is its host's, or its container's limit, less 128 MiB kept for the process itself. From then it writes its
+The memory is its host's, or its container's limit, less 128 MiB kept for the process itself. `memory.oom.group 1` says
+the container's OOM kill takes every process in it at once (Kubernetes sets it on cgroup v2 since 1.28): there the
+runner's own end at 92% of the limit is what keeps it and its other runs, since no process score does. From then it writes its
 heartbeat, `/data/runner-<name>.alive`, as its loop turns. `runner --check --data /data --name <name>` checks the
 runner's environment ([The runner's environment](#the-runners-environment-runner---check)) and that the heartbeat is
 younger than 20 s, and exits 0 only when both hold: that is a runner's health check.
@@ -609,6 +611,8 @@ token in the list as an entry (`old:<its secret>`) at step 1, since a server giv
 file.
 
 ## Upgrading from an earlier server
+
+Back up your Postgres store before upgrading to a release that applies a runner-breaking migration. Follow [Back up and restore](../packages/serve/README.md#back-up-and-restore).
 
 There is no upgrade in place. The earlier server kept its agents in `/data/store.sqlite`, under the same name as the new
 store's file, and the new server refuses to start on a data directory that holds one, saying so. Then either:

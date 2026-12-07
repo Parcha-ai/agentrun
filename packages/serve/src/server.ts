@@ -101,6 +101,7 @@ import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
+import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, heldComputersRoute, heldRunOf } from "./computers-held.js";
 import { execRoute, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
@@ -208,6 +209,7 @@ import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
 import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, learningSpendOverStore, runLearningEnd } from "./store-reads/learning.js";
 import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
+import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "./learning-receipt.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
 import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
@@ -461,6 +463,9 @@ export type ServeOptions = {
   /** A test's seam: the table the held computers' routes rank providers by (default the computer package's ROUTE_TABLE). No
    *  environment variable, flag or setting maps onto it. */
   mcpRouteTable?: readonly RouteRow[];
+  /** A test's seam: the MCP endpoint's times shortened (mcp-tool.ts McpTiming; default MCP_TIMING). No environment
+   *  variable, flag or setting maps onto it. */
+  mcpTiming?: Partial<McpTiming>;
   /** Another Archil control plane than the key's region's, and its fetch, and another maker of a disk's file API: a
    *  test's fakes, for the server's own Archil calls (a launch's disk read, the settings' test, an agent's disk removed,
    *  a deleted agent's run folder removed from a disk its launch named). */
@@ -3075,8 +3080,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runRead = async (runId: string, origin: string): Promise<Record<string, unknown> | undefined> => {
     const read = await runViewOverStore(store, runId, runReadDepsFor(origin));
     if (!read) return undefined;
-    const { view, absorbedAtWork } = read;
-    return { ...view, ...(await runComputerRead(store, runId, view, { context: ctx })), ...(await allInViewOf(runId, view, absorbedAtWork)) };
+    const { view, absorbedAtWork, withheld } = read;
+    const whole = { ...view, ...(await runComputerRead(store, runId, view, { context: ctx })), ...(await allInViewOf(runId, view, absorbedAtWork)) };
+    return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole) };
+  };
+  /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own
+   *  fields and its records, its learning cost the read's `cost.learning_usd`; workflow names cut as the learning reads
+   *  cut them. Null when it has none, and when the agent's learning can't be shown here (learningShown's 403). */
+  const learningReceiptOf = async (runId: string, whole: Record<string, unknown>): Promise<Receipt | null> => {
+    const agentId = typeof whole.agent_id === "string" ? whole.agent_id : undefined;
+    if (agentId === undefined) return null;
+    try {
+      const receipt = await receiptOverStore(store, runId, whole as ReceiptView, { learning, shown: () => learningShown(agentId) });
+      return withLearningCost(receipt, (whole.cost as { learning_usd?: number | null } | undefined)?.learning_usd);
+    } catch (error) {
+      if (error instanceof ApiError) return null;
+      throw error;
+    }
   };
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):
@@ -8338,7 +8358,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings };
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION });
+  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
     const text = JSON.stringify(body);

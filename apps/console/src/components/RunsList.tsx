@@ -11,6 +11,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Banner } from "@/components/ui/banner";
 import type { RunsFilter } from "@/lib/client";
 import { cost, runEnded, when, runTitle } from "@/lib/format";
+import { STATUSES } from "@/lib/run-status";
 import type { Problem } from "@/lib/problem";
 import type { Run, RunStatus } from "@/lib/v2";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
@@ -19,7 +20,7 @@ import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { cn } from "@/lib/utils";
 
 /** The statuses GET /v2/runs filters by, in the order a run moves through them. */
-export const RUN_STATUSES: readonly RunStatus[] = ["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"];
+export const RUN_STATUSES: readonly RunStatus[] = STATUSES;
 const STATUS_LABEL: Record<RunStatus, string> = { queued: "Queued", working: "Working", paused: "Paused", input_required: "Input required", completed: "Completed", failed: "Failed", cancelled: "Cancelled" };
 
 /** The window's button: its ends in this browser's time, to the minute. */

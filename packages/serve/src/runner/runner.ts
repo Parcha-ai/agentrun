@@ -27,11 +27,12 @@ import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, PlatformEnded, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
-import type { EndableRun } from "./memory-pressure.js";
+import type { EndableRun, StartingRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { FINAL_STATES, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
+import { RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
+import { isFinalRunState } from "../store/run-states.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
@@ -348,10 +349,16 @@ export interface RunnerOptions {
 }
 
 /** A runner's memory budget and its runs' weights, in MiB (RunnerOptions.memory). `weigh` answers each id it is given; an
- *  id it leaves out weighs nothing. */
+ *  id it leaves out weighs nothing. `room` and `claimed`, the claim reserve (memory-pressure.ts claimReserve): read once a
+ *  poll, `room` is how many MiB the runner may still claim against what its container holds, its runs still starting
+ *  counted at what they have still to grow (`held`: the runs it holds, each with its loop's Loop.starting; undefined when
+ *  it can't tell), and each run claimed is told to `claimed` with its weight. A claim past that room waits as one past
+ *  the budget does, unless the runner holds nothing. */
 export interface RunnerMemory {
   readonly budgetMib: number;
   weigh(runIds: readonly string[]): Promise<ReadonlyMap<string, number>>;
+  room?(held: ReadonlyMap<string, StartingRun | undefined>): number | undefined;
+  claimed?(runId: string, mib: number): void;
 }
 
 export type RunnerEvent =
@@ -486,6 +493,9 @@ interface Held {
   done?: Promise<void>;
   /** What the run weighs against the memory budget (RunnerOptions.memory), in MiB; 0 without one. */
   mib: number;
+  /** Whether the run's session has sent its first model request of this claim (LoopDeps.modelAsked): the claim reserve
+   *  (RunnerMemory.room) reserves nothing more for it. */
+  asked(): boolean;
   /** A learning child's deadline (ms), read from its launch at its claim; undefined for any other run. */
   learningDeadline?: number;
   /** Aborted at that deadline: its loop's request gate sends no model request after it (LoopDeps.pastDeadline). */
@@ -503,8 +513,6 @@ interface Held {
 type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean };
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-/** The run states a run patch makes final: a commit that lands one is the run's end, and its release. */
-const FINAL = new Set<string>(["ended", "stopped", "failed"]);
 
 export function startRunner(options: RunnerOptions): Runner {
   const {
@@ -604,7 +612,7 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       await startLines.get(claim.runId);
       const run = await store.runs.get(claim.runId);
-      if (!run || !FINAL_STATES.includes(run.state)) return;
+      if (!run || !isFinalRunState(run.state)) return;
       await runEnded?.(claim).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "run end", message: message(error) }));
       emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}) });
     } catch {
@@ -767,7 +775,7 @@ export function startRunner(options: RunnerOptions): Runner {
             const result = value.call(target, given, ...rest);
             // As the store keeps it: a run patch or rows staged again replace the one staged before.
             if (staged?.run !== undefined || staged?.also !== undefined) {
-              finalEffect = FINAL.has(staged.run?.state ?? "") ? Number(staged.effect) : undefined;
+              finalEffect = isFinalRunState(staged.run?.state) ? Number(staged.effect) : undefined;
               finalStaged = finalEffect !== undefined && given ? { staged: given as never, census: censusFor(runId) } : undefined;
             }
             return result;
@@ -1362,7 +1370,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A loop that came back with a final end wrote it: its end commit landed, and a write that makes the run final is its
       // release (the store's rule). A renew answered Fenced after that commit is expected, never a lost claim: the end goes
       // on as any end does, made durable (a flush) before the runner says released. Any other lost claim writes nothing.
-      const endedItself = !threw && (end.state === "ended" || end.state === "stopped" || end.state === "failed");
+      const endedItself = !threw && isFinalRunState(end.state);
       if (held.fence.lost && !endedItself) return;
       // A parked run brought back (a raise, an approval) whose loop threw before it could start stays parked: its waking
       // row keeps one more try, and the run is claimable again after a backoff; after the last try that row is refused
@@ -1389,7 +1397,7 @@ export function startRunner(options: RunnerOptions): Runner {
           if (platform) held.platformEnded = "failed";
         }
       }
-      if (end.state === "ended" || end.state === "stopped" || end.state === "failed") {
+      if (isFinalRunState(end.state)) {
         // The write that made the run final refused its untaken rows itself, in that transaction (the store's rule), and
         // released the run: said here as the runner always said them. Nothing is taken after it (its claim is spent).
         const reason = endedReason(end.state);
@@ -1426,7 +1434,7 @@ export function startRunner(options: RunnerOptions): Runner {
       emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: end.state });
       // Left running for another claim: a hand-back, by its cause (this runner's close stopped its loop, or it ended so).
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: closed && !closedItself ? "drain" : "interrupted" });
-      if (end.state === "ended" || end.state === "stopped" || end.state === "failed") await announceEnd(claim);
+      if (isFinalRunState(end.state)) await announceEnd(claim);
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });
     } finally {
@@ -1502,10 +1510,13 @@ export function startRunner(options: RunnerOptions): Runner {
     let ending: () => void = () => {};
     // Set below, once held is made: the loop asks deliverNow only once its first turn has ended, well after.
     let heldNow: Held | undefined;
+    // The run's session sent its first model request (LoopDeps.modelAsked): the claim reserve lets go of it.
+    let asked = false;
     // This runner's process as its word in the store names it (presence.ts), for the claim's computer: a park that keeps one
     // only this runner can reach again pins it to this runner and this incarnation (computer-kept.ts pinnedOf).
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
+      modelAsked: () => void (asked = true),
       journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending()),
       // The claim's own: its journal's lazy commits proven held by the store (Store.flush's claim).
       flush: () => store.flush(claim),
@@ -1572,7 +1583,7 @@ export function startRunner(options: RunnerOptions): Runner {
         return now.handingBack;
       },
     });
-    const held: Held = { passed: new Set(), claim, loop, fence, abort, cursor: 0, stopping: false, ending: false, landed: false, sealed: false, renewing: false, opened: false, delivering: false, deliverAgain: false, mib, ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}) };
+    const held: Held = { passed: new Set(), claim, loop, fence, abort, cursor: 0, stopping: false, ending: false, landed: false, sealed: false, renewing: false, opened: false, delivering: false, deliverAgain: false, mib, asked: () => asked, ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}) };
     heldNow = held;
     // The loop's own end landed: the run is ending from here, its teardown included (no renew, no lost claim).
     ending = () => {
@@ -1901,12 +1912,18 @@ export function startRunner(options: RunnerOptions): Runner {
     const weighed = await budget.weigh(waiting);
     let heldMib = [...runs.values(), ...replaced].reduce((sum, held) => sum + held.mib, 0);
     let holding = runs.size + replaced.size;
+    // What its container may still take, the runs it claimed lately counted at what they have still to grow to their
+    // weight: a burst of claims made before any of them grew never takes it past the claim pause's line once they do. A run
+    // claimed again while its earlier hold still settles is read by its new hold (put last, so it wins): the earlier one
+    // asked long ago, and the new claim's process starts only once that hold settles.
+    let room = budget.room?.(new Map([...replaced, ...runs.values()].map((held) => [held.claim.runId, { root: held.loop.processRoot?.(), asked: held.asked() }])));
     const claims: Claim[] = [];
     for (const runId of waiting) {
       const mib = weighed.get(runId) ?? 0;
       // A run this runner still holds, its lease run out while this process was held (claimMore): never claimed here.
       if (liveHold(runs.get(runId))) continue;
       if (holding > 0 && heldMib + mib > budget.budgetMib) break;
+      if (holding > 0 && room !== undefined && mib > room) break;
       if (closed || killed) break;
       // Another runner may have taken it since the read: then it is not this one's, and the next is tried. A claim that
       // throws ends this poll's claims, keeping those that landed: they are held below, never left claimed and unstarted.
@@ -1923,6 +1940,8 @@ export function startRunner(options: RunnerOptions): Runner {
       weights.set(runId, mib);
       heldMib += mib;
       holding += 1;
+      if (room !== undefined) room -= mib;
+      budget.claimed?.(runId, mib);
     }
     return claims;
   };

@@ -13,19 +13,20 @@ import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
 import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
+import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
  *  failed are final. A running run whose runner died is claimable once its claim runs out. */
 export type RunState = "queued" | "running" | "parked" | "ended" | "stopped" | "failed";
-export const FINAL_STATES: readonly RunState[] = ["ended", "stopped", "failed"];
+export const FINAL_STATES: readonly RunState[] = FINAL_RUN_STATES;
 /** A state a release may leave a run in: never a final one (Store.release). */
-export type ReleasedState = Exclude<RunState, "ended" | "stopped" | "failed">;
+export type ReleasedState = Exclude<RunState, FinalRunState>;
 
 /** Why a command row still untaken when its run went final is refused: the write that makes a run final refuses each
  *  such row with these words, in that same transaction (a final run takes no new row, so none is left for good). */
-export function endedReason(state: "ended" | "stopped" | "failed"): string {
+export function endedReason(state: FinalRunState): string {
   const how = state === "ended" ? "ended" : state === "stopped" ? "was stopped" : "failed";
   return `the run ${how} before this command was taken`;
 }
@@ -444,7 +445,7 @@ export interface ImportRunInput {
   readonly importedFrom: ImportedFrom;
   readonly launch: RunLaunchInput;
   /** How the imported run ended (default 'ended'); `outcome` an ended run's (completed is the default). */
-  readonly state?: "ended" | "failed" | "stopped";
+  readonly state?: FinalRunState;
   readonly outcome?: RunOutcome | null;
   readonly costUsd?: number | null;
   readonly summary?: string | null;

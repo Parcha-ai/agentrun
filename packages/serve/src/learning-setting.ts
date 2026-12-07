@@ -117,6 +117,12 @@ export function loopOf(learning: unknown): CheckLoop {
   };
 }
 
+/** The count of completed runs the loop waits for next, the one place a run's receipt reads it (learning-receipt.ts,
+ *  "N more runs until ..."): `compile`, the agent's job is written as a learned workflow once it has `after` completed
+ *  runs of its own (compile_after). */
+export type Threshold = { readonly what: "compile"; readonly after: number };
+export const thresholdOf = (learning: unknown): Threshold => ({ what: "compile", after: loopOf(learning).compile_after });
+
 /** The audit's numbers for a revision's `learning`: its object's, each one it leaves out at its default (AUDIT_DEFAULTS). */
 export function auditLoopOf(learning: unknown): AuditLoop {
   const set = isLoop(learning) ? learning : {};

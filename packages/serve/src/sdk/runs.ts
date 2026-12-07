@@ -14,6 +14,7 @@ import { launchBody, type RunLaunch } from "../run-launch.js";
 import { learningStartFor, type StartDeps } from "../runs-over-store.js";
 import { labelsIssues, labelsOf } from "../run-labels.js";
 import { isTerminalStatus } from "../run-status.js";
+import { isFinalRunState } from "../store/run-states.js";
 import { chooseWorkflows, inLearningQueue, type LearnedWorkflow, seedAt, secretsShown } from "../learning.js";
 import { INSTRUCTION_EVIDENCE_BYTES } from "../native/instructions.js";
 import { CLI_POLICY_BYTES } from "../cli-learning/policy.js";
@@ -633,7 +634,7 @@ export class SdkRuns {
   }
   private async writable(runId: string): Promise<void> {
     const run = await this.store.runs.get(runId);
-    if (!run || ["ended", "stopped", "failed"].includes(run.state))
+    if (!run || isFinalRunState(run.state))
       throw new ApiError("not_continuable", "This SDK run has ended.");
     if ((await sdkInbox(this.store, runId)).expires_at < Date.now())
       throw new ApiError("not_continuable", "This SDK run expired.");

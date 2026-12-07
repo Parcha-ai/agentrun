@@ -75,6 +75,25 @@ describe("a run's timeline, its look-back", () => {
   });
 });
 
+// What learning did on the run, in the server's one line (its learning receipt), under its answer on the report: none
+// while it has none.
+describe("a run's report, its learning receipt", () => {
+  const receipt = (host: HTMLElement) => host.querySelector('[aria-label="What learning did"]')?.textContent ?? null;
+  const report = (r: Run) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RunDetail, { run: r, agentName: "Refund policy finder", messages: messageFeatures, harnessSteers: true, rows: ROWS.slice(0, 2), files: [], tab: "report" })));
+    return host;
+  };
+  it("is the server's line, as it sent it", () => {
+    const text = "Learned 1 correction. 17 more runs until I write my workflow.";
+    expect(receipt(report({ ...run(MERGED), learning_receipt: { text, items: [{ kind: "corrections_added", count: 1 }, { kind: "runs_until", what: "compile", n: 17 }] } } as Run))).toBe(text);
+  });
+  it("is not shown on a run that has none", () => {
+    expect(receipt(report({ ...run(MERGED), learning_receipt: null } as Run))).toBeNull();
+  });
+});
+
 // What a run's learning changed, on its page, from the server's diff of it (recorded: Brooklinen's run added a line to
 // corrections.md and compiled a workflow): each file in words, opening to its text before and after with what changed marked.
 describe("a run's page, what its learning changed", () => {

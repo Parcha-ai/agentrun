@@ -137,7 +137,7 @@ RUN pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store 
 
 # The console (apps/console, its own lockfile), built from its own inputs alone: its folder (its test files too: its
 # build type-checks them and Tailwind reads class names from them), the sources it imports through its aliases (INPUTS in
-# scripts/build-console.mjs: the DSL's, serve's timeline and tool names, web's text-urls, pi-browser's core and the
+# scripts/build-console.mjs: the DSL's, serve's timeline and tool names, the client's run statuses, web's text-urls, pi-browser's core and the
 # workflow views'), the
 # run-export fixture its share page's fixture imports, and the scripts its build runs. An edit to anything else leaves
 # this stage cached, and an import of a file it does not copy fails its build: the stage holds nothing else to read in
@@ -150,6 +150,7 @@ RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-d
 COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
 COPY packages/dsl/schema packages/dsl/schema
+COPY packages/client/src/run-status.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/web/src/text-urls.ts packages/web/src/

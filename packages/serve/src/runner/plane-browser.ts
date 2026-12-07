@@ -4,8 +4,9 @@
 // its sessions through that ClaimBrowser. A run's own process reaches it over its channel (held.ts planeBrowsers), so
 // neither its environment nor its pipe of keys ever holds a vendor key; what it gets is each session's CDP URL, which its
 // driver dials, and the session's bytes and usage through the runner's calls.
-import { type ComputerProvider, RUN_LABEL } from "@parcha/agentrun-computer";
+import { type ComputerProvider, RUN_LABEL, runServerMatches } from "@parcha/agentrun-computer";
 import type { Revision } from "../agent-rows.js";
+import type { BrowserIdentityStore } from "../browser-computer.js";
 import { fauxFetch } from "../decisions.js";
 import { FAUX_ENV } from "../model.js";
 import { BROWSER_FIELDS, needsOf, unlockedFields } from "../run-secrets.js";
@@ -46,7 +47,7 @@ export type PlaneBrowsers = {
 
 /** What the keys are read from: the store's sealed keys and runs' launches, the runner's seal key and its environment. */
 export type PlaneKeysDeps = {
-  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get">; readonly runs?: { launch(runId: string): Promise<{ readonly sealed: Uint8Array | null }> } };
+  readonly store: BrowserIdentityStore & { readonly sealedKeys: Pick<SealedKeys, "get">; readonly runs?: { launch(runId: string): Promise<{ readonly sealed: Uint8Array | null }> } };
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv;
   /** The claim's redactor: each key read is held in it (redact.ts HeldRedact.hold), so a vendor's echo of one is cut from
@@ -138,7 +139,7 @@ const NOT_THE_RUNS = "no session of this run has that id";
  *  usage, no CDP URL and no downloads, and the vendor is never asked about it by id. With `signIn` (the run's process
  *  asks), a session's profile is the sign-in the runner handed the run for the vendor, pointer and save alike, or none:
  *  another agent's sign-in, or one made up, is refused, and no session is made. */
-function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerProvider, claim: Pick<Claim, "runId" | "epoch"> | undefined, sessions: ClaimSessions, signIn: PlaneOptions["signIn"]): ClaimBrowser {
+function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerProvider, claim: Pick<Claim, "runId" | "epoch"> | undefined, serverId: string | undefined, sessions: ClaimSessions, signIn: PlaneOptions["signIn"]): ClaimBrowser {
   for (const id of browser.sweptOlder?.keys() ?? []) sessions.known.add(id);
   const owns = async (id: unknown): Promise<boolean> => {
     if (typeof id !== "string" || id === "") return false;
@@ -146,7 +147,7 @@ function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerPr
     if (!claim) return false;
     const listed = await provider.list({ [RUN_LABEL]: claim.runId });
     if (!listed.ok) throw providerError(listed.error);
-    if (!listed.value.some((one) => one.ref.id === id)) return false;
+    if (!listed.value.some((one) => one.ref.id === id && runServerMatches(one.labels, serverId))) return false;
     sessions.known.add(id);
     return true;
   };
@@ -211,6 +212,8 @@ function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerPr
 
 /** How the plane's browsers for a claim are made and what they answer to (planeBrowsersOn). */
 export type PlaneOptions = {
+  /** The store that owns this claim's browser sessions. */
+  readonly store?: BrowserIdentityStore;
   /** The claim's redactor: everything a browser's call throws is cut by it, beside the claim's browser keys, each in
    *  every form (redact.ts secretRedactor). */
   readonly redact?: Redact;
@@ -236,15 +239,17 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
   const cut = (text: string): string => keyCut(redact ? redact(text) : text);
   const vendorFetch = async () => (env[FAUX_ENV] ? fauxFetch(env, FAUX_VENDOR_API_ENV) : fetch);
   const sessions: ClaimSessions = { known: new Set(), open: new Map() };
+  let server: Promise<string | undefined> | undefined;
   return {
     held: Object.fromEntries(Object.entries(BROWSER_KEYS).map(([vendor, names]) => [vendor, names.every((name) => Boolean(keys[name]))])),
     async open(vendor) {
       const { BrowserFailureError, browserFailure } = await import("@parcha/pi-browser");
       if (typeof vendor !== "string" || !Object.hasOwn(BROWSER_KEYS, vendor)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${JSON.stringify(vendor)} is not a browser vendor.`));
-      const { openPlaneBrowser, planeComputer } = await import("../browser-computer.js");
+      const { browserServerOf, openPlaneBrowser, planeComputer } = await import("../browser-computer.js");
       try {
         const provider = await (options.provider ?? planeComputer)(vendor, vendorEnv());
-        return cutBrowser(claimScoped(await openPlaneBrowser(provider, claim), vendor, provider, claim, sessions, options.signIn), cut);
+        const serverId = claim ? await (server ??= browserServerOf(options.store)) : undefined;
+        return cutBrowser(claimScoped(await openPlaneBrowser(provider, claim, { serverId }), vendor, provider, claim, serverId, sessions, options.signIn), cut);
       } catch (error) {
         throw cutError(error, cut);
       }
@@ -266,5 +271,5 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
 export async function claimPlaneBrowsers(deps: PlaneKeysDeps, revision: Revision, claim: Pick<Claim, "runId" | "epoch">, claimed: NodeJS.ProcessEnv): Promise<PlaneBrowsers> {
   const seam = deps.sealKey ? undefined : held();
   if (seam) return seam.planeBrowsers();
-  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, claim, deps.redact ? { redact: deps.redact } : {});
+  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, claim, { store: deps.store, ...(deps.redact ? { redact: deps.redact } : {}) });
 }
