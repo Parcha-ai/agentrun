@@ -82,8 +82,9 @@ export type CodexAttachOptions = {
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
   /** The session's activity clock, shared with the caller's own uses (its model requests). Default: a clock of its own. */
   readonly clock?: ActivityClock;
-  /** The keys the owner granted the pane's agent (onepassword/pane-secrets.ts): every value is cut from what the
-   *  session's commands print (codex-secrets.ts). */
+  /** The keys the owner granted the pane's agent (onepassword/pane-secrets.ts): a command Codex or a person runs that asks
+   *  for them with `agentrun-secret` gets them, and every value is cut from what commands print (codex-secrets.ts). None:
+   *  every such command is refused, saying why. */
   readonly secrets?: PaneSecrets;
   /** How long a sandbox stays with nothing worked on the clock. Default BOX_IDLE_MS. */
   readonly boxIdleMs?: number;
@@ -279,10 +280,13 @@ function rpc(frame: string): { method?: unknown; id?: unknown; params?: unknown 
  *  for its answer. The process is killed when the connection ends, and the connection closed when the sandbox goes.
  *  A connection that opens by resuming an exec-server session (Codex's reconnect right after the sandbox went) is closed
  *  at once, no sandbox made: that session went with the sandbox, and Codex connects anew when it next runs a command.
- *  What each command prints is cut of the pane's keys on its way back (codex-secrets.ts codexRelay). */
+ *  A command that uses `agentrun-secret` is granted or refused on its way, and what each command prints is cut of the
+ *  pane's keys on its way back (codex-secrets.ts codexRelay). */
 export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => Promise<void>>, opts: { readonly log?: (line: string) => void; readonly clock: ActivityClock; readonly secrets?: PaneSecrets }): void {
   const { log } = opts;
   const relay = codexRelay(opts.secrets);
+  // Codex's frames go on in the order they came, each after the one before: a command's keys are read on its way.
+  let inbound = Promise.resolve();
   let client: ComputerClient | undefined;
   let id: string | undefined;
   let closed = false;
@@ -376,8 +380,10 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       void begin();
     }
     asked(frame);
-    queued.push(relay.inbound(frame));
-    void flush();
+    inbound = inbound.then(async () => {
+      queued.push(await relay.inbound(frame));
+      void flush();
+    });
   });
   ws.on("close", () => void end("connection closed"));
 }
@@ -661,7 +667,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       home,
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.
       // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
-      // Both streams cut of the pane's keys.
+      // A command that uses `agentrun-secret` is granted or refused, and both streams are cut of the pane's keys.
       run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
         const { client } = await box.get(() => undefined);
         const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) }, signal ? { signal } : undefined);
