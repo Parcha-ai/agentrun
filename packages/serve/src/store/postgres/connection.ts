@@ -621,7 +621,7 @@ export class PgConnection implements StoreConnection {
     // did; one that sends several before awaiting (a journal commit's checks, a transaction's writes and its COMMIT:
     // transaction) waits for one round trip for all of them, not one each: on a database a network hop away that is most
     // of a step's time.
-    const pool = new StorePool({ ...config, pipeline: true } as pg.PoolConfig, poolWait);
+    const pool = new StorePool({ ...config, pipeline: true }, poolWait);
     // The lease connection: one more, for renewing claims only (TransactionOptions.lease), so a renew never waits for a
     // client behind the pool's other work, whatever the runner's loops hold.
     // Its connection named for its schema, as the owner lock's is. A lease connection whose backend dies while idle is
@@ -978,10 +978,10 @@ export class PgConnection implements StoreConnection {
         }
         // BEGIN failed (met by a statement, or after the callback): the client let go, its socket destroyed, as before
         // when BEGIN was awaited on its own.
-        const beginError = await begun.then(() => undefined, (failure: unknown) => failure as Error);
-        if (beginError !== undefined) {
-          abandon(beginError);
-          throw beginError;
+        const failedBegin = await begun.then(() => undefined, (failure: unknown) => failure as Error);
+        if (failedBegin !== undefined) {
+          abandon(failedBegin);
+          throw failedBegin;
         }
         live = false;
         timer?.clear();
