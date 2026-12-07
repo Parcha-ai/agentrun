@@ -21,6 +21,7 @@ import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
 import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
+import { CLI_USER_AGENT } from "./own.mjs";
 import { apiBase, checkedBase, entitlementLine } from "./target.mjs";
 
 export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
@@ -316,10 +317,11 @@ function secretAt(method, url) {
 function clientOf(target, io) {
   return {
     io,
-    // The caller's headers, by name in any case; the default Accept only when they set none; the token last, always.
+    // Send default headers only when absent and always use the target's token.
     fetch: (path, { method = "GET", headers = {}, body, signal } = {}) => {
       const sent = new Headers(headers);
       if (!sent.has("accept")) sent.set("accept", ACCEPT);
+      if (!sent.has("user-agent")) sent.set("user-agent", CLI_USER_AGENT);
       sent.set("authorization", `Bearer ${target.token}`);
       return fetch(`${target.base}${path}`, { method, signal, headers: sent, ...(body !== undefined ? { body } : {}) });
     },

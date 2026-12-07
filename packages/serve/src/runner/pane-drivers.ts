@@ -5,6 +5,7 @@
 //
 // A session is the CLI's process here on the runner, handed over to the person's machine (agent-attach.ts) and stopped
 // at the claim's end; its `ended` resolves, with why, when it ends with nobody stopping it.
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { isAbsolute, join, relative } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
@@ -18,6 +19,7 @@ import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import type { SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { scratchFolder } from "../workspace/paths.js";
+import type { SectionSource } from "./pane-instructions.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 
@@ -51,6 +53,9 @@ export type PaneHost = AdapterSpecDeps & {
    *  directories are made in (else the data's pane-agy/). */
   readonly paneAgy?: { readonly binary?: string; readonly cwds?: string; readonly spawn?: unknown };
   readonly paneWeb?: (env: NodeJS.ProcessEnv) => NonNullable<PaneMcpOptions["web"]>;
+  /** The sources of the sections the server generates into every pane's instructions (pane-instructions.ts), checked
+   *  where the runner is composed (paneSectionSources). None: no generated section. */
+  readonly instructionSections?: readonly SectionSource[];
 };
 
 /** A started session: its stop (what its attached clients are told: codex-front.ts SessionEnd), and its end of its own,
@@ -60,6 +65,8 @@ export type PaneSession = { stop(end?: SessionEnd): Promise<void>; readonly ende
 /** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and clock. */
 export type PaneCommon = {
   readonly runId: string;
+  /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
+  readonly secrets?: PaneSecrets;
   readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** A private folder of this claim's (token files), removed with the claim's folder. */
   readonly dir: string;

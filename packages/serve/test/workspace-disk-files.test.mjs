@@ -60,6 +60,10 @@ test("files of a workspace's disk: none before it is made; then people's files a
   assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "From the console.\n");
   for (const body of [{ content: 5 }, { content: "x", mode: "append" }, {}]) assert.equal((await env.api("PUT", "/workspace/disk/files/desk/AGENTS.md", body)).status, 422, JSON.stringify(body));
   assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "From the console.\n", "a refused body writes nothing");
+  // A media type's case is no part of it (RFC 9110): Application/JSON is a JSON body too, never its wrapper as the file.
+  const cased = await fetch(`${env.baseUrl}/workspace/disk/files/desk/AGENTS.md`, { method: "PUT", headers: { authorization: `Bearer ${env.token}`, "content-type": "Application/JSON; charset=UTF-8" }, body: JSON.stringify({ content: "Cased.\n" }) });
+  assert.equal(cased.status, 200, await cased.text());
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "Cased.\n");
 
   const listed = await env.api("GET", "/workspace/disk/files");
   assert.deepEqual(listed.body.files.map((file) => file.path), ["agents/" + agentInstructionsKey(agentId).slice("agents/".length), "desk/AGENTS.md", "desk/notes/plan.md"].sort((a, b) => a.localeCompare(b)));

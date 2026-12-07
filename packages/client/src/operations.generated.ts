@@ -1075,6 +1075,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  question_asked_at?: string;
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1550,6 +1551,7 @@ export type Features = {
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
+    composio_max_tools?: number;
     composio_per_run: boolean;
   };
   tool_permissions?: boolean;
@@ -3884,6 +3886,15 @@ export type GetPricesResponse = {
   }>;
 };
 
+/** The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants). */
+export type GetSecretGrantsResponse = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
+};
+
 /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
 export interface GetSuggestionParams {
   name?: string;
@@ -4396,6 +4407,22 @@ export type PutMcpPrivateHostsBody = {
 };
 export type PutMcpPrivateHostsResponse = {
   hosts: Array<string>;
+};
+
+/** Replace the keys granted to agents' panes from 1Password (PUT /settings/secret-grants). */
+export type PutSecretGrantsBody = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
+};
+export type PutSecretGrantsResponse = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
 };
 
 /** Turn Mode 2 on: run folders on Archil disks, one per agent (PUT /workspace/archil). */
@@ -8448,6 +8475,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getLocalModel: {"method":"GET","path":"/settings/local-model","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getSecretGrants: {"method":"GET","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTemplateSample: {"method":"GET","path":"/templates/{template}/samples/{file}","pathParams":["template","file"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8468,6 +8496,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listSuggestions: {"method":"GET","path":"/suggestions","pathParams":[],"multiSegment":[],"query":["repo","status"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pullLocalModel: {"method":"POST","path":"/settings/local-model/pull","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putMcpPrivateHosts: {"method":"PUT","path":"/settings/mcp-servers/oauth/private-hosts","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  putSecretGrants: {"method":"PUT","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putWorkspaceArchil: {"method":"PUT","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   receiveHook_composio: {"method":"POST","path":"/hooks/composio/{hook}","pathParams":["hook"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/restore","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8803,6 +8832,8 @@ export function resources(call: Call) {
       getModelGateway: (options?: RequestOptions): Promise<GetModelGatewayResponse> => call("getModelGateway", [], undefined, undefined, options),
       /** The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices). */
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
+      /** The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants). */
+      getSecretGrants: (options?: RequestOptions): Promise<GetSecretGrantsResponse> => call("getSecretGrants", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
       /** A file one of a template package's samples names (GET /templates/{template}/samples/{file}). */
