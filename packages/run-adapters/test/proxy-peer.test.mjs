@@ -78,7 +78,7 @@ const policy = {
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
  *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
  *  the test's. `answerMs`: how long the provider takes to answer. */
-async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused } = {}) {
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused, onPeerLine } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
@@ -88,7 +88,10 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
     credential: () => (credentialAt.push(Date.now()), PROVIDER),
     log: (message, detail) => {
       logs.push(JSON.stringify([message, detail ?? null]));
-      if (detail?.event === 'model_proxy.peer') peerAt.push(Date.now());
+      if (detail?.event === 'model_proxy.peer') {
+        peerAt.push(Date.now());
+        onPeerLine?.();
+      }
     },
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     fetch: async (url, init) => {
@@ -252,15 +255,21 @@ test("another process of the same user, with the session's key, is refused, noth
 test("the peer log names a holder by its program, never its arguments", { skip }, async (t) => {
   const argument = ['sk', 'sample'.repeat(8)].join('-');
   for (const mode of ['enforce', 'log']) {
-    const { p, logs, peerLines } = await proxyFor(t, { key: argument, mode });
+    let pid, comm;
+    const { p, logs, peerLines } = await proxyFor(t, {
+      key: argument,
+      mode,
+      onPeerLine: () => { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); },
+    });
     const client = caller(p.url, argument);
     t.after(() => client.child.kill());
-    const pin = await pinOf(client.child.pid);
+    pid = client.child.pid;
+    const pin = await pinOf(pid);
     assert.ok(pin);
-    const comm = readFileSync(`/proc/${pin.pid}/comm`, 'utf8').trim();
 
     assert.equal(await client.go(), mode === 'enforce' ? '403' : '200');
     assert.ok(logs.every((line) => !line.includes(argument)));
+    assert.ok(comm, 'the holder still has its program name when the proxy logs the verdict');
     const lines = peerLines();
     assert.equal(lines.length, 1);
     assert.equal(lines[0][1].verdict, mode === 'enforce' ? 'refused' : 'would_refuse');
