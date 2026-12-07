@@ -13,15 +13,6 @@ const computer = [...terminal, "expired"];
 const signature = (words) => [...words].sort().join(", ");
 const groups = new Set([terminal, waiting, graph, computer, [...terminal, ...waiting], [...terminal, ...waiting, "queued", "working"]].map(signature));
 
-// The remaining wire readers convert in a follow-up. Each file has one permitted set of the stated shape.
-const allowed = {
-  "run-computer.ts": computer,
-  "run-reads-over-store.ts": graph,
-  "sdk/runs.ts": terminal,
-  "sdk/schema.ts": terminal,
-  "template-eval.ts": terminal,
-};
-
 function statusSets(source, file) {
   const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const sets = [];
@@ -36,8 +27,7 @@ function statusSets(source, file) {
   return sets;
 }
 
-test("serve has one set of wire run statuses, with only the named copies awaiting conversion", async () => {
-  const remaining = new Map(Object.entries(allowed).map(([file, words]) => [file, signature(words)]));
+test("serve has one set of wire run statuses", async () => {
   const problems = [];
   const entries = await readdir(src, { recursive: true, withFileTypes: true });
   for (const entry of entries) {
@@ -46,11 +36,9 @@ test("serve has one set of wire run statuses, with only the named copies awaitin
     const file = relative(src, path).split(sep).join("/");
     if (file === "run-status.ts") continue;
     for (const { key, line } of statusSets(await readFile(path, "utf8"), file)) {
-      if (remaining.get(file) === key) remaining.delete(file);
-      else problems.push(`${file}:${line} repeats ${key}. Use run-status.ts.`);
+      problems.push(`${file}:${line} repeats ${key}. Use run-status.ts.`);
     }
   }
-  for (const file of remaining.keys()) problems.push(`${file} no longer repeats its status set. Remove its allowance.`);
   assert.deepEqual(problems.sort(), []);
 });
 

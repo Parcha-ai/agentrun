@@ -137,6 +137,7 @@ test("capabilities: a linux computer with init a child of Daytona's toolbox, a v
 	assert.deepEqual(provider.capabilities(), {
 		kind: "linux",
 		lifetime: "vendor",
+		listing: "bulk",
 		network: ["none", "open", "allow"],
 		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true },
 		networkReadBack: false,

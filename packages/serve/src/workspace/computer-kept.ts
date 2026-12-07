@@ -299,7 +299,7 @@ export type KeptEnding =
  *  "leave": its machine is not this delete's; "mark": marked ending, only while it still reads so), read again after a
  *  write that lost, up to KEEP_TRIES times. A read or write the store fails is tried again, up to GIVE_BACK_TRIES times
  *  in all; past them it is `unmarked` in the store's words. Never throws. */
-async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, judge: (kept: Kept | undefined) => "go" | "leave" | "mark"): Promise<KeptEnding> {
+async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, judge: (kept: Kept | undefined, was: unknown) => "go" | "leave" | "mark"): Promise<KeptEnding> {
   const key = keptKeyOf(runId);
   let id: string | undefined;
   try {
@@ -308,7 +308,7 @@ async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, run
         const was = await settings.get(key);
         const kept = keptOf(was);
         id = kept?.id ?? id;
-        const verdict = judge(kept);
+        const verdict = judge(kept, was);
         if (verdict === "go") return { kind: "marked", ...(kept?.ending ? { kept: rowOf(kept, "ending") } : {}) };
         if (verdict === "leave") return { kind: "left", ...(kept ? { id: kept.id } : {}) };
         const ending = rowOf(kept!, "ending");
@@ -340,9 +340,11 @@ export async function endingKept(settings: Pick<KeptSettings, "get" | "replaceIf
  *  runner may still be there and its row unmarked (that runner died before its run's end ran, or the end could not mark
  *  it): marked first, no claim takes the machine back mid-delete. A row a claim is taking back, or one gone since the
  *  read (a claim took it), is a claim's: `left`, and the sweep leaves the machine. A row that keeps another machine
- *  now, or already reads ending or ended, needs no mark. */
-export async function endingKeptMachine(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, machine: { readonly provider: string; readonly id: string }): Promise<KeptEnding> {
-  return markEnding(settings, runId, (kept) => {
+ *  now, or already reads ending or ended, needs no mark. Terminal recovery supplies the exact observed setting value
+ *  so a replacement keep for the same machine is left even after a compare-and-set retry. */
+export async function endingKeptMachine(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, machine: { readonly provider: string; readonly id: string }, expected?: unknown): Promise<KeptEnding> {
+  return markEnding(settings, runId, (kept, was) => {
+    if (expected !== undefined && JSON.stringify(was) !== JSON.stringify(expected)) return "leave";
     if (!kept) return "leave";
     if (kept.provider !== machine.provider || kept.id !== machine.id || kept.ending || kept.ended) return "go";
     return kept.taking === undefined ? "mark" : "leave";
