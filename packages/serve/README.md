@@ -1694,7 +1694,8 @@ agentrun computers release "$ID"
   hold_minutes?, max_cost_usd?, wait?}` tries the picks in order, up to 3: a provider at capacity, or whose computer is
   not up in 90 s, has its run let go and the next is tried, and `tried` says what came of each. A let-go run whose end
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
-  409 `computer_unavailable`, with what it skipped or tried. The answer is 201 once the computer is up: its `id`, the
+  409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
+  began: no other provider is tried after that. The answer is 201 once the computer is up: its `id`, the
   provider, `until` (when it is let go if no call comes), its image and GPUs as its run reads them, and why it was
   picked. With `wait: false` it is 202 at once, and each `GET /v2/computers/held/{id}` moves the start on, 202 while
   it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none, two
