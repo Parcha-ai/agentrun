@@ -11,9 +11,11 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const exporter = await readFile(new URL('./export-source.mjs', import.meta.url));
 const machinePathRule = await readFile(new URL('./machine-path.mjs', import.meta.url));
+const releaseContentChecks = await readFile(new URL('./release-content-checks.mjs', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const pnpmLockReader = await readFile(new URL('./pnpm-lock.mjs', import.meta.url));
 const npmCommand = await readFile(new URL('./npm-command.mjs', import.meta.url));
+const publishedText = await Promise.all(['published-text.mjs', 'published-text.denylist', 'published-text.allowlist'].map(async (name) => [name, await readFile(new URL(`./${name}`, import.meta.url))]));
 const WORKSPACES = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
 
 // The fixture's dependencies, written as pnpm writes them (JSON is YAML): `importers` maps a directory to its manifest's
@@ -72,8 +74,10 @@ async function fixture(t) {
   };
   await write('scripts/export-source.mjs', exporter);
   await write('scripts/machine-path.mjs', machinePathRule);
+  await write('scripts/release-content-checks.mjs', releaseContentChecks);
   await write('scripts/pnpm-lock.mjs', pnpmLockReader);
   await write('scripts/npm-command.mjs', npmCommand);
+  for (const [name, content] of publishedText) await write(`scripts/${name}`, content);
   // The reader's yaml, as the repository's node_modules holds it.
   await symlink(fileURLToPath(new URL('../node_modules', import.meta.url)), join(root, 'node_modules'));
   await write('package.json', JSON.stringify({ name: 'fixture', private: true }));
@@ -564,7 +568,10 @@ test('Northflank\'s public API host, docs and pricing are reviewed in the Northf
     await f.write(path, text);
     await assert.rejects(f.run(), /Source export blocked/, `${path}: ${text}`);
     const blocked = await receipt();
-    assert.deepEqual([...new Set(blocked.findings.map(finding => `${finding.path} ${finding.rule}`))], [`${path} internal_domain`], `${path}: ${text}`);
+    // The published-text denylist names the internal hosting domain too (published_text:internal-domain); this is the
+    // export's own rule and its reviewed citations.
+    const exportFindings = blocked.findings.filter(finding => !finding.rule.startsWith('published_text:'));
+    assert.deepEqual([...new Set(exportFindings.map(finding => `${finding.path} ${finding.rule}`))], [`${path} internal_domain`], `${path}: ${text}`);
     await rm(join(f.root, path));
   }
 });

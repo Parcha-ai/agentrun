@@ -11,11 +11,12 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type GateCall, type HostSkill, type HostTool, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
+import { parseDocument } from "yaml";
+import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { type BinaryProbe, checkedOnce, checkedOnceAsync, hostHeaderProblems, type ModelProxyOptions, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { bridgeTool, capCutOf, keptCapCuts, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
@@ -23,7 +24,6 @@ import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts }
 import { JournalSessionStore, type BarrierTimers } from "./store.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
-import { serialWriter } from "./serial.js";
 import type { ToolServerModules } from "./host/tool-server.js";
 import { CLAUDE_AGENT_SDK_INSTALL, CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION, installedVersion } from "./versions.js";
 export { CLAUDE_AGENT_CLI_SKILL_NAMES } from "./cli-names.js";
@@ -44,7 +44,43 @@ export interface ClaudeAgentSkill extends HostSkill {}
  *  relative paths, 1 MiB in all; or the problems. @parcha/agentrun-kernel' own check, which the Codex adapter runs too. */
 export { skillProblems };
 
-/** Writes the skills as the local plugin at `dir` (replacing what was there), and returns their plugin-qualified names. */
+/** The most bytes of front matter a SKILL.md's description is read from: past it, the front matter does not parse. */
+const FRONT_MAX_BYTES = 64 * 1024;
+
+/** A front matter's description, as YAML reads it, its ends trimmed: or undefined when the front matter is past
+ *  FRONT_MAX_BYTES, does not parse cleanly (core schema, unique keys, no merge keys, no alias, no tag the schema does not
+ *  know), or is not a mapping whose own name and description are strings. */
+function descriptionOf(front: string): string | undefined {
+  if (Buffer.byteLength(front) > FRONT_MAX_BYTES) return undefined;
+  const doc = parseDocument(front, { schema: "core", merge: false, uniqueKeys: true, strict: true });
+  if (doc.errors.length || doc.warnings.length) return undefined;
+  let data: unknown;
+  try { data = doc.toJS({ maxAliasCount: 0 }); } catch { return undefined; }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const map = data as Record<string, unknown>;
+  if (!Object.hasOwn(map, "name") || typeof map.name !== "string" || !Object.hasOwn(map, "description") || typeof map.description !== "string") return undefined;
+  return map.description.trim();
+}
+
+/** The characters yamlQuoted escapes past JSON's own: DEL and the C1 controls, U+2028, U+2029 and a BOM. */
+const UNPRINTED = /[\x7f-\x9f\u{2028}\u{2029}\u{feff}]/gu;
+/** `text` as a YAML double-quoted string: as JSON writes it, with the characters some YAML reads as a line break or
+ *  cannot print (UNPRINTED) as escapes too. */
+const yamlQuoted = (text: string): string => JSON.stringify(text).replace(UNPRINTED, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+/** A skill's SKILL.md as the CLI is handed it: front matter with its name and its description alone (an empty one when
+ *  its own does not read, descriptionOf), each as a YAML double-quoted string, then its body as it is. Any other key
+ *  (`hooks`, `allowed-tools`, `model`, `context`), and the original front matter itself, never reaches the CLI: a skill,
+ *  or a model that edits one, declares nothing the CLI would run. */
+function servedSkillMd(name: string, text: string): string {
+  const lf = text.replace(/\r\n/g, "\n");
+  const front = /^---\n([\s\S]*?)\n---\n/.exec(lf);
+  const description = (front ? descriptionOf(front[1]!) : undefined) ?? "";
+  return `---\nname: ${yamlQuoted(name)}\ndescription: ${yamlQuoted(description)}\n---\n${front ? lf.slice(front[0].length) : lf}`;
+}
+
+/** Writes the skills as the local plugin at `dir` (replacing what was there: the plugin holds the skills alone), and
+ *  returns their plugin-qualified names. */
 function writeSkillsPlugin(dir: string, skills: readonly ClaudeAgentSkill[]): string[] {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, ".claude-plugin"), { recursive: true, mode: 0o700 });
@@ -53,7 +89,7 @@ function writeSkillsPlugin(dir: string, skills: readonly ClaudeAgentSkill[]): st
     for (const [path, text] of Object.entries(skill.files)) {
       const file = join(dir, "skills", skill.name, path);
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, text, { mode: 0o600 });
+      writeFileSync(file, path === "SKILL.md" ? servedSkillMd(skill.name, text) : text, { mode: 0o600 });
     }
   }
   return skills.map((skill) => `${CLAUDE_AGENT_SKILLS_PLUGIN}:${skill.name}`);
@@ -116,6 +152,10 @@ export interface ClaudeAgentAdapterOptions {
    *  others: never the CLI's bundled ones or any in a home directory. Written into each session's private directory.
    *  Default none. */
   skills?: readonly ClaudeAgentSkill[];
+  /** The args the model hands the Skill tool reach the skill (its `$ARGUMENTS`). Default off: a call loads the skill by
+   *  name alone. For a host whose own disk is its owner's alone; either way the CLI reads no file of the host on its own
+   *  (the harness's `confineReads`, always on here). */
+  skillArgs?: boolean;
   /** Claude's own WebSearch, and nothing else of the CLI's: the model may call it, and the CLI runs each call as a request
    *  of its own through the session's model proxy with Anthropic's web search server tool, the one hosted tool that proxy
    *  then admits. Each search the provider reports is booked at `NATIVE_SEARCH_USD` (kernel/host) on top of `price`, into the
@@ -230,11 +270,35 @@ export async function verifyClaudeAgentCliAsync(path: string | undefined, pins =
   return checkedOnceAsync(path, JSON.stringify(pins), () => checkCli(path, pins), (result) => !(result instanceof Error));
 }
 
+/** A host's check of the CLI at `path` (verifyClaudeAgentCliAsync: its sha256, then `claude --version`) for a process of
+ *  its own to keep (keepClaudeAgentCliVouch): the CLI's identity (the kernel's binaryIdentity: path, device, inode, size,
+ *  change times, pins) when the check passed against a sha256 pin and the CLI is the same file after it as before. A host
+ *  that lives long checks each CLI once while it stays that file (the kernel keeps the pass), and again once it is
+ *  replaced or touched. Undefined where the check failed, the CLI changed during it, or no sha256 is pinned for this
+ *  platform: there `--version` is the only check, and each process runs it itself. */
+export async function claudeAgentCliVouch(path: string, pins = claudeAgentCliPins()): Promise<string | undefined> {
+  if (!pins.sha256) return undefined;
+  const text = JSON.stringify(pins);
+  const before = binaryIdentity(path, text);
+  if (before === undefined) return undefined;
+  const result = await verifyClaudeAgentCliAsync(path, pins);
+  return !(result instanceof Error) && binaryIdentity(path, text) === before ? before : undefined;
+}
+
+/** A host's claudeAgentCliVouch of the CLI at `path`, kept in this process: verifyClaudeAgentCli answers its pass at
+ *  once, with no read and no `--version`, while the CLI is the file the host checked. False, and nothing kept, when it is
+ *  not that file now or no sha256 is pinned: the check then runs here as before. */
+export function keepClaudeAgentCliVouch(path: string, vouch: string, pins = claudeAgentCliPins()): boolean {
+  return pins.sha256 !== undefined && keepPassed(path, JSON.stringify(pins), vouch, { path });
+}
+
 /** The CLI at `path` against `pins`' sha256 and version, as the steps it reads (the kernel's BinaryCheck). */
 function* checkCli(path: string, pins: { sha256?: string; version: string }): Generator<BinaryProbe, { path: string } | ClaudeAgentPinMismatch | ClaudeAgentNotInstalled, string> {
   try {
     if (!statSync(path).isFile()) throw new Error("not a file");
-    accessSync(path, constants.R_OK);
+    // Runnable is what a CLI must be: an image's baked one is exec-only (root's, 0711), and its sha256 below is then the
+    // one its build sealed (the kernel's sealed-exec.ts), never read here.
+    accessSync(path, constants.X_OK);
   } catch {
     return new ClaudeAgentNotInstalled(`no CLI at ${path}`);
   }
@@ -417,6 +481,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const budget = windowBudget(spec.contextWindow ?? options.contextWindow, spec.system);
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : [])];
+      // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
+      const capCuts = keptCapCuts(io.models);
       const acquire = localMachine({
         dir,
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
@@ -424,7 +490,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(options.confine ? { confine: options.confine } : {}),
         // On a login, no proxy: the CLI calls Anthropic itself.
         ...(provider ? { proxy: {
-          hooks: io.models,
+          hooks: capCuts.hooks,
           ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn } : {}),
           tools: tools.map((t) => t.name),
           ...(builtins.length ? { builtins } : {}),
@@ -449,6 +515,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const sdk = withStopEndingPrompts(thinkingAt(options.sdk ?? (await import("@anthropic-ai/claude-agent-sdk")) as unknown as ClaudeAgentSdk, thinkingOf(spec, thinking)), () => drive.signal);
       const harness = claudeCodeHarness({
         name: CLAUDE_AGENT_ID,
+        capCut: capCuts.capCut,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).
@@ -463,13 +530,17 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         disallowedTools: CLAUDE_AGENT_ALSO_OFF.filter((name) => !(webSearch && name === "WebSearch")),
         ...(webSearch ? { providerTools: ["web_search" as const] } : {}),
         model: modelFor(spec),
-        ...(skills.length ? { skills: { plugin: join(dir, "plugin"), names: writeSkillsPlugin(join(dir, "plugin"), skills) } } : {}),
+        ...(skills.length ? { skills: { plugin: join(dir, "plugin"), names: writeSkillsPlugin(join(dir, "plugin"), skills), ...(options.skillArgs ? { args: true } : {}) } } : {}),
+        // The model reads no file with the CLI's tools here (builtins: false), so the CLI reads none of its host's on its
+        // own: a skill's `@path`, in its text or in the args the model hands it, is never read into the model's context.
+        confineReads: true,
         ...(options.smallModel ? { smallModel: options.smallModel } : {}),
         // A model on the host's own machine (an Ollama model) sends nothing while it loads, reads its prompt or thinks (the
         // route holds its thinking to redact it whole): the host has the CLI wait longer on it (streamIdleMs), never
         // dropping the stream at 5 minutes to ask again without one. Any other route keeps the CLI's own limit.
         ...(options.streamIdleMs ? { streamIdleMs: options.streamIdleMs } : {}),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
+        ...(spec.systemEachClaim ? { systemSnapshot: false } : {}),
         ...(provider ? { credential: async () => provider.credential(), gatewayUrl: provider.origin } : { login: { at: login!, models: io.models } }),
         executable,
         sdk,
@@ -535,8 +606,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         running = (async () => {
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose final answer the model cut at its output limit, the CLI's recovery of it spent, says so on its
-          // turn_end: stopReason "length", with the output tokens its result reports.
-          let stop: { stopReason?: "length"; outputTokens?: number } = {};
+          // turn_end: stopReason "length", with the output tokens its result reports, and the cap's figures when the run's
+          // cap limited that answer's output.
+          let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
+          capCuts.reset();
           for (let attempt = 0; !outcome; attempt += 1) {
             const current = drive;
             try {
@@ -544,8 +617,11 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               // A steer written as the drive's inbox closed (the turn was ending) is pending, and no turn of the drive
               // sends it: the turn goes on with it, as the harness's own steer placed while a turn ends does.
               while (!current.signal.aborted && pendingSubmissions(current.state()).length > 0) await harness.drive(current);
-              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown } | undefined;
-              if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}) };
+              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
+              if (ended?.stopReason === "length") {
+                const capCut = capCutOf(ended.capCut);
+                stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCut ? { capCut } : {}) };
+              }
               outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
             } catch (error) {
               // Stopped by the session or its host: interrupted. Halted by anything else (a spend cap, the mirror, a refused

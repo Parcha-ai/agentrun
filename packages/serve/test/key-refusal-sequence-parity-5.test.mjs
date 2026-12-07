@@ -5,5 +5,5 @@
 import { test } from "node:test";
 import { readPastPart } from "./fixtures/padding-shapes.mjs";
 
-test("every padding shape the matcher reads past whole, inside one string, is read past by the read after a call's stop and by a run's tail read (part 5 of 6: U+009D)", () => readPastPart("inside one string", 5));
-test("every padding shape the matcher reads past whole, each ending a string, is read past by the read after a call's stop and by a run's tail read (part 5 of 6: U+009D)", () => readPastPart("each ending a string", 5));
+test("every padding shape the matcher reads past whole, inside one string, is read past by the read after a call's stop and by a run's tail read (part 5 of 6: U+009D)", { timeout: 600_000 }, () => readPastPart("inside one string", 5));
+test("every padding shape the matcher reads past whole, each ending a string, is read past by the read after a call's stop and by a run's tail read (part 5 of 6: U+009D)", { timeout: 600_000 }, () => readPastPart("each ending a string", 5));

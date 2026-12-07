@@ -73,12 +73,12 @@ async function until(check, what, ms = 5_000) {
 }
 
 /** A recording of `kind` into a fresh recordings folder, its timeline's lines and operator's lines kept. */
-function recording({ ffmpeg, kind = "desktop", limits, folder } = {}) {
+function recording({ ffmpeg, kind = "desktop", limits, folder, keep } = {}) {
   const tv = screen();
   const lines = [];
   const logged = [];
   const at = folder ?? join(scratch(), "recordings");
-  const recorder = startRecording({ watch: tv.watch, folder: at, tag: "c1", kind, say: (words) => void lines.push(words), ffmpeg, ...(limits ? { limits } : {}), log: (line) => void logged.push(line) });
+  const recorder = startRecording({ watch: tv.watch, folder: at, tag: "c1", kind, say: (words) => void lines.push(words), ffmpeg, ...(limits ? { limits } : {}), ...(keep ? { keep } : {}), log: (line) => void logged.push(line) });
   recorders.push(recorder);
   return { tv, lines, logged, folder: at, recorder };
 }
@@ -303,11 +303,16 @@ test("playback: real frames through this machine's ffmpeg make an H.264 file ffp
   // A phone's frames: PNG first, then JPEG, 1920x1080 (fitted to 1280x720).
   const { tv, recorder, folder } = recording({ kind: "phone" });
   await until(() => tv.watches.length === 1, "the recorder's watch");
-  for (const [format, file] of [["png", "frame.png"], ["jpeg", "frame.jpg"]]) {
+  for (const [format, file, part] of [["png", "frame.png", "recordings/c1.mp4"], ["jpeg", "frame.jpg", "recordings/c1-2.mp4"]]) {
     const bytes = readFileSync(new URL(`../docker/${file}`, import.meta.url));
     for (let i = 1; i <= 8; i += 1) {
+      const written = recorder.facts().written;
       tv.show(frame(format, bytes, 1920, 1080));
-      await sleep(120);
+      // The first JPEG waits for the PNG encoder to finish before it can be written.
+      await until(() => {
+        const facts = recorder.facts();
+        return facts.files.at(-1) === part && facts.written > written;
+      }, `frame ${i} written to ${part}`, RECORDING_LIMITS.settleMs + 5_000);
     }
   }
   await recorder.stop("ended");
@@ -321,4 +326,149 @@ test("playback: real frames through this machine's ffmpeg make an H.264 file ffp
     assert.ok(Number(stream.nb_read_frames) > 0, `${name}: ${stream.nb_read_frames} frames`);
     assert.ok(Number(probed.format.duration) > 0, `${name}: ${probed.format.duration} s`);
   }
+});
+
+/** The run's disk as the recorder keeps files on it (RecordInput.keep, Mode 2): `there`, what is on it, by name; each keep
+ *  takes the file's bytes and removes it here, as recordings-disk.ts does, or fails with `fails` when set. */
+function disk(there = {}) {
+  const kept = [];
+  const one = {
+    there: new Map(Object.entries(there)),
+    kept,
+    fails: undefined,
+    listed: async () => {
+      if (one.listFails) throw new Error(one.listFails);
+      return [...one.there].map(([name, bytes]) => ({ name, bytes }));
+    },
+    bytes: () => [...one.there.values()].reduce((sum, bytes) => sum + bytes, 0),
+    keep: async (name, path) => {
+      if (one.fails) throw new Error(one.fails);
+      const bytes = readFileSync(path);
+      kept.push({ name, path, bytes });
+      one.there.set(name, bytes.length);
+      rmSync(path);
+    },
+  };
+  return one;
+}
+
+test("Mode 2: a finished file goes to the run's disk and leaves this machine; kept() resolves once it is there", async () => {
+  const dir = scratch();
+  const runDisk = disk();
+  const { tv, recorder, folder, lines } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1, 2, 3]));
+  await until(() => recorder.facts().written === 1, "the frame written");
+  assert.deepEqual(runDisk.kept, [], "nothing goes while the file is being written");
+  await recorder.stop("released");
+  await recorder.kept();
+  assert.equal(runDisk.kept.length, 1, "kept once kept() resolves");
+  assert.equal(runDisk.kept[0].name, "c1.mp4");
+  assert.equal(runDisk.kept[0].path, join(folder, "c1.mp4"));
+  assert.deepEqual([...runDisk.kept[0].bytes], [1, 2, 3, 1, 2, 3], "the whole file, the newest frame written once more at the stop");
+  assert.deepEqual(readdirSync(folder), [], "and not on this machine any more");
+  assert.deepEqual(recorder.facts().files, ["recordings/c1.mp4"]);
+  assert.deepEqual(lines, ["Recording the desktop's screen into recordings/c1.mp4."]);
+});
+
+test("Mode 2: a change of format keeps the file before it at once, and the recording goes on in the next", async () => {
+  const dir = scratch();
+  const runDisk = disk();
+  const { tv, recorder } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), kind: "phone", keep: runDisk });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("png", [1]));
+  await until(() => recorder.facts().written === 1, "the PNG frame written");
+  await sleep(120);
+  tv.show(frame("jpeg", [2]));
+  await until(() => runDisk.kept.length === 1, "the PNG file kept");
+  assert.equal(runDisk.kept[0].name, "c1.mp4");
+  await until(() => recorder.facts().written === 2, "the JPEG frame written");
+  await recorder.stop("ended");
+  await recorder.kept();
+  assert.deepEqual(runDisk.kept.map((one) => one.name), ["c1.mp4", "c1-2.mp4"]);
+});
+
+test("Mode 2: names already on the run's disk are taken, and their bytes count toward the cap", async () => {
+  const dir = scratch();
+  // A park's file, kept by another runner: this one's first file is the next name.
+  const runDisk = disk({ "c1.mp4": 100 });
+  const { tv, recorder } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().files.length === 1, "the file");
+  assert.deepEqual(recorder.facts().files, ["recordings/c1-2.mp4"], "c1.mp4 on the disk is never replaced");
+  await recorder.stop("ended");
+  await recorder.kept();
+  assert.deepEqual(runDisk.kept.map((one) => one.name), ["c1-2.mp4"]);
+
+  const argsAt = join(dir, "capped.json");
+  const full = recording({ ffmpeg: program(dir, COPY(argsAt)), keep: disk({ "c1.mp4": 5_000 }), limits: { maxBytes: 4_096 } });
+  await until(() => full.tv.watches.length === 1, "the recorder's watch");
+  full.tv.show(frame("jpeg", [1]));
+  await until(() => full.recorder.facts().ended, "the cap");
+  assert.deepEqual(full.lines, ["The recording of the desktop stopped: it reached its cap of 4096 bytes."]);
+  assert.equal(existsSync(argsAt), false, "no ffmpeg started");
+});
+
+test("Mode 2: a file that can't be put on the run's disk stays on this machine, said on the timeline and in the log", async () => {
+  const dir = scratch();
+  const runDisk = disk();
+  runDisk.fails = "the disk answered 503";
+  const { tv, recorder, folder, lines, logged } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().written === 1, "the frame written");
+  await recorder.stop("ended");
+  await recorder.kept();
+  assert.equal(lines.at(-1), "recordings/c1.mp4 could not be saved to the run's disk, so only this runner has it: the disk answered 503");
+  assert.ok(logged.includes("recordings/c1.mp4 was not put on the run's disk: the disk answered 503"));
+  assert.deepEqual(readdirSync(folder), ["c1.mp4"], "the file stays here");
+});
+
+test("Mode 2: the stop does not wait for the upload, so the computer goes at once; kept() does", async () => {
+  const dir = scratch();
+  let land;
+  const landed = new Promise((resolve) => (land = resolve));
+  const runDisk = { listed: async () => [], keep: async () => landed, bytes: () => 0 };
+  const { tv, recorder } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().written === 1, "the frame written");
+  await recorder.stop("released");
+  let settled = false;
+  const kept = recorder.kept().then(() => void (settled = true));
+  await sleep(50);
+  assert.equal(settled, false, "kept() waits for the upload");
+  land();
+  await kept;
+});
+
+test("Mode 2: names on the run's disk that can't be read stop the recording, so no file is put over one there", async () => {
+  const dir = scratch();
+  const argsAt = join(dir, "args.json");
+  const runDisk = disk({ "c1.mp4": 100 });
+  runDisk.listFails = "the disk answered 503";
+  const { tv, recorder, lines, logged } = recording({ ffmpeg: program(dir, COPY(argsAt)), keep: runDisk });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().ended, "the end");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: the run's disk did not answer, so the names already saved there could not be checked."]);
+  assert.ok(logged.includes("the run's kept recordings could not be listed: the disk answered 503"));
+  assert.equal(existsSync(argsAt), false, "no ffmpeg started");
+  await recorder.kept();
+  assert.deepEqual(runDisk.kept, []);
+});
+
+test("Mode 2: the cap counts the files the claim's other recordings keep while this one records (a browser's sessions at once)", async () => {
+  const dir = scratch();
+  const runDisk = disk();
+  const { tv, recorder, lines } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk, limits: { maxBytes: 4_096, checkMs: 50 } });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().files.length === 1, "the file");
+  // Another session's recording, on the same keep, puts its file on the disk and removes it from this machine.
+  runDisk.there.set("other-session.mp4", 5_000);
+  await until(() => recorder.facts().ended, "the cap");
+  assert.equal(lines.at(-1), "The recording of the desktop stopped: it reached its cap of 4096 bytes. recordings/c1.mp4 keeps what was recorded until then.");
+  await recorder.kept();
 });

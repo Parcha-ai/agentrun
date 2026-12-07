@@ -19,7 +19,7 @@ test('learning requires credentials for its selected model, not any saved API ke
   const direct = { OPENAI_API_KEY: 'fake-test-key' };
   const ready = await learningModelOf(direct, sdk());
   assert.equal(ready.ready, true);
-  assert.equal(ready.model, 'openai/gpt-6.1-sol');
+  assert.equal(ready.model, 'openai/gpt-6.1-terra');
   const wrongProvider = await learningModelOf(direct, sdk('anthropic/claude-sonnet-5-5'));
   assert.equal(wrongProvider.ready, false);
   assert.equal(wrongProvider.needs, 'key');
@@ -36,7 +36,7 @@ test('learning requires credentials for its selected model, not any saved API ke
   assert.match(wrongWire.reason, /Anthropic models/);
   const router = await learningModelOf({ OPENROUTER_API_KEY: 'fake-test-key' }, sdk());
   assert.equal(router.ready, true);
-  assert.equal(router.model, 'openrouter/openai/gpt-6.1-sol');
+  assert.equal(router.model, 'openrouter/openai/gpt-6.1-terra');
 });
 
 test('gateway key and model are both required for background compilation', async () => {
@@ -155,7 +155,7 @@ test('agent learning and default readiness refresh when the matching model key i
   assert.equal(start.status, 409);
   assert.equal((await server.api('PUT', '/settings/tool-keys/openai', { values: { OPENAI_API_KEY: 'fake-test-key' } })).status, 204);
   assert.equal((await read()).ready, true);
-  assert.equal((await read()).model, 'openai/gpt-6.1-sol');
+  assert.equal((await read()).model, 'openai/gpt-6.1-terra');
   assert.equal((await server.api('GET', '/capabilities')).body.learning_model.ready, true);
   const admission = { runtime: 'eve', input: 'Check status.', instructions: 'Answer normally.' };
   const admitted = await server.api('POST', `/agents/${id}/sdk-runs`, admission, { 'Idempotency-Key': 'recover-after-settings-change' });

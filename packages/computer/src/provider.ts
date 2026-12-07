@@ -1,4 +1,5 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
+import type { ArchilTakeOver } from "./mount-archil.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
@@ -94,6 +95,12 @@ export interface GpuCapability {
 	region?: string;
 	/** The size a GPU computer gets for each GPU (the vendor's defaults). */
 	perGpu?: { cpus: number; memoryMb: number; diskMb: number };
+	/**
+	 * The images a GPU computer starts from, where the provider makes them from these alone and its check() refuses any
+	 * other with GPUs (Daytona: its GPU snapshot, or its default). Absent: any image the configuration takes. The router
+	 * reads it (route.ts offerRefusal), so it never offers GPUs from an image the provider would refuse.
+	 */
+	images?: string[];
 	/** The mount kinds a GPU computer takes, where fewer than capabilities().mount: a synced folder, which needs no FUSE. */
 	mounts?: MountKind[];
 	/**
@@ -156,6 +163,9 @@ export interface AllowCapability {
  */
 export type DaemonMode = "pid1" | "child" | "none";
 
+/** What keeps a computer's programs apart (capabilities().isolation); descriptor.ts ISOLATIONS lists them, weakest first. */
+export type Isolation = "host" | "container" | "gvisor" | "microvm" | "vm" | "machine";
+
 export interface ComputerCapabilities {
 	/** What the computer is: the shape its tools take. With daemon, it sets which groups are Core. */
 	kind: ComputerKind;
@@ -175,7 +185,7 @@ export interface ComputerCapabilities {
 	 * What keeps the computer's programs apart from everything else. host: they are processes of the machine the
 	 * provider runs on, as its user (the local browser's Chrome, held only by Chrome's own sandbox and its egress proxy).
 	 */
-	isolation: "container" | "gvisor" | "microvm" | "vm" | "machine" | "host";
+	isolation: Isolation;
 	os: ComputerOs;
 	/**
 	 * With release "stop": true when a stop ends in deletion, so release(ref, "stop") leaves no computer, listed or
@@ -194,6 +204,12 @@ export interface ComputerCapabilities {
 	 * declare it refuses release(ref, "stop") in words and leaves the computer as it was.
 	 */
 	release: Array<"stop" | "delete">;
+	/**
+	 * "pause": its release(ref, "stop") parks the computer with its memory (a run's park), so its processes are there
+	 * when attach brings it back, which resumes it; one stopped otherwise (by its vendor) is not resumed, and attach
+	 * answers it gone, so a run's claim replaces it. Absent: a stop, where release takes one, keeps no process.
+	 */
+	parks?: "pause";
 	/** The kinds of spec.mount this provider takes: bind (a host folder), archil (a folder of an Archil disk). Absent: none. */
 	mount?: MountKind[];
 	/**
@@ -393,6 +409,13 @@ export interface ComputerResources {
 export interface CreatedComputer extends ComputerRef {
 	notes?: ReadBackNotes;
 	resources?: ComputerResources;
+	/**
+	 * Network none's tripwire, where the provider proved network none from inside before create answered and tries the
+	 * outside addresses after (the hosted providers, README "Network none, read from inside"): settled ok once none of them
+	 * answered; failed, in words, once one answered or the probe ended in no report, the computer deleted by then. A caller
+	 * holds every answer of the computer's until it settles, and ends its use of the computer on a failure.
+	 */
+	tripwire?: Promise<Result<void>>;
 }
 
 /** A computer attach found: its ref, and the spec read back from it, so a caller sees what it attached to (root, open). */
@@ -440,10 +463,32 @@ export interface KeyChoice {
  * create's context: requestId is the caller's id of this request, not of the computer (serve passes the run's claim; a
  * conformance run one per create). Required, with no generated fallback. Every provider names the computer from it
  * (computerNameFor), so a retry of the same request (a timeout, a crash between the vendor's answer and ours) finds
- * the computer the first one made instead of making a second; one that ended is refused as exists.
+ * the computer the first one made instead of making a second; one that ended is refused as exists. `mark`: told each of
+ * the create's own steps as it ends (CreateMark).
  */
 export interface CreateContext extends CallContext {
 	requestId: string;
+	mark?: CreateMark;
+	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
+	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
+	archilTakeOver?: ArchilTakeOver;
+}
+
+/**
+ * A create's step marks, the caller's: told once per step as it ends, with its name (stable, dotted, lowercase: list,
+ * create, running, upload, install, mount, init, hello, inside, listed, ...) and its length in ms. Steps alone: no
+ * value of the step (an id, a key, an output) is told. Told synchronously; a mark that throws is ignored.
+ */
+export type CreateMark = (step: string, ms: number) => void;
+
+/** `mark`'s step `step`, begun at `startedAt` (performance.now()), told as ended now; none told without a mark. */
+export function marked(mark: CreateMark | undefined, step: string, startedAt: number): void {
+	if (mark === undefined) return;
+	try {
+		mark(step, performance.now() - startedAt);
+	} catch {
+		// A caller's mark is never the create's failure.
+	}
 }
 
 /** A request id's most characters: it is hashed into the name, never sent. */
@@ -550,8 +595,11 @@ export interface ComputerProvider {
 	 * labels (the computer's spec labels it carries) `mine` answers true for is removed: a host shared by several callers
 	 * has each remove its own alone. `mine` is asked before the provider reads the leftover's computer, so a caller whose
 	 * answer says no create of its own is under way makes that read the last word.
+	 * With `claimsBelow` (`labels` then name one run, RUN_LABEL), a leftover of that run whose epoch label reads below it
+	 * is an ended claim's (releaseOlder: a later claim holds the run, or the run is over), with no create of it under way:
+	 * removed whatever its age. One whose computer is there is never removed, with it or without.
 	 */
-	sweepLeftovers?(context: { labels: Record<string, string>; now: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean> }): Promise<Result<string[]>>;
+	sweepLeftovers?(context: { labels: Record<string, string>; now: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean>; claimsBelow?: number }): Promise<Result<string[]>>;
 	/**
 	 * One account-level read with the provider's keys (a list by label, the vendor's whoami) that never creates a
 	 * computer, so it never spends: Settings' "test connection". ok with words on what it read, or the error: unauthorized

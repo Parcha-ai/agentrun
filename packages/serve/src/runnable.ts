@@ -14,12 +14,12 @@ import { llmTiers, MODEL_NODES, type ModelNeeds, type ModelRef, nodeTiers, type 
 import type { BoxOffer } from "./place-offers.js";
 import { noExecWords } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
-import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, NODE_TOOLS, shellTools, toolOf, workflowTools } from "./tools.js";
-import { DENIED, isUnavailable, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, shellTools, toolOf, workflowTools } from "./tools.js";
+import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
-import { keyNeeded } from "./key-words.js";
+import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { MONID_KEY_ENV } from "./monid.js";
 import { mcpHeaderProblem } from "./mcp-gateway.js";
 import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
@@ -39,15 +39,14 @@ export type RevisionShape =
   | { kind: "workflow"; workflow: unknown; tools?: readonly string[]; harness?: string; place?: { mode: string; box?: string }; unnamed?: true; toolSettings?: ToolSettingsMap; approvals?: "never" };
 
 /** One thing that keeps a revision from running here. `host`: a setting of this host could fix it. `tool` (one it does
- *  not bind), `missing` (a bound tool's unset variables), `adapter`, `decision` (a decision provider's unset key), `codeNodes`
- *  (code nodes this server does not run), `shell` (a shell or executor call), `tier`, `harness`, `box` (the place's,
+ *  not bind), `missing` (a bound tool's unset variables), `adapter`, `decision` (a decision provider's unset key), `shell` (a shell or executor call), `tier`, `harness`, `box` (the place's,
  *  which this server does not have) and `denied` (a tool a workflow's call node calls that is set to deny) name it for a
  *  run's 409 details; `notGrantable` a tool no setup makes grantable (a known MCP meta tool, mcp-meta.ts), with why.
  *  `short`: a save's cap below what its model needs for one more step and an answer, a warning alone (cap-short.ts).
  *  `model`: an agentic revision's model is the blocker (no key for it, its harness refusing it or unavailable here for
  *  want of a model key alone, no price under a cap): a held run's create defers it to the run's start (server.ts
  *  runnable, computer-held.ts). */
-export type Blocker = InputIssue & { host: boolean; tool?: string; notGrantable?: { tool: string; reason: string }; missing?: { tool: string; vars: string[] }; adapter?: string; decision?: { provider: string; needs: string[] }; codeNodes?: true; shell?: true; tier?: string; harness?: string; box?: string; denied?: string; asks?: string; unpriced?: true; short?: true; model?: true };
+export type Blocker = InputIssue & { host: boolean; tool?: string; notGrantable?: { tool: string; reason: string }; missing?: { tool: string; vars: string[] }; adapter?: string; decision?: { provider: string; needs: string[] }; shell?: true; tier?: string; harness?: string; box?: string; denied?: string; asks?: string; unpriced?: true; short?: true; model?: true };
 
 /**
  * The model `harness` runs an agentic revision on here: `ref`, its own `provider/model-id`, or with none this host's
@@ -93,10 +92,6 @@ export const NOT_SET_UP = "not_set_up_here";
 /** How a capped run on a model with no price is made to run: the price, where AgentRun starts, or no cap. */
 const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead tokens) where AgentRun starts, or run without a spend cap.";
 
-/** Set to 1 (`--allow-code-nodes`), this server runs workflows' `code` nodes: in the run's process, through the DSL's
- *  `new Function` transform, which is no sandbox. Off by default. */
-export const CODE_NODES_ENV = "AGENTRUN_SERVE_CODE_NODES";
-
 /** The kind of an agentic `revision`'s computer setting when every tool that computer serves is set to deny under the
  *  server's tool `settings` (tool-gate.ts computerDenied), with its shell where `shellOf` puts it: a run of it never
  *  starts that computer (computer-for-claim.ts), so blockersOf asks nothing of it, and a save warns (server.ts saveable).
@@ -123,12 +118,12 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
    *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. */
   const unavailable = (field: string, tools: readonly string[], tool: string) => {
     const resolved = planeFor(env, { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(revision.toolSettings ? { overrides: revision.toolSettings } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
-    if (isUnavailable(resolved) && resolved !== DENIED) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${whyUnavailable(resolved)}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : {}) });
+    if (isUnavailable(resolved) && resolved !== DENIED) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${whyUnavailable(resolved)}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}) });
   };
   /** A bound tool whose variables this host does not set: a warning at save, a 409 at a run. */
   const unset = (field: string, tool: string) => {
     const vars = missingEnv(toolOf(tool)!, env);
-    if (vars.length) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${keyNeeded(vars)}.`, host: true, missing: { tool, vars } });
+    if (vars.length) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${needsWords(toolOf(tool), vars)}.`, host: true, missing: { tool, vars } });
   };
   const harness = revision.harness ?? DEFAULT_HARNESS;
   const offer = (offers ?? (await harnessOffers(env))).find((h) => h.id === harness);
@@ -215,10 +210,12 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const offered: [string, Record<string, unknown>][] = isMonid
       ? Object.entries(monid ?? {}).filter(([endpoint]) => permissionKeys(endpoint).includes(tool)).map(([endpoint, { input }]) => [endpoint, input])
       : listedTool?.inputSchema ? [[tool, listedTool.inputSchema]] : [];
-    for (const [name, schema] of offered) {
-      const dropped = schemaProblems?.(wireName(name), schema)[0];
-      if (dropped) return refused(droppedWords(name, harness, dropped));
-    }
+    // Every offered endpoint the harness refuses, each with every shape it drops: one save shows all of them.
+    const dropped = offered.flatMap(([name, schema]) => {
+      const problems = schemaProblems?.(wireName(name), schema) ?? [];
+      return problems.length ? [droppedWords(name, harness, problems)] : [];
+    });
+    if (dropped.length) return refused([...dropped.slice(0, 5), ...(dropped.length > 5 ? [`${dropped.length - 5} more of its endpoints are refused too.`] : [])].join(" "));
     // After the harness's check: a pin carried with the key gone is still held to the harness it would run on.
     if (isMonid && !env[MONID_KEY_ENV]?.trim()) return { field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${keyNeeded([MONID_KEY_ENV])}.`, host: true, missing: { tool, vars: [MONID_KEY_ENV] } };
     if (!named) return undefined;
@@ -311,15 +308,17 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     }
     out.push({ field: "definition.workflow", reason: "not_an_option", message: `${runs}; this workflow also needs ${adapter}.`, host: false, adapter });
   }
-  // `code` nodes run here (the DSL's pure transform) when the server allows them; a call through a shell or the executor never does.
+  // `code` nodes run here, each in an engine of its own (runner/code-wasm.ts); a call through a shell or the executor
+  // never does.
   const shells = nodes.some((node) => node.node === "call" && (node.via === "shell" || node.via === "executor"));
   if (requires.executableCode && shells) out.push({ field: "definition.workflow", reason: "not_an_option", message: `${runs}, code nodes and calls via tool; this workflow also calls a shell or the executor.`, host: false, shell: true });
-  else if (requires.executableCode && env[CODE_NODES_ENV] !== "1") out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This server runs no code nodes: start it with --allow-code-nodes (or ${CODE_NODES_ENV}=1) to run this workflow's.`, host: true, codeNodes: true });
   const named = workflowTools(nodes);
   for (const tool of named.nodes) {
-    // A catalog tool is said once, by catalogGrant above.
+    // A catalog tool is said once, by catalogGrant above. A tool the runner does not bind for a node is refused here in the
+    // claim's reason where it is one of the run's workspace or computer (runner/workflow-spec.ts nodeToolUnboundText), so
+    // a revision the claim would refuse is never saved.
     if (isCatalogName(tool)) continue;
-    if (!allows(NODE_TOOLS, tool)) out.push({ field: "definition.workflow", reason: "not_an_option", message: `A workflow's model nodes get the tools ${NODE_TOOLS.join(", ")} here; this workflow also names ${tool}.`, host: false, tool });
+    if (!allows(NODE_TOOLS, tool)) out.push({ field: "definition.workflow", reason: "not_an_option", message: toolOf(tool)?.workspaceOrComputer ? `${nodeToolUnbound(tool)}; a workflow's model nodes take ${NODE_TOOLS.join(", ")} here.` : `A workflow's model nodes get the tools ${NODE_TOOLS.join(", ")} here; this workflow also names ${tool}.`, host: false, tool });
   }
   for (const tool of named.calls) {
     if (isCatalogName(tool)) continue;
@@ -349,7 +348,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const onTier = (tier: Tier) => nodes.filter((node) => (modelNode(node) && tierOf(node.tier) === tier)
       || (node.node === "call" && node.tool === "llm" && tierOf((node.args as { tier?: unknown } | undefined)?.tier) === tier)).map((node) => String(node.label));
     const unpriced = new Map<string, string[]>();
-    for (const tier of tiers) for (const id of await unpricedModels(env, undefined, [tier], harness)) unpriced.set(id, [...new Set([...(unpriced.get(id) ?? []), ...onTier(tier)])]);
+    for (const tier of tiers) for (const id of await unpricedModels(env, undefined, [tier])) unpriced.set(id, [...new Set([...(unpriced.get(id) ?? []), ...onTier(tier)])]);
     for (const [id, labels] of unpriced) {
       out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `The model ${id} has no price here, so a run's spend cap cannot be kept on it. This workflow's ${labels.length === 1 ? "node" : "nodes"} ${labels.join(", ")} ${labels.length === 1 ? "runs" : "run"} on it.`, fix: PRICE_FIX, host: true, unpriced: true });
     }

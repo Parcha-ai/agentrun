@@ -9,7 +9,8 @@ export { type CallOptions, DaemonClient, type DaemonStream, findNodes, refusedSt
 export { type ActionFailure, type CheckActionsOptions, checkActions, isKey } from "./actions.js";
 export { pullTar, pullTarStream, pushTar, readFile, writeFile, type PulledTar } from "./files.js";
 export { type FolderMeta, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncCounts, type SyncSink } from "./sync-folder.js";
-export { type TarEntry, TarReader, tarEntry, tarOf, tarStream, untar, untarStream } from "./tar.js";
+export { ByteBudget, type Release, SYNC_BUDGET_BYTES, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
+export { type TarEntry, TarReader, tarEntry, type WholeTarEntry, tarOf, tarStream, untar, untarPieces, untarStream } from "./tar.js";
 export { listProcesses, readAll, type ReadAllResult } from "./processes.js";
 export {
 	type ActionMapper,
@@ -77,8 +78,11 @@ export {
 	archilRefusals,
 	archilRelease,
 	archilSync,
+	type ArchilTakeOver,
 	claimEpoch,
 	helperSha256,
+	VIEW as ARCHIL_VIEW,
+	WORKSPACE_VIEW,
 	MOUNT_LABEL,
 	mountDrift,
 	mountWords,
@@ -88,6 +92,7 @@ export {
 	recordedFolder,
 	recordedMount,
 	SYNC_LABELS,
+	type SyncAsked,
 	syncingClient,
 } from "./mount-archil.js";
 export {
@@ -134,7 +139,7 @@ export {
 	type ProviderOptions,
 	providers,
 } from "./providers.js";
-export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, type HostCommand, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
+export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
 export {
 	AGENT37,
 	AGENT37_BASE_TEMPLATE,
@@ -169,16 +174,21 @@ export type { PhoneLedger, PhoneLedgerEntry } from "./phone-harness.js";
 export {
 	configurationOf,
 	entryOf,
+	imageChoicesOf,
 	imagesOf,
 	type KindCapabilities,
 	kindOf,
 	kindServed,
 	type ProviderEntry,
 	PROVIDERS,
+	selectingImage,
 	serves,
 	servingRefusals,
+	startingImage,
 	type TestConnection,
 	type TestConnectionOptions,
 } from "./kinds.js";
 export { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
+export { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSkip } from "./route.js";
+export { ROUTE_TABLE } from "./route-table.js";
 export * from "./conformance/index.js";

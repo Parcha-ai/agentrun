@@ -17,7 +17,9 @@ export const PARALLEL_EXTRACT_USD = 0.001;
  *  for a request that can be sent smaller to fit a cap (a Firecrawl scrape, its PDF pages capped): the least it can be
  *  sent at and why; a cap that does not hold `usd` but holds that may hold what it has left, and the request is then
  *  sent at no more than that buys (Pay). */
-export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string } };
+/** `unpriced`: the request has no price here (keyed.ts), so it is handed over at $0; its Pay sends it only when the host
+ *  pays its provider itself, and refuses it unsent otherwise (unpricedRefusal). */
+export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string }; unpriced?: true };
 
 /** In whole millionths of a dollar, so a sum of prices is the price. */
 const usd = (dollars: number) => Math.round(dollars * 1e6) / 1e6;
@@ -215,15 +217,26 @@ export function firecrawlChargeOf(fee: Fee, path: string, json: unknown, status 
   return { usd: charged, basis: `Firecrawl reported ${plural(reported)} (hold ${plural(hold)}), at the key's plan price` };
 }
 
-/** The words a Pay's `charged` carries for the receipt's line (chargedSaying): what a request was charged, and why. */
-const chargedWords = new WeakMap<() => number, () => string | undefined>();
-/** `charged`, carrying `said`, the receipt's words for its charge (undefined until there is one). */
-export const chargedSaying = (charged: () => number, said: () => string | undefined): (() => number) => {
-  chargedWords.set(charged, said);
-  return charged;
-};
-/** The receipt's words `charged` carries (chargedSaying), if any. */
-export const chargedSaid = (charged: (() => number) | undefined): string | undefined => (charged ? chargedWords.get(charged)?.() : undefined);
+/** Where a Firecrawl request on the run owner's own key is paid: Firecrawl bills that account, never the workspace. */
+export const OWNER_PAID = "paid on the run owner's Firecrawl account";
+
+/** The fee of a request to Firecrawl's `path` with `body` on the run owner's own key (WebConfig.ownerPaid): $0, booked
+ *  `by` firecrawl, its basis naming what Firecrawl's most for it would be in credits; no `least`, so no cap fits it
+ *  smaller. Undefined where firecrawlFeeOf is: an endpoint or proxy priced nowhere here is still never sent. */
+export function firecrawlOwnerFeeOf(path: string, body: unknown): Fee | undefined {
+  const fee = firecrawlFeeOf(path, body);
+  if (!fee) return undefined;
+  const credits = Math.round(fee.usd / FIRECRAWL_CREDIT_USD);
+  return { name: fee.name, by: "firecrawl", usd: 0, basis: `${OWNER_PAID}: up to ${credits} credit${credits === 1 ? "" : "s"}` };
+}
+
+/** What an answer to `path` on the run owner's own key is charged: $0, saying the credits Firecrawl reported (none
+ *  where it reported no count) and that they are paid on the run owner's Firecrawl account. */
+export function firecrawlOwnerChargeOf(_fee: Fee, path: string, json: unknown, status = 200): { usd: number; basis: string } {
+  const reported = firecrawlCreditsOf(path, json);
+  const said = reported === undefined ? `Firecrawl answered ${status} and reported no credit count` : `Firecrawl reported ${reported} credit${reported === 1 ? "" : "s"}`;
+  return { usd: 0, basis: `${said}, ${OWNER_PAID}` };
+}
 
 /** A paid request that was not sent: the run's cap refused it, or it has no price here. Its message says why, in the
  *  cap's words. */
@@ -231,25 +244,109 @@ export class PaidRefused extends Error {
   override readonly name = "PaidRefused";
 }
 
-/** How a paid request is sent: `send` once the run's cap admits `fee`, or a throw of PaidRefused when it does not.
- *  `send` is told what the cap held, `fee.usd` or, for a fee with a `least`, less (what the cap had left); it sends no
- *  more than that buys, and its charge is never above it.
- *  `charged`, from a caller that learns what the request cost once it is answered (decisionPay: the cost a decision's
- *  provider reported), is what the cap settles a billed answer at, never above `fee.usd`; without it, the cap settles
- *  at `fee.usd`. `settled`, from a caller whose line must say what the cap booked (decisionPay), is told whether the
- *  settle of an answered request was written (true) or failed, its hold standing (false); a Pay with no cap never
- *  calls it. */
-export type Pay = (fee: Fee, send: (heldUsd?: number) => Promise<Response>, charged?: () => number, settled?: (booked: boolean) => void) => Promise<Response>;
-/** No cap: the request is sent as it is. */
-export const unmetered: Pay = (_fee, send) => send();
+/** What a paid request's send says of it, for its Pay to settle it on: answered, with `billed` whether its provider
+ *  may bill the answer (a keyed provider's status, billedStatus; every decision answered) and, where its provider said
+ *  what it cost, `cost`, that figure and the receipt's words for it; for an answer its provider does not bill, `why`,
+ *  the receipt's words for that (keyed.ts: the status it answered); or `unbilled`, never billed, and why: it never left
+ *  this process (keyed.ts unsentWhy, or a hold that buys none of it), or its decision provider refused it unbilled. A
+ *  send that failed after its request may have left throws. */
+export type Sent = { billed: boolean; cost?: { usd: number; basis: string }; why?: string } | { unbilled: string };
 
-/** What a paid request's send gives its Pay when the request never left this process (keyed.ts paidSend): a 400, which
- *  a cap settles at $0 (a 4xx is booked at nothing), marked with why, so the receipt's line for it says so (unsentOf). */
-const unsentAnswers = new WeakMap<Response, string>();
-export const unsentAnswer = (why: string): Response => {
-  const answer = new Response(null, { status: 400 });
-  unsentAnswers.set(answer, why);
-  return answer;
+/** What the cap did with a paid request it sent: `unsent`, settled at $0, never billed, and why (Sent's `unbilled`);
+ *  `billed`, settled at `usd`, what it may have charged ($0 for an answer its provider bills nothing), with `basis`, the
+ *  receipt's words for it, where its provider said what it cost; `held`, its settle not written, so its hold, `usd`,
+ *  stands. A request whose send threw has no charge: its Pay throws, as the send did, its hold standing. */
+export type Charge = { kind: "unsent"; why: string } | { kind: "billed"; usd: number; basis?: string } | { kind: "held"; usd: number };
+
+/** Whether a provider may bill an answer of `status`: a 2xx, a 408 or a 5xx. Another 4xx is billed nothing, and its body
+ *  is not read for a charge. */
+export const billedStatus = (status: number): boolean => (status >= 200 && status < 300) || status === 408 || status >= 500;
+
+/** What a cap that held `heldUsd` settles a request at by what its send said (`sent`): its cost, never above the hold,
+ *  or the hold where it said none, when its provider may bill it; $0 when it may not, or the request was never billed. A
+ *  cost that is not a number of dollars (a provider's estimate gone wrong) is read as none. */
+export function settledUsd(sent: Sent, heldUsd: number): number {
+  if ("unbilled" in sent || !sent.billed) return 0;
+  const usd = sent.cost?.usd;
+  return typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? Math.min(usd, heldUsd) : heldUsd;
+}
+
+/** The Charge of a request held at `heldUsd` whose settle at settledUsd was written. */
+export const settledCharge = (sent: Sent, heldUsd: number): Charge =>
+  "unbilled" in sent ? { kind: "unsent", why: sent.unbilled } : { kind: "billed", usd: settledUsd(sent, heldUsd), ...(sent.billed && sent.cost ? { basis: sent.cost.basis } : {}) };
+
+/** How a paid request is sent: `send` once the run's cap admits `fee`, then settled on what it said (Sent), and what
+ *  the cap did with it (Charge); or a throw of PaidRefused when the cap does not admit it, and then nothing is sent.
+ *  `send` is told what the cap held: `fee.usd`, or, for a fee with a `least`, less (what the cap had left); it sends no
+ *  more than that buys, and its charge is never above it. A send that throws throws, its hold standing. */
+export type Pay = (fee: Fee, send: (heldUsd: number) => Promise<Sent>) => Promise<Charge>;
+/** What a request with no price here (Fee.unpriced) tells the model when its Pay does not send it. */
+export const unpricedRefusal = (name: string): string => `${name} was not sent: it has no price here`;
+/** No cap: the request is sent as it is, held at its price; one with no price here (Fee.unpriced) is refused unsent. */
+export const unmetered: Pay = async (fee, send) => {
+  if (fee.unpriced) throw new PaidRefused(unpricedRefusal(fee.name));
+  return settledCharge(await send(fee.usd), fee.usd);
 };
-/** Why `answer` stands for a request that never left (unsentAnswer); undefined for any answer a provider gave. */
-export const unsentOf = (answer: Response): string | undefined => unsentAnswers.get(answer);
+
+/** Whose words a line speaks in once its request is charged (FeeLedger.pay): a provider's request's ("provider"), or a
+ *  decision's ("decision"), whose line, where the cap's settle failed, also says the charge it would have had. */
+export type FeeVoice = "provider" | "decision";
+
+/** One call's fee lines, its receipt's cost: one a request its Pay sent, in the order they were sent, each at what the
+ *  cap held until its Pay says what it charged, then that (lineOf). Passed to each paid request of the call, never
+ *  ambient; a call reads its lines once (`lines`), so a request charged after it was answered is not on its receipt. */
+export class FeeLedger {
+  readonly #entries: { held: Fee; line?: Fee }[] = [];
+
+  /** `send` at `fee` through `pay`, its line opened when the cap sends it and written with what the cap charged. */
+  async pay(pay: Pay, fee: Fee, send: (heldUsd: number) => Promise<Sent>, voice: FeeVoice = "provider"): Promise<Charge> {
+    let entry: { held: Fee; line?: Fee } | undefined;
+    let sent: Sent | undefined;
+    const charge = await pay(fee, async (heldUsd) => {
+      entry = { held: heldLine(fee, heldUsd) };
+      this.#entries.push(entry);
+      sent = await send(heldUsd);
+      return sent;
+    });
+    if (entry && sent) entry.line = lineOf(entry.held, sent, charge, voice);
+    return charge;
+  }
+
+  /** `lines`, as they stand, after this ledger's own (a step's page guard's, once both have settled). */
+  add(lines: readonly Fee[]): void {
+    for (const line of lines) this.#entries.push({ held: line, line });
+  }
+
+  /** The lines as they stand now: a copy, which a request charged later never changes. */
+  lines(): Fee[] {
+    return this.#entries.map(({ held, line }) => line ?? held);
+  }
+}
+
+/** A request's line while the cap holds it: its fee, or, when the cap held less of it (Fee.least), what the cap held.
+ *  Never the fee's least. */
+function heldLine(fee: Fee, heldUsd: number): Fee {
+  const { least: _least, ...priced } = fee;
+  return heldUsd < fee.usd ? { ...priced, usd: heldUsd, basis: `${fee.basis}, held at the $${heldUsd} the cap had left` } : priced;
+}
+
+/** The line of a request held at `held`, once its Pay says what the cap did (`charge`) with what its send said (`sent`):
+ *  never billed, $0, saying why; an answer its provider does not bill, what the cap booked ($0), saying so and why;
+ *  billed at what its provider said it cost, in its words, never above the hold; billed with no words of its
+ *  provider's, the held line's words at what the cap billed, never above the hold; a settle that failed, the hold, saying so and what the charge would have been. */
+function lineOf(held: Fee, sent: Sent, charge: Charge, voice: FeeVoice): Fee {
+  const unbilled = (why: string) => `not billed (${voice === "decision" ? why : `not sent: ${why}`})`;
+  if (charge.kind === "unsent") return { ...held, usd: 0, basis: unbilled(charge.why) };
+  if (charge.kind === "billed" && "billed" in sent && !sent.billed) {
+    const usd = Math.min(charge.usd, held.usd);
+    return usd === 0 ? { ...held, usd, basis: `not billed (${sent.why ?? "its provider does not bill this answer"})` } : { ...held, usd };
+  }
+  if (charge.kind === "billed") return { ...held, usd: Math.min(charge.usd, held.usd), basis: charge.basis ?? held.basis };
+  const stands = `${held.basis}; its settle failed, so the hold stands`;
+  if (voice === "decision") {
+    const would = "unbilled" in sent ? { usd: 0, basis: unbilled(sent.unbilled) } : (sent.cost ?? held);
+    return { ...held, basis: `${stands}, not $${would.usd} (${would.basis})` };
+  }
+  if ("unbilled" in sent) return { ...held, basis: `${stands}, not $0 (not sent: ${sent.unbilled})` };
+  return sent.billed && sent.cost ? { ...held, basis: `${stands} (${sent.cost.basis})` } : held;
+}

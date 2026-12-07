@@ -8,24 +8,29 @@ import { COMPUTER_KEY_NAMES } from "./computer-keys.js";
 import { providersNamed } from "./decisions.js";
 import { harnessOfBody } from "./harness.js";
 import { BUILTIN_OWN_KEYS, builtinOwns, harnessOf } from "./harness-table.js";
+import { RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { GATEWAY_KEY_ENV, llmTiers, modelKeys, nodeTiers, PROVIDER_KEYS, type Tier, workflowNodes } from "./model.js";
 import { DECISION_KEYS, SECRET_NAMES } from "./secrets.js";
-import { TOOL_FIELDS, TOOL_KEYS, unlocksTool } from "./tool-keys.js";
+import { TOOL_KEYS, unlocksTool } from "./tool-keys.js";
 import { workflowTools } from "./tools.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "./trigger-launch-hook.js";
 import { ARCHIL_API_KEY_ENV } from "./workspace/archil-key.js";
+import { TOKEN_ENV as ONEPASSWORD_TOKEN_ENV } from "./onepassword/vault.js";
 
-/** The computer providers' account keys a run never gets: every computer key (computer-keys.ts COMPUTER_KEY_NAMES) but
- *  a tool key's field (Browserbase's and Kernel's, which a run's `browser` tool takes when its revision binds it). Only
- *  the server's and the runner's computer providers read one, at a claim or a Settings test. */
-const COMPUTER_ACCOUNT_KEYS = COMPUTER_KEY_NAMES.filter((name) => !TOOL_FIELDS.includes(name));
+/** The browser vendors' fields (Browserbase's key and project, Kernel's key: the `tool` rows that unlock `browser`). A run
+ *  is handed none of them: its runner holds them and opens the vendor's browser for it (runner/plane-browser.ts), as it
+ *  opens an agent's browser computer. */
+export const BROWSER_FIELDS: readonly string[] = TOOL_KEYS.filter((row) => row.kind === "tool" && (row.unlocks as readonly string[]).includes("browser")).flatMap((row) => row.fields);
 /** The server's own secrets, which a run never gets: the API token, by name or by value, the seal key the tool keys are
  *  kept under (tool-keys.ts), the store's URL (it may hold the database's password), every computer provider's account
- *  key, a vendor's box's among them, which only the server's and the runner's computer providers use, the Archil account key (archil-key.ts), from which the claim mints each run's own mount
- *  credential, the launch hook's signing secret (trigger-launch-hook.ts), and the Composio account key a Composio MCP
- *  server saved with api_key_env reads (composio-made.ts), which reaches a run only as the MCP header of a Composio
- *  server its revision is granted, sent by the runner. */
-const SERVER_ONLY: ReadonlySet<string> = new Set(["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...COMPUTER_ACCOUNT_KEYS, ARCHIL_API_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, ...COMPOSIO_KEY_ENVS]);
+ *  key (computer-keys.ts COMPUTER_KEY_NAMES), a vendor's box's and a browser vendor's among them, which only the server's
+ *  and the runner's computer providers use, the browser vendors' fields (BROWSER_FIELDS), the Archil account key
+ *  (archil-key.ts), from which the claim mints each run's own mount credential, the launch hook's signing secret
+ *  (trigger-launch-hook.ts), and the Composio account key a Composio MCP server saved with api_key_env reads
+ *  (composio-made.ts), which reaches a run only as the MCP header of a Composio server its revision is granted, sent by
+ *  the runner, and the key the server signs its proofs to its runners with (live-reach.ts RELAY_SIGNING_KEY_ENV), and the
+ *  1Password service account's token (onepassword/vault.ts), which the runner reads with: a run gets granted values, never it. */
+const SERVER_ONLY: ReadonlySet<string> = new Set(["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...COMPUTER_KEY_NAMES, ...BROWSER_FIELDS, ARCHIL_API_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, ...COMPOSIO_KEY_ENVS, RELAY_SIGNING_KEY_ENV, ONEPASSWORD_TOKEN_ENV]);
 /** The secrets a run may be handed: every one but the server's own and the decision keys, which go apart. */
 export const RUN_SECRETS = SECRET_NAMES.filter((name) => !SERVER_ONLY.has(name) && !DECISION_KEYS.includes(name));
 type KeyRow = { kind: string; fields: readonly string[]; unlocks: readonly string[] };
@@ -72,7 +77,7 @@ export function keysFor(needs: RunNeeds, env: NodeJS.ProcessEnv, rows: readonly 
   const unlocked = new Set(unlockedFields(needs.tools, rows));
   const scoped = scopedOf(rows);
   const entry = harnessOf(env, needs.harness);
-  const model = new Set(!entry || entry.facts ? harnessModelKeys(needs.harness, env, needs.model) : needs.tiers ? modelKeys(env, undefined, needs.tiers) : modelKeys(env, needs.model));
+  const model = new Set(!entry || entry.facts ? harnessModelKeys(needs.harness, env, needs.model) : needs.tiers ? modelKeys(env, undefined, needs.tiers) : modelKeys(env, needs.model, ["default"], {}, harnessOfBody(needs)));
   // A built-in's own key (BUILTIN_OWN_KEYS) goes to the built-in that owns it alone, by the pair (builtinOwns): an entry of
   // any other id that names it in ownKeys (a module's, a test's) is never handed it, nor moves any key.
   return RUN_SECRETS.filter((name) => (!scoped.includes(name) || unlocked.has(name)) && (!MODEL_KEYS.includes(name) || model.has(name)) && (!BUILTIN_OWN_KEYS.includes(name) || builtinOwns(needs.harness, name)));

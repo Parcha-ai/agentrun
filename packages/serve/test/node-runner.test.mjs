@@ -129,14 +129,23 @@ test('a schema that requires a field its properties do not declare is delivered 
 
 test('a node that spends its delivery attempts fails for good, by rejections or by yields without a record', async () => {
   const rejected = await rig([submit({ nope: 1 }), submit({ nope: 2 }), say('never asked')], { maxAttempts: 2 });
-  await assert.rejects(rejected.runNode(verdict()), (error) => final(/^Verdict did not submit \(its delivery attempts are spent\)$/)(error) && error.itemFailure === true && isItemFailure(error));
+  // The failure says what refused the last submission: the reason and its first problem, a field the schema requires.
+  await assert.rejects(rejected.runNode(verdict()), (error) => final(/^Verdict did not submit \(its delivery attempts are spent; the last was refused: submission does not satisfy the schema: \/: must have required properties verdict\)$/)(error) && error.itemFailure === true && isItemFailure(error));
   assert.equal(rejected.requests.length, 2);
   await rejected.harness.close(ctx);
   const silent = await rig([say('thinking'), say('still thinking'), say('I am done.'), say('never asked')], { maxAttempts: 2 });
-  await assert.rejects(silent.runNode(verdict()), final(/its delivery attempts are spent/));
+  await assert.rejects(silent.runNode(verdict()), final(/its delivery attempts are spent\)$/), 'no submission was refused: the failure names none');
   assert.equal(silent.requests.length, 3, 'two nudges are the two attempts');
   assert.equal(silent.requests[1].filter((message) => message.role === 'user').at(-1).content, 'You stopped without submitting. Call submit with the Verdict record, complete.');
   await silent.harness.close(ctx);
+});
+
+test('a node whose last submission the second reading sent back fails in the reading\'s words, not an earlier refusal\'s', async () => {
+  // The first submission misses the schema; the second meets it and is sent back, the last attempt.
+  const sent = await rig([submit({ nope: 1 }), submit({ verdict: 'buy' }), say('never asked')], { maxAttempts: 2 });
+  const review = async () => ({ accepted: false, message: 'the claim is not supported' });
+  await assert.rejects(sent.runNode(verdict({ review })), final(/^Verdict did not submit \(its delivery attempts are spent; the last was refused: the second reading disagrees: .*the claim is not supported\)$/));
+  await sent.harness.close(ctx);
 });
 
 test('a model that will not answer (a provider\'s content filter) fails the node for good, as an item failure a collecting map ends the item on', async () => {

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { clip } from "@parcha/agentrun-web";
+import { clip } from "@parcha/agentrun-web/server";
 import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
 import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
 import { runCutValues } from "../dist/run-cut.js";

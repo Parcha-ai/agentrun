@@ -127,6 +127,7 @@ function revisionInputOf(definition: Json, files: Record<string, string>): Revis
     ...(isObject(definition.input_schema) ? { inputSchema: definition.input_schema } : {}),
     ...(isObject(definition.output_schema) ? { outputSchema: definition.output_schema } : {}),
     ...(definition.checkout === "pull_request" || definition.checkout === "repository" ? { checkout: definition.checkout } : {}),
+    ...(typeof definition.repo === "string" ? { repo: definition.repo } : {}),
     ...common,
     ...learning,
     ...capped,
@@ -363,19 +364,28 @@ export function editOn(entry: AgentEntry, definition: Json, skills: Record<strin
   const currentBody = (current?.body ?? {}) as Partial<AgenticBody & WorkflowBody>;
   let files = skills;
   if (files === undefined) files = (isObject(current?.skills) ? (current!.skills as Record<string, string>) : {});
-  const carried = current
+  // A template's update that changes the agent's kind (a package that became a workflow package, or an agentic one again)
+  // carries nothing the other kind's revision held: an agentic revision's box, harness and references are no workflow's,
+  // which runs on the runner (runnable.ts refuses it anywhere else), and a workflow revision's are no agentic one's. The
+  // update gets what a fresh apply of the package would.
+  const kindChanged = fromPackage && !!current && (current.kind === "workflow") !== isObject(definition.workflow);
+  const carried = current && !kindChanged
     ? {
         ...((currentBody as AgenticBody).cli_learning && definition.cli_learning === undefined ? { cli_learning: (currentBody as AgenticBody).cli_learning } : {}),
         ...((currentBody as AgenticBody).sdk && definition.sdk === undefined ? { sdk: (currentBody as AgenticBody).sdk } : {}),
         ...((currentBody as AgenticBody).native && definition.native === undefined ? { native: (currentBody as AgenticBody).native } : {}),
         ...(definition.harness === undefined && currentBody.harness ? { harness: currentBody.harness } : {}),
+        // The agent's own repository is the host's binding (the CLI's), never a package's: an edit or an update that leaves
+        // it out keeps it; null clears it.
+        ...(definition.repo === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).repo !== undefined ? { repo: (currentBody as AgenticBody).repo } : {}),
         // The computer and its place go together: an edit naming neither keeps both (the computer, else the place).
         ...(definition.place === undefined && definition.computer === undefined ? (currentBody.computer ? { computer: currentBody.computer } : currentBody.place ? { place: currentBody.place } : {}) : {}),
       }
     : {};
   // A template's update (fromPackage) replaces what the package owns: the learning switch, the default cap, the input and
   // answer schemas and the checkout it leaves out are gone, never carried from the revision the package wrote before.
-  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does.
+  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does,
+  // unless the update changes the agent's kind (kindChanged).
   const owned = current && !fromPackage
     ? {
         ...(definition.learning === undefined && current.kind === "agentic" && !isObject(definition.workflow) && learningSettingForBody(currentBody) !== undefined ? { learning: learningSettingForBody(currentBody) } : {}),
@@ -449,7 +459,7 @@ export function definitionOf(agent: AgentRow, revision: RevisionRow, version: nu
   // (the host's default applies).
   const computer = settingOfDefinition(body)?.computer;
   const kindBody = revision.kind === "agentic"
-    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...common }
+    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...common }
     : { workflow: (body as WorkflowBody).workflow, ...common };
   return {
     id: agent.id,

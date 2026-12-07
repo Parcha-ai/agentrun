@@ -13,9 +13,12 @@
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
-import { mkdir, readdir, rm, rmdir } from "node:fs/promises";
+import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
+import { constants } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
@@ -23,8 +26,10 @@ import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, t
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
-import { claimSettled, claudeCliIn, installDirOf, installForClaim, installingWords } from "../harness-install.js";
-import { HarnessUnavailable } from "../provider.js";
+import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
+import { heldHarnessLook } from "./harness-look.js";
+import { stepMarks, stepNow } from "../step-marks.js";
+import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
 import { effortGuidance } from "../effort-guidance.js";
 import { wireName } from "../catalog.js";
@@ -36,13 +41,17 @@ import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
 import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
-import { readsFiles, systemOf } from "../skills.js";
+import { launchAllowancesOf } from "../run-limits.js";
+import { offKeyProviders } from "../prices.js";
+import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
-import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchFolder } from "../workspace/paths.js";
+import { diskRecordings } from "../recordings-disk.js";
 import { serverIdOf } from "../workspace/agent-computer.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import type { Workspace } from "../workspace/workspace.js";
@@ -50,7 +59,7 @@ import { withoutKindSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import { computerTurnedOff, hadComputer, recordComputerOff } from "./computer-journal.js";
@@ -64,20 +73,24 @@ import { isWebHostTool } from "../tool-list.js";
 import { hostToolOf } from "../host-tools.js";
 import { ASK_TOOL, askPerson, type ToolHost } from "../tools.js";
 import { fakedPlane } from "../web-fake.js";
-import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, keyedNow, hostDecisionKeys, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
+import { claimPlaneBrowsers } from "./plane-browser.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
+import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { entriesOf } from "./loop.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
+import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
 import { type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
+import { servedDigests, servedLearning } from "./learning-served.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
@@ -93,8 +106,8 @@ import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-che
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { monidForClaim, withMonid } from "./monid-run.js";
-import { verifyPlacedProject, movedSkillFiles } from "../source-sync/claim.js";
+import { besideBuiltInWeb, builtInWebOn, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
+import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
@@ -163,14 +176,34 @@ type CapPrice = { input: number; output: number; cacheRead: number; cacheWrite: 
 
 /** The model a CLI run of `entry` on `chosen` (modelsOf) is capped at, on its `wire`: the catalog entry that bills it
  *  (its entry's priceModel), priced by capModelOf. A harness its vendor bills to its owner's plan (no model wire of ours:
- *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. */
-function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>, wire: HarnessWire): CapModel {
+ *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. It is held against the account its route sends
+ *  to (routeChargerOf), whose allowance it draws first until its answer names the deployment that served it; a plan's
+ *  names none. */
+async function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>, wire: HarnessWire): Promise<CapModel> {
   const priced = entry.priceModel(env, chosen.model);
   const listed = chosen.models.getModel(priced.provider, priced.modelId) as { cost?: Partial<CapPrice>; maxTokens?: number } | undefined;
   const capped = capModelOf(priced.modelId, wire, listed, chosen.unpriced.has(priced.modelId) || listed === undefined, priced.provider === PLAN_PROVIDER || priced.provider === CLAUDE_LOGIN_PROVIDER || !modelWire(wire));
+  const chargedBy = capped.plan ? undefined : routeChargerOf(wire, env, chosen.model, entry.id);
+  const charged = chargedBy === undefined ? capped : { ...capped, chargedBy };
   // A model of this machine's own Ollama (the route's translation, provider.ts routedProvider): its requests never count
   // toward the run's free-model limit, as pi's on the same route do (model-route.ts ModelRoute.local).
-  return priced.provider === OLLAMA_PROVIDER ? { ...capped, local: true } : capped;
+  return priced.provider === OLLAMA_PROVIDER ? { ...charged, local: true } : charged;
+}
+
+/** Who a CLI run of `model` on `wire` is held against before each request is sent: the account of the route its proxy
+ *  sends to (providerFor, model-charger.ts routeChargedBy), so a run naming `openai/<id>` on OpenRouter's key alone draws
+ *  openrouter's allowance. A route this host refuses sends nothing (the run is refused at its start), and its cap model
+ *  (a save's cap warning) is held against the model's primary provider. */
+function routeChargerOf(wire: HarnessWire, env: NodeJS.ProcessEnv, model: ModelRef, who: string): string | undefined {
+  const named = `${model.provider}/${model.modelId}`;
+  let route: ReturnType<typeof providerFor>;
+  try {
+    route = providerFor(wire, env, model, who);
+  } catch (error) {
+    if (error instanceof HarnessUnavailable) return primaryModelProvider(named);
+    throw error;
+  }
+  return routeChargedBy(route, named);
 }
 
 /** The context window of the run's model (modelsOf), in tokens, from its catalog entry, or the entry that bills it (its
@@ -225,35 +258,212 @@ export function inGrantOrder<T extends { readonly name: string }>(tools: readonl
   return keyed.sort((a, b) => a.key - b.key || a.given - b.given).map(({ tool }) => tool);
 }
 
-/** Every earlier claim's private folder of the run (`<harnesses>/<n>`, n below `epoch`) removed: what a claim whose runner
- *  died left (its release never ran), or a sweep of its own cut off partway. A claim at `epoch` or later (a live one, or a
- *  next claim's while this one lets go late) is never touched. Each removal is whole or is finished by the next sweep. */
-export async function sweepEarlier(harnesses: string, epoch: number): Promise<void> {
-  let names: string[];
+/** What the store records of a run now: the epoch of its claim, and the runner holding that claim (none: the run was
+ *  released, parked or ended). A run's row (RunRow) is one. A run the store has no row for reads undefined. */
+export type RunRecorded = { readonly epoch: number; readonly runner: string | null };
+export type Recorded = () => Promise<RunRecorded | undefined>;
+
+const errno = (error: unknown): string | undefined => (error as NodeJS.ErrnoException)?.code;
+const unlessGone = (error: unknown): Promise<void> => (errno(error) === "ENOENT" ? Promise.resolve() : Promise.reject(error));
+const LINUX = process.platform === "linux";
+/** O_PATH (Linux): a handle on a folder that needs no permission on the folder itself, only on the way to it. */
+const O_PATH = 0o10000000;
+const thrown = (failures: readonly unknown[]): void => {
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, failures.map((error) => (error as Error)?.message ?? String(error)).join("; "));
+};
+
+/** Folder `at` opened to read, never through a link at its own name: a link there is ELOOP or ENOTDIR, a FIFO ENOTDIR, and
+ *  neither blocks. A folder its owner may not read (0000, 0300) is held first by an O_PATH handle (Linux), made the
+ *  owner's to read and change through that handle's /proc/self/fd entry (which names the folder held, never a path a
+ *  link could redirect), then opened through the same entry. */
+async function openFolder(at: string): Promise<FileHandle> {
   try {
-    names = await readdir(harnesses);
+    return await open(at, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
+    if (errno(error) !== "EACCES" || !LINUX) throw error;
   }
-  for (const name of names) {
-    if (/^\d+$/.test(name) && Number(name) < epoch) await rm(join(harnesses, name), { recursive: true, force: true });
+  const path = await open(at, O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const self = `/proc/self/fd/${path.fd}`;
+    const { mode } = await path.stat();
+    await chmod(self, (mode & 0o7777) | 0o700);
+    return await open(self, constants.O_RDONLY | constants.O_DIRECTORY);
+  } finally {
+    await path.close();
   }
 }
 
-/** A claim's end: every earlier claim's folder of the run (sweepEarlier) and the claim's own (`<harnesses>/<epoch>`)
- *  removed, then each of `parents` in order while it is empty: one another claim of the run has laid things in since (a
- *  follow-up's) stays, with what is in it. Run again over what a cut-off sweep left, it finishes it. */
-export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[]): Promise<void> {
-  // An earlier folder that cannot be swept never keeps this claim's own folder: its removal is attempted anyway, and the
-  // earlier failure is thrown after it (with this one's, when both fail).
+/** `name` in folder `parent` removed whatever its permissions, never followed. A file, a link, a FIFO or a socket is
+ *  unlinked (a link itself, never what it points at). A folder is opened without following a link (openFolder), made its
+ *  owner's to read and change through that open handle (fchmod u+rwx, never a chmod by path), emptied entry by entry
+ *  through the same handle (its /proc/self/fd entry on Linux), then removed: a read-only (0555) folder a CLI or any writer
+ *  left goes with what is in it. An entry that cannot be removed never keeps the others: each is tried, and what failed
+ *  is thrown after. */
+export async function removeEntry(parent: string, name: string): Promise<void> {
+  return removeAt(parent, name, undefined, 0);
+}
+
+/** How deep removeEntry goes below the folder it was asked to remove, each level one open descriptor, before it moves a
+ *  folder up to that top folder to remove it from there: a folder of any depth costs at most this many at once. */
+const REMOVE_DEPTH = 64;
+
+/** removeEntry at `depth` below `top`, the top folder's handle path (undefined at the top itself). A folder at
+ *  REMOVE_DEPTH, once opened and made its owner's through its handle, is moved up into `top` (one rename: a link put at
+ *  its name since is moved itself, never followed), and the top folder is read again until a pass moves nothing up. */
+async function removeAt(parent: string, name: string, top: string | undefined, depth: number): Promise<void> {
+  const at = join(parent, name);
+  let held: FileHandle;
+  try {
+    held = await openFolder(at);
+  } catch (error) {
+    const code = errno(error);
+    if (code === "ENOENT") return;
+    if (code === "ENOTDIR" || code === "ELOOP") return unlink(at).catch(unlessGone);
+    throw error;
+  }
+  let failures: unknown[] = [];
+  try {
+    const { mode } = await held.stat();
+    if ((mode & 0o700) !== 0o700) await held.chmod((mode & 0o7777) | 0o700);
+    if (top !== undefined && depth >= REMOVE_DEPTH) {
+      await rename(at, join(top, `.deep-${randomBytes(6).toString("hex")}`));
+      return;
+    }
+    const self = LINUX ? `/proc/self/fd/${held.fd}` : at;
+    // Below the top, one pass. At the top, passes until one moves nothing up: what a pass moved up is removed by the
+    // next, and the failures thrown are the last pass's alone.
+    for (;;) {
+      const names = await readdir(self);
+      failures = [];
+      for (const inner of names) await removeAt(self, inner, top ?? self, depth + 1).catch((error: unknown) => { failures.push(error); });
+      if (top !== undefined || names.length === 0 || failures.length >= names.length) break;
+    }
+  } finally {
+    await held.close();
+  }
+  thrown(failures);
+  await rmdir(at).catch(unlessGone);
+}
+
+const isFolder = (at: string): Promise<boolean> => lstat(at).then((stat) => stat.isDirectory(), (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error)));
+
+/** Whether a claim later than `epoch` holds the run's scratch: the store records a runner holding the run at an epoch
+ *  above it, and that claim's own folder (`<harnesses>/<its epoch>`) is laid, a folder in a folder (never a link). An
+ *  epoch above `epoch` alone says nothing: the store moves a run's epoch on by one at its end and at a park with no claim
+ *  made, so its next claim is two above. A `<harnesses>/<n>` no claim holds (one a file of the run's put there) keeps
+ *  nothing. Read under the scratch's hold, where a claim lays its folder: what it says holds until the hold is let go. */
+export async function laterClaimHolds(harnesses: string, epoch: number, recorded: Recorded): Promise<boolean> {
+  const now = await recorded();
+  if (!now?.runner || !Number.isSafeInteger(now.epoch) || now.epoch <= epoch) return false;
+  return (await isFolder(harnesses)) && isFolder(join(harnesses, String(now.epoch)));
+}
+
+/** The folder a run's scratch is set aside in (scratchAsideFolder), for its harnesses folder
+ *  (`<data>/scratch/<agent>/<run>/harness`). */
+const asideOf = (harnesses: string): string => scratchAsideFolder(dirname(dirname(dirname(dirname(harnesses)))));
+
+/** How long a folder set aside stays before a runner's start sweep removes it (sweepAside): a removal still running
+ *  elsewhere, of a scratch of any size, is never raced. */
+export const SCRATCH_ASIDE_GRACE_MS = 3_600_000;
+
+/** The run's whole scratch folder (the one holding `harnesses`) moved aside in one rename, to
+ *  `<data>/scratch-aside/<run>.<epoch>.<ms>.<hex>`: its name, or undefined when there is no scratch. Done under the
+ *  scratch's hold, which it keeps for that one rename whatever the scratch holds; the folder set aside is removed
+ *  (removeEntry) once the hold is let go. A rename moves a link at the scratch's name itself, never what it points at.
+ *  A scratch folder its writer left closed to its owner (0555: a folder moved to another folder needs its own `..`
+ *  changed) is opened without following a link (openFolder) and made its owner's to change through that handle first. */
+async function setAside(harnesses: string, epoch: number): Promise<string | undefined> {
+  const scratch = dirname(harnesses), aside = asideOf(harnesses);
+  await mkdir(aside, { recursive: true, mode: 0o700 });
+  if (!(await lstat(aside)).isDirectory()) throw new Error(`${aside} is not a folder (a link or a file in its place); no scratch is set aside through it`);
+  const name = `${basename(scratch)}.${epoch}.${Date.now()}.${randomBytes(4).toString("hex")}`;
+  const moved = (): Promise<string | undefined> => rename(scratch, join(aside, name)).then(() => name, (error: unknown) => (errno(error) === "ENOENT" ? undefined : Promise.reject(error)));
+  try {
+    return await moved();
+  } catch (error) {
+    if (errno(error) !== "EACCES" && errno(error) !== "EPERM") throw error;
+  }
+  const held = await openFolder(scratch);
+  try {
+    await held.chmod(((await held.stat()).mode & 0o7777) | 0o700);
+  } finally {
+    await held.close();
+  }
+  return moved();
+}
+
+/** A folder `setAside` named, removed whatever it holds (removeEntry), outside the scratch's hold. */
+const removeAside = (harnesses: string, name: string | undefined): Promise<void> => (name === undefined ? Promise.resolve() : removeEntry(asideOf(harnesses), name));
+
+/** At a runner's start: each folder set aside in `<data>/scratch-aside` more than `graceMs` ago (by the time in its name)
+ *  removed, one whose removal was cut off (its runner killed while it removed). A younger one stays: its removal may
+ *  still be running. Returns what was removed and what failed, each failure in words. */
+export async function sweepAside(dataDir: string, graceMs: number = SCRATCH_ASIDE_GRACE_MS, now: number = Date.now()): Promise<{ removed: number; failures: string[] }> {
+  const aside = scratchAsideFolder(dataDir);
+  const names = await readdir(aside).catch((error: unknown) => (errno(error) === "ENOENT" ? [] : Promise.reject(error)));
+  let removed = 0;
+  const failures: string[] = [];
+  for (const name of names) {
+    const at = Number(name.split(".").at(-2));
+    if (Number.isFinite(at) && now - at < graceMs) continue;
+    try {
+      await removeEntry(aside, name);
+      removed += 1;
+    } catch (error) {
+      failures.push(`${name}: ${(error as Error)?.message ?? String(error)}`);
+    }
+  }
+  return { removed, failures };
+}
+
+/** A claim's start, before its harness does, under the scratch's `hold`: the run's whole scratch folder set aside in one
+ *  rename (setAside: what any earlier claim, its CLI or any writer left, a folder already named for this claim's epoch
+ *  among it), then this claim's own folder (`<harnesses>/<epoch>`, 0700) laid; the folder set aside is removed once the
+ *  hold is let go, so the hold lasts one rename whatever the scratch holds. A claim the store records above this one
+ *  that holds the scratch (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. Anything else
+ *  that fails (a hold not had within its wait or refused at a link, the scratch not set aside, this claim's folder not
+ *  laid, what was set aside not removed) refuses the claim for good (ClaimRefused: the run fails in these words, never
+ *  tried again unseen, a parked run's resume included): a harness never starts on what an earlier claim left. */
+export async function sweepAtStart(harnesses: string, epoch: number, recorded: Recorded, hold: ScratchHold): Promise<void> {
+  const refused = (error: unknown): never => {
+    throw new ClaimRefused(`the run's scratch folder could not be swept before its harness started: ${(error as Error)?.message ?? String(error)}`, { cause: error });
+  };
+  let aside: string | undefined;
+  const superseded = new Error("a later claim of the run holds its scratch folder");
+  await hold(async () => {
+    if (await laterClaimHolds(harnesses, epoch, recorded)) throw superseded;
+    aside = await setAside(harnesses, epoch).catch(refused);
+    // Made again if a parent went as it was made (another run's sweep removing the then empty agent folder).
+    for (let tries = 1; ; tries += 1) {
+      try {
+        await mkdir(join(harnesses, String(epoch)), { recursive: true, mode: 0o700 });
+        return;
+      } catch (error) {
+        if (errno(error) !== "ENOENT" || tries === 3) throw error;
+      }
+    }
+  }).catch((error: unknown) => (error === superseded || error instanceof ClaimRefused ? Promise.reject(error) : refused(error)));
+  // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
+  await removeAside(harnesses, aside).catch(refused);
+}
+
+/** A claim's end, under the scratch's `hold`: the run's whole scratch folder set aside in one rename (setAside: this
+ *  claim's own folder, every earlier claim's, and whatever the CLI or any writer left in its working directory), and
+ *  removed once the hold is let go, unless a later claim holds it
+ *  (laterClaimHolds: a follow-up's, claimed while this one let go), whose working directory it then is, swept at that
+ *  claim's own end. Which claim is later is the store's word, read under the hold, never a folder's name. Then each of
+ *  `parents` in order while it is empty. Run again over what a cut-off sweep left, it finishes it. */
+export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[], recorded: Recorded, hold: ScratchHold): Promise<void> {
   const failures: unknown[] = [];
-  await sweepEarlier(harnesses, epoch).catch((error: unknown) => { failures.push(error); });
-  await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch((error: unknown) => { failures.push(error); });
-  if (failures.length === 0) await rmEmptyParents(parents);
-  else await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
-  if (failures.length === 1) throw failures[0];
-  if (failures.length > 1) throw new AggregateError(failures, failures.map((error) => (error as Error)?.message ?? String(error)).join("; "));
+  let aside: string | undefined;
+  await hold(async () => {
+    if (!(await laterClaimHolds(harnesses, epoch, recorded))) aside = await setAside(harnesses, epoch).catch((error: unknown) => { failures.push(error); return undefined; });
+    await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
+  }).catch((error: unknown) => { failures.push(error); });
+  // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
+  await removeAside(harnesses, aside).catch((error: unknown) => { failures.push(error); });
+  thrown(failures);
 }
 
 async function rmEmptyParents(parents: readonly string[]): Promise<void> {
@@ -263,9 +473,7 @@ async function rmEmptyParents(parents: readonly string[]): Promise<void> {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOTEMPTY" || code === "EEXIST") return;
-      // A folder this process may not remove ends the climb: a run's own process on a slot (run-child-host.ts) removes
-      // its harness folder, and the run's scratch folder and its agent's are its runner's, which sweeps them after the
-      // slot's reap.
+      // A folder this process may not remove ends the climb.
       if (code === "EACCES" || code === "EPERM") return;
       // Already gone (a sweep cut off after it, or never made): the folder above it may still be left empty.
       if (code !== "ENOENT") throw error;
@@ -326,25 +534,34 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const fakes = deps.evalFakes?.(runRow.agentId);
   const web = fakes?.web;
   if (web) launch = { ...launch, plane: fakedPlane(launch.plane) };
-  // The claim's private folder is swept at the spec's release, the claim's end, then the scratch folder if nothing else is
-  // in it, then the agent's: the next claim, here or on another runner, lays its own, its harness's session coming back from
-  // the run's journal. Its own per claim (by the claim's epoch), so a run reopened while this claim still lets go (its
-  // release follows the run's end commit) never has the next claim's folder swept from under it. A claim whose runner died
-  // never ran its release: every claim sweeps the earlier claims' folders of its run at its start and again at its end, so
-  // a killed CLI's home and session state never outlive the run. Held here, before any step that can fail (the install, the
-  // MCP claim, the computer): a claim that fails in its setup still sweeps what the earlier claims left, as specBuilt lets
-  // go what was held when the build throws.
+  // The run's scratch folder is swept whole at the spec's release, the claim's end (sweepScratch), then the agent's folder
+  // if nothing else is in it: the next claim, here or on another runner, lays its own, its harness's session coming back
+  // from the run's journal. A later claim that holds the scratch (one claimed while this one lets go: its release follows
+  // the run's end commit) keeps it, by the store's word read under the scratch's hold. A claim whose runner died never ran
+  // its release: every claim sweeps the whole scratch at its start too (sweepAtStart), so nothing a killed claim's CLI left
+  // outlives the run or reaches the next claim's working directory. Held here, before any step that can fail (the install,
+  // the MCP claim, the computer): a claim that fails in its setup still sweeps what the earlier claims left, as specBuilt
+  // lets go what was held when the build throws. A run in a process of its own (no seal key) sweeps nothing: its runner
+  // sweeps its scratch before the process starts and after it ends (run-child-host.ts), under the hold its process may
+  // not take.
   const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
   const harnesses = join(scratch, "harness");
   const dir = join(harnesses, String(claim.epoch));
-  holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)]) } });
+  const ownProcess = deps.sealKey === undefined && runnerSeam() !== undefined;
+  const recorded = () => deps.store.runs.get(claim.runId);
+  const scratchHeld = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
+  if (!ownProcess) holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, scratchHeld) } });
   // Every secret the server keeps sealed (store-secrets.ts) held by the runner's one redactor (the loop's) and this spec's
   // log cut, before any of the run's text is written: a run's text may quote one it was never handed.
   for (const redact of [run.redact, cut]) await holdStored(redact, deps.store, deps.sealKey, deps.data);
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   const body = (revisionRow.body ?? {}) as RevisionBody;
-  const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
+  // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone
+  // (claude-skill-args.ts): a runner apart from its server that can't prove it, and a server that serves others, drop them.
+  const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
+  const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
+  const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, sourceOptions);
   const revision = { kind: revisionRow.kind, body } as { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } };
   const granted = body.tools ?? [];
 
@@ -369,7 +586,20 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // after a wait that may outlive them. A stop of the run ends its wait at once; an install that fails fails the run in the
   // install's own words. A test's stand-in that runs in place of the CLI (adapters.ts standsIn) loads nothing installed:
   // its claim waits for an install that runs, as any claim does, but starts none of its own.
+  // The claim's one look at the image's install (harness-install.ts BakedFound), taken once and used by every step after
+  // it: the install's wait (installLacking), then the adapter's loads (AdapterNeeds.installRoot). In a run's own process it
+  // is the runner's look for this claim, held to by one walk of the install's stat lines here, never a read of its files
+  // (harness-look.ts); in a runner, its own look, which reads only the files that changed since its last.
+  // In a run's own process the runner's look is the only one: a refusal of it (no look, another claim's, an install that
+  // changed since: harness-look.ts) fails the claim at once, in the words an install refuses that image's install in
+  // (bakeRefusal), before any wait or install. A fresh seal check here would pass a file put back with its bytes the same.
+  // Its folder is the adapter's, as found (none baked: the data's install, its real path read once): the adapter never
+  // takes a look of its own (installRoot) in a run's process.
+  const mark = stepMarks(claim.runId, log);
+  let looked: Promise<{ found: BakedFound; vouch?: string }> | undefined;
+  let dataRoot: string | undefined;
   if (entry.installs && entry.pins) {
+    const installAt = stepNow();
     const installs = entry.installs;
     const pins = entry.pins;
     const dir = installDirOf(deps.data, name);
@@ -380,7 +610,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       run.phase?.(installingWords(installs.label));
     })().catch((error: unknown) => log(`the run's install wait was not said on its timeline: ${(error as Error)?.message ?? String(error)}`)));
     let waited = false;
-    const settled = await (deps.installSettled ?? claimSettled)(installs, dir, await pins(), { ...(waitOn ? { signal: waitOn } : {}), onWait: () => void ((waited = true), say()) });
+    const pinned = await pins();
+    const look = async (): Promise<{ found: BakedFound; vouch?: string }> => (ownProcess ? heldHarnessLook(await runnerSeam()!.harnessLook(), claim, installs, pinned, process.env) : { found: await bakedCheck(installs, pinned, process.env) });
+    const baked = async (): Promise<BakedFound> => (await (looked ??= look())).found;
+    if (ownProcess) {
+      const found = await baked();
+      if (found && "why" in found) throw new HarnessUnavailable(bakeRefusal(installs, dir, pinned, found.why).message, "install");
+    }
+    const settled = await (deps.installSettled ?? claimSettled)(installs, dir, pinned, { ...(waitOn ? { signal: waitOn } : {}), onWait: () => void ((waited = true), say()), baked });
     // The install it waited for failed: the run fails in its words. An earlier one that failed before this claim is tried again.
     if (typeof settled === "object" && waited) throw new HarnessUnavailable(settled.failed, "install");
     if (settled !== "installed" && !standsIn(name, deps.env ?? {})) {
@@ -391,7 +628,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         throw new HarnessUnavailable((error as Error).message, "install");
       });
     }
+    if (ownProcess && (await baked()) === undefined) dataRoot = await realpath(dir).catch(() => dir);
+    mark("spec.install", installAt);
   }
+  // The folder the claim's look found holding, and the runner's pass of the harness's binary there, for its adapter; in a
+  // run's own process with none baked, the data's install.
+  const installed = looked ? await looked : undefined;
+  const installRoot = installed?.found && "at" in installed.found ? installed.found.at : undefined;
+  const fromLook: Pick<AdapterNeeds, "installRoot" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : {};
 
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in
@@ -433,12 +677,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // folder on this machine (ws.workspace below, the folder a box bind-mounts). In Mode 2 it is the run's Archil disk:
   // through the run's computer once it mounts the folder (filedIn, set at runTools), since the mount holds the disk's
   // write delegation and a write over the disk's file API is refused (409) while it does; over that file API (ws.workspace)
-  // when no computer mounts it. The gateway reads work() only when a call is answered (mcp-gateway.ts textOf, fileResults),
-  // and a call reaches it only through the session this spec returns, after `tools` is made. After the run's Workspace,
-  // as the pi spec makes it: a refusal lets the Workspace and the Archil claim go (holds above).
+  // when no computer mounts it. Never under .agents/ in either mode: it is the run's tools' `filed` (run-tools.ts). The
+  // gateway reads work() only when a call is answered (mcp-gateway.ts textOf, fileResults), and a call reaches it only
+  // through the session this spec returns, after `tools` is made. After the run's Workspace, as the pi spec makes it: a
+  // refusal lets the Workspace and the Archil claim go (holds above).
   let filedIn: Workspace | undefined;
   const hold = (values: string[]) => { for (const redact of [run.redact, cut]) redact.hold(values); };
-  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, harness: run.harness, toolSettings: body.toolSettings, work: () => (mode === 2 ? filedIn ?? ws.workspace : ws.workspace), launchInput: launch.input, hold, redact: run.redact, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, say: (words) => run.phase?.(words), ...(facts.toolsFixedAtStart ? { toolsFixedAtStart: true } : {}), ...claimMetering(deps, web, launch) });
+  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: run.redact, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, say: (words) => run.phase?.(words), ...(facts.toolsFixedAtStart ? { toolsFixedAtStart: true } : {}), ...claimMetering(deps, web, launch) });
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
   // The pull request's checkout, when the revision asks for one, as the pi spec makes it (pr-checkout.ts): on an Archil
@@ -453,10 +698,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // refused (409) while the mount holds it.
   // The launch's learning start (none: the run does not learn), decided once at launch.
   const start = learningStartOf(launch);
-  // The revision's own skills laid before they are read, as the pi spec lays them (adapter-run-spec.ts), with the kind's
-  // skill of a desktop or a phone (the revision's computer setting), in the harness's skill list beside the revision's.
-  const kindSkills = movedProject ? [] : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
-  const currentSkills = movedProject ? await movedSkillFiles(ws.workspace, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : [...Object.keys(body.skills ?? {}), ...kindSkills];
+  // The revision's own skills laid, as the pi spec lays them (adapter-run-spec.ts), with the kind's skill of a desktop or
+  // a phone (the revision's computer setting), in the harness's skill list beside the revision's, exactly: nothing else
+  // stays there. The texts the harness gets are the revision's (a moved project's pinned snapshot's), never the run
+  // folder's.
+  const skillTexts = movedProject
+    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind)
+    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
+  const currentSkills = Object.keys(skillTexts);
   // A learning run's seed read as the pi spec reads it (runner/learning-seed.ts): its learned workflows, the ones
   // learned_workflow runs.
   const shown = async () => secretsShown(runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)), { local: true });
@@ -481,37 +730,34 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // Whether an earlier claim made the run a computer of its own is the run's journal's to say (hadComputer), as the pi
     // spec asks it. The computer a park kept, attached again, brings its mount credential with it (inheritMount); a park's
     // row names the disk that credential is on (mountDisk). Its screen's recording (computer.record) goes in the run's
-    // recordings folder, as the pi spec's does.
-    { ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    // recordings folder, as the pi spec's does. A sandbox starts at the run's first call of it, as the pi spec's does,
+    // unless the run's hold or its checkout needs it at the claim (startNow); its making is the journal's (onMade).
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archilSettings), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   );
   holds.hold({ computer });
   leaves = computer.keeps !== undefined;
-  const loopComputer = loopComputerOf(computer.computer, computer.held, computer.made);
+  const loopComputer = loopComputerOf(computer.computer, computer.held);
   const heldComputer = heldSpecOf(launch, loopComputer);
 
   // The CLI works in the run's scratch folder on this machine (its working directory), its own files (home, state, the
   // skills laid for it) in this claim's private folder inside it, never on the run's disk. The scratch is an alias of the
   // run's folder for the run's file tools: a path the CLI builds from its working directory lands in the run's folder, and
   // any other absolute path is refused (workspace/paths.ts portPath).
-  // Made again if a parent went as it was made (another claim's sweep removing the then empty scratch or agent folder).
-  for (let tries = 1; ; tries += 1) {
-    try {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || tries === 3) throw error;
-    }
-  }
-  await sweepEarlier(harnesses, claim.epoch).catch((error: unknown) => log(`an earlier claim's scratch folder could not be swept: ${(error as Error)?.message ?? String(error)}`));
+  // Before the CLI starts there: the whole scratch swept and this claim's folder laid (sweepAtStart), refused in words when
+  // the sweep fails. A run in a process of its own finds its folder laid by its runner.
+  if (!ownProcess) await sweepAtStart(harnesses, claim.epoch, recorded, scratchHeld);
+  else await mkdir(dir, { recursive: true, mode: 0o700 });
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv), as the pi spec does.
   const bashPolicy = bashPolicyOf(body.toolSettings);
-  // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
-  filedIn = tools.workspace;
-  // The ToolHost's tools (web_save, uploads) and monid write in the run's files where the MCP files, for the same reason.
-  const written = mode === 2 ? tools.workspace : ws.workspace;
+  // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
+  // path under .agents/skills/ from the claim's skills, as the pi spec's does.
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  filedIn = tools.filed;
+  // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
+  // files, for the same reason.
+  const written = tools.filed;
   let remoteProjectCapture = false;
   // Its scratch swept at the end only while the runner's fence says the claim still holds; its computer left for this
   // runner's next claim where the fence says the claim was lost with the runner going on (spec-holds.ts).
@@ -528,12 +774,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // skills itself keeps in the prompt only those it would refuse, and is handed the rest), the output schema it answers in
   // (answer-json.ts outputContract, as the pi spec gives it), what the agent learned (learning.ts learnedBlock, from the
   // launch's learning start, so the runner reads no learning rows), then the effort guidance.
-  // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
-  const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
+  // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it). The
+  // section is the one the launch hook's host kept (`served`, below, once learnedFirst has chosen).
+  const seeded = (served: { readonly section: string | undefined } | undefined) => (start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined);
   const check = movedProject ? undefined : await entry.skillCheck?.();
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const { system: instructions, native } = await systemOf((body.instructions ?? "").trim(), skills, ws.workspace, check, { onDemand: movedProject || readsFiles(granted) });
+  const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
   const guidance = effortGuidance(launch.effort);
 
   // The run's model (the launch's, pinned at start, else the revision's) and its adapter, as main builds them, on the
@@ -554,10 +801,17 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     holdClaimed(redact, claimed);
     if (runKey) holdRunKey(redact, runKey);
   }
+  // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
+  layJevRunKey(claimed, runKey);
+  // A host tool that sends to the model gateway itself (fal) runs on this key alone too (claim-secrets.ts layGatewayRunKey).
+  layGatewayRunKey(claimed, runKey);
   // A run that sends no model key (claim-secrets.ts sendsNoModelKey: a held run its model kept from running, any run on a
   // --faux runner, a faux-pinned one) asks for no login, here or of its runner: the login is a model credential like any
   // key.
-  const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, hold);
+  // In a run's own process (no seal key) each login token its runner hands is carried too, as the runner carries it
+  // (run-child-host.ts claudeLogin): the native journals of the run's sessions cut it before they name a record.
+  const holdLogin = deps.sealKey ? hold : (values: string[]) => { hold(values); run.redact.carry(claim.runId, values); };
+  const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
   const env = withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login);
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the
@@ -602,7 +856,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       if (loginByToken(login)) await login.token();
       else {
         const claude = await import("@parcha/agentrun-harness-claude");
-        await loginBeforeRun(login, loginCli(claudeCliIn(installDirOf(deps.data, name!), claude.claudeAgentPlatform()), env), (cli, at) => claude.claudeLoginStatus(cli, at, env.PATH ? { path: env.PATH } : {}), { data: deps.data });
+        await loginBeforeRun(login, loginCli(await claudeCliOf(installDirOf(deps.data, name!), { version: claude.CLAUDE_AGENT_SDK_VERSION, platform: claude.claudeAgentPlatform() }, installRoot), env), (cli, at) => claude.claudeLoginStatus(cli, at, env.PATH ? { path: env.PATH } : {}), { data: deps.data });
       }
     }
   }
@@ -616,7 +870,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
   const seam = deps.sealKey ? undefined : runnerSeam();
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
-  const built =await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(now ? { now: () => now } : {}) });
+  const adapterAt = stepNow();
+  // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
+  // asks; the runner answers a Codex claim alone).
+  const built = await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
   // the CLI's own error names the harness first, as main words it (harness-app.ts: `<harness>: <error>`), so the run's
@@ -661,7 +919,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
 
   // The run's cap (its launch's maxCostUsd): the kernel's check before each paid request, at the catalog price of the
   // model that bills the run, and what a refusal does to the run, with the kernel's raise rule.
-  const capModel = chosenCapModel(entry, env, chosen, facts.wire);
+  const capModel = await chosenCapModel(entry, env, chosen, facts.wire);
   const capUsd = launch.maxCostUsd;
   // The run's one cap, as the loop's runCap reads it (adapter-loop.ts RunCapConfig): the launch's cap figure (undefined
   // uncapped), the model that bills this CLI run priced WITH tiers, strict where the launch says. The loop builds the
@@ -669,6 +927,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
     capUsd: () => launch.maxCostUsd,
+    // Its model requests priced at what their cache is expected to make them cost, where its start said so
+    // (RunLaunch.capPricing); else at their worst case.
+    ...(launch.capPricing ? { capPricing: launch.capPricing } : {}),
+    // How far its host may raise its cap (RunLaunch.ceilingUsd), which the wrap-up counts to; a raise's is the loop's.
+    ...(launch.ceilingUsd !== undefined ? { ceilingUsd: () => launch.ceilingUsd } : {}),
     // One model per CLI session: every request it sends is the run's model, whatever id its provider names it by. A
     // learned node's request on a tier's proxy names its tier (ModelRequest.route) and is priced as that route books it,
     // even under an id the run's model shares.
@@ -683,6 +946,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     freeRequests: freeRequestLimitOf(deps.env, body.maxRequests),
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
+    // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
+    ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
   };
   const cap = capUsd === undefined
     ? undefined
@@ -692,6 +957,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         park: (refusal: { message: string; forGood: boolean; figures?: CapRefused["figures"] }, capNow: number) => parkOf(refusal as CapRefused, capNow),
         checkRaise,
         followUpOf: (raised: number) => followUpOf(raised),
+        // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
+        ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };
 
   // The gate before a call's intent, the same as the pi spec: the revision's tool settings over the store's, read from the
@@ -700,7 +967,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A pinned MCP tool is held to the arguments its listing in the run's pin declares (mcp.argumentsOf). The harness's
   // native tools are named by its facts on the owner's table (factsOf: a module's harness's too).
   const ownerFacts = factsOf(deps.env, name);
-  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), facts: ownerFacts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind) });
+  // The run's tool quotas are kept at its gate, which reads the journal's calls by their catalog names: the run's MCP and
+  // monid tools' (`catalog`, made below, before any call reaches the gate).
+  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), schemaOf: (name: string) => mcp?.schemaOf?.(name) ?? monidSchemaOf(revisionRow.monidPin ?? undefined, name), facts: ownerFacts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), ...(launch.toolQuotas?.some((quota) => quota.check === true) ? { check: runToolCheck((deps.toolCheck ?? toolCheckOf(deps.store.settings, deps.data)), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }) } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
   // A park lets a computer the gate turned off go rather than keep it (SpecHolds Held.computerOff).
   holds.hold({ computerOff: gate.computerOff });
 
@@ -721,7 +990,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const held = run.redact;
   // The run's monid endpoints (monid-run.ts), one host tool each from its revision's pin, on the claim's keys and beside
   // its MCP tools in the loop's one catalog seam; their answers pass the redactors as the web tools' do.
-  const monid = monidForClaim(revisionRow.monidPin ?? undefined, { ...claimed }, () => written, claim.runId, () => launch.maxCostUsd !== undefined, fakes?.monid);
+  // Less the endpoints the run's own web_search and web_fetch do the work of, where they are on (besideBuiltInWeb): a
+  // harness's own search counts, as it searches in web_search's place.
+  const webOn = builtInWebOn(granted, launch.plane, (tool) => gate.permissions.policy(tool));
+  const monid = monidWhereHeld(besideBuiltInWeb(revisionRow.monidPin ?? undefined, webOn), { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, held)) });
   // A run whose web_search is the harness's own search (ownSearchRuns: native on its plane, Claude's WebSearch, Codex's
   // live search) is not handed the host's web_search beside it.
@@ -769,7 +1041,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them, as on pi: it settles no audit and starts no replay run, starts on no workflow, and its
   // tool runs none (so no learned tier is routed, below).
-  const learned: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts), as
+  // pi's spec does: an item the host does not keep is withheld, from the # Learned section below and the tool.
+  const served = start && !seedFailed(start) ? await servedLearning(deps.servedCheck ?? servedCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }, { section: start.section, workflows: laidFirst.workflows, choice: laidFirst.choice }, launch) : undefined;
+  const learned: LearnedFirst = served ? { ...laidFirst, choice: served.choice, workflows: [...served.workflows] } : laidFirst;
   const firstChoice = learned.choice;
   // A replay run's call nodes: reads live through a cache seeded from the graded run's recorded calls, writes only ever
   // answered from that recording (runner/promotion.ts replayCallsOver, learn/replay-calls.ts).
@@ -798,7 +1074,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     if (webNames.length || browsing) {
       life ??= hostLifecycle();
       const liveAt = await claimLiveAt(deps, claim.runId);
-      const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, identity: { server: await serverIdOf(deps.store), startedAt: runRow.startedAt }, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : {}) };
+      // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
+  // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
+      const identity = { server: await serverIdOf(deps.store), startedAt: runRow.startedAt };
+      const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, ...identity }, toolEnv) : undefined;
+      const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, identity, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
       gate.askedOn(host);
       webTools = await webHostTools(host, webGranted, ctx);
       browserTools = await browserHostTools(host, granted, launch.plane, ctx);
@@ -823,21 +1103,32 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       // The gate asks a learned_workflow call about its workflow's MCP nodes (adapterRunGate); they run through the run's
       // own MCP as the loop wraps it. Its model nodes run on the session's one model: what each node's trace says it ran on.
       gate.learn(workflows);
-      learnedTool = await learnedWorkflowHostTool({ run, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: ws.workspace, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
+      learnedTool = await learnedWorkflowHostTool({ run, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: written, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
     }
   }
   // ask_person, when granted: pi's own tool (tools.ts askPerson), bound as a host tool the way the web tools are. Its call
   // answers what pi's does; the loop then cuts the CLI's turn at the question (adapter-loop.ts, turn-ending host tools),
   // so the run parks on the person or waits for them in its claim exactly as a pi run does.
   const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPerson as never, ctx) : undefined;
+  /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
+   *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run
+   *  that learns, whatever this claim's read of its seed found: none when it gives nothing (nothing learned, its read
+   *  failed, or the text was purged since). Undefined for a run that does not learn. */
+  const given = start && !seedFailed(start) ? servedDigests({ section: seeded(served)?.section, workflows: learnedTool ? workflows : [] }) : undefined;
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, outputSchema: body.outputSchema, learned: seeded, guidance }),
+    system: systemPrompt({ environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
     // The web tools and the learned workflow's call nodes run on the claim's keys: their answers pass the runner's one
     // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
     tools: inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted),
     context: "fresh",
+    // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
+    // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused.
+    ...(seeded(undefined)?.section ? { systemEachClaim: true } : {}),
+    // A harness whose thread keeps the instructions and tools it started with (Codex, an ACP agent with no system prompt)
+    // starts a new thread when an item it started with is missing from this claim's (`withdrawable`).
+    ...(given ? { withdrawable: given } : {}),
     ...(thinking ? { thinking } : {}),
     // The run's model's window, from its catalog: the CLI adapter holds each tool result to its share (and Codex and
     // OpenCode are told it in place of their 272,000 guess).
@@ -893,7 +1184,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(runKey ? { modelKey: runKey } : {}),
     // The run's end-of-run step, when it learns (the spec's, preferred over the loop's deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
-    ...(start ? { learningLaid: laidOf(seedLaid) } : {}),
+    ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),
     ...(workflowFirst ? { workflowFirst } : {}),
     ...(workflowRevise ? { workflowRevise } : {}),
     // The tool host's install lifecycle, run by the adapter loop, as the pi spec's: the browser's reconcile, release and

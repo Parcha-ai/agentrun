@@ -1,7 +1,7 @@
 // The boxes a place may name, as capabilities show them (places.boxes), read from the computers runs execute on: a
 // sandbox place on box X is a sandbox computer on provider X (computer-setting.ts computerOfPlace), which a run's claim
-// starts (workspace/). Which providers are boxes is their descriptors' facts (isBox), never a list of names. Read once,
-// at the server's start: each fix takes a restart.
+// starts (workspace/). Which providers are boxes is their descriptors' facts (isBox), never a list of names. Read at the
+// server's start; a local box's fix takes a restart, a vendor's keys saved since need none (below).
 //
 // AGENTRUN_BOXES lists the boxes to set up. Not set at all, it is the boxes on this machine's container engine alone
 // (LOCAL_BOXES, Docker's): a plain start probes Docker and offers it when Docker answers, so a new agent lands in its box
@@ -10,13 +10,15 @@
 // that is no box refuses the start. Every reason says what to do next. A local box is probed (`docker version`); a
 // vendor's box is offered when the keys its computer provider requires are set (the server's environment, else saved in
 // Settings → Computers), and is not asked anything at the start: a key the vendor refuses fails the run's computer
-// start, in the vendor's words.
+// start, in the vendor's words. A vendor's box is read again when its keys or Archil's settings are saved (server.ts
+// boxesAgain), with the local box's start-time answer kept (`localOffers`), so a key saved needs no restart.
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { containerSigns, dockerEnv, PROVIDERS, type ProviderEntry } from "@parcha/agentrun-computer";
 import { BOX_ALLOW_ENV } from "./box-settings.js";
+import { type ProviderSettings, unsetSettingsWhy } from "./computer-keys.js";
 import { withoutSecrets } from "./secrets.js";
 
 /**
@@ -253,12 +255,16 @@ async function probeDocker(env: NodeJS.ProcessEnv, timeoutMs: number, groups: { 
 }
 
 /** A vendor's box's offer: available when every key its computer provider requires is set, read as a run's claim reads
- *  it (`keyOf`: the server's environment, else the key saved in Settings → Computers); nothing is asked of the vendor. */
-async function remoteOffer(id: string, keyOf: (name: string) => Promise<string | undefined>): Promise<BoxOffer> {
+ *  it (`keyOf`: the server's environment, else the key saved in Settings → Computers), and this server names every
+ *  setting it requires (computer-keys.ts unsetSettingsWhy, over `settings`: Archil's box is available in Mode 2 alone,
+ *  where its region is the Archil settings'); nothing is asked of the vendor. */
+async function remoteOffer(id: string, keyOf: (name: string) => Promise<string | undefined>, settings: ProviderSettings = {}): Promise<BoxOffer> {
   const required = boxEntry(id).keys.filter((key) => key.required).map((key) => key.name);
   const missing: string[] = [];
   for (const name of required) if ((await keyOf(name)) === undefined) missing.push(name);
   if (missing.length) return { id, available: false, reason: `needs ${missing.join(" and ")}` };
+  const unset = unsetSettingsWhy(id, settings);
+  if (unset !== undefined) return { id, available: false, reason: unset };
   return { id, available: true, reason: "configured; not probed at start" };
 }
 
@@ -274,17 +280,24 @@ export type PlaceOffersOptions = {
   /** Whether this server runs in a container, and how a path is checked, which say a failed probe's fix (containerReason);
    *  default this process's. */
   container?: ContainerFacts;
+  /** The server's provider settings that are no key (computer-keys.ts ProviderSettings: Archil's region in Mode 2), as a
+   *  run's claim is given them; default none. */
+  settings?: ProviderSettings;
   /** Under --faux only: the local box answers, whatever AGENTRUN_BOXES lists, and nothing asks Docker. */
   fauxDocker?: boolean;
   /** Told the architecture of the Docker daemon the probe found (amd64, arm64), when Docker answers and names it: the
    *  server's check that a Docker computer's daemon is built for it (box-paths.ts dockerComputerRefusal) asks Docker
    *  nothing more. */
   dockerArch?: (arch: string) => void;
+  /** The local boxes' offers an earlier call made, kept as they are in place of asking Docker again: the server's read of
+   *  the boxes after a vendor's keys or Archil's settings are saved (server.ts boxesAgain), which changes no local box.
+   *  The start's checks of Docker ran once, so its answer and reason stand until a restart (dockerAnswers). */
+  localOffers?: readonly BoxOffer[];
 };
 
-/** Every box, in BOX_IDS order, as this server has it at its start (`env`: its environment, its secrets readable): a box
- *  AGENTRUN_BOXES does not list is not enabled; a local box by Docker's probe (or `fauxDocker`); a vendor's by its
- *  provider's required keys. Rejects only for a name in AGENTRUN_BOXES that is no box. No reason holds a key or an
+/** Every box, in BOX_IDS order, as this server has it now (`env`: its environment, its secrets readable): a box
+ *  AGENTRUN_BOXES does not list is not enabled; a local box by Docker's probe (or `fauxDocker`, or as `localOffers` keeps
+ *  it); a vendor's by its provider's required keys. Rejects only for a name in AGENTRUN_BOXES that is no box. No reason holds a key or an
  *  answer's body. */
 export async function placeOffers(env: NodeJS.ProcessEnv, options: PlaceOffersOptions = {}): Promise<BoxOffer[]> {
   const enabled = enabledBoxes(env);
@@ -292,12 +305,14 @@ export async function placeOffers(env: NodeJS.ProcessEnv, options: PlaceOffersOp
   return Promise.all(
     BOX_IDS.map(async (id): Promise<BoxOffer> => {
       const local = LOCAL_BOXES.includes(id);
+      const kept = local ? options.localOffers?.find((offer) => offer.id === id) : undefined;
+      if (kept) return kept;
       // The tests' faux docker stands in whatever AGENTRUN_BOXES lists, as the old faux box did.
       if (local && options.fauxDocker) return { id, available: true, reason: "a faux docker (tests)" };
       if (!enabled.has(id)) return { id, available: false, reason: notEnabled(id, enabled) };
       // A local box's engine is Docker (LOCAL_BOXES), so its probe is Docker's own, which answers as the docker box.
       if (local) return probeDocker(env, options.timeoutMs ?? PROBE_TIMEOUT_MS, options.groups ?? ownGroups(), options.container ?? containerOf(env), options.dockerArch);
-      return remoteOffer(id, keyOf);
+      return remoteOffer(id, keyOf, options.settings);
     }),
   );
 }

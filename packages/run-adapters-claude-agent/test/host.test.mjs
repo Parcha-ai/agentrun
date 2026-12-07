@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { request } from 'node:http';
 import { modelPortFor } from '@parcha/agentrun-kernel';
-import { NATIVE_SEARCH_USD, ProxyRefusal, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { NATIVE_SEARCH_USD, OUTPUT_TOKENS_PER_SECOND_MOST, ProxyRefusal, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { inputTokensMaxOf } from '@parcha/agentrun-kernel/testing';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { anthropicPolicy, CLAUDE_WEB_SEARCH_TOOL } from '@parcha/agentrun-harness-claude';
@@ -365,8 +365,9 @@ test("a refusal never carries the request's content: a canary in every field and
     text({ thinking: { type: 'enabled', budget_tokens: -1, note: CANARY } }),
   ];
   const answers = [];
+  const messagesPath = '/v1/messages?beta=true';
   const post = (payload, headers = {}) => new Promise((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port: new URL(proxy.url).port, method: 'POST', path: '/v1/messages?beta=true', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', ...headers } }, (res) => {
+    const req = request({ host: '127.0.0.1', port: new URL(proxy.url).port, method: 'POST', path: messagesPath, headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', ...headers } }, (res) => {
       let out = '';
       res.on('data', (c) => { out += c; });
       res.on('end', () => resolve({ status: res.statusCode, text: out, headers: res.headers }));
@@ -375,6 +376,7 @@ test("a refusal never carries the request's content: a canary in every field and
     req.end(JSON.stringify(payload));
   });
   try {
+    await (await fetch(proxy.url)).text();
     for (const payload of requests) answers.push(await post(payload));
     answers.push(await post(body(), { 'anthropic-beta': `claude-code-20250219,${CANARY}` }));
   } finally {
@@ -382,7 +384,7 @@ test("a refusal never carries the request's content: a canary in every field and
   }
   assert.equal(forwarded, 0, 'every one was refused');
   for (const a of answers) assert.ok(a.status === 400 || a.status === 403, String(a.status));
-  assert.equal(logged.length, answers.length);
+  assert.equal(logged.filter((line) => line.method === 'POST' && line.path === messagesPath).length, answers.length);
   for (const where of [JSON.stringify(answers), JSON.stringify(logged)]) assert.ok(!where.includes(CANARY), where.slice(0, 300));
   for (const payload of requests) {
     try { policy.apply(payload, MESSAGES); assert.fail('not refused'); } catch (error) { assert.ok(!String(error?.message).includes(CANARY), error?.message); }
@@ -411,7 +413,10 @@ test("a token count is free on either answer: a provider's 200 or 404 passes thr
       await machine.close();
     }
     assert.deepEqual(hooks, { before: 0, after: 0 }, 'a token count is never a turn');
-    assert.deepEqual(logged, [{ message: 'claude-agent: the provider answered count_tokens', status }], 'said once per session');
+    // The test's own process is the caller here, not a pinned CLI: the peer check (log-only by default) says so per
+    // connection, and that is all it adds.
+    assert.ok(logged.filter((line) => line.event === 'model_proxy.peer').every((line) => line.verdict === 'would_refuse' && line.reason === 'pid-chain'));
+    assert.deepEqual(logged.filter((line) => line.event !== 'model_proxy.peer'), [{ message: 'claude-agent: the provider answered count_tokens', status }], 'said once per session');
   }
 });
 
@@ -736,8 +741,9 @@ test("the reasoning a Messages stream shows, as the policy reads each event: a t
   );
 });
 
-test("a Messages request thinking at budget_tokens 8,192 whose short thinking summary came before 8,000 bytes of answer text, then stopped, counts all it was sent and the budget its thinking left unseen", async () => {
-  const thinker = anthropicPolicy({ model: 'claude-main', tools: [], maxOutputTokens: 32_000 });
+test("a Messages request thinking at budget_tokens 8,192 whose short thinking summary came before 8,000 bytes of answer text, then stopped, counts all it was sent and nothing of the budget: its content streamed", async () => {
+  // A speed no model reaches: the time it was open bounds nothing, and still none of the budget counts once content streamed.
+  const thinker = anthropicPolicy({ model: 'claude-main', tools: [], maxOutputTokens: 32_000, outputTokensPerSecondMost: 1e12 });
   const summary = 'Weighing the layouts and the totals. '.repeat(8);
   const text = 'The ledger balances once the March entries move to April. '.repeat(140).slice(0, 8_000);
   const sse = (type, extra) => `event: ${type}\ndata: ${JSON.stringify({ type, ...extra })}\n\n`;
@@ -781,9 +787,104 @@ test("a Messages request thinking at budget_tokens 8,192 whose short thinking su
   const nano = (usd) => Math.round(usd * 1e9) / 1e9;
   assert.deepEqual(
     { streamed: booked.stoppedAfterBytes, hidden: booked.stoppedHiddenTokens, reasoning: booked.stoppedReasoningBytes, counted: nano(booking.spentUsd()) },
-    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: 8_192, reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text) + 8_192 - Buffer.byteLength(summary))) },
-    'the summary and the text it sent, and the unseen thinking, count',
+    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: Buffer.byteLength(summary), reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text))) },
+    'the summary and the text it sent count, and nothing of the budget',
   );
+});
+
+/** A Claude request with adaptive thinking (its budget its whole output, 128,000 tokens), whose provider has sent
+ *  message_start and nothing more when its client goes `ms` in (a person's Esc): what the proxy tells the host, and how it
+ *  ended. */
+async function escAfter(model, ms, rate, session = { model }) {
+  const thinker = anthropicPolicy({ ...session, tools: [], maxOutputTokens: 128_000, ...(rate === undefined ? {} : { outputTokensPerSecondMost: rate }) });
+  const start = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_e', type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 2_000, output_tokens: 1 } } })}\n\n`;
+  const streaming = async (_url, init) => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(start));
+      init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true });
+    },
+  }), { headers: { 'content-type': 'text/event-stream' } });
+  let report;
+  const done = new Promise((resolve) => (report = resolve));
+  const proxy = await startModelProxy({ policy: thinker, model, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: priced, hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: streaming }, 'session-key');
+  try {
+    await new Promise((resolve) => {
+      const req = request(`${proxy.url}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01' } }, (res) => {
+        res.once('data', () => setTimeout(() => { req.destroy(); resolve(); }, ms));
+        res.on('error', resolve);
+      });
+      req.on('error', resolve);
+      req.end(JSON.stringify(body({ model, stream: true, max_tokens: 128_000, thinking: { type: 'adaptive' } })));
+    });
+    return await done;
+  } finally {
+    await proxy.close();
+  }
+}
+
+// What a $2 cap holds for it: 2,000 input tokens at $5 a million and its 128,000 output tokens at $15.5 a million, $1.994.
+const escStoppedUsd = (tokens) => 2_000 * 5 / 1e6 + Math.min(128_000, tokens) * 15.5 / 1e6;
+
+test("a Claude request a person stops 1.5 s in, its adaptive thinking never streamed, counts the thinking a Claude model can stream in 1.5 s (1,000 tokens a second at most), not its whole budget: cents of a $2 cap, not $1.99", { timeout: 30_000 }, async () => {
+  const { usage, ended } = await escAfter('claude-opus-5-5', 1_500);
+  const hold = escStoppedUsd(128_000);
+  assert.ok(hold > 1.99 && hold < 2, `setup: the hold is nearly all of a $2 cap: ${hold}`);
+  assert.equal(ended.end, 'stopped');
+  // At least what 1.5 s allow, at most what they and the stop's own few milliseconds allow: never the budget.
+  assert.ok(ended.streamedTokens >= 1_500 && ended.streamedTokens <= 2_500, `the unseen thinking counted at the rate for the time it was open: ${JSON.stringify(ended)}`);
+  const store = memorySessionStore();
+  const booking = await modelPortFor(await store.open('chat:esc'), { key: 'chat:esc', beforeRequest: () => ({ holdUsd: hold, stoppedUsd: escStoppedUsd }) });
+  await booking.models.beforeRequest({ model: 'claude-opus-5-5' });
+  await booking.models.afterRequest(usage, undefined, ended);
+  assert.ok(booking.spentUsd() < 0.05, `booked at cents: $${booking.spentUsd()} of its $${hold} hold`);
+  assert.ok(booking.spentUsd() >= escStoppedUsd(1_500), `never below what 1.5 s of thinking can cost: $${booking.spentUsd()}`);
+});
+
+/** That a stop `ms` in counted the unseen thinking the proxy's own speed for any model allows in that time
+ *  (OUTPUT_TOKENS_PER_SECOND_MOST), with room for a loaded machine's few seconds: never the whole budget. */
+const atProxySpeed = (ended, ms) => {
+  assert.equal(ended.end, 'stopped');
+  assert.ok(ended.streamedTokens >= (OUTPUT_TOKENS_PER_SECOND_MOST * ms) / 1000 && ended.streamedTokens <= (OUTPUT_TOKENS_PER_SECOND_MOST * (ms + 3_000)) / 1000, `at most ${OUTPUT_TOKENS_PER_SECOND_MOST} a second for the time it was open, never the 128,000 budget: ${JSON.stringify(ended)}`);
+};
+
+test("a stopped request of a model that is not Claude's, on the same policy, counts the unseen thinking the proxy's speed for any model allows (3,000 a second), never its whole budget", { timeout: 30_000 }, async () => {
+  assert.equal(OUTPUT_TOKENS_PER_SECOND_MOST, 3_000);
+  const { ended } = await escAfter('kimi-k3', 1_500);
+  atProxySpeed(ended, 1_500);
+});
+
+test("a stopped request on a Claude session's small model that is not Claude's counts at the proxy's speed: the speed is read from each request's model", { timeout: 30_000 }, async () => {
+  const { ended } = await escAfter('kimi-k3', 1_500, undefined, { model: 'claude-opus-5-5', smallModel: 'kimi-k3' });
+  atProxySpeed(ended, 1_500);
+});
+
+test("a Claude policy told no speed of its own (outputTokensPerSecondMost null) counts a stopped request at the proxy's speed for any model", { timeout: 30_000 }, async () => {
+  const { ended } = await escAfter('claude-opus-5-5', 1_500, null);
+  atProxySpeed(ended, 1_500);
+});
+
+test("a Claude answer that comes whole as JSON with no usage says nothing of what it streamed (its content is not counted from JSON): booked at its hold, never priced by time", { timeout: 30_000 }, async () => {
+  const model = 'claude-opus-5-5';
+  const thinker = anthropicPolicy({ model, tools: [], maxOutputTokens: 128_000 });
+  // A gateway's whole JSON answer, 6,000 tokens' worth of text, its usage left out.
+  const whole = JSON.stringify({ id: 'msg_j', type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'The ledger balances. '.repeat(1_200) }], stop_reason: 'end_turn' });
+  const answering = async () => new Response(whole, { headers: { 'content-type': 'application/json' } });
+  let report;
+  const done = new Promise((resolve) => (report = resolve));
+  const proxy = await startModelProxy({ policy: thinker, model, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: priced, hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: answering }, 'session-key');
+  try {
+    await new Promise((resolve) => {
+      const req = request(`${proxy.url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01' } }, (res) => { res.resume(); res.on('end', resolve); res.on('error', resolve); });
+      req.on('error', resolve);
+      req.end(JSON.stringify(body({ model, max_tokens: 32_000 })));
+    });
+    const { ended } = await done;
+    assert.equal(ended.end, 'answered');
+    assert.equal(ended.usd, null, `its cost unknown: ${JSON.stringify(ended)}`);
+    assert.equal(ended.streamedTokens, undefined, `nothing said of what it streamed, so it books at its hold: ${JSON.stringify(ended)}`);
+  } finally {
+    await proxy.close();
+  }
 });
 
 test("the content a Messages stream shows, as the policy reads each event: text, thinking and a tool call's JSON count their delta's bytes; a signature and every other event count none", () => {

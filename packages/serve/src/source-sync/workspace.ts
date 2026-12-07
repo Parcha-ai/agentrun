@@ -11,7 +11,7 @@ import { archilApiKey } from "../workspace/archil-key.js";
 import { archilWorkspace } from "../workspace/archil.js";
 import { openBeneath } from "../workspace/beneath.js";
 import { localWorkspace } from "../workspace/local.js";
-import { DISK_DIR, relativeSegments, runKey, sourceSnapshotsKey, sourceRunControlKey } from "../workspace/paths.js";
+import { DISK_DIR, relativeSegments, runKey, skipSegments, sourceSnapshotsKey, sourceRunControlKey } from "../workspace/paths.js";
 import { launchDiskProblem, runDiskOf } from "../workspace/run-disk.js";
 import { readOnlyWorkspace } from "../workspace/server-run-workspace.js";
 import { type Workspace, WorkspaceError } from "../workspace/workspace.js";
@@ -19,7 +19,7 @@ import { SnapshotError, type SeedEntry, type SeedPreparation } from "./snapshots
 import { captureProject, type ProjectCaptureOptions } from "./capture-project.js";
 import { captureGit } from "./capture-git.js";
 
-type SourceStore = Pick<Store, "settings" | "sealedKeys">;
+type SourceStore = Pick<Store, "settings" | "sealedKeys" | "runs" | "agents">;
 export interface SourceWorkspaceOptions {
   readonly data: string;
   readonly sealKey: Buffer | undefined;
@@ -63,7 +63,9 @@ function localFolder(data: string, key: string): Workspace {
     mkdir: async path => { await ensure(); await base.mkdir(at(path)); },
     remove: (path, options) => base.remove(at(path), options),
     grep: async (pattern, options) => {
-      const result = await base.grep(pattern, { ...options, path: at(options?.path) });
+      // The skip checked here (skipSegments: the root is refused), before the prefix makes any skip a folder below it.
+      const skip = options?.skip === undefined ? undefined : [prefix, ...skipSegments(options.skip)].join("/");
+      const result = await base.grep(pattern, { ...options, path: at(options?.path), ...(skip === undefined ? {} : { skip }) });
       return { ...result, matches: result.matches.map(match => ({ ...match, path: match.path.slice(prefix.length + 1) })) };
     },
     exec: async (argv, options) => { await ensure(); return base.exec(argv, { ...options, cwd: at(options.cwd) }); },
@@ -185,12 +187,44 @@ function gitPreparation(signal?: AbortSignal): NonNullable<SeedPreparation["rest
     } finally { await work.remove(bundlePath, { force: true }); }
   };
 }
-const modeOrder = (entries: readonly SeedEntry[]): SeedEntry[] => [...entries].sort((a, b) =>
-  (a.type === "directory" ? 1 : 0) - (b.type === "directory" ? 1 : 0) || b.path.split("/").length - a.path.split("/").length);
+/** `entries` in the order their modes are set (files before folders, deepest first), each checked before any mode is
+ *  set: a mode a snapshot holds (a whole number, 0777 at most: never setuid, setgid or sticky), a kind, and a path below
+ *  the run's root (relativeSegments: no ".." segment, not absolute) with no control character or DEL in it (a newline or
+ *  a tab would split the mode script's line). The snapshot's own gate refuses the same (snapshots.ts); this holds for
+ *  every caller, and a refusal leaves every mode as it was. */
+function modeOrder(entries: readonly SeedEntry[]): SeedEntry[] {
+  for (const entry of entries) {
+    if (!Number.isSafeInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777) throw new SnapshotError("invalid", "A source file mode must be a permission mode of 0777 or less.");
+    if (entry.type !== "file" && entry.type !== "directory") throw new SnapshotError("invalid", "A source entry must be a file or a directory.");
+    if (typeof entry.path !== "string" || /[\x00-\x1f\x7f]/.test(entry.path)) throw new SnapshotError("invalid", "A source file path must not hold a control character.");
+    try { relativeSegments(entry.path); } catch { throw new SnapshotError("invalid", "A source file path must remain inside its run's folder."); }
+  }
+  return [...entries].sort((a, b) =>
+    (a.type === "directory" ? 1 : 0) - (b.type === "directory" ? 1 : 0) || b.path.split("/").length - a.path.split("/").length);
+}
+/** Sets (`apply`) or checks (`verify`) each line's mode, `$2` lines on stdin of `mode<TAB>kind<TAB>path`. Every line is
+ *  checked before any mode is set: as many as runModes sent (a newline in a name makes one more), an octal mode of 777 at
+ *  most, a kind, and a path below the root with no tab, CR or DEL and no ".." segment (exit 33). A link at the path or on
+ *  the way to it is never followed (exit 31). */
 const MODE_SCRIPT = `set -eu
 action=$1
+count=$2
 tab=$(printf '\\t')
-while IFS="$tab" read -r mode kind path; do
+cr=$(printf '\\r')
+del=$(printf '\\177')
+input=$(cat; printf .)
+input=\${input%.}
+printf '%s' "$input" | {
+  lines=0
+  while IFS="$tab" read -r mode kind path; do
+    lines=$((lines + 1))
+    case $mode in [0-7]|[0-7][0-7]|[0-7][0-7][0-7]) ;; *) exit 33 ;; esac
+    case $kind in file|directory) ;; *) exit 33 ;; esac
+    case $path in ""|/*|*"$tab"*|*"$cr"*|*"$del"*|..|../*|*/..|*/../*) exit 33 ;; esac
+  done
+  [ "$lines" = "$count" ] || exit 33
+}
+printf '%s' "$input" | while IFS="$tab" read -r mode kind path; do
   target="./$path"
   part="$target"
   while :; do
@@ -204,26 +238,35 @@ while IFS="$tab" read -r mode kind path; do
 done
 sync -f .
 `;
+/** Setting exact modes in run `runId`'s own folder, as its seed set them (preparation's applyModes): on this machine
+ *  beneath the data root, on Archil through the run's Workspace's exec. A moved claim gives a skill file its lay wrote
+ *  afresh its snapshot's mode again with it (claim.ts movedSkills). */
+export const runModes = (mode: "local" | "archil", options: SourceWorkspaceOptions, agentId: string, runId: string): SeedPreparation["applyModes"] =>
+  preparation(mode, options.data, runKey(agentId, runId), options.signal).applyModes;
 function preparation(mode: "local" | "archil", data: string, key: string, signal?: AbortSignal): SeedPreparation {
   return {
     restoreGit: gitPreparation(signal),
     applyModes: async (work, entries) => {
+      const ordered = modeOrder(entries);
       if (mode === "local") {
-        for (const entry of modeOrder(entries)) {
+        for (const entry of ordered) {
           const path = [DISK_DIR, key, ...relativeSegments(entry.path)].join("/");
           const held = await openBeneath(data, path, constants.O_RDONLY | constants.O_NONBLOCK | (entry.type === "directory" ? constants.O_DIRECTORY : 0));
           try {
             const stat = await held.stat();
             if (entry.type === "directory" ? !stat.isDirectory() : !stat.isFile()) throw new SnapshotError("conflict", "A source file changed kind during preparation.");
+            // A file with a second name (a hard link) can be one outside the run's folder: its mode is never set.
+            if (entry.type === "file" && stat.nlink !== 1) throw new SnapshotError("conflict", "A source file has a second name (a hard link), so its mode is not set.");
             await held.chmod(entry.mode); await held.sync();
             if (((await held.stat()).mode & 0o777) !== entry.mode) throw new SnapshotError("prerequisite", "The destination did not retain a source file mode.");
           } finally { await held.close(); }
         }
       } else {
-        const input = Buffer.from(modeOrder(entries).map(entry => `${entry.mode.toString(8)}\t${entry.type}\t${entry.path || "."}\n`).join(""));
-        await checkedExec(work, ["sh", "-c", MODE_SCRIPT, "source-modes", "apply"], signal, input);
+        const input = Buffer.from(ordered.map(entry => `${entry.mode.toString(8)}\t${entry.type}\t${entry.path || "."}\n`).join(""));
+        const count = String(ordered.length);
+        await checkedExec(work, ["sh", "-c", MODE_SCRIPT, "source-modes", "apply", count], signal, input);
         // A separate exec verifies persistence, not merely chmod's local exit status inside one transient container.
-        await checkedExec(work, ["sh", "-c", MODE_SCRIPT, "source-modes", "verify"], signal, input);
+        await checkedExec(work, ["sh", "-c", MODE_SCRIPT, "source-modes", "verify", count], signal, input);
       }
     },
   };

@@ -1,10 +1,12 @@
-# Read a public page with Browser Use through Monid
+# Fill a web form with Browser Use through Monid
 
 Monid gives an agent access to data providers with one API key. Browser Use
 through Monid is priced by usage: what a call costs is known only after it has
-run. This walkthrough gives an AgentRun agent one Browser Use tool for
-extracting information from a public page. You need an AgentRun server with a
-model configured and a Monid key. [Monid docs](https://docs.monid.ai)
+run. This walkthrough gives an AgentRun agent one Browser Use tool for a task
+that needs a browser: filling in a form and submitting it. Reading a public
+page needs none of this: web search and fetch are built in (`web_search` and
+`web_fetch`). You need an AgentRun server with a model configured and a Monid
+key. [Monid docs](https://docs.monid.ai)
 
 ## 1. Give AgentRun your key
 
@@ -28,19 +30,21 @@ Saving shows this warning. It is expected for an endpoint priced by usage:
 > charges, so a call can cost more than its estimate and more than the run's
 > cap allows.
 
-## 3. Run a public-page task
+## 3. Run a form task
 
-Start a run with the following message. Replace the task text to read another
-public page, and keep the task to one page: AgentRun waits up to 150 s for the
-call, then asks it to stop.
+Start a run with the following message. The form is a public test form that
+echoes what it was sent; replace the task text to fill in another form, and
+keep the task to one form: AgentRun waits up to 150 s for the call, then asks
+it to stop.
 
 > Call `monid__browseruse__agent__run` once with the input below and return the
-> page heading from its output. If the tool reports an error, report it and stop.
+> customer name and size from its output. If the tool reports an error, report
+> it and stop.
 
 ```json
 {
   "body": {
-    "task": "Open https://example.com and return the page heading as text. Read the page only.",
+    "task": "Open https://httpbin.org/forms/post, type Ada Lovelace as the customer name, choose the Medium size, submit the form, and return the customer name and size the page shows after it is submitted.",
     "maxCostUsd": 2
   }
 }

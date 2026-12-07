@@ -7,20 +7,19 @@
 // written to the store: unset again, the saved row (or Mode 1) is back.
 //
 // There is no server-wide disk: every agent has its own (agentDiskOf), made on its first run that needs it, and a run's
-// launch may name another (a disk per customer: run-launch.ts archilDisk). A row saved before that still names a
+// launch may name another (a disk per customer: run-launch.ts archilDisk), which belongs to the first workspace whose
+// run names it (launchDiskHolder). A row saved before that still names a
 // `diskId`: it is dropped on read, and no agent uses that disk.
 import { createHash, randomBytes } from "node:crypto";
 import type { InputIssue } from "./errors.js";
-import { envValue, type KeyEnv } from "./key-meta.js";
-import type { Settings } from "./store/index.js";
+import { ARCHIL_API_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
+import type { Runs, Settings } from "./store/index.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
 import { ARCHIL_CONTROL_URLS, archilHasExec } from "./workspace/archil-mount-credential.js";
 
 /** The settings key the Archil configuration lives under in store.settings. */
 export const ARCHIL_SETTINGS_KEY = "archil";
-/** The sealed-key row of the Archil account key (the file API and exec), saved through server-keys.ts. Named *_ROW: a
- *  constant named like a key holding a string reads as a literal credential to the source export. */
-export const ARCHIL_API_KEY_ROW = "archil.api_key";
+export { ARCHIL_API_KEY_ROW };
 /** The exec image a Mode 2 server runs commands in when the owner saved none: Docker's official
  *  `buildpack-deps:trixie-scm` (Debian 13 with git 2.47.3, GNU coreutils, perl-base, grep, sed, mawk, diffutils and
  *  findutils; no ripgrep), pinned to the multi-arch index digest Docker Hub served for that tag on 2026-11-11. Archil's
@@ -147,6 +146,28 @@ export async function clearArchilSettings(store: { settings: Pick<Settings, "rem
  *  (resolve-computer.ts shellPlaceOf). Undefined in Mode 1 (`archil` undefined) and where the region has exec. */
 export const noExecRegionOf = (archil: { readonly region: string } | undefined): string | undefined => (archil !== undefined && !archilHasExec(archil.region) ? archil.region : undefined);
 
+/** The computer providers' settings (computer-keys.ts ProviderSettings) a Mode 2 server's Archil settings `archil` name:
+ *  Archil's sandboxes in the account key's region, the one its disks mount in. None in Mode 1 (`archil` undefined), and
+ *  none in a region with no serverless exec (noExecRegionOf: gcp-us-central1), so Archil's sandbox is not set up there:
+ *  its sandboxes are proven live in aws-us-east-1 alone (12-03), and a region without Archil's exec is taken to have no
+ *  sandboxes either until one is proven there. */
+export const archilProviderSettings = (archil: { readonly region: string } | undefined): Readonly<Record<string, string>> =>
+  archil === undefined || noExecRegionOf(archil) !== undefined ? {} : { archilRegion: archil.region };
+
+/** The server's provider settings `given` with Archil's region over them (archilProviderSettings): what every maker of
+ *  a provider passes providerOptions, so a sandbox can be ended the way it was made. */
+export const withArchilRegion = (given: Readonly<Record<string, string | undefined>> | undefined, archil: { readonly region: string } | undefined): Readonly<Record<string, string | undefined>> =>
+  ({ ...given, ...archilProviderSettings(archil) });
+
+/** The server's provider settings `given` with Archil's region over them (withArchilRegion), read now from the
+ *  store's row or the environment (loadArchilSettings): what every maker of a provider outside a claim (the janitor's
+ *  sweeps, a run's end) hands providerOptions, so an Archil sandbox a claim made can be ended the way it was made. A
+ *  store with no settings, or one that can't be read, adds none. */
+export async function providerSettingsNow(given: Readonly<Record<string, string | undefined>> | undefined, store: { readonly settings?: Pick<Settings, "get"> | undefined }, env: KeyEnv = {}): Promise<Readonly<Record<string, string | undefined>>> {
+  const archil = store.settings ? await loadArchilSettings({ settings: store.settings }, env).catch(() => undefined) : archilSettingsFromEnv(env);
+  return withArchilRegion(given, archil);
+}
+
 /** Why a run with no computer has no shell on a Mode 2 server whose Archil region `region` has no serverless exec
  *  (noExecRegionOf), in the words each refusal and note of it starts from. */
 export const noExecWords = (region: string): string => `this server's Archil region ${region} has no serverless exec`;
@@ -208,6 +229,77 @@ export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, ru
 export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, runId: string, diskId: string): Promise<void> {
   await store.settings.put(runDiskKey(runId), { diskId });
 }
+
+/** The settings key of the workspace launch disk `diskId` belongs to (launchDiskHolder). */
+export const launchDiskKey = (diskId: string): string => `${ARCHIL_SETTINGS_KEY}.launch.${diskId}`;
+
+/** A launch disk's row under launchDiskKey: the workspace it is bound to, or `shared` (runs of more than one workspace,
+ *  or of a workspace and of none, used it before it was bound: no one's). */
+type LaunchDiskRow = { readonly workspace: string } | { readonly shared: true };
+
+const launchDiskRowOf = (read: unknown): LaunchDiskRow | undefined => {
+  if (typeof read !== "object" || read === null) return undefined;
+  const row = read as Record<string, unknown>;
+  if (row.shared === true) return { shared: true };
+  return typeof row.workspace === "string" ? { workspace: row.workspace } : undefined;
+};
+
+/** The settings key workspace `workspace`'s own disk is stored under (workspace/workspace-disk.ts; null: the server's
+ *  requests that carry no workspace). */
+export const workspaceDiskKey = (workspace: string | null): string => `${ARCHIL_SETTINGS_KEY}.workspace-disk${workspace === null ? "" : `.${workspace}`}`;
+
+/** The workspace whose own disk `diskId` is (null: the requests with no workspace), or undefined when it is no
+ *  workspace's disk. Read from every workspace's disk row. */
+export async function workspaceOfDisk(store: { settings: Pick<Settings, "all"> }, diskId: string): Promise<string | null | undefined> {
+  const bare = workspaceDiskKey(null);
+  for (const row of await store.settings.all({ prefix: bare })) {
+    if (row.key !== bare && !row.key.startsWith(`${bare}.`)) continue;
+    if (typeof row.value !== "object" || row.value === null || (row.value as Record<string, unknown>).diskId !== diskId) continue;
+    return row.key === bare ? null : row.key.slice(bare.length + 1);
+  }
+  return undefined;
+}
+
+/** Launch disk `diskId` to a caller in `workspace` (null: in none): `yours` when it may name or mount it, `theirs` when
+ *  another holds it, `shared` when runs of more than one workspace (or of a workspace and of none) used it. */
+export type LaunchDiskHold = "yours" | "theirs" | "shared";
+
+/** Whose launch disk `diskId` is, to a caller in `workspace` (null: none). A disk is the first workspace's whose run
+ *  names it, and that counts the runs that named it before the binding row was kept: the runs whose launch named it
+ *  (Runs.list `disk`, purged and archived ones too), each in its own workspace else its agent's (Runs.workspace).
+ *  - A row kept: the disk is its workspace's, or no one's (`shared`).
+ *  - No row, and runs of one workspace used it: bound to that workspace (one write, the first writer wins a race).
+ *  - No row, and runs of two workspaces, or of one and of none, used it: kept as `shared`, refused to every caller.
+ *  - No row, and only runs in no workspace used it: a caller in none names it, and no workspace binds it.
+ *  - No row and no run: a caller in a workspace binds it; one in none names it and binds nothing.
+ *  A workspace's own disk (workspaceOfDisk) is its workspace's, whatever runs named it: `yours` to it, `theirs` to all else.
+ *  A run's mount credential is minted disk-wide, so a run of another caller on it would reach the holder's folders, and a
+ *  delete of the disk for one would take the other's. Read at the launch (archil-routes.ts checkLaunchDisk) and at every
+ *  claim (workspace/run-disk.ts runDiskOf). */
+export async function launchDiskHolder(store: { settings: Pick<Settings, "get" | "putIfAbsent" | "all">; runs: Pick<Runs, "list" | "workspace"> }, diskId: string, workspace: string | null): Promise<LaunchDiskHold> {
+  // A workspace's own disk (stored on it before its id is ever answered) is that workspace's alone: no other caller binds
+  // it by naming it first.
+  const owner = await workspaceOfDisk(store, diskId);
+  if (owner !== undefined) return owner === workspace ? "yours" : "theirs";
+  let row = launchDiskRowOf(await store.settings.get(launchDiskKey(diskId)));
+  if (row === undefined) {
+    const used = new Set<string | null>();
+    for (const run of await store.runs.list({ disk: diskId, purged: true })) used.add((await store.runs.workspace(run.id)) ?? null);
+    const named = [...used].filter((one): one is string => one !== null);
+    if (named.length === 0) {
+      if (workspace === null) return "yours";
+      if (used.has(null)) return "theirs";
+    }
+    const first: LaunchDiskRow = named.length > 1 || (named.length === 1 && used.has(null)) ? { shared: true } : { workspace: named[0] ?? workspace! };
+    row = launchDiskRowOf(await store.settings.putIfAbsent(launchDiskKey(diskId), first));
+  }
+  if (row === undefined || "shared" in row) return "shared";
+  return row.workspace === workspace ? "yours" : "theirs";
+}
+
+/** The words of a launch disk kept as shared (launchDiskHolder), naming no workspace. */
+export const sharedLaunchDiskWords = (diskId: string): string =>
+  `The Archil disk ${diskId} was named by runs of more than one workspace (or of a workspace and of none) before this server kept each launch disk's workspace: a run's mount credential reaches the whole disk, so no run names it now. Give each workspace a disk of its own.`;
 
 /** Forgets agent `agentId`'s disk `diskId`, only while the agent's stored disk is still that one: its next run that uses
  *  it makes a new one, and a disk stored since (a run's, after an earlier removal) is kept. */

@@ -12,9 +12,10 @@ import { refusedError } from "./custody.js";
  *  included). */
 const V4_PRIVATE: ReadonlyArray<readonly [number, number]> = [[0x00000000, 8], [0x0a000000, 8], [0x64400000, 10], [0x7f000000, 8], [0xa9fe0000, 16], [0xac100000, 12], [0xc0000000, 24], [0xc0a80000, 16], [0xc6120000, 15], [0xe0000000, 4], [0xf0000000, 4]];
 /** ::/8 reserved by the IETF (the unspecified and loopback addresses, IPv4-compatible ones, and the NAT64 prefixes
- *  64:ff9b::/96 and 64:ff9b:1::/48), fc00::/7 unique-local, fe80::/10 link-local, fec0::/10 site-local and ff00::/8
- *  multicast. An IPv4-mapped address (::ffff:0:0/96) is checked as the IPv4 address it carries. */
-const V6_PRIVATE: ReadonlyArray<readonly [string, number]> = [["::", 8], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]];
+ *  64:ff9b::/96 and 64:ff9b:1::/48), 2001::/32 Teredo (a relay delivers it to the IPv4 address its last 32 bits hide,
+ *  so it is refused whole), fc00::/7 unique-local, fe80::/10 link-local, fec0::/10 site-local and ff00::/8 multicast.
+ *  An IPv4-mapped address (::ffff:0:0/96) is checked as the IPv4 address it carries. */
+const V6_PRIVATE: ReadonlyArray<readonly [string, number]> = [["::", 8], ["2001::", 32], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]];
 const v4 = (ip: string) => ip.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
 /** An IPv6 address's eight 16-bit groups, read through the URL parser's canonical form; null when it does not parse
  *  (a zone index among them). */
@@ -28,15 +29,65 @@ function v6Groups(ip: string): number[] | null {
 }
 const inV6 = (groups: number[], base: number[], bits: number) =>
   groups.every((group, i) => { const span = Math.max(0, Math.min(16, bits - 16 * i)); const mask = (0xffff << (16 - span)) & 0xffff; return (group & mask) === (base[i]! & mask); });
-/** Any address but a public unicast one, v4 and v6 (see V4_PRIVATE and V6_PRIVATE); what does not parse as one too. */
+/** The environment variable listing the hosting cluster's own internal ranges: comma-separated CIDRs (an address alone is
+ *  one host) that are public address space on paper but internal where the server runs, such as a
+ *  managed Kubernetes cluster's Service range. Its value replaces the default; unset or blank, the default holds. */
+const CLUSTER_INTERNAL_CIDRS_ENV = "CLUSTER_INTERNAL_CIDRS";
+/** GKE's default Service range: Google-owned space that is never routed publicly, where in-cluster names resolve. */
+const DEFAULT_CLUSTER_INTERNAL_CIDRS = "34.118.224.0/20";
+type ClusterRanges = { v4: Array<readonly [number, number]>; v6: Array<readonly [number[], number]> };
+let parsedClusterRanges: { value: string; ranges: ClusterRanges | null } | undefined;
+/** One CIDR (or a lone address) as its base and prefix length; null when it is not one, or when it sets bits past its
+ *  prefix (a typo such as `34.118.236.1/20` is refused, not read as a wider or narrower range). */
+function clusterRange(entry: string): { family: 4; base: number; bits: number } | { family: 6; groups: number[]; bits: number } | null {
+  const [address, prefix, extra] = entry.split("/");
+  if (extra !== undefined || !address) return null;
+  const family = net.isIPv4(address) ? 4 : net.isIPv6(address) ? 6 : 0;
+  if (!family) return null;
+  const width = family === 4 ? 32 : 128;
+  const bits = prefix === undefined ? width : /^\d{1,3}$/.test(prefix) ? Number(prefix) : NaN;
+  if (!(bits >= 0 && bits <= width)) return null;
+  if (family === 4) {
+    const base = v4(address);
+    return base % 2 ** (32 - bits) === 0 ? { family, base, bits } : null;
+  }
+  const groups = v6Groups(address);
+  if (!groups) return null;
+  const hostBits = groups.some((group, i) => { const span = Math.max(0, Math.min(16, bits - 16 * i)); return (group & ~(0xffff << (16 - span)) & 0xffff) !== 0; });
+  return hostBits ? null : { family, groups, bits };
+}
+/** The cluster's internal ranges, read from this process's environment at each use (CLUSTER_INTERNAL_CIDRS_ENV); null when
+ *  the value holds an entry that is not a CIDR, or names none, so a bad setting refuses every address instead of opening
+ *  one. */
+function clusterInternalRanges(): ClusterRanges | null {
+  const value = process.env[CLUSTER_INTERNAL_CIDRS_ENV]?.trim() || DEFAULT_CLUSTER_INTERNAL_CIDRS;
+  if (parsedClusterRanges?.value === value) return parsedClusterRanges.ranges;
+  let ranges: ClusterRanges | null = { v4: [], v6: [] };
+  for (const entry of value.split(",").map((part) => part.trim()).filter(Boolean)) {
+    const range = clusterRange(entry);
+    if (!range) { ranges = null; break; }
+    if (range.family === 4) ranges.v4.push([range.base, range.bits]);
+    else ranges.v6.push([range.groups, range.bits]);
+  }
+  // A value of separators alone names no range: as malformed as a bad entry, never an empty list.
+  if (ranges && !ranges.v4.length && !ranges.v6.length) ranges = null;
+  parsedClusterRanges = { value, ranges };
+  return ranges;
+}
+const inV4 = (ip: string, base: number, bits: number) => Math.floor(v4(ip) / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits));
+/** Any address but a public unicast one, v4 and v6 (see V4_PRIVATE and V6_PRIVATE), or one in the hosting cluster's
+ *  internal ranges (CLUSTER_INTERNAL_CIDRS_ENV); what does not parse as one too. The one address judgment every
+ *  outbound guard here uses: web_fetch, web_save, the webhook and the MCP, calendar and feed checks. */
 export function isPrivateAddress(ip: string): boolean {
-  if (net.isIPv4(ip)) return V4_PRIVATE.some(([base, bits]) => Math.floor(v4(ip) / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+  const cluster = clusterInternalRanges();
+  if (!cluster) return true;
+  if (net.isIPv4(ip)) return V4_PRIVATE.some(([base, bits]) => inV4(ip, base, bits)) || cluster.v4.some(([base, bits]) => inV4(ip, base, bits));
   const groups = net.isIPv6(ip) ? v6Groups(ip) : null;
   if (!groups) return true;
   if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) return isPrivateAddress([groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join("."));
   // 6to4 (2002::/16, RFC 3056) carries an IPv4 address in its next 32 bits, which a relay delivers to: judged as that one.
   if (groups[0] === 0x2002) return isPrivateAddress([groups[1]! >> 8, groups[1]! & 0xff, groups[2]! >> 8, groups[2]! & 0xff].join("."));
-  return V6_PRIVATE.some(([base, bits]) => inV6(groups, v6Groups(base)!, bits));
+  return V6_PRIVATE.some(([base, bits]) => inV6(groups, v6Groups(base)!, bits)) || cluster.v6.some(([base, bits]) => inV6(groups, base, bits));
 }
 
 /** Answers `address` for any name: the address a request was checked against is the one it connects to. */
@@ -75,6 +126,11 @@ export type PublicFetchOptions = {
   /** The most redirects followed, a whole number from 0 to 5; with 0 any redirect is refused before its target is
    *  dialled. Default 5. */
   maxRedirects?: number;
+  /** Asked with each redirect's target (its href) once that hop's checks pass, before it is dialled; never with the
+   *  first hop. What it throws ends the fetch there, the target unsent, as it was thrown. The signal bounds it. */
+  beforeRedirect?: (url: string) => void | Promise<void>;
+  /** The User-Agent every hop sends, the first and each redirect's. Default `pi-browser`. */
+  userAgent?: string;
 };
 
 /** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. `cut` when
@@ -193,11 +249,11 @@ export async function publicCheck(url: string, options: { lookup?: Lookup; signa
 
 /**
  * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
- * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked, asking for
- * `accept`. The answer that ends the redirects goes to `answer`, which reads what it needs of it; whatever it leaves
- * unread is cancelled, and the hop's connection closed, once it returns or throws.
+ * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
+ * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
+ * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
  */
-async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>): Promise<T> {
+async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
   const request = options.fetchImpl ?? ((target, init) => undiciFetch(target, init as never) as unknown as Promise<Response>);
   const scheme = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
@@ -206,12 +262,15 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
   for (let hop = 0; ; hop += 1) {
     hopUrl(target, scheme, hop > 0);
     const addresses = await hopAddresses(target, lookup, options.signal);
+    // A redirect's target, checked, is the caller's to refuse before it is dialled (beforeRedirect).
+    const ask = options.beforeRedirect;
+    if (hop > 0 && ask) await untilAborted(async () => ask(target.href), options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
     let res: Response | undefined;
     try {
-      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": "pi-browser" } });
+      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, ...(send ? { method: send.method, body: send.body } : {}), headers: { accept, "user-agent": options.userAgent ?? "pi-browser", ...send?.headers } });
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
-        if (hop >= most) throw refusedError(most === 0 ? "refused: a redirect, and this download follows none" : "refused: too many redirects");
+        if (hop >= most) throw refusedError(most === 0 ? `refused: a redirect, and this ${send ? "upload" : "download"} follows none` : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);
         continue;
       }
@@ -348,4 +407,19 @@ export async function publicDownload(url: string, options: PublicFetchOptions = 
     const body = await readCapped(res.body, maxBytes, over, options.signal);
     return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(body.buffer, body.byteOffset, body.byteLength) };
   });
+}
+
+/** What publicUpload answers: the URL the bytes were sent to and the status its host answered. */
+export type PublicUpload = { url: string; status: number };
+
+/**
+ * Uploads `bytes` to `url` on a public host, as one PUT: publicFetch's checks of its one hop (a user name or password,
+ * a local or private host, a port, the signal), https only, and no redirect followed, so the bytes go to the URL given
+ * or nowhere (a redirect is refused before its target is dialled). `contentType`, when given, is sent as the body's
+ * type; else none is. The answer's body is not read; its status comes back for the caller to judge, an error status
+ * included.
+ */
+export async function publicUpload(url: string, bytes: Uint8Array, options: Omit<PublicFetchOptions, "maxBytes" | "httpsOnly" | "maxRedirects" | "beforeRedirect"> & { contentType?: string } = {}): Promise<PublicUpload> {
+  const { contentType, ...rest } = options;
+  return publicHops(url, { ...rest, httpsOnly: true, maxRedirects: 0 }, "*/*", async (res, target) => ({ url: target.href, status: res.status }), { method: "PUT", body: bytes, headers: contentType ? { "content-type": contentType } : {} });
 }

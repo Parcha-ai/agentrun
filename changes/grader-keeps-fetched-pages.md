@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+An eval's llm grader now sees the whole text of each page a run fetched with `web_fetch` when its input is past the cap, as long as cutting every other result makes room. The pages are the sources a grader checks the run's claims against, but every result used to be cut to one shared length, a page's text with a long bash log. A run that fetched a 700-character story and wrote it up faithfully failed its grader three times in three: the input showed only the page's first sentence, and the cuts note told the grader that what a cut leaves out is not shown to hold.
+Other long results are now cut to their head and tail first, as before. Only when they are cut to nothing and the pages still pass the room are the pages cut, each to the same length, keeping their head and tail with the middle marked. The tool-calls list's first line says which of the two happened, and the cuts note counts each page that was cut. A run whose fetched pages are long leaves less room for its other results than before, down to their markers alone. The cap, `<files>`, `<mcp-calls>` and what is shown once are unchanged. A fetched page reaches the grader as it was fetched, in full, any untrusted text in it included, as it did when the input fit under the cap; it sits inside `<tool-calls untrusted>` like every other result.

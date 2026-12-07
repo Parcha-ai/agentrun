@@ -9,7 +9,8 @@
 // takes.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -29,6 +30,35 @@ const run = promisify(execFile);
 
 /** `dpi`: the dpi the pages were drawn at (at most the asked one); null for an image that passed through. */
 export type PdfPages = { name: string; pageCount: number; dpi: number | null; pages: { page: number; image: string }[]; text: string };
+/** PdfPages as JSON Schema, served as pdf_pages's `output_schema` in capabilities.tools (tools.ts): open, so a field added
+ *  here later never fails a call node's `out` made from it. */
+export const PDF_PAGES_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
+  type: "object",
+  required: ["name", "pageCount", "dpi", "pages", "text"],
+  properties: {
+    name: { type: "string" },
+    pageCount: { type: "integer" },
+    dpi: { type: ["number", "null"] },
+    pages: { type: "array", items: { type: "object", required: ["page", "image"], properties: { page: { type: "integer" }, image: { type: "string" } } } },
+    text: { type: "string" },
+  },
+});
+
+/** The bounds and defaults of pdf_pages's two numbers: what `drawn` checks and what its `input_schema` serves, one
+ *  constant each, so the two never differ. */
+const MAX_PAGES_ARG = Object.freeze({ type: "integer", minimum: 1, maximum: MAX_PAGES, default: 3, description: "How many pages to draw, from the first." });
+const DPI_ARG = Object.freeze({ type: "integer", minimum: 36, maximum: 300, default: 110, description: "The resolution to draw at, lowered so a page's long side is at most 1568 px." });
+/** What a call node gives pdf_pages (its `args`), as JSON Schema, served as pdf_pages's `input_schema` in
+ *  capabilities.tools (tools.ts): the bounds `drawn` checks, from the same constants. */
+export const PDF_PAGES_INPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
+  type: "object",
+  required: ["path"],
+  properties: {
+    path: { type: "string", pattern: "\\S", description: "The document: a path in the run's work directory (an attached file is inputs/<name>) or the server's documents." },
+    maxPages: MAX_PAGES_ARG,
+    dpi: DPI_ARG,
+  },
+});
 
 /** Where pdf_pages reads and draws: the run's Workspace, the server's documents directory when it has one. */
 export type PdfWhere = { work: Workspace; documents?: string | undefined; signal?: AbortSignal };
@@ -86,9 +116,10 @@ export function pagesStem({ base, rel }: Pick<Located, "base" | "rel">): string 
   return `${readable}-${createHash("sha256").update(`${base}:${path}`).digest("hex").slice(0, 12)}`;
 }
 
-const integer = (value: unknown, fallback: number, min: number, max: number, name: string) => {
-  if (value === undefined || value === null) return fallback;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) throw new Error(`pdf_pages: ${name} is an integer from ${min} to ${max}`);
+/** `value`, an integer within `arg`'s bounds, or `arg`'s default where it is absent. */
+const integer = (value: unknown, arg: { minimum: number; maximum: number; default: number }, name: string) => {
+  if (value === undefined || value === null) return arg.default;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < arg.minimum || value > arg.maximum) throw new Error(`pdf_pages: ${name} is an integer from ${arg.minimum} to ${arg.maximum}`);
   return value;
 };
 
@@ -105,8 +136,8 @@ export async function pdfPages(args: Record<string, unknown>, where: PdfWhere): 
 async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: string): Promise<PdfPages> {
   const located = await locate(args.path, where, scratch);
   const { file, name } = located;
-  const maxPages = integer(args.maxPages, 3, 1, MAX_PAGES, "maxPages");
-  const dpi = integer(args.dpi, 110, 36, 300, "dpi");
+  const maxPages = integer(args.maxPages, MAX_PAGES_ARG, "maxPages");
+  const dpi = integer(args.dpi, DPI_ARG, "dpi");
   const ext = extname(name).toLowerCase();
   const stem = pagesStem(located);
   const signal = where.signal;
@@ -120,7 +151,7 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
       const scale = size.width >= size.height ? `${MAX_PAGE_PX}:-2` : `-2:${MAX_PAGE_PX}`;
       const scaled = join(scratch, `scaled${ext === ".png" ? ".png" : ".jpg"}`);
       await run("ffmpeg", ["-v", "error", "-y", "-i", file, "-vf", `scale=${scale}`, "-frames:v", "1", scaled], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
-        throw new Error(`pdf_pages: ${name} is ${size.width}x${size.height}, over ${MAX_PAGE_PX} px on a side, and ffmpeg did not scale it: ${error.message.split("\n")[0]}`);
+        throw new Error(`pdf_pages: ${name} is ${size.width}x${size.height}, over ${MAX_PAGE_PX} px on a side, and ffmpeg did not scale it: ${hostless(error, located, scratch)}`);
       });
       page = new Uint8Array(await readFile(scaled));
     }
@@ -128,7 +159,7 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
     return { name, pageCount: 1, dpi: null, pages: [{ page: 1, image: `pages/${stem}/${out}` }], text: "" };
   }
   const info = await run("pdfinfo", [file], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
-    throw new Error(`pdf_pages: ${name} is not a PDF poppler reads: ${error.message.split("\n")[0]}`);
+    throw new Error(`pdf_pages: ${name} is not a PDF poppler reads: ${hostless(error, located, scratch)}`);
   });
   const pageCount = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1] ?? 0);
   const last = Math.min(maxPages, Math.max(pageCount, 1));
@@ -139,34 +170,95 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   const used = points > 0 ? Math.max(1, Math.min(dpi, Math.floor(((MAX_PAGE_PX - 2) * 72) / points))) : dpi;
   // pdftoppm pads its page numbers to the document's page count: drawn apart, then named by page.
   const out = await mkdtemp(join(scratch, "draw-"));
-  await run("pdftoppm", ["-png", "-r", String(used), "-f", "1", "-l", String(last), file, join(out, "p")], { signal, maxBuffer: 1 << 20, env: helperEnv() });
+  await run("pdftoppm", ["-png", "-r", String(used), "-f", "1", "-l", String(last), file, join(out, "p")], { signal, maxBuffer: 1 << 20, env: helperEnv() }).catch((error: Error) => {
+    throw error.name === "AbortError" ? error : new Error(`pdf_pages: pdftoppm did not draw ${name}: ${hostless(error, located, scratch)}`);
+  });
   const pngs = (await readdir(out)).filter((f) => /^p-\d+\.png$/.test(f)).map((f) => ({ f, page: Number(/(\d+)\.png$/.exec(f)![1]) })).sort((a, b) => a.page - b.page);
   const pages: PdfPages["pages"] = [];
   for (const { f, page } of pngs) {
     await where.work.write(`pages/${stem}/${used}/${page}.png`, await readFile(join(out, f)));
     pages.push({ page, image: `pages/${stem}/${used}/${page}.png` });
   }
-  const { stdout } = await run("pdftotext", ["-l", String(last), "-enc", "UTF-8", file, "-"], { signal, maxBuffer: 16 << 20, env: helperEnv() });
+  const { stdout } = await run("pdftotext", ["-l", String(last), "-enc", "UTF-8", file, "-"], { signal, maxBuffer: 16 << 20, env: helperEnv() }).catch((error: Error) => {
+    throw error.name === "AbortError" ? error : new Error(`pdf_pages: pdftotext did not read ${name}: ${hostless(error, located, scratch)}`);
+  });
   const text = stdout.length > TEXT_CAP ? `${stdout.slice(0, TEXT_CAP - 1)}…` : stdout;
   return { name, pageCount, dpi: used, pages, text };
+}
+
+/** A helper program's failure, its first line, with no place on this server in it: the document's bytes (a scratch copy, or
+ *  the documents' own file) named by its path in the run or the documents (inputs/x.pdf), and the scratch folder as
+ *  `scratch`. It reaches the run's output (a call's error, a map's unreadable row), which never names a host path. */
+function hostless(error: Error, { file, rel }: Located, scratch: string): string {
+  // Replaced before the line is cut: a file name may hold a line break, which would cut the place before it is replaced.
+  return String(error.message).split(file).join(rel).split(scratch).join("scratch").split("\n")[0];
+}
+
+/** At most `limit` bytes of `file` from its start, read once: a file that grows while it is read is never read past them.
+ *  `file` is a path already resolved and checked (confined): opened without following a link, so one swapped in for it
+ *  after the check is refused (ELOOP), never read. */
+export async function readCapped(file: string, limit: number): Promise<Uint8Array> {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < limit) {
+      const { bytesRead, buffer } = await handle.read({ buffer: Buffer.alloc(Math.min(1 << 20, limit - total)) });
+      if (bytesRead === 0) break;
+      chunks.push(buffer.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    return new Uint8Array(Buffer.concat(chunks, total));
+  } finally {
+    await handle.close();
+  }
+}
+
+/** `bytes` written into the run's folder at `rel` where nothing is there yet (writeNew; write on a Workspace without it).
+ *  A path the run's folder already holds something at (a folder, a file the run wrote since it was read) is left as it
+ *  is: the decision still has its image, and only the copy is not made. A disk that fails (UNAVAILABLE, TIMEOUT) fails
+ *  the load, as a read from it does. */
+async function keptAt(work: Workspace, rel: string, bytes: Uint8Array): Promise<void> {
+  try {
+    if (work.writeNew) await work.writeNew(rel, bytes);
+    else await work.write(rel, bytes);
+  } catch (error) {
+    if (!isWorkspaceError(error) || error.code === "UNAVAILABLE" || error.code === "TIMEOUT") throw error;
+  }
 }
 
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const MAX_IMAGE_BYTES = 16 << 20;
 
-/** A decision node's image by its ref, a path under the run's work directory (a page pdf_pages drew), read through the
- *  run's Workspace (the run's process still hands its folder's path). */
-export const imageLoader = (given: Workspace | string) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
+/** A decision node's image by its ref, a relative path found as pdf_pages finds a document, in the other order: the run's
+ *  work directory first (a page pdf_pages drew, a file under inputs/), read through the run's Workspace (the run's process
+ *  still hands its folder's path), then the server's documents directory (`documents`, --documents), read-only, links
+ *  resolved and never outside it (confined). Neither root is left by a `..` or a link.
+ *  `keep`: an image read from the documents directory is also kept in the run's work directory at its ref, so the run's
+ *  files hold every image a decision saw: a run's graph links each by its ref as one of the run's files (graph-view.ts),
+ *  which GET /runs/{id}/files serves from the run's folder alone. It never replaces what the run's folder holds there. */
+export const imageLoader = (given: Workspace | string, documents?: string, options: { keep?: boolean } = {}) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
   const work = workspaceAt(given);
   const mime = IMAGE_TYPES[extname(String(ref)).toLowerCase()];
   if (!mime) throw new Error(`the image ${ref} is not a PNG, JPEG, WebP or GIF file`);
-  const rel = typeof ref === "string" && !isAbsolute(ref) ? pdfWorkPath(ref) : undefined;
-  if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory`);
+  const named = typeof ref === "string" && !isAbsolute(ref);
+  const rel = named ? pdfWorkPath(ref) : undefined;
   // One byte past the cap tells a file over it from one at it.
-  const bytes = await work.read(rel, { length: MAX_IMAGE_BYTES + 1 }).catch((error: unknown) => {
-    if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") throw new Error(`the run's work directory has no file ${ref}`);
+  const bytes = rel === undefined ? undefined : await work.read(rel, { length: MAX_IMAGE_BYTES + 1 }).catch((error: unknown) => {
+    if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") return undefined;
     throw error;
   });
-  if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
-  return { bytes, mime };
+  if (bytes !== undefined) {
+    if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    return { bytes, mime };
+  }
+  const found = named && documents ? await confined(documents, ref) : undefined;
+  if (found !== undefined) {
+    const read = await readCapped(found, MAX_IMAGE_BYTES + 1);
+    if (read.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    if (options.keep && rel !== undefined) await keptAt(work, rel, read);
+    return { bytes: read, mime };
+  }
+  if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory${documents ? " or the documents directory" : ""}`);
+  throw new Error(`the run's work directory has no file ${ref}${documents ? ", nor has the documents directory" : ""}`);
 };

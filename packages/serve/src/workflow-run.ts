@@ -38,16 +38,36 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** One thing wrong with a workflow, at its JSON Pointer path (empty for its root). */
 export type WorkflowIssue = { path: string; code: string; message: string };
 
+/** The node at JSON Pointer `path` in `workflow`. */
+const nodeAt = (workflow: unknown, path: string): any => path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
+
+/** The pointer of the second node named `label`, as the durable runner names a node: a child workflow's steps
+ *  `<invocation>/<step>` (dsl recovery/driver.ts labelsOf); "" when none is found. */
+function secondLabelled(workflow: Workflow, label: string, inspect: (workflow: Workflow) => { nodes: Array<{ path: string; parent?: string; kind: string }> }): string {
+  const nodes = inspect(workflow).nodes;
+  const byPath = new Map(nodes.map((entry) => [entry.path, entry]));
+  const named = nodes.filter((entry) => {
+    const own = nodeAt(workflow, entry.path)?.label;
+    if (typeof own !== "string") return false;
+    let full = own;
+    for (let up = byPath.get(entry.parent ?? ""); up; up = byPath.get(up.parent ?? "")) if (up.kind === "workflow") full = `${nodeAt(workflow, up.path)?.label}/${full}`;
+    return full === label;
+  });
+  return named[1]?.path ?? "";
+}
+
 /**
- * Every issue POST /workflows/validate lists for `workflow` as a workflow revision listing `tools`, and the DSL's
- * warnings: the DSL's structural validation (code not run, no input), a call node `via: "tool"` whose tool is not in
- * `tools` (`TOOL_NOT_LISTED`; `tools` undefined lists every tool), and what the durable runner refuses before any step
- * (only once the DSL found nothing). A save asks with no `tools`: its run binds a call node's tool listed or not
- * (tools.ts grantedTools). It writes nothing.
+ * Every issue a save of `workflow` as a workflow revision refuses, as POST /workflows/validate lists them, and its
+ * warnings. The issues: the DSL's structural validation (code not run, no input), and what the durable runner refuses
+ * before any step (only once the DSL found nothing). The warnings: the DSL's, and, once the DSL found nothing, one
+ * `TOOL_NOT_LISTED` for each call node `via: "tool"` whose tool `tools` does not list (`tools` undefined lists every
+ * tool), written as the DSL writes a warning about one node (`TOOL_NOT_LISTED at <pointer>: <message>`, its pointer the
+ * node's `tool`), so a reader draws it on that node. That one is never an issue: the run binds a call node's tool listed
+ * or not (tools.ts grantedTools), so a save takes it, and answers the same warnings. It writes nothing.
  */
 export async function workflowIssues(workflow: unknown, tools?: readonly string[]): Promise<{ issues: WorkflowIssue[]; warnings: string[] }> {
   if (!isRecord(workflow)) return { issues: [{ path: "", code: "NODE_FIELD_INVALID", message: "the workflow must be an object" }], warnings: [] };
-  const { inspectWorkflow, validateWorkflow } = await import("@parcha/agentrun-dsl");
+  const { formatPointerWarning, inspectWorkflow, validateWorkflow } = await import("@parcha/agentrun-dsl");
   const checked = validateWorkflow(workflow as Workflow, { executeCode: false });
   const issues: WorkflowIssue[] = checked.ok ? [] : checked.issues.map(({ path, code, message }) => ({ path, code, message }));
   const warnings = [...((checked as { warnings?: string[] }).warnings ?? [])];
@@ -55,8 +75,8 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
   if (tools) {
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
-      const node = entry.path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
-      if (node?.via === "tool" && !tools.includes(node.tool)) issues.push({ path: entry.path, code: "TOOL_NOT_LISTED", message: `call node "${node.label}" uses the tool ${node.tool}, which the revision does not list in its tools` });
+      const node = nodeAt(workflow, entry.path);
+      if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node "${node.label}" uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
     }
   }
   // What the durable runner refuses before any step (each label once), asked of the runner itself on a memory store.
@@ -64,8 +84,29 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
   const driver = await openRecovery(memoryStore(), workflow as Workflow, { key: "check" });
   const refusal = driver.preStepRefusal;
   await driver.close();
-  if (refusal) issues.push(refusal.kind === "duplicate_label" ? { path: "", code: "DUPLICATE_LABEL", message: refusal.message } : { path: "", code: `DURABLE_${refusal.code}`, message: refusal.message });
+  // A label on two nodes is at the second one's pointer, so an editor draws it on that node.
+  if (refusal) issues.push(refusal.kind === "duplicate_label" ? { path: secondLabelled(workflow as Workflow, refusal.label, inspectWorkflow), code: "DUPLICATE_LABEL", message: refusal.message } : { path: "", code: `DURABLE_${refusal.code}`, message: refusal.message });
   return { issues, warnings };
+}
+
+/**
+ * The one warning a run of `workflow` carries for its reserved names (the DSL's ReservedName: a label, `as`, `failedAs` or
+ * route branch that is one of Object.prototype's own names, or "prototype"; or a label holding "/", which a run names a
+ * child workflow's steps with), or undefined when it has none. A save refuses such a name; a document stored before that
+ * runs as written. Each reserved field and name is said once, in document order, and the labels holding "/" are counted:
+ * its words are a closed set of names, the field each is in and a count, never a label, value or path of the run's own.
+ */
+export async function reservedNamesNote(workflow: Workflow): Promise<string | undefined> {
+  const { validateWorkflow } = await import("@parcha/agentrun-dsl");
+  const named = validateWorkflow(workflow, { executeCode: false, reservedNames: "warn" }).reserved ?? [];
+  const said = [...new Set(named.filter(({ name }) => !name.includes("/")).map(({ field, name }) => `${field} "${name}"`))];
+  const slashed = named.filter(({ name }) => name.includes("/")).length;
+  const parts = [
+    ...(said.length === 1 ? [`${said[0]} is a reserved name`] : said.length ? [`${said.slice(0, -1).join(", ")} and ${said.at(-1)} are reserved names`] : []),
+    ...(slashed ? [`${slashed === 1 ? "a label holds" : `${slashed} labels hold`} "/", which a run names a child workflow's steps with`] : []),
+  ];
+  if (!parts.length) return undefined;
+  return `${parts.join(", and ")}; rename ${said.length + slashed === 1 ? "it" : "them"} on your next save`;
 }
 
 /** How a run of a workflow revision ended, as the store's `carryBack` takes it. */
@@ -86,6 +127,10 @@ type RunOptions = {
   tools: readonly string[];
 };
 
+/** The `details.reason` of a workflow run's `run_failed` error: its words are the workflow's own (workflowCarry: the
+ *  nodes that completed and the node it failed at), not a model's or a provider's. */
+export const WORKFLOW_FAILED_REASON = "workflow_failed";
+
 /** The two refusals `startWorkflowRevision` makes before any task: no task, so no journal for `workflowCarry` to read. */
 const BEFORE_ANY_TASK = new Set(["TOOL_NOT_REGISTERED", "INPUT_NOT_TAKEN"]);
 
@@ -103,7 +148,8 @@ export async function startWorkflowRevision(options: RunOptions): Promise<Workfl
   const refuse = (code: string, message: string) => ({ status: "refused" as const, code, message });
   const unregistered = inspectWorkflow(workflow).requires.tools.filter((tool) => !options.tools.includes(tool));
   if (unregistered.length) return refuse("TOOL_NOT_REGISTERED", `the workflow uses ${unregistered.length} tool(s) this host does not register`);
-  const fits = validateWorkflow(workflow, { executeCode: false, input });
+  // A run takes the document as it was stored: a reserved name a save now refuses is a warning here (reservedNamesNote).
+  const fits = validateWorkflow(workflow, { executeCode: false, input, reservedNames: "warn" });
   if (!fits.ok) return refuse("INPUT_NOT_TAKEN", `the workflow does not take this input: ${fits.issues[0]?.code ?? "invalid"} at ${fits.issues[0]?.path || "its root"}`);
   const request = { key: run.runId, workflow, input, bind: { agent: run.agentId, revision: run.revision.id } };
   return (await options.workflows.start(options.harness, request, options.context, { background: true })).wait(options.context);
@@ -112,9 +158,11 @@ export async function startWorkflowRevision(options: RunOptions): Promise<Workfl
 /**
  * What the store's `carryBack` takes for a run whose workflow ended in `outcome` (its `status`, and a refusal's `code`
  * and `message`): the state, and the labels of the nodes that completed, in graph order (chains aside), then `failed at
- * <label>` for each deepest node that failed and `escalated at <label>` for the node a gate fired at; with none of
- * these, `<state> before any node completed`. A refusal before any task is `refused: <message>`. It reads the run with
- * `readWorkflowRun` over the run's journal.
+ * <label>` for each deepest node that failed (as readWorkflowRun reads it: where the run failed, never a node only
+ * interrupted) and `escalated at <label>` for the node a gate fired at; with none of these, `<state> before any node
+ * completed`. A failed run's own words follow where it failed (`failed at <label>: <message>`, else `<state> before any
+ * node completed: <message>`), on one line and at most FAILURE_WORDS_MAX characters. A refusal before any task is
+ * `refused: <message>`. It reads the run with `readWorkflowRun` over the run's journal.
  */
 export async function workflowCarry(run: Pick<WorkflowRunStart, "runId" | "storage" | "revision">, outcome: Pick<WorkflowOutcome, "status"> & { code?: string; message?: string }, options: { context?: Context } = {}): Promise<{ state: RunState; summary: string }> {
   if (outcome.status === "refused" && outcome.code !== undefined && BEFORE_ANY_TASK.has(outcome.code)) return { state: "failed", summary: `refused: ${outcome.message ?? outcome.code}` };
@@ -124,10 +172,27 @@ export async function workflowCarry(run: Pick<WorkflowRunStart, "runId" | "stora
   const inState = (state: NodeState) => view.graph.nodes.filter((node) => view.status[node.path] === state);
   const done = inState("done").filter((node) => node.kind !== "chain").map((node) => node.label);
   const failed = inState("failed").filter((node, _, all) => !all.some((other) => other.path.startsWith(`${node.path}/`))).map((node) => node.label);
-  const summary = [done.join(", "), failed.length ? `failed at ${failed.join(", ")}` : "", view.escalatedAt ? `escalated at ${view.escalatedAt.label}` : ""];
-  // The store refuses an empty summary: a run with none of the three still says how it ended.
+  // A failed run says why after where: the failure's own words (an output that missed its schema, a step that threw),
+  // on one line and clipped, never the node's label alone.
   const state = stateOf(outcome);
-  return { state, summary: summary.filter(Boolean).join("; ") || `${state} before any node completed` };
+  const why = state === "failed" ? failureWords(outcome) : "";
+  const failedAt = failed.length ? `failed at ${failed.join(", ")}${why ? `: ${why}` : ""}` : "";
+  const summary = [done.join(", "), failedAt, view.escalatedAt ? `escalated at ${view.escalatedAt.label}` : ""];
+  // The store refuses an empty summary: a run with none of the three still says how it ended.
+  const said = summary.filter(Boolean).join("; ") || `${state} before any node completed`;
+  return { state, summary: why && !failed.length ? `${said}: ${why}` : said };
+}
+
+/** The most of a failure's words a run's summary keeps. */
+export const FAILURE_WORDS_MAX = 300;
+
+/** A failed outcome's words for its run's summary: its message on one line, clipped to FAILURE_WORDS_MAX; empty when it
+ *  says nothing beyond its code or the outcome's status (a failure pi recorded with no message). */
+function failureWords(outcome: { status: string; code?: string; message?: string }): string {
+  const message = (outcome.message ?? "").replace(/\s+/g, " ").trim();
+  const bare = [outcome.code, outcome.status, "failed", "faulted"].some((word) => word !== undefined && message.toLowerCase() === word.toLowerCase());
+  const words = bare ? "" : message;
+  return words.length > FAILURE_WORDS_MAX ? `${words.slice(0, FAILURE_WORDS_MAX - 3).trimEnd()}...` : words;
 }
 
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
@@ -144,6 +209,39 @@ async function sessionDoc(storage: WorkflowStorage, kind: string, key: string, c
 /** A node's state in a run: the DSL's, and `stopped` for a node an ended run interrupted. */
 export type RunNodeState = NodeState | "stopped";
 
+/** The parts of a run's pin frame failedNodes reads, each by execution path: the nodes begun and not committed
+ *  (`inputs`), the committed ones (`done`), the model nodes' steps and the decisions asked at each (`steps`,
+ *  `decisions`: each one's status), and the items a map collected the failure of (`failures`). */
+type PinMarks = {
+  inputs?: Record<string, unknown>; done?: string[]; steps?: Record<string, { status?: unknown } | null>;
+  decisions?: Record<string, Record<string, { status?: unknown } | null>>; failures?: Record<string, unknown>;
+};
+
+/**
+ * Where a failed run failed, as graph paths: the model nodes out of attempts and the decisions that failed, as its
+ * journal marks them, at a node never committed. A failure a map collected ended its item only, never the run: no mark
+ * inside that item counts. The journal marks no call's failure, nor an output check's: with no mark, the node at the
+ * deepest executions left begun and not committed (each map item's apart) is where it failed, when they are all one node.
+ * When they are several (a branch failed and its siblings were cut), none of them is named: a sibling cut by the failure
+ * is never read as it.
+ */
+function failedNodes(pin: PinMarks, nodeOf: (executionPath: string) => string | undefined): string[] {
+  const done = new Set(pin.done ?? []);
+  const collected = Object.keys(pin.failures ?? {});
+  const open = (at: string) => !done.has(at) && !collected.some((item) => at === item || at.startsWith(`${item}/`));
+  const marks = [
+    ...Object.entries(pin.steps ?? {}).filter(([, step]) => step?.status === "failed"),
+    ...Object.entries(pin.decisions ?? {}).filter(([, requests]) => Object.values(requests ?? {}).some((request) => request?.status === "failed")),
+  ].map(([at]) => at);
+  const marked = new Set(marks.filter(open).flatMap((at) => nodeOf(at) ?? []));
+  if (marked.size) return [...marked];
+  // The deepest by execution path, each item's apart: one item's route is never taken for the parent of the branch another
+  // item runs.
+  const begun = Object.keys(pin.inputs ?? {}).filter(open);
+  const deepest = new Set(begun.filter((at) => !begun.some((other) => other.startsWith(`${at}/`))).flatMap((at) => nodeOf(at) ?? []));
+  return deepest.size === 1 ? [...deepest] : [];
+}
+
 /** A workflow run as its store shows it: the workflow's graph and each node's state; once the run ended, how it ended,
  *  the node it escalated at (its path in the graph and its label), the escalation's kind, label and summary as its
  *  escalate node wrote them, and the workflow's output when it completed. */
@@ -152,9 +250,9 @@ export type WorkflowRunView = { graph: WorkflowGraph; status: Record<string, Run
 /**
  * Reads a workflow run from its journal in the one store (`storage`), read-only: it never writes and takes no claim. The
  * nodes' states come from the run's journal and its task's terminal result. Working means live: an ended run's
- * interrupted nodes read stopped; in a failed run, every node still running at the end is drawn failed; with parallel
- * branches, that can include branches that were only interrupted. A run in the driver's keyed layout keeps its map items
- * apart and is refused here (WorkflowRunUnread).
+ * interrupted nodes read stopped. A failed run reads failed where it failed (failedNodes) and in the nodes that hold that
+ * node; the rest it left unfinished read stopped (a sibling the failure cut, a node done for every item a failed map
+ * ran). A run in the driver's keyed layout keeps its map items apart and is refused here (WorkflowRunUnread).
  */
 export async function readWorkflowRun(run: Pick<WorkflowRunStart, "runId" | "storage" | "revision"> & { state?: RunState | "running" }, options: { context?: Context } = {}): Promise<WorkflowRunView> {
   const { graphNodeOf, nodeStatus, workflowGraph } = await import("@parcha/agentrun-dsl/graph");
@@ -177,9 +275,14 @@ export async function readWorkflowRun(run: Pick<WorkflowRunStart, "runId" | "sto
   if (state?.schema === "agentrun.frozen_run.v4") throw new WorkflowRunUnread("a run in the keyed layout is not read here");
   const status: Record<string, RunNodeState> = nodeStatus(graph, { pin: state?.pin ?? {}, result: result ?? null });
   const outcome = ended && (result ? stateOf(result as Pick<WorkflowOutcome, "status">) : ended.status === "aborted" ? "stopped" : "failed");
-  // An ended run leaves the nodes it was running `working`. They were interrupted: stopped, or failed in a failed run,
-  // since the journal keeps no mark for a call that failed.
-  if (outcome) for (const node of graph.nodes) if (status[node.path] === "working") status[node.path] = outcome === "failed" ? "failed" : "stopped";
+  // An ended run leaves the nodes it was running `working`: they were interrupted, so they read stopped. A failed run's
+  // failure then reads failed where the journal shows it (failedNodes), and so does each node around it.
+  if (outcome) for (const node of graph.nodes) if (status[node.path] === "working") status[node.path] = "stopped";
+  if (outcome === "failed") {
+    for (const at of failedNodes((state?.pin ?? {}) as PinMarks, (path) => graphNodeOf(graph, path)?.path)) {
+      for (const node of graph.nodes) if (node.path === at || (at.startsWith(`${node.path}/`) && status[node.path] === "stopped")) status[node.path] = "failed";
+    }
+  }
   const at = typeof result?.escalation?.executionPath === "string" ? graphNodeOf(graph, result.escalation.executionPath)?.path : undefined;
   const fired = graph.nodes.find((node) => node.path === at);
   return {

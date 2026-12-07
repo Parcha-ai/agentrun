@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-dsl",
-  "version": "0.1.0-beta.77",
+  "version": "0.1.0-beta.83",
   "description": "Composable, typed workflows for agents",
   "type": "module",
   "license": "Apache-2.0",
@@ -15,6 +15,22 @@
     "./graph": {
       "types": "./dist/graph.d.ts",
       "import": "./dist/graph.js"
+    },
+    "./edit": {
+      "types": "./dist/edit.d.ts",
+      "import": "./dist/edit.js"
+    },
+    "./vocabulary": {
+      "types": "./dist/vocabulary.d.ts",
+      "import": "./dist/vocabulary.js"
+    },
+    "./pointer-warning": {
+      "types": "./dist/pointer-warning.d.ts",
+      "import": "./dist/pointer-warning.js"
+    },
+    "./system-one": {
+      "types": "./dist/system-one.d.ts",
+      "import": "./dist/system-one.js"
     },
     "./demo": {
       "types": "./dist/demo.d.ts",

@@ -12,16 +12,17 @@ import { homedir } from "node:os";
 import { keyShaped } from "./secret-cut.js";
 import { MIN_SECRET } from "./learn/secrets.js";
 import { secretValues } from "./api-token.js";
+import { serveFile } from "./serve-file.js";
 
 /** The pipe and how many bytes of it are the secrets: the launcher's, or serve's to a run's process. */
 export const SECRETS_FD_ENV = "AGENTRUN_SECRETS_FD";
 export const SECRETS_LEN_ENV = "AGENTRUN_SECRETS_LEN";
 
-/** The names of the secrets: the launcher's one list, which its `env -u`, serve's handover and the tests all read. Every
+/** The names of the secrets: the launcher's one list, which its unset, serve's handover and the tests all read. Every
  *  key pi-ai's providers read is on it (model.ts' PROVIDER_KEYS, which the custody test checks against pi-ai's own
  *  table), so a key set for any provider's model is held here, never left in an environment. */
 export const SECRET_NAMES: readonly string[] = (() => {
-  const launcher = readFileSync(new URL("../launcher/agentrun-serve", import.meta.url), "utf8");
+  const launcher = readFileSync(serveFile("launcher/agentrun-serve"), "utf8");
   const list = /^SECRETS='([A-Z0-9_ ]+)'$/m.exec(launcher)?.[1];
   if (!list) throw new Error("agentrun-serve's launcher names no SECRETS");
   return list.split(" ").filter(Boolean);
@@ -115,12 +116,24 @@ const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)$/i;
  *  every other key, token, secret or password `env` names, and each OTLP header value and endpoint credential
  *  (keptSecrets). One shorter than the checker's MIN_SECRET, whitespace aside, matches too much text by chance to be
  *  refused, and is left out, an OTLP header value's too. */
-export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] => {
+export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] => keptSecrets(secretsRead(env, stored), env);
+
+/** Every value hostSecrets reads, before the MIN_SECRET floor: each launcher name's as this process holds it (and the key
+ *  `stored` reads under it), each MCP credential, seal key and held token, and every key-, token-, secret- or
+ *  password-named value of `env`. Empty ones included; the OTLP ones are keptSecrets'. */
+function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   // AGENTRUN_TOKENS's each secret too, not only the list whole (api-token.ts secretValues).
   const held = [...SECRET_NAMES.flatMap((name) => [...secretValues(name, secret(name) ?? ""), stored?.(name) ?? ""]), ...mcpSecretValues(mcpCredentials()), ...sealKeys.keys(), ...heldTokens];
   const named = Object.entries(env).filter(([name]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name)).map(([, value]) => value ?? "");
-  return keptSecrets([...held, ...named], env);
-};
+  return [...held, ...named];
+}
+
+/** Every secret value hostSecrets reads of `env` with `extra`, and each OTLP header value and endpoint credential, at any
+ *  length (whitespace alone is none): what the runner's redactor is offered (runner/redact.ts offeredSecrets), the ones
+ *  shorter than MIN_SECRET among them, which it leaves out, so it can tell a runner that holds secrets it cuts none of
+ *  (runner/redact.ts mustSeed). */
+export const offeredHostSecrets = (env: NodeJS.ProcessEnv, extra: readonly string[] = []): string[] =>
+  [...new Set([...secretsRead(env), ...extra, ...otlpValues(env, true)])].filter((value) => value.trim() !== "");
 
 /** The seal keys this process's open stores were booted with (seal-key.ts bootSealKey), by how many hold each: several
  *  data directories in one process each keep their own. Never read as a secret by name (each holder passes its own key
@@ -607,8 +620,8 @@ const innerCredentials = (value: string): string[] => {
   return [...read(value), ...read(value.replace(/\\\//g, "/")).flatMap((found) => [found, found.replace(/\//g, "\\/")])];
 };
 
-/** The OTLP exporter's header values `env` names (OTEL_EXPORTER_OTLP_HEADERS and OTEL_EXPORTER_OTLP_TRACES_HEADERS: a
- *  tracing backend's key is one), at any length (keptSecrets floors them for the held list; otlpHeaderCut does not),
+/** The OTLP exporter's header values `env` names (OTEL_EXPORTER_OTLP_HEADERS, OTEL_EXPORTER_OTLP_TRACES_HEADERS and
+ *  OTEL_EXPORTER_OTLP_LOGS_HEADERS: a tracing backend's key is one), at any length (keptSecrets floors them for the held list; otlpHeaderCut does not),
  *  but those of a header OTLP_PLAIN_HEADERS names, and, for the held list (`held`), those OTLP_CUT_ONLY_HEADERS names.
  *  Each is held as written (percent-encoded) and as sent (decoded); and as the SDK reads the same variable, which it
  *  merges under ours (`headers`, tracer.ts exporterConfig) and which drops a `;` and what follows it, so a part ours
@@ -620,7 +633,7 @@ const innerCredentials = (value: string): string[] => {
  *  `name=value` pair's value, a URL's user, password and key parameters) is taken alone too. A part whose name can't
  *  be decoded is held. Commas split the variable, so a comma inside a value must be written `%2C`. */
 export const otlpHeaderValues = (env: NodeJS.ProcessEnv, held: boolean): string[] =>
-  [env.OTEL_EXPORTER_OTLP_HEADERS, env.OTEL_EXPORTER_OTLP_TRACES_HEADERS].flatMap((text) =>
+  [env.OTEL_EXPORTER_OTLP_HEADERS, env.OTEL_EXPORTER_OTLP_TRACES_HEADERS, env.OTEL_EXPORTER_OTLP_LOGS_HEADERS].flatMap((text) =>
     (text ?? "").split(",").flatMap((part) => {
       const at = part.indexOf("=");
       if (at <= 0) return [];
@@ -635,11 +648,12 @@ export const otlpHeaderValues = (env: NodeJS.ProcessEnv, held: boolean): string[
       return forms.flatMap((value) => [value, ...(!held || named || KNOWN_SCHEME.test(value) ? [value.replace(AUTH_SCHEME, "")] : []), ...innerCredentials(value)]);
     })).filter((value) => value.trim() !== "");
 
-/** The credentials the OTLP endpoints `env` names write into their URLs (OTEL_EXPORTER_OTLP_ENDPOINT and
- *  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT; urlCredentials): a user and password, and the value of each query parameter
+/** The credentials the OTLP endpoints `env` names write into their URLs (OTEL_EXPORTER_OTLP_ENDPOINT,
+ *  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_EXPORTER_OTLP_LOGS_ENDPOINT; urlCredentials), and the DSN's (SENTRY_DSN:
+ *  its key, the user of its URL, from which the OTLP header is made, sentry.ts and otel/sentry-env.ts): a user and password, and the value of each query parameter
  *  whose name says it is one, each as written and decoded. An exporter's error may quote the URL it posted to. */
 export const otlpEndpointValues = (env: NodeJS.ProcessEnv): string[] =>
-  [env.OTEL_EXPORTER_OTLP_ENDPOINT, env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT].flatMap((text) => urlCredentials((text ?? "").trim())).filter((value) => value.trim() !== "");
+  [env.OTEL_EXPORTER_OTLP_ENDPOINT, env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, env.SENTRY_DSN].flatMap((text) => urlCredentials((text ?? "").trim())).filter((value) => value.trim() !== "");
 
 /** Every OTLP credential `env` names: its header values (otlpHeaderValues, a cut-only header's only when not `held`) and
  *  its endpoints' (otlpEndpointValues). */

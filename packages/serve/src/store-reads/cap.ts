@@ -1,12 +1,14 @@
 // A run's spend over the one store (design 2.1): the cap's reading from A's journal, where each run's own database was
-// read before. The same computation — cap.ts spentFrom, unchanged — over the same entries in log order; only where the
-// entries come from changes, so no money behaviour differs (the money-parity rule). A run with no journal spends 0.
+// read before. The same computation (cap.ts spentFrom, unchanged; its twin spentFromYielding lets the event loop run while
+// it renders) over the same entries in log order; only where the entries come from changes, so no money behaviour differs
+// (the money-parity rule). A run with no journal spends 0.
 import type { Context } from "@earendil-works/chord/context";
-import { type Meters, meterFiguresFrom, spentFrom } from "../cap.js";
+import { type Meters, meterFiguresFromYielding, spentFromYielding } from "../cap.js";
 import type { PurgeKept, Store } from "../store/store.js";
 import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costIsBooked } from "../runner/metrics.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
-import { isCliRecord, runEntries, withPaidCosts } from "./journal.js";
+import { ByteLru } from "../byte-lru.js";
+import { isCliRecord, journalRevisionOf, runEntries, withPaidCosts } from "./journal.js";
 
 /** A CLI run whose model answered or called a tool with no model request booked (metrics.ts cliModelWorked): what it
  *  spent no booking read, so its spend is unknown. */
@@ -39,11 +41,21 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
   }
   const model = bookedSpend(entries, "model");
-  return { usd: spentOf(entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
+  return { usd: await spentOnce(store, runId, entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
 
+/** The reads spendOverStore makes of run `runId`, made and nothing summed (its journal, and a purged run's tombstone when
+ *  that reads empty): a read-ahead's (read-ahead.ts outsideSnapshot), so the spend is summed after its snapshot commits. */
+export async function spendReads(store: Store, runId: string, context: Context): Promise<void> {
+  if (!(await runEntries(store, runId, context)).length) await purgeKept(store, runId);
+}
+
+/** For tests: told each time spendOverStore sums a run's spend over its journal, with the run's id; never for a figure
+ *  its memo gave (spentKept). */
+export const spendsRead: { seen?: (runId: string) => void } = {};
+
 /** spentOverStore over a run's journal `entries`. */
-function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): number | null {
+async function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): Promise<number | null> {
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's) reads what its sessions booked for the
   // requests that answered (metrics.ts bookedListSpend), its record's answers reading $0: 0 before any request, an
   // unknown booked spend unknown (null). A request still out is held, not spent: its hold never shows as spend.
@@ -52,7 +64,7 @@ function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): number | null
   // A pi run's paid tool calls (a browser's time, a search, a monid call) are booked on the run's one ledger, not its root:
   // folded back as the charges the file-backed root held (withPaidCosts), as metersOverStore reads them, so a live run's
   // listed spend counts them.
-  const spent = spentFrom(withPaidCosts(entries));
+  const spent = await spentFromYielding(withPaidCosts(entries));
   // Its learned workflow's decisions (LS-07), booked in their own session: at what each charged, as the run's end reads
   // them (metrics.ts bookedSpend, "decisions"), so a running or paused run lists them, and one that reported no cost leaves
   // the listed spend unknown, never the hold the cap counts for it.
@@ -98,7 +110,7 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
     if (kept) return kept.meters as KnownMeters;
     return { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, others: 0, known: { tokens: 0, browser: 0, others: 0 } };
   }
-  const figures = meterFiguresFrom(withPaidCosts(raw).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
+  const figures = await meterFiguresFromYielding(withPaidCosts(raw).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
   if (!costIsBooked(raw, isCliRecord(raw))) return figures;
@@ -107,4 +119,31 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
   // /usage says no "at most": a request booked at its hold (`bounded`) is no spend there, so its meter is unknown, as for
   // a request of no known cost, and its known dollars are the exact charges alone.
   return { ...figures, tokens: model.bounded > 0 ? null : model.usd, known: { ...figures.known, tokens: model.known } };
+}
+
+/** What each store's readers last summed of a run's spend (spendOverStore's spentOf, a render of its whole journal), by
+ *  run: the journal revision it summed (journal.ts journalRevisionOf) and the figure, kept from the moment its sum
+ *  starts, so a reader of the same revision while it runs waits on that sum instead of summing again. spentOf reads the
+ *  entries alone, so a read of the same journal takes the figure (a running run's view, read again on every Timeline
+ *  tick, and the runs list); any new entry sums again. A sum that fails is dropped, for the next read to sum again. A
+ *  figure, no text of the run's; the least recently read go first past SPENT_KEPT runs. */
+const spentKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly usd: Promise<number | null> }>>();
+/** How many runs' figures spentKept keeps per store. */
+const SPENT_KEPT = 4096;
+
+/** spentOf over run `runId`'s journal `entries`, once per journal revision (spentKept). */
+function spentOnce(store: Store, runId: string, entries: Awaited<ReturnType<typeof runEntries>>): Promise<number | null> {
+  const at = journalRevisionOf(entries);
+  let kept = spentKept.get(store.origin);
+  const last = kept?.get(runId);
+  if (last && last.at === at) return last.usd;
+  spendsRead.seen?.(runId);
+  if (!kept) spentKept.set(store.origin, (kept = new ByteLru(() => SPENT_KEPT, () => 1)));
+  const slot = { at, usd: spentOf(entries) };
+  kept.set(runId, slot);
+  const memo = kept;
+  slot.usd.catch(() => {
+    if (memo.get(runId) === slot) memo.delete(runId);
+  });
+  return slot.usd;
 }

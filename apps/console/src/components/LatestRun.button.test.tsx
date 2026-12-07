@@ -16,7 +16,7 @@ describe("the agent page's run links", () => {
     const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
     await act(async () => root!.render(createElement(AgentPage, { v2: v2 as never, agentId: "invoice-checker", go: () => {} })));
     expect(host.querySelector('a[href="#/runs/r1"]')).not.toBeNull();
-    // A hosted agent runs from the run box over its runs (GRE-4832), which hands it to a coding agent on its second line.
+    // A hosted agent runs from the run box over its runs, which hands it to a coding agent on its second line.
     expect(host.querySelector('[data-run-here] section[aria-label="Start a run"]')).not.toBeNull();
     expect(host.querySelector('[aria-label="Agent run history"]')).not.toBeNull();
   });

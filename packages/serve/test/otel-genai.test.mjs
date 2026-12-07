@@ -4,10 +4,12 @@
 // is the golden file fixtures/otel-genai-golden.json: the tree, every name and every attribute. No OTLP endpoint is ever
 // reached: the endpoint below only turns tracing on, and the exporter is in memory.
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, test } from "node:test";
+import { deserialize, serialize } from "node:v8";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { normalizeUsage } from "@parcha/agentrun-import";
@@ -18,7 +20,7 @@ import { agent, follow, serve, whenFree, withEnv } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { genAiTracing, OPEN_MAX, otelOn, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
+const { flushTraces, genAiTracing, OPEN_MAX, otelOn, postedTracing, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
 const { chatAttributes, routeTrace, toolAttributes, tracedModel, USAGE_ATTRIBUTES, WRITTEN_MAX } = await import("../dist/otel/genai.js");
 const { keepText, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { hostSecrets, otlpHeaderCut } = await import("../dist/secrets.js");
@@ -42,10 +44,10 @@ const ANTHROPIC = normalizeUsage("anthropic", { input_tokens: 100, output_tokens
 const OPENAI = normalizeUsage("openai", { input_tokens: 1500, cached_input_tokens: 1200, output_tokens: 400, reasoning_output_tokens: 250 });
 const portUsage = ({ input, output, cacheRead, cacheWrite }, usd, extra = {}) => ({ input, output, cacheRead, cacheWrite, usd, ...extra });
 
-/** A CLI stand-in whose one turn: asks the model (`requests[0]`), calls `write`, asks again (`requests[1]`), says
- *  `extra` (more events of the turn), ends. Each request is `{ model, usage, ended }`, through the session's model port
- *  as its proxy would. */
-function standIn(requests, extra = []) {
+/** A CLI stand-in whose one turn: says `said.words`, asks the model (`requests[0]`), calls `write` with `said.arg`, asks
+ *  again (`requests[1]`), says `extra` (more events of the turn), ends. Each request is `{ model, usage, ended }`,
+ *  through the session's model port as its proxy would. */
+function standIn(requests, extra = [], said = {}) {
   return {
     id: "stand-in-cli",
     check: () => [],
@@ -61,10 +63,10 @@ function standIn(requests, extra = []) {
         async send() {
           state = "idle";
           turn = (async () => {
-            io.onEvent({ type: "text", delta: SECRET_WORDS });
+            io.onEvent({ type: "text", delta: said.words ?? SECRET_WORDS });
             if (requests[0]) await ask(requests[0]);
             const host = spec.tools.find((each) => each.name === "write");
-            const call = { callId: "call-1", tool: "write", args: { line: SECRET_ARG } };
+            const call = { callId: "call-1", tool: "write", args: { line: said.arg ?? SECRET_ARG } };
             const answer = io.gate ? await io.gate(call) : "allow";
             if (answer !== "allow") throw new Error("not allowed");
             io.onEvent({ type: "tool_start", callId: call.callId, name: "write", args: call.args });
@@ -97,12 +99,14 @@ const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "
 
 /** One run of the stand-in, traced into memory: its spans, the run's row, and the trace's log lines after the one its
  *  start says (`[otel] tracing is on`, asserted in otel-agent-name.test.mjs). `redact`: the runner's redactor; `extra`:
- *  more events of its turn (standIn). */
-async function tracedRun(t, { requests = TWO_REQUESTS, extra, redact, facts, exporter = new InMemorySpanExporter(), env = ON, trace = TRACE, runCap = { capUsd: () => undefined, modelOf: () => undefined } } = {}) {
+ *  more events of its turn, `said` its words (standIn); `system` and `input`: its session's system prompt and the run's
+ *  input. */
+async function tracedRun(t, { requests = TWO_REQUESTS, extra, said, system = [], input = SECRET_WORDS, redact, facts, exporter = new InMemorySpanExporter(), env = ON, trace = TRACE, runCap = { capUsd: () => undefined, modelOf: () => undefined } } = {}) {
   const lines = [];
   // The claim's trace, told when it ends: its end() is the last thing the claim does (adapter-loop.ts traced).
   let traceEnded = false;
   const tracing = genAiTracing(env, { exporter, log: (line) => lines.push(line) }).then((tracer) => tracer && {
+    content: tracer.content,
     flush: () => tracer.flush(),
     open: (options) => {
       const run = tracer.open(options);
@@ -114,10 +118,10 @@ async function tracedRun(t, { requests = TWO_REQUESTS, extra, redact, facts, exp
   const write = { name: "write", description: "Write a line.", inputSchema: { type: "object" }, replay: "never", call: async (args) => ({ text: `wrote ${args.line}` }) };
   const createLoop = createAdapterLoop(
     () => ({
-      adapter: standIn(requests, extra),
+      adapter: standIn(requests, extra, said),
       facts,
-      session: { key: "root", label: "root", system: [], tools: [write], context: "fresh" },
-      input: SECRET_WORDS,
+      session: { key: "root", label: "root", system, tools: [write], context: "fresh" },
+      input,
       runCap,
       record: "loop",
       hooks: quiet,
@@ -208,6 +212,26 @@ test("a plan harness (its wire `plan`: its requests never reach the host) has a 
   assert.equal(chats[0].attributes["agentrun.billing"], "plan");
   assert.deepEqual(Object.keys(chats[0].attributes).filter((key) => key.startsWith("gen_ai.usage.")), []);
   assert.ok(spans.some((span) => span.name === "execute_tool write"), "its tool call is traced as any harness's");
+});
+
+/** The claim's invoke_agent span. */
+const agentSpan = (spans) => spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+
+test("a plan harness's run says agentrun.billing=plan on its invoke_agent span too, as on its turns' chat spans", async (t) => {
+  const { spans, row } = await tracedRun(t, { requests: [], facts: { wire: "plan" }, trace: { model: "auto" } });
+  assert.equal(row.state, "ended");
+  assert.equal(agentSpan(spans).attributes["agentrun.billing"], "plan");
+  assert.deepEqual(Object.keys(agentSpan(spans).attributes).filter((key) => key.startsWith("gen_ai.usage.")), [], "no usage on the run's span");
+});
+
+test("a run whose request a plan billed says agentrun.billing=plan on its invoke_agent span; a run billed by the token says no billing there", async (t) => {
+  const plan = [{ model: "gpt-5", usage: { input: 0, output: 0, usd: null, billing: "plan" }, ended: { end: "answered", usd: null } }];
+  const billed = await tracedRun(t, { requests: plan, trace: { provider: "chatgpt", model: "gpt-5" } });
+  assert.equal(billed.row.state, "ended");
+  assert.equal(agentSpan(billed.spans).attributes["agentrun.billing"], "plan");
+  const tokens = await tracedRun(t);
+  assert.equal(tokens.row.state, "ended");
+  assert.equal(agentSpan(tokens.spans).attributes["agentrun.billing"], undefined);
 });
 
 test("an exporter that throws never fails the run: it ends ok, and the failure is one log line", async (t) => {
@@ -1161,17 +1185,19 @@ test("a 16 KB OTLP header value of 900 pairs joined by %20, a 30 KB one of 1,000
     let value = "";
     for (let at = 0; value.length < 16 * 1024; at++) value += `api_key=k${String(at).padStart(4, "0")}xxxxxxxx${kinds[at % kinds.length]}`;
     const env = { ...ON, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Relay=${value}` };
-    const started = performance.now();
+    // CPU time, not wall time: on a loaded runner the wall clock counts other processes' turns (2,150 ms once in CI).
+    const before = process.cpuUsage();
     const lists = [["runnerSecrets", runnerSecrets(env)], ["hostSecrets", hostSecrets(env)]];
     const cut = otlpHeaderCut(env)("401 from relay: key k0500xxxxxxxx refused");
-    const ms = performance.now() - started;
+    const used = process.cpuUsage(before);
+    const ms = (used.user + used.system) / 1000;
     for (const [list, values] of lists) {
       const size = values.reduce((sum, held) => sum + held.length, 0);
       assert.ok(size < bound * 1024, `a 16 KB value rotating ${what}: ${list} holds ${size} characters, under ${bound} KB`);
       assert.ok(values.includes("k0000xxxxxxxx") && values.includes("k0500xxxxxxxx"), `a 16 KB value rotating ${what}: ${list} holds the first and the 501st key alone`);
     }
     assert.equal(cut, "401 from relay: key [redacted] refused", `a 16 KB value rotating ${what}: the [otel] cut takes the 501st key`);
-    assert.ok(ms < 2000, `a 16 KB value rotating ${what}: both held lists and the [otel] cut took ${Math.round(ms)} ms, under 2 s`);
+    assert.ok(ms < 2000, `a 16 KB value rotating ${what}: both held lists and the [otel] cut took ${Math.round(ms)} ms CPU, under 2 s`);
   }
 });
 
@@ -1256,10 +1282,12 @@ test("after a header value's first URL query, a later URL's query is read while 
   assert.equal(over.includes(key(4089).replace("+", " ")), false, "a later query over 4,096 characters is not read as a query");
 });
 
-test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 URLs each in the last's query, starts the tracer and cuts an [otel] line in well under a second, and still holds its URL's user as RFC 3986 reads it (before the last @)", () => {
-  const user = `${"a@".repeat(7999)}a`;
-  const header = `X-Upstream=https://${user}@relay.invalid`;
-  // In a child bounded by its own timeout, so a reading that grows with the @ count fails here by time, never hangs the file.
+test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 URLs each in the last's query, starts the tracer and cuts an [otel] line in time that grows with its length, not its square, and still holds its URL's user as RFC 3986 reads it (before the last @)", () => {
+  // Each shape is timed at 1 KB and at 16 KB in the same child, the sizes taking turns, and the 16 KB median is compared
+  // with the 1 KB median: 16 times the text takes about 16 times the time read in one pass, and about 256 times read once
+  // per URL start, per @ or per nested query. A busy machine slows both sizes alike, so the ratio holds where a bound in
+  // milliseconds does not. The child is bounded by its own timeout, so a reading that grows with the count fails by
+  // time, never hangs the file.
   const script = [
     "const dist = process.env.TRACER_DIST;",
     "const { genAiTracing } = await import(`${dist}otel/tracer.js`);",
@@ -1268,42 +1296,70 @@ test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 
     "const exporter = { export: (spans, done) => done({ code: 0 }), shutdown: async () => {}, forceFlush: async () => {} };",
     "const on = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://otlp.invalid:4318' };",
     "await genAiTracing(on, { exporter, log: () => {} });",
-    "const env = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: process.env.TRACER_HEADER };",
-    "const line = `401 from relay: user ${process.env.TRACER_USER}; 2 spans passed`;",
-    "const started = performance.now();",
-    "await genAiTracing(env, { exporter, log: () => {} });",
-    "const otel = otlpHeaderCut(env)(line);",
-    "const runner = secretRedactor(runnerSecrets(env))(line);",
-    "const ms = performance.now() - started;",
-    "const held = runnerSecrets(env).includes(process.env.TRACER_USER);",
-    "const nested = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000)}` };",
-    "const nestedStarted = performance.now();",
-    "await genAiTracing(nested, { exporter, log: () => {} });",
-    "otlpHeaderCut(nested)(line);",
-    "const nestedMs = performance.now() - nestedStarted;",
-    "const queried = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000)}` };",
-    "const queriedStarted = performance.now();",
-    "await genAiTracing(queried, { exporter, log: () => {} });",
-    "otlpHeaderCut(queried)(line);",
-    "const queriedMs = performance.now() - queriedStarted;",
-    // The [otel] cut, which finds every place each value starts, over lines quoting each 16 KB value twice.
-    "const cutStarted = performance.now();",
-    "const cuts = [[env, process.env.TRACER_HEADER.slice('X-Upstream='.length)], [queried, queried.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length)]].map(([of, value]) => otlpHeaderCut(of)(`401 from relay: ${value} ${value}; 2 spans passed`));",
-    "const cutMs = performance.now() - cutStarted;",
-    "console.log(JSON.stringify({ ms, held, otel, runner, nestedMs, queriedMs, cutMs, cuts }));",
+    // `part` is 1 for 16 KB values and 16 for 1 KB ones.
+    "const shapes = (part) => {",
+    "  const user = `${'a@'.repeat(8000 / part - 1)}a`;",
+    "  return {",
+    "    user,",
+    "    at: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` },",
+    "    nested: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000 / part)}` },",
+    "    queried: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000 / part)}` },",
+    "  };",
+    "};",
+    "const value = (of) => of.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length);",
+    "const timed = async (shape) => {",
+    "  const line = `401 from relay: user ${shape.user}; 2 spans passed`;",
+    "  const ms = {};",
+    "  let started = performance.now();",
+    "  await genAiTracing(shape.at, { exporter, log: () => {} });",
+    "  const otel = otlpHeaderCut(shape.at)(line);",
+    "  const runner = secretRedactor(runnerSecrets(shape.at))(line);",
+    "  ms.at = performance.now() - started;",
+    "  started = performance.now();",
+    "  await genAiTracing(shape.nested, { exporter, log: () => {} });",
+    "  otlpHeaderCut(shape.nested)(line);",
+    "  ms.nested = performance.now() - started;",
+    "  started = performance.now();",
+    "  await genAiTracing(shape.queried, { exporter, log: () => {} });",
+    "  otlpHeaderCut(shape.queried)(line);",
+    "  ms.queried = performance.now() - started;",
+    // The [otel] cut, which finds every place each value starts, over lines quoting each value twice.
+    "  started = performance.now();",
+    "  const cuts = [shape.at, shape.queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
+    "  ms.cut = performance.now() - started;",
+    "  return { ms, otel, runner, cuts };",
+    "};",
+    "const small = shapes(16);",
+    "const large = shapes(1);",
+    "await timed(small);",
+    "const rounds = [];",
+    "for (let round = 0; round < 3; round += 1) rounds.push({ small: await timed(small), large: await timed(large) });",
+    "const median = (values) => values.slice().sort((a, b) => a - b)[values.length >> 1];",
+    "const ratios = Object.fromEntries(['at', 'nested', 'queried', 'cut'].map((phase) => {",
+    "  const of = (size) => median(rounds.map((round) => round[size].ms[phase]));",
+    "  return [phase, { small: of('small'), large: of('large') }];",
+    "}));",
+    "const { otel, runner, cuts } = rounds[0].large;",
+    "const held = runnerSecrets(large.at).includes(large.user);",
+    "console.log(JSON.stringify({ ratios, held, otel, runner, cuts }));",
     "process.exit(0);",
   ].join("\n");
-  const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href, TRACER_HEADER: header, TRACER_USER: user };
+  const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href };
   delete env.NODE_TEST_CONTEXT;
   const child = spawnSync(process.execPath, ["--max-old-space-size=1024", "--input-type=module", "-e", script], { encoding: "utf8", env, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(child.error?.code ?? child.signal ?? child.status, 0, `the tracer started within 20 s and the child ended on its own (stderr: ${(child.stderr ?? "").slice(-300)})`);
-  const { ms, held, otel, runner, nestedMs, queriedMs, cutMs, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
-  assert.ok(cutMs < 1000, `the [otel] cut of two lines each quoting a 16 KB value twice took ${Math.round(cutMs)} ms, under 1 s`);
+  const { ratios, held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
+  const what = {
+    at: "starting the tracer on 8,000 @ and cutting a line quoting its user",
+    nested: "starting the tracer on 4,000 URL starts, each inside the last",
+    queried: "starting the tracer on 1,000 URLs with a query, each inside the last's query",
+    cut: "the [otel] cut of two lines each quoting the value twice",
+  };
+  // Three times what a reading in one pass takes, a twelfth of what one read once per piece takes.
+  const grew = Object.entries(ratios).filter(([, { small, large }]) => large > 48 * Math.max(small, 1)).map(([phase, { small, large }]) => `${what[phase]}: ${Math.round(large)} ms at 16 KB, ${Math.round(small)} ms at 1 KB`);
+  assert.deepEqual(grew, [], "16 times the text takes under 48 times the time");
   // The nested queries' value holds `token=a`, so the cut, which has no floor, takes every `a` of the line too.
   assert.deepEqual(cuts.map((cut) => !cut.includes("a@a") && !cut.includes("://") && cut.includes("[redacted] [redacted]") || cut.slice(0, 200)), [true, true], "each quoted value is cut, none of it left");
-  assert.ok(ms < 1000, `the tracer started and cut a line in ${Math.round(ms)} ms, under 1 s`);
-  assert.ok(nestedMs < 1000, `a 16 KB value of 4,000 URL starts, each inside the last, started the tracer in ${Math.round(nestedMs)} ms, under 1 s`);
-  assert.ok(queriedMs < 1000, `a 16 KB value of 1,000 URLs with a query, each inside the last's query, started the tracer in ${Math.round(queriedMs)} ms, under 1 s`);
   assert.equal(held, true, "the URL's user before the last @ is held");
   assert.equal(otel, "401 from relay: user [redacted]; 2 spans passed", "the [otel] cut takes the user");
   assert.equal(runner.includes("a@a"), false, `the runner's redactor shows no piece of the user (it shows ${runner.slice(0, 80)})`);
@@ -1321,7 +1377,7 @@ test("a short OTLP header value is cut from the tracer's own error text, at any 
   assert.match(lines[0], failedLine("401 for x-honeycomb-team: \\[redacted\\] \\(x-team=\\[redacted\\]\\), Content-Type: application/json"));
 });
 
-test("no span carries content, even with OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true: no message, prompt, argument or result", async (t) => {
+test("no span carries content with OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true, which is no value of the conventions' variable (SPAN_ONLY is): no message, prompt, argument or result", async (t) => {
   const before = process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT;
   process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT = "true";
   t.after(() => (before === undefined ? delete process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT : (process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT = before)));
@@ -1334,6 +1390,239 @@ test("no span carries content, even with OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONT
     }
     assert.deepEqual(span.events, [], `${span.name} has no events (content's other home)`);
   }
+});
+
+// Content capture: opt-in (otel/content.ts). The pinned conventions' content attributes, GENAI_SPANS
+// https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-spans.md#L531-L569
+// (gen_ai.system_instructions, gen_ai.input.messages, gen_ai.output.messages on the agent's span; gen_ai.tool.call.arguments
+// and gen_ai.tool.call.result on a tool's), off unless the runner's environment opts in.
+const CONTENT_KEYS = ["gen_ai.system_instructions", "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"];
+const CAPTURE = { OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "true" };
+/** A value the runner's redactor holds, in every piece of content a run says. */
+const HELD_CONTENT = `held-${"content"}-value-7731`;
+const withoutContent = (tree) => tree.map(({ attributes, children, ...rest }) => ({ ...rest, attributes: Object.fromEntries(Object.entries(attributes).filter(([key]) => !CONTENT_KEYS.includes(key))), children: withoutContent(children) }));
+
+test("content off is byte-for-byte today's trace: with no capture variable, one set false, NO_CONTENT, EVENT_ONLY, an invalid value, or NO_CONTENT over the message one, a run with a system prompt has the golden tree, no event, no link, no dropped attribute", async (t) => {
+  const offs = [{}, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "false" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "NO_CONTENT" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "EVENT_ONLY" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "true" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "no_content", ...CAPTURE }];
+  const golden = JSON.parse(readFileSync(GOLDEN, "utf8"));
+  for (const off of offs) {
+    const { spans, row } = await tracedRun(t, { env: { ...ON, ...off }, system: ["You are the launch agent."] });
+    assert.equal(row.state, "ended", JSON.stringify(off));
+    assert.deepEqual(treeOf(spans), golden, `${JSON.stringify(off)}: the golden trace`);
+    for (const span of spans) {
+      assert.deepEqual([span.events, span.links, span.droppedAttributesCount, span.droppedEventsCount, span.droppedLinksCount, span.status.message], [[], [], 0, 0, 0, undefined], `${JSON.stringify(off)}: ${span.name} has nothing more`);
+    }
+  }
+});
+
+test("content on (OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true): the run's span carries its system prompt, its input and the model's text, its tool's span the call's arguments and result, each as the conventions' JSON and through the runner's redactor; every other attribute is the golden one", async (t) => {
+  const { spans, row } = await tracedRun(t, {
+    env: { ...ON, ...CAPTURE },
+    system: [`Rules: keep ${HELD_CONTENT} out.`, "Answer briefly."],
+    input: `Launch with ${HELD_CONTENT} now`,
+    said: { words: `Launching ${HELD_CONTENT}`, arg: `line ${HELD_CONTENT}` },
+    redact: secretRedactor([HELD_CONTENT]),
+  });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.deepEqual(withoutContent(treeOf(spans)), JSON.parse(readFileSync(GOLDEN, "utf8")), "past its content, the golden trace");
+  const holding = spans.filter((span) => [span.name, ...Object.values(span.attributes)].some((value) => String(value).includes(HELD_CONTENT)));
+  assert.deepEqual(holding.map((span) => span.name), [], "no span holds the held value");
+  const root = spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+  assert.deepEqual(JSON.parse(root.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "Rules: keep [redacted] out." }, { type: "text", content: "Answer briefly." }]);
+  assert.deepEqual(JSON.parse(root.attributes["gen_ai.input.messages"]), [{ role: "user", parts: [{ type: "text", content: "Launch with [redacted] now" }] }]);
+  assert.deepEqual(JSON.parse(root.attributes["gen_ai.output.messages"]), [{ role: "assistant", parts: [{ type: "text", content: "Launching [redacted]" }] }]);
+  const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+  assert.deepEqual(JSON.parse(tool.attributes["gen_ai.tool.call.arguments"]), { line: "line [redacted]" });
+  assert.equal(tool.attributes["gen_ai.tool.call.result"], "wrote line [redacted]");
+  for (const chat of chatSpans(spans)) assert.deepEqual(CONTENT_KEYS.filter((key) => chat.attributes[key] !== undefined), [], `${chat.name}: a request's body is its harness's, read by no span`);
+});
+
+test("the capture switch: OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT (the pinned conventions' variable) decides when set, SPAN_ONLY or SPAN_AND_EVENT in any case turning it on; else OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true; nothing else", async () => {
+  const { contentOn } = await import("../dist/otel/content.js");
+  const cases = [
+    [{}, false],
+    [CAPTURE, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: " TRUE " }, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "1" }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "false" }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "SPAN_ONLY" }, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "span_and_event" }, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "EVENT_ONLY" }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "NO_CONTENT", ...CAPTURE }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "true", ...CAPTURE }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "  ", ...CAPTURE }, true],
+  ];
+  for (const [env, on] of cases) assert.equal(contentOn(env), on, JSON.stringify(env));
+  assert.equal((await genAiTracing({ ...ON, ...CAPTURE }, { exporter: new InMemorySpanExporter() })).content, true, "a tracing made with it on says so");
+  assert.equal((await genAiTracing(ON, { exporter: new InMemorySpanExporter() })).content, false, "and off");
+});
+
+test("content is capped: each content attribute is at most CONTENT_MAX bytes, a message list still the conventions' JSON with its newest messages whole, the most messages kept MESSAGES_MAX, and a cut marked", async () => {
+  const { CONTENT_MAX, CUT_MARK, MESSAGES_MAX } = await import("../dist/otel/content.js");
+  const big = "é".repeat(CONTENT_MAX);
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => text });
+  trace.known({ runId: "run-1", harness: "pi" });
+  trace.event({ type: "instructions", parts: [big, "Answer briefly."] });
+  for (let n = 0; n < MESSAGES_MAX + 10; n++) trace.event({ type: "input", text: `ask ${n}` });
+  trace.event({ type: "input", text: big });
+  trace.event({ type: "input", text: "the last ask" });
+  trace.event({ type: "text", delta: big });
+  trace.event({ type: "text", delta: big });
+  trace.event({ type: "text_end" });
+  trace.event({ type: "text", delta: "the final " });
+  trace.event({ type: "text", delta: "answer" });
+  trace.event({ type: "tool_start", callId: "c1", name: "write", args: JSON.stringify({ line: big }) });
+  trace.event({ type: "tool_end", callId: "c1", isError: false, result: big });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  for (const span of spans) for (const key of CONTENT_KEYS) {
+    if (span.attributes[key] !== undefined) assert.ok(Buffer.byteLength(span.attributes[key], "utf8") <= CONTENT_MAX, `${span.name}.${key}: ${Buffer.byteLength(span.attributes[key], "utf8")} bytes`);
+  }
+  const root = spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+  const inputs = JSON.parse(root.attributes["gen_ai.input.messages"]);
+  assert.ok(inputs.length <= MESSAGES_MAX, `at most MESSAGES_MAX: ${inputs.length}`);
+  assert.ok(inputs.every((message) => message.role === "user" && message.parts.length === 1 && message.parts[0].type === "text"));
+  assert.equal(inputs.at(-1).parts[0].content, "the last ask", "the newest whole");
+  assert.ok(inputs.some((message) => message.parts[0].content.endsWith(CUT_MARK)), "the long one cut, and marked");
+  const outputs = JSON.parse(root.attributes["gen_ai.output.messages"]);
+  assert.equal(outputs.length, 2, "two messages: the one text_end closed, and the one its turn's end did");
+  assert.ok(outputs[0].parts[0].content.endsWith(CUT_MARK));
+  assert.equal(outputs[1].parts[0].content, "the final answer");
+  const system = JSON.parse(root.attributes["gen_ai.system_instructions"]);
+  assert.deepEqual(system.at(-1), { type: "text", content: "Answer briefly." });
+  const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+  assert.ok(tool.attributes["gen_ai.tool.call.arguments"].endsWith(CUT_MARK));
+  assert.ok(tool.attributes["gen_ai.tool.call.result"].endsWith(CUT_MARK));
+});
+
+test("a held value split across a value's JSON strings, or across its messages, is cut: each attribute is checked whole by the run's redactor, as well as string by string", async () => {
+  const held = `held-${"split"}-value-9042-abcdef`;
+  const [front, back] = [held.slice(0, 14), held.slice(14)];
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: heldRedactor(secretRedactor([held])) });
+  trace.known({ runId: "run-1", harness: "pi" });
+  trace.event({ type: "input", text: front });
+  trace.event({ type: "input", text: back });
+  trace.event({ type: "tool_start", callId: "call-1", name: "write", args: JSON.stringify([front, back]) });
+  trace.event({ type: "tool_end", callId: "call-1", isError: false, result: JSON.stringify({ a: front, b: back }) });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  const values = spans.flatMap((span) => Object.values(span.attributes).map(String));
+  const joined = values.join(" ").replaceAll(/[^A-Za-z0-9-]/g, "");
+  assert.ok(!joined.includes(held), `no attribute holds the value, its halves joined: ${values.filter((value) => value.includes(front) || value.includes(back))}`);
+  const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+  for (const key of ["gen_ai.tool.call.arguments", "gen_ai.tool.call.result"]) {
+    assert.ok(!String(tool.attributes[key]).includes(front) || !String(tool.attributes[key]).includes(back), `${key}: ${tool.attributes[key]}`);
+  }
+});
+
+test("each message given to the model is said once, once its session placed it: a steer placed again under its request id is one message, one the session refused none", async () => {
+  const { inputSaid } = await import("../dist/otel/content.js");
+  const placed = [];
+  let refuse = false;
+  const session = {
+    state: "idle",
+    async send(text, options) { placed.push(["send", text, options?.id]); },
+    async steer(text, id) {
+      if (refuse) throw new Error("not placed");
+      placed.push(["steer", text, id]);
+    },
+  };
+  const said = [];
+  const heard = inputSaid(session, (text) => said.push(text));
+  await heard.send("the input", { id: "input" });
+  await heard.steer("a steer", "steer-1");
+  await heard.steer("a steer", "steer-1", "steer");
+  refuse = true;
+  await assert.rejects(heard.steer("a refused steer", "steer-2"), /not placed/);
+  refuse = false;
+  await heard.steer("no id");
+  await heard.steer("no id");
+  assert.deepEqual(said, ["the input", "a steer", "no id", "no id"], "one per request id; a refused one never");
+  assert.equal(heard.state, "idle", "every other member is the session's own");
+  assert.equal(placed.length, 5, "every call still reaches the session");
+});
+
+test("a failed call's result is on no span (the conventions keep a result for a call that succeeded), nor a refused call's arguments", async () => {
+  const exporter = new InMemorySpanExporter();
+  const trace = (await genAiTracing({ ...ON, ...CAPTURE }, { exporter })).open({ startedAt: Date.now() });
+  trace.known({ runId: "run-1", harness: "pi" });
+  trace.event({ type: "tool_start", callId: "f1", name: "write", args: "{}" });
+  trace.event({ type: "tool_end", callId: "f1", isError: true, result: "disk full" });
+  trace.event({ type: "tool_start", callId: "r1", refused: true, args: '{"rm":"-rf"}' });
+  trace.event({ type: "tool_end", callId: "r1", isError: true, result: "no such tool" });
+  await trace.end();
+  const byCall = Object.fromEntries(exporter.getFinishedSpans().filter((span) => span.attributes["gen_ai.tool.call.id"]).map((span) => [span.attributes["gen_ai.tool.call.id"], span]));
+  assert.equal(byCall.f1.attributes["gen_ai.tool.call.arguments"], "{}");
+  assert.equal(byCall.f1.attributes["gen_ai.tool.call.result"], undefined);
+  assert.equal(byCall.r1.attributes["gen_ai.tool.call.arguments"], undefined);
+  assert.equal(byCall.r1.attributes["gen_ai.tool.call.result"], undefined);
+});
+
+test("a plan harness's turn opens on its model's first event, never on its input or its system prompt: content events start no chat span", async () => {
+  const exporter = new InMemorySpanExporter();
+  const trace = (await genAiTracing({ ...ON, ...CAPTURE }, { exporter })).open({ startedAt: Date.now() });
+  trace.known({ runId: "run-1", harness: "plan-cli", plan: true, model: "auto" });
+  trace.event({ type: "instructions", parts: ["Be brief."] });
+  trace.event({ type: "input", text: "Hello." });
+  await trace.end();
+  assert.deepEqual(chatSpans(exporter.getFinishedSpans()).map((span) => span.name), [], "no turn ran");
+});
+
+test("a run's process posts content only when its runner captures it, its text as one post per message, cut first; the runner redacts and caps what it posts, and a runner that does not capture drops it", async () => {
+  const steps = (trace) => {
+    trace.known({ runId: "run-other", harness: "pi" });
+    trace.event({ type: "instructions", parts: [`System ${HELD_CONTENT}`] });
+    trace.event({ type: "input", text: `Ask ${HELD_CONTENT}` });
+    for (const word of ["Answer ", HELD_CONTENT, " done"]) trace.event({ type: "text", delta: word });
+    trace.event({ type: "tool_start", callId: "c1", name: "write", args: JSON.stringify({ line: HELD_CONTENT }) });
+    trace.event({ type: "tool_end", callId: "c1", isError: false, result: `wrote ${HELD_CONTENT}` });
+    trace.event({ type: "turn_end", status: "completed" });
+  };
+  const postsOf = (content) => {
+    const posts = [];
+    // Each post as its channel carries it: V8-serialized, read back on the runner's side.
+    const posted = postedTracing((method, args) => posts.push([method, deserialize(serialize(args))]), content);
+    const trace = posted.open({ startedAt: Date.now() });
+    steps(trace);
+    void trace.end();
+    return posts;
+  };
+  const quiet = postsOf(false);
+  const contentFree = (event) => !["instructions", "input", "text", "text_end"].includes(event.type) && event.args === undefined && event.result === undefined;
+  assert.ok(quiet.every(([method, args]) => method !== "event" || contentFree(args[0])), `a process told nothing posts no content: ${JSON.stringify(quiet)}`);
+  const loud = postsOf(true);
+  assert.equal(loud.filter(([method, args]) => method === "event" && args[0].type === "text").length, 1, "its three deltas, one post");
+  for (const [captures, posts] of [[true, loud], [false, loud], [false, quiet]]) {
+    const exporter = new InMemorySpanExporter();
+    const runner = tracePosts(await genAiTracing({ ...ON, ...(captures ? CAPTURE : {}) }, { exporter }), "run-own", secretRedactor([HELD_CONTENT]));
+    for (const [method, args] of posts) runner.post(method, args);
+    await until(() => exporter.getFinishedSpans().some((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent"), "the trace ended");
+    const spans = exporter.getFinishedSpans();
+    assert.ok(spans.every((span) => Object.values(span.attributes).every((value) => !String(value).includes(HELD_CONTENT))), "no span holds the held value");
+    const root = spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+    const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+    if (captures) {
+      assert.deepEqual(JSON.parse(root.attributes["gen_ai.output.messages"]), [{ role: "assistant", parts: [{ type: "text", content: "Answer [redacted] done" }] }]);
+      assert.deepEqual(JSON.parse(root.attributes["gen_ai.input.messages"]), [{ role: "user", parts: [{ type: "text", content: "Ask [redacted]" }] }]);
+      assert.deepEqual(JSON.parse(root.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "System [redacted]" }]);
+      assert.deepEqual(JSON.parse(tool.attributes["gen_ai.tool.call.arguments"]), { line: "[redacted]" });
+      assert.equal(tool.attributes["gen_ai.tool.call.result"], "wrote [redacted]");
+    } else {
+      for (const span of spans) assert.deepEqual(CONTENT_KEYS.filter((key) => span.attributes[key] !== undefined), [], `${span.name}: a runner that does not capture keeps none`);
+    }
+  }
+});
+
+test("no run is handed the capture variables: the runner reads them, the run environment and a CLI's have neither", () => {
+  const runs = runEnv({ PATH: "/usr/bin:/bin", ...ON, ...CAPTURE, OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "SPAN_ONLY" });
+  assert.deepEqual(Object.getOwnPropertyNames(runs).filter((name) => name.includes("CAPTURE")), []);
+  assert.deepEqual(Object.getOwnPropertyNames(cliRunEnv(runs, "/data")).filter((name) => name.includes("CAPTURE")), []);
 });
 
 test("sampled per run: OTEL_TRACES_SAMPLER=always_off exports no span of the run, and its run is as it was", async (t) => {
@@ -1457,9 +1746,32 @@ test("a claim's end never waits on the collector: with an exporter that never an
 
 test("under the runner subcommand (each run a process of its own), a run's release waits on no collector: its process sends nothing, its runner's exporter takes its spans, and no flush comes before the release", { timeout: 120_000 }, async (t) => {
   // A collector that takes a request and never answers: what a run's process would wait on if it sent its own spans.
-  // Only a POST is an export: a GET or HEAD is a prober finding the port, never a span.
+  // Only a POST is an export: a GET or HEAD is a prober finding the port, never a span. The endpoint is this process's too, so
+  // the server's own request spans (otel/request-spans.ts, made by the runner's start) go here, on their batch's 5 s timer:
+  // what is read of each post is its spans, to tell the run's from the server's.
+  // Once the run's claim is released the collector answers, what it held first and all after, so this process's flush ends.
   const asked = [];
-  const collector = createServer((req) => void asked.push(`${req.method} ${req.url}`));
+  const posted = [];
+  const held = [];
+  let answering = false;
+  const answer = (res) => res.writeHead(200, { "content-type": "application/json" }).end("{}");
+  const collector = createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      if (req.method === "POST") {
+        try {
+          for (const { scopeSpans = [] } of JSON.parse(body).resourceSpans ?? []) for (const { spans = [] } of scopeSpans) for (const { traceId, name } of spans) posted.push({ traceId, name });
+        } catch {
+          posted.push({ traceId: null, name: `(a body that is not OTLP JSON: ${body.slice(0, 80)})` });
+        }
+      }
+      if (answering) answer(res);
+      else held.push(res);
+    });
+  });
   await new Promise((resolve) => collector.listen(0, "127.0.0.1", resolve));
   t.after(() => {
     collector.closeAllConnections();
@@ -1484,7 +1796,13 @@ test("under the runner subcommand (each run a process of its own), a run's relea
   const { last } = await follow(server.api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed");
   await until(async () => (await server.store.runs.get(run.body.run_id)).runner === null, "the run's claim was released", 20_000);
-  assert.deepEqual(asked.filter((request) => request.startsWith("POST ")), [], `the run's process sent no span to the collector itself (all it was asked: ${JSON.stringify(asked)})`);
+  // This process's own spans, sent now rather than on their timer: once the flush ends, every post they make has come, and
+  // none of them is the run's.
+  answering = true;
+  for (const res of held.splice(0)) answer(res);
+  await flushTraces();
+  const runs = posted.filter((span) => span.traceId === traceIdOf(run.body.run_id) || /^(?:invoke_agent|chat|execute_tool)\b/.test(span.name) || span.traceId === null);
+  assert.deepEqual(runs, [], `the run's process sent no span to the collector itself (all it was asked: ${JSON.stringify(asked)}; spans: ${JSON.stringify(posted)})`);
   // The run's process posts its root span's end to the runner and releases its claim without waiting for it (by design),
   // so the release can be seen before the runner has taken the post: the span comes, the order of the two is not ours.
   await until(() => hanging.exported.some((span) => span.name.startsWith("invoke_agent ")), "the runner's exporter took the run's root span", 10_000);
@@ -1599,6 +1917,53 @@ test("pi: a native extension's tool and a session's native tool each have one ex
   assert.equal(asked.status.code, 2, "a native tool's error result fails its span");
   assert.equal(asked.attributes["error.type"], "tool_error");
   assert.ok(spans.every((span) => Object.values(span.attributes).every((value) => !String(value).includes(SECRET_ARG))), "no result text on any span");
+});
+
+test("pi with content on: the turn's answer is the run's output message, a native tool's result and a host tool's are their spans', every value redacted; an error's result is none", { timeout: 90_000 }, async (t) => {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const exporter = new InMemorySpanExporter();
+  const parameters = { type: "object", properties: { url: { type: "string" } } };
+  const browse = defineTool({ name: "browse", description: "Browses.", parameters, replay: "safe", execute: async () => ({ output: [{ type: "text", text: `page ${HELD_CONTENT}` }] }) });
+  const ask = defineTool({ name: "ask_person", description: "Asks.", parameters, replay: "safe", execute: async () => ({ output: [{ type: "text", text: "no one" }], isError: true }) });
+  const write = { name: "write", description: "Write a line.", inputSchema: parameters, replay: "never", call: async () => ({ text: `wrote ${HELD_CONTENT}` }) };
+  const script = [{ calls: [{ call: "browse", args: { url: `https://example.invalid/${HELD_CONTENT}` } }, { call: "ask_person" }, { call: "write" }] }, { say: `done ${HELD_CONTENT}` }];
+  const createLoop = createAdapterLoop(
+    (_claim, run) => ({
+      adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: scriptedOrigin(script), price: () => 0, extensions: [defineExtension({ name: "native-browse", tools: [browse] })], tools: [ask] }),
+      session: { key: "root", label: "root", system: [`Follow the script; keep ${HELD_CONTENT} out.`], tools: [write], context: "fresh" },
+      input: `Follow the script with ${HELD_CONTENT}.`,
+      hooks: quiet,
+      gate: () => "allow",
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    }),
+    { tracing: genAiTracing({ ...ON, ...CAPTURE }, { exporter }) },
+  );
+  const runner = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", ...TIMING, redact: secretRedactor([HELD_CONTENT]) });
+  t.after(() => runner.close());
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return (now.state === "ended" || now.state === "failed") && now.runner === null && now;
+  }, "the run ended and released", 60_000);
+  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  // The run can release its claim before the trace ends and the exporter receives its root span.
+  const agent = await until(
+    () => exporter.getFinishedSpans().find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent"),
+    "the run's invoke_agent span was exported",
+  );
+  const spans = exporter.getFinishedSpans();
+  assert.ok(!JSON.stringify(spans.map((span) => span.attributes)).includes(HELD_CONTENT), "every value went through the runner's redactor");
+  assert.deepEqual(JSON.parse(agent.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "Follow the script; keep [redacted] out." }]);
+  const given = JSON.parse(agent.attributes["gen_ai.input.messages"]);
+  assert.equal(given.length, 1, "one input");
+  assert.equal(given[0].role, "user");
+  assert.match(given[0].parts[0].content, /Follow the script with \[redacted\]\./);
+  assert.deepEqual(JSON.parse(agent.attributes["gen_ai.output.messages"] ?? "null"), [{ role: "assistant", parts: [{ type: "text", content: "done [redacted]" }] }], "pi's answer is the run's output");
+  const tool = (name) => spans.find((span) => span.name === `execute_tool ${name}`);
+  assert.deepEqual(JSON.parse(tool("browse").attributes["gen_ai.tool.call.arguments"]), { url: "https://example.invalid/[redacted]" });
+  assert.equal(tool("browse").attributes["gen_ai.tool.call.result"], "page [redacted]", "a pi-native tool's result");
+  assert.equal(tool("write").attributes["gen_ai.tool.call.result"], "wrote [redacted]", "a host tool's result");
+  assert.equal(tool("ask_person").attributes["gen_ai.tool.call.result"], undefined, "an error's result is never kept");
 });
 
 test("a request still open when the claim ends has its chat span ended interrupted, exported with the rest", async () => {

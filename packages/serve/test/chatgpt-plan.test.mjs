@@ -131,9 +131,9 @@ function fakeOpenAI(t) {
       if (body.model === "gpt-6.1-sol" && body.reasoning?.effort === "none") {
         return Response.json({ error: { message: "Unsupported value: 'none' is not supported with the 'gpt-6.1-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh'.", type: "invalid_request_error", param: "reasoning.effort", code: "unsupported_value" } }, { status: 400 });
       }
-      // `holdResponse`: a promise the answer waits on, so a test acts while a run's request is out. `callOnce`: the next
-      // answer calls this tool (one no agent has), so the run sends one more request after it.
-      if (o.holdResponse) await o.holdResponse;
+      // `holdResponse` signals that the request is out and waits to answer it. `callOnce` makes the run send one more
+      // request by calling a tool the agent doesn't have.
+      if (o.holdResponse) await o.holdResponse();
       const usage = { input_tokens: 120, output_tokens: 12, total_tokens: 132 };
       if (o.callOnce) {
         const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: o.callOnce, arguments: "{}", status: "completed" };
@@ -165,6 +165,22 @@ function fakeOpenAI(t) {
   return o;
 }
 
+function holdFirstResponse(t, openai) {
+  const request = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const hold = () => {
+    request.resolve();
+    return answer.promise;
+  };
+  const release = () => {
+    if (openai.holdResponse === hold) openai.holdResponse = undefined;
+    answer.resolve();
+  };
+  openai.holdResponse = hold;
+  t.after(release);
+  return { requested: request.promise, release };
+}
+
 /** The address the sign-in tab ends on, for the sign-in whose authorize link is `authorizeUrl`. */
 const callbackFor = (authorizeUrl, { state = new URL(authorizeUrl).searchParams.get("state"), code = "fake-code" } = {}) => `${CALLBACK}?${new URLSearchParams({ code, scope: SCOPE, state, client_id: CLIENT })}`;
 
@@ -194,6 +210,7 @@ function mapStore({ clock = () => Date.now() } = {}) {
         if (hold) await hold;
         return bytes;
       },
+      getMany: async (names) => new Map(names.filter((name) => sealed.has(name)).map((name) => [name, sealed.get(name)])),
       put: async (name, bytes) => void sealed.set(name, bytes),
       replaceIf: async (name, was, bytes) => (holds(name, was) ? (sealed.set(name, bytes), true) : false),
       remove: async (name) => void sealed.delete(name),
@@ -271,10 +288,10 @@ test("a server with no model key runs codex and pi on a person's ChatGPT plan: s
   const signed = await caps();
   assert.equal(signed.models.ready, true, JSON.stringify(signed.models));
   assert.equal(signed.models.source, "chatgpt");
-  assert.equal(signed.models.default, "chatgpt/gpt-6.1-sol");
+  assert.equal(signed.models.default, "chatgpt/gpt-6.1-terra");
   for (const id of ["codex", "pi"]) {
     assert.equal(harness(signed, id).available, true, `${id}: ${JSON.stringify(harness(signed, id))}`);
-    assert.equal(harness(signed, id).default_model, "chatgpt/gpt-6.1-sol", id);
+    assert.equal(harness(signed, id).default_model, "chatgpt/gpt-6.1-terra", id);
     assert.ok(harness(signed, id).models.includes("chatgpt/gpt-6-luna"), `${id} lists the plan's models`);
   }
   const claude = harness(signed, "claude-agent");
@@ -293,20 +310,21 @@ test("a server with no model key runs codex and pi on a person's ChatGPT plan: s
   };
   const turnsOf = (runId) => journalOf(data, runId).filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data);
 
-  // A codex run and a pi run on the plan: the plan's bearer upstream, no output limit sent, booked to the plan at no price.
+  // A codex run and a pi run on the plan, on its default (GPT-6.1 Terra) and on GPT-6.1 Sol named: the plan's bearer
+  // upstream, no output limit sent, booked to the plan at no price.
   const ran = [];
-  for (const id of ["codex", "pi"]) {
+  for (const [id, model] of [["codex"], ["pi"], ["codex", "gpt-6.1-sol"], ["pi", "gpt-6.1-sol"]]) {
     const before = openai.responses.length;
-    const done = await run(id);
+    const done = await run(id, model ? { model: `chatgpt/${model}` } : {});
     assert.equal(done.last?.status, "completed", `${id}: ${JSON.stringify(done.view?.error ?? done.refused?.body)}`);
     ran.push(done.runId);
     const sent = openai.responses.slice(before);
     assert.ok(sent.length > 0, `${id} reached OpenAI's Responses API`);
     for (const request of sent) {
       assert.equal(request.authorization, `Bearer ${openai.issued[0].access}`, `${id} sends the plan's bearer`);
-      assert.equal(request.body.model, "gpt-6.1-sol", id);
+      assert.equal(request.body.model, model ?? "gpt-6.1-terra", id);
       assert.equal("max_output_tokens" in request.body, false, `${id}: no max_output_tokens on the plan`);
-      assert.notEqual(request.body.reasoning?.effort, "none", `${id}: no "none" effort to a model whose catalog takes none (sol's off is null)`);
+      if (model === "gpt-6.1-sol") assert.notEqual(request.body.reasoning?.effort, "none", `${id}: no "none" effort to a model whose catalog takes none (sol's off is null)`);
     }
     const turns = turnsOf(done.runId);
     assert.ok(turns.length > 0, `${id} booked its turns`);
@@ -621,7 +639,7 @@ test("a server with no key says codex and pi run after a ChatGPT sign-in, and Cl
   for (const id of ["codex", "pi"]) {
     const offer = harness(signed, id);
     assert.equal(offer.available, true, `${id}: ${JSON.stringify(offer)}`);
-    assert.equal(offer.default_model, "chatgpt/gpt-6.1-sol", id);
+    assert.equal(offer.default_model, "chatgpt/gpt-6.1-terra", id);
     assert.equal(offer.reason, undefined, `${id}: ${JSON.stringify(offer)}`);
     assert.equal(offer.needs, undefined, `${id}: ${JSON.stringify(offer)}`);
   }
@@ -951,6 +969,7 @@ test("a sign-in whose models OpenAI doesn't list keeps the fallback list, still 
   assert.equal(openai.modelLists, 1);
   const row = await openRow(store, sealKey);
   assert.equal(row.unlisted, true, "OpenAI's list was never read");
+  assert.deepEqual(row.models, ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"], "the fallback list, GPT-6.2 first");
   assert.deepEqual(plan.view().models, row.models);
   // The next start lists them.
   openai.modelsStatus = 0;
@@ -959,6 +978,14 @@ test("a sign-in whose models OpenAI doesn't list keeps the fallback list, still 
   const listed = await openRow(store, sealKey);
   assert.equal(listed.unlisted, undefined);
   assert.deepEqual(listed.models, ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
+});
+
+test("the fallback list is every OpenAI model a person may pick, so a sign-in whose list can't be read still offers GPT-6.2 Sol and Astra", async () => {
+  const { PLAN_FALLBACK_MODELS } = await import("../dist/chatgpt-plan.js");
+  const { PICKABLE } = await import("../dist/model-form.js");
+  const openai = PICKABLE.find((pickable) => pickable.vendor === "openai").ids;
+  assert.deepEqual([...PLAN_FALLBACK_MODELS].sort(), [...openai].sort());
+  assert.ok(PLAN_FALLBACK_MODELS.includes("gpt-6.2-sol") && PLAN_FALLBACK_MODELS.includes("gpt-6.2-astra"));
 });
 
 test("a start's settle leaves a row under a live renewal lease alone: the renewal's write-back lands, and the pair the row carries stays for the next settle", { timeout: 30_000 }, async (t) => {
@@ -1488,7 +1515,7 @@ test("a change of state the server reads whose change callback fails is owed, sa
   await plan.refresh();
   assert.equal(calls, 1);
   assert.equal(plan.state, "signed_in");
-  assert.deepEqual(logged, [{ chatgpt: "changed_failed", reason: "SQLITE_BUSY" }]);
+  assert.deepEqual(logged, [{ chatgpt: "changed_failed", reason: "SQLITE_BUSY", level: "error" }]);
   fail = false;
   await plan.refresh();
   assert.equal(calls, 2, "the failed change of state is taken at the next read");
@@ -2048,7 +2075,7 @@ test("a stop whose drain bound runs out with a renewal still out says so, and a 
   const renewing = plan.token().catch((error) => error);
   await until(() => openai.refreshes === 1, "the renewal is out at OpenAI");
   await stopRenewals(store, 50, log);
-  assert.deepEqual(lines, [{ chatgpt: "renewal_drain_cut", out: "1", heard: 0 }], "the cut drain says how many renewals were still out");
+  assert.deepEqual(lines, [{ chatgpt: "renewal_drain_cut", out: "1", level: "warn", heard: 0 }], "the cut drain says how many renewals were still out, at warn");
   // The store closes; OpenAI answers the refresh after it.
   closed = true;
   release();
@@ -2056,7 +2083,7 @@ test("a stop whose drain bound runs out with a renewal still out says so, and a 
   assert.match(String(error?.message), /try again in a moment/);
   const issued = openai.issued.at(-1);
   const unsaved = lines.find((line) => line.chatgpt === "renewed_pair_unsaved");
-  assert.deepEqual(unsaved, { chatgpt: "renewed_pair_unsaved", write: "refused", heard: 0 }, `said before the revocation: ${JSON.stringify(lines)}`);
+  assert.deepEqual(unsaved, { chatgpt: "renewed_pair_unsaved", write: "refused", level: "error", heard: 0 }, `said before the revocation, at error: ${JSON.stringify(lines)}`);
   assert.equal(openai.revocationsOf(issued.refresh), 1, "and the pair saved nowhere is revoked at OpenAI");
   const said = JSON.stringify(lines);
   assert.ok(!said.includes(issued.refresh) && !said.includes(issued.access), "no token in the log");
@@ -2554,15 +2581,12 @@ test("a run a runner's stop drains renews the plan's token when it needs to: its
     const close = () => (closing ??= runner.close());
     t.after(close);
     // The run's first answer is held, then calls a tool no agent has: the run sends its next request once it is answered.
-    let release;
-    openai.holdResponse = new Promise((resolve) => (release = resolve));
-    t.after(() => release());
+    const { requested, release } = holdFirstResponse(t, openai);
     openai.callOnce = "no_such_tool";
-    const sent = openai.responses.length;
     assert.equal((await server.api("POST", "/agents", agent(`drain-${where}`))).status, 201);
     const started = await server.api("POST", `/agents/drain-${where}/runs`, { input: { content: "What is six times seven?" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
-    await until(() => openai.responses.length > sent, `${where}: the run's first request is out`);
+    await requested;
     // Signed in again, near its end: the run's next request has to renew it.
     openai.expiresIn = 200;
     await signedIn(server.api);
@@ -2571,7 +2595,6 @@ test("a run a runner's stop drains renews the plan's token when it needs to: its
     // The stop begins with the run in its turn: the drain lets it go on to its end, its next request included.
     const stopped = close();
     await new Promise((resolve) => setTimeout(resolve, 300));
-    openai.holdResponse = undefined;
     release();
     await stopped;
     const { last } = await follow(server.api, started.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
@@ -2599,15 +2622,12 @@ test("a run a runner's stop drains that needs the plan's token renewed after the
     let closing;
     const close = () => (closing ??= runner.close());
     t.after(close);
-    let release;
-    openai.holdResponse = new Promise((resolve) => (release = resolve));
-    t.after(() => release());
+    const { requested, release } = holdFirstResponse(t, openai);
     openai.callOnce = "no_such_tool";
-    const sent = openai.responses.length;
     assert.equal((await server.api("POST", "/agents", agent(`late-${where}`))).status, 201);
     const started = await server.api("POST", `/agents/late-${where}/runs`, { input: { content: "What is six times seven?" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
-    await until(() => openai.responses.length > sent, `${where}: the run's first request is out`);
+    await requested;
     // Signed in again with 200 s from OpenAI, sealed as 20 s (pi-ai takes 3 minutes off expires_in): at the run's next
     // request, 4.5 s into the stop, it would not outlive the drain plus RENEWAL_DRAIN_MS, so it needs a renewal (asItIs).
     // Sent as it is instead, the run would end completed in the drain, which the hand-back asserts below refuse.
@@ -2619,7 +2639,6 @@ test("a run a runner's stop drains that needs the plan's token renewed after the
     const startedAt = Date.now();
     const stopped = close();
     await new Promise((resolve) => setTimeout(resolve, RUNNER_RENEWALS_SERVED_MS + 500));
-    openai.holdResponse = undefined;
     release();
     await stopped;
     assert.ok(Date.now() - startedAt < 20_000, `${where}: handed back at once, not at the drain's end: ${Date.now() - startedAt} ms`);

@@ -113,6 +113,23 @@ test("the image pins the archil client the live checks ran, by version and sha25
   );
 });
 
+test("the helper's mount is exclusive on the pinned client: no mode flag before archil 0.10.7, --exclusive from it on", () => {
+  // archil 0.10.7 changed the default: a mount with no mode flag is conditional, where every create, rename and delete
+  // waits for the server. The helper names no mode, so it is exclusive only while the pin is older; a bump to 0.10.7 or
+  // later must make it pass --exclusive, or the run's folder turns conditional.
+  const pinned = /^ARCHIL_VERSION=(\d+)\.(\d+)\.(\d+)-\d+$/m.exec(INSTALL);
+  assert.ok(pinned, "install.sh pins ARCHIL_VERSION as <major>.<minor>.<patch>-<build>");
+  const [major, minor, patch] = pinned.slice(1).map(Number);
+  const conditionalByDefault = major > 0 || minor > 10 || (minor === 10 && patch >= 7);
+  const mounts = HELPER.split("\n").filter((line) => /"\$ARCHIL" mount /.test(line));
+  assert.equal(mounts.length, 1, "the helper runs archil mount once");
+  const [mount] = mounts;
+  assert.ok(!/--(shared|read-only|conditional)\b/.test(mount), "the helper never mounts shared, read-only or conditional");
+  const version = pinned.slice(1, 4).join(".");
+  if (conditionalByDefault) assert.match(mount, /\s--exclusive\s/, `archil ${version} mounts conditional by default: the helper must pass --exclusive`);
+  else assert.ok(!/--exclusive\b/.test(mount), `archil ${version} mounts exclusive by default and may not know --exclusive`);
+});
+
 test("the helper is installed root:root 0755 at the path the provider runs it from", () => {
   assert.equal(ARCHIL_HELPER, "/usr/local/sbin/agentrun-archil");
   assert.match(INSTALL, new RegExp(`^HELPER=${ARCHIL_HELPER}$`, "m"));
@@ -376,7 +393,7 @@ test("the release publishes the box image beside agentrun-server, amd64, by the 
   const workflow = parse(readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"));
   const { box: job, image, publish } = workflow.jobs;
   assert.equal(workflow.jobs["box-e2b"], undefined, "one job: a second job under the approval would ask for it again");
-  assert.equal(job.needs, "gate", "after the gate alone, so it asks for the npm-release approval with the publish job");
+  assert.deepEqual([job.needs].flat().sort(), ["gate", "verify"], "after the gate and the verify job, as the publish job, so it asks for the npm-release approval with the publish job");
   assert.equal(job.if, publish.if);
   assert.equal(job.environment, "npm-release", "under the release's own approval, whose E2B_API_KEY it reads");
   assert.deepEqual(job.permissions, image.permissions, "the image job's: read, and write packages");
@@ -458,10 +475,10 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is 91bc4d1eed97: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is b9cd4d21a445: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "91bc4d1eed97");
+  assert.equal(recipeHash(), "b9cd4d21a445");
 });

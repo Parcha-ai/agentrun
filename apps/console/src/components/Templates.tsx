@@ -8,9 +8,14 @@ import { SecretOnce } from "@/components/Schedules";
 import { ListSkeleton } from "@/components/Skeleton";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Chip } from "@/components/ui/chip";
+import { CopyButton } from "@/components/ui/copy-button";
 import { formColumnsClass, Input } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
+import type { UploadLimits } from "@/components/FilePicker";
+import { WorkflowRunDialog } from "@/components/WorkflowRunDialog";
+import type { Agent } from "@/lib/agentForm";
+import { sampleLine } from "@/lib/templateSamples";
 import { ListFilter } from "@/components/ListFilter";
 import { matchesFilter } from "@/lib/filter";
 import { marketplaceLine, marketplaceMatches, marketplaceNote, notHere, useMarketplace } from "@/lib/marketplace";
@@ -21,7 +26,7 @@ import { allPages, type Client, ClientError, type FieldIssue } from "@/lib/clien
 import { keeper } from "@/lib/idempotency";
 import { cn } from "@/lib/utils";
 import { modelLabel } from "@/lib/models";
-import { hookUrlOf, isScheduleTrigger, type Schedule, scheduleLine, TRIGGER_KINDS } from "@/lib/schedules";
+import { HOOK_URL_HINT, hookUrlGuessed, hookUrlOf, isScheduleTrigger, isWebhookTrigger, type Schedule, scheduleLine, TRIGGER_KINDS, type WebhookTrigger } from "@/lib/schedules";
 import { type Problem, problem } from "@/lib/problem";
 import { type McpServer, SOURCE_LABEL } from "@/lib/mcp";
 import { type FieldSpec, fieldIssueWords, fieldKind, fieldLabel, fieldOfIssue, fieldStartText, fieldValid, fieldValues, schemaFields } from "@/lib/inputForm";
@@ -97,7 +102,7 @@ export function TemplateProvenance({ t }: { t: Pick<TemplateView, "source" | "sh
 const templateMatches = (query: string, t: TemplateView, line?: string) => matchesFilter(query, titleOf(t), t.name, t.id, t.description, line, t.publisher, t.category, t.tags.join(" "));
 
 /** The list, with the "Add from URL" box: a package on GitHub is read and shown whole (the install page) before it is
- *  stored. Its own page lists this server's templates, then the marketplace's others (GRE-4834), under one search; the
+ *  stored. Its own page lists this server's templates, then the marketplace's others, under one search; the
  *  API playground's lists this server's alone, the ones an apply takes. */
 function TemplateList({ v2, templates, failed, onRetry, go, playground, onRemoved }: { v2: Client; templates: TemplateView[]; failed?: Problem; onRetry?: () => void; go: (hash: string) => void; playground: boolean; onRemoved: () => void }) {
   const Heading = playground ? "h2" : "h1";
@@ -277,9 +282,17 @@ function InstallTemplate({ v2, source, go }: { v2: Client; source: string; go: (
       )}
       <RunInputs t={t} />
       <EvalCases t={t} />
-      <Section title="Instructions" note="What the agent is told, in full: a package from someone else says this to your agent.">
-        <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-instructions>{read.instructions}</pre>
-      </Section>
+      <Samples t={t} />
+      {read.workflow ? (
+        // A workflow package's agent has no instructions of its own: each node of its workflow carries its own.
+        <Section title="Workflow" note={`What the agent runs (${t.workflow}), in full: each step's instructions are what that step is told.`}>
+          <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-workflow>{JSON.stringify(read.workflow, null, 2)}</pre>
+        </Section>
+      ) : (
+        <Section title="Instructions" note="What the agent is told, in full: a package from someone else says this to your agent.">
+          <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-instructions>{read.instructions}</pre>
+        </Section>
+      )}
       {t.output?.json_schema && (
         // Each run is told the answer's schema whole (its output contract), each description in it included.
         <Section title="Output schema" note={`What the agent is told to answer in (${t.output.schema}), in full: its descriptions are instructions too.`}>
@@ -327,6 +340,9 @@ export const installHash = (source: string) => `#/templates/install?src=${encode
  *  show first: a schedule with when it runs and its next run, as the Triggers page says them. */
 /** How long the Apply page waits on one of its new triggers' read-back before it leaves that trigger out. */
 export const TRIGGER_READ_MS = 3_000;
+/** Where a kept webhook's secret is, said before its read-back names its signature: Stream's is given with Set secret,
+ *  and Rotate refuses it; another's is shown by Rotate. */
+export const HOOK_SECRET_UNREAD = "Open it for its secret: Set secret for a Stream webhook, Rotate for another";
 /** What an apply did to its agent, as its answer says it (agent_change, revision_version): the title's last word and the
  *  sentence above its warnings. An Update that changed nothing wrote no revision, and says so. */
 const CHANGE_WORDS: Record<TemplateApplied["agent_change"], { title: string; said: (rev: number) => string }> = {
@@ -370,6 +386,8 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
   const [made, setMade] = useState<TemplateApplied | null>(null);
   // The schedules the apply made, each read back (GET /triggers/{id}) for its line and next run.
   const [schedules, setSchedules] = useState<Schedule[]>([]);
+  // The webhooks it made whose secret its answer does not carry, each read back for its signature and hook URL.
+  const [hooks, setHooks] = useState<WebhookTrigger[]>([]);
   // The parameters an apply sent: what its "applied" title names, whatever was typed while it was under way.
   const [sentValues, setSentValues] = useState<ParameterText>({});
   const keys = useRef(keeper()).current;
@@ -445,6 +463,20 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
     if (fieldValid(p, value)) setIssues((was) => was.filter((i) => fieldOfIssue(i.field, "parameters") !== key));
   };
   // `onto`: the agent an Update applies onto (agent_id); none, a new agent.
+  // A workflow package with samples: the applied screen offers Run with samples, the run dialog on the agent made.
+  const runsSamples = !!t.workflow && !!t.samples?.length;
+  const [running, setRunning] = useState<{ agent: Agent; limits?: UploadLimits } | null>(null);
+  const [runProblem, setRunProblem] = useState<string | null>(null);
+  // One read at a time: the button waits for it, so a second click never opens a dialog the person has closed.
+  const [opening, setOpening] = useState(false);
+  // The agent made, and this server's upload limits (none when they can't be read: the server still refuses past them).
+  const runSamples = (id: string) => {
+    if (opening) return;
+    setRunProblem(null); setOpening(true);
+    const limits = Promise.resolve().then(() => v2.capabilities()).then((c) => c.limits, () => undefined);
+    Promise.all([v2.getAgent(id), limits]).then(([{ agent }, l]) => setRunning({ agent, ...(l ? { limits: l } : {}) }), (e) => setRunProblem(refusalText(e)))
+      .finally(() => setOpening(false));
+  };
   const apply = async (onto?: string) => {
     if (!applies || blocked || waiting.length) return;
     setApplying(true); setIssues([]); setSaid(null);
@@ -459,16 +491,25 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
         const read = await Promise.all(done.triggers.filter((x) => x.kind === "schedule").map((x) => bounded(v2.getTrigger(x.trigger_id), TRIGGER_READ_MS).catch(() => null)));
         return read.filter((x): x is Schedule => x !== null && x !== undefined && isScheduleTrigger(x));
       };
+      // Each webhook it made whose secret is not in this answer, read back the same way: a Stream webhook's secret is
+      // Stream's own, given with Set secret; another's is the trigger's, shown by Rotate. Its URL is the one the server
+      // serves (its public address when it has one).
+      const keptHooks = done.triggers.filter((x) => x.kind === "webhook" && !done.webhook_secrets?.some((one) => one.trigger_id === x.trigger_id));
+      const hooksOf = async (): Promise<WebhookTrigger[]> => {
+        const read = await Promise.all(keptHooks.map((x) => bounded(v2.getTrigger(x.trigger_id), TRIGGER_READ_MS).catch(() => null)));
+        return read.filter((x): x is WebhookTrigger => x !== null && x !== undefined && isWebhookTrigger(x));
+      };
       // An apply that changed the agent, made no trigger and says nothing more opens the agent at once. One that changed
       // nothing (agent_change unchanged) says so first.
       if (!shown.current) return;
-      if (done.agent_change !== "unchanged" && !done.warnings.length && !done.webhook_secrets?.length && !done.triggers.length) { go(agentHash(done.agent_id)); return; }
+      if (done.agent_change !== "unchanged" && !done.warnings.length && !done.webhook_secrets?.length && !done.triggers.length && !runsSamples) { go(agentHash(done.agent_id)); return; }
       // Otherwise its result is shown at once, in the answer's words for what it did (CHANGE_WORDS): a warning, a webhook's
       // once-shown secret, and every trigger it made or kept (the answer's own list); a schedule's line and next run are
       // added as it is read back.
       setSentValues(sending);
       setMade(done);
       if (done.triggers.some((x) => x.kind === "schedule")) void schedulesOf().then((read) => { if (shown.current) setSchedules(read); }, () => {});
+      if (keptHooks.length) void hooksOf().then((read) => { if (shown.current) setHooks(read); }, () => {});
     } catch (e) {
       if (e instanceof ClientError && e.fields?.length) {
         setIssues(e.fields); setSaid({ text: e.message, withIssues: true });
@@ -517,29 +558,45 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
         })}
         {/* Every trigger the apply made or kept, of any kind, by the package's name for it: what starts it in words and
             whether it is on. A schedule read back says its line and next run (scheduleLine), as the Triggers page does. A
-            webhook with no webhook_secrets item (one the apply kept) says its page is where its secret is. */}
+            webhook with no webhook_secrets item (one the apply kept) says its page is where its secret is: Set secret for
+            a Stream one, Rotate for another, and both until it is read back. */}
         {made.triggers.length > 0 && (
           <ul className="mt-4 divide-y border" aria-label="Triggers">
             {made.triggers.map((x) => {
               const s = schedules.find((one) => one.id === x.trigger_id);
               const kept = x.kind === "webhook" && !made.webhook_secrets?.some((one) => one.trigger_id === x.trigger_id);
+              const hook = kept ? hooks.find((one) => one.id === x.trigger_id) : undefined;
+              // Its signature is known once it is read back. Until then (a read that failed, or one not answered within
+              // TRIGGER_READ_MS) the words name both ways, so a Stream webhook is never sent to Rotate, which refuses it.
+              const secretWords = !hook ? HOOK_SECRET_UNREAD : hook.source.signature === "stream" ? "Open it to give it Stream's secret (Set secret)" : "Open it to get its signing secret (Rotate)";
               return (
                 <li key={x.trigger_id} data-trigger={x.trigger_id} className="px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <a href={`#/triggers/${encodeURIComponent(x.trigger_id)}`} className="break-words text-prose font-semibold hover:underline">{x.name}</a>
-                    {kept && <span className="text-small text-muted-foreground">Open it to get its signing secret (Rotate)</span>}
+                    {kept && <span className="text-small text-muted-foreground">{secretWords}</span>}
                     <Chip tone={x.enabled ? "success" : "plain"}>{x.enabled ? "on" : "off"}</Chip>
                   </div>
                   {/* Its kind and what starts a run of it, as the Triggers page says each kind. */}
                   <p className="mt-1 break-words text-body">{TRIGGER_KINDS[x.kind].label} · {TRIGGER_KINDS[x.kind].what}{x.enabled ? "" : " It is off: it starts nothing until it is turned on."}</p>
                   {s && <p className="mt-1 break-words font-mono text-small text-muted-foreground">{scheduleLine(s.source, s.next_at)}</p>}
+                  {hook && (
+                    <p className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
+                      <code className="min-w-0 break-all font-mono text-small">{hookUrlOf(hook)}</code><CopyButton text={hookUrlOf(hook)} label="Copy URL" />
+                      {hookUrlGuessed(hook) && <span className="basis-full text-small text-muted-foreground">{HOOK_URL_HINT}</span>}
+                    </p>
+                  )}
                 </li>
               );
             })}
           </ul>
         )}
         <div className="mt-5" />
-        <a href={agentHash(made.agent_id)} className="inline-flex border px-3 py-2 font-mono text-body font-semibold hover:bg-accent">Open the agent</a>
+        <div className="flex flex-wrap items-center gap-2">
+          {runsSamples && <Button size="sm" variant="primary" onClick={() => runSamples(made.agent_id)} disabled={opening} aria-busy={opening || undefined}>Run with samples</Button>}
+          <a href={agentHash(made.agent_id)} className="inline-flex border px-3 py-2 font-mono text-body font-semibold hover:bg-accent">Open the agent</a>
+        </div>
+        {runProblem && <p className="mt-2 text-body text-destructive-text" role="alert">The agent could not be read: {runProblem}</p>}
+        {running && t.samples && <WorkflowRunDialog agent={running.agent} v2={v2} go={go} onClose={() => setRunning(null)} limits={running.limits} samples={{ template: t.id, list: t.samples }} />}
       </section>
     );
   }
@@ -675,6 +732,7 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
 
       <RunInputs t={t} />
       <EvalCases t={t} />
+      <Samples t={t} />
 
       <Section title="What it makes">
         <dl className="space-y-1 px-4 py-3 font-mono text-small">
@@ -743,6 +801,16 @@ function RunInputs({ t }: { t: TemplateView }) {
           {paramHelp(f) && <p className="mt-1 text-small text-muted-foreground">{paramHelp(f)}</p>}
         </div>
       )) : <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-small" data-input-schema>{JSON.stringify(t.input_schema, null, 2)}</pre>}
+    </Section>
+  );
+}
+
+/** The package's samples (agent.md's `samples`): files a person runs its agent on, each with its input. */
+function Samples({ t }: { t: TemplateView }) {
+  if (!t.samples?.length) return null;
+  return (
+    <Section title="Samples" note="Files to run the agent on, each with its run's input: after Apply, Run with samples attaches them.">
+      <ul className="px-4 py-3 font-mono text-small" data-samples>{t.samples.map((s) => <li key={s.name}>{sampleLine(s)}</li>)}</ul>
     </Section>
   );
 }

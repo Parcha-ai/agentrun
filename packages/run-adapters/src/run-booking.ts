@@ -15,6 +15,9 @@
 // - `freeRequestsMade`: the run's requests on free models so far (each runner.request marked `freeRequest`, and each
 //   admitted here not yet recorded), which the cap's ceiling on such requests reads (runCap, free.ts); and
 //   `localRequestsMade`, its requests on local models counted the same way (`localRequest`), for the agent's own limit.
+// - on a run with allowances (`charges`), `spentByUsd`: the part of `spentUsd` each provider charged, by the provider each
+//   runner.request names (`charged_by`), and each step in flight's provider (InFlight.chargedBy), so a step is judged on
+//   what its own provider's allowance has left and two steps never both take the last of one.
 // Admissions run one at a time across the run's sessions. The priced tools' charges and holds are not here: they are the
 // host's spentUsd and heldUsd hooks (beforeRequestOf), read beside these.
 //
@@ -48,9 +51,12 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, type InFlight, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, chargersOf, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import type { SessionRecord } from "./types.js";
+
+// A run's records at their providers' rates: written beside the booking that reads them (runner.ts), exported here too.
+export { type RateOf, ratedRecords };
 
 /** The run's sessions: every key it has, and each one's records. */
 export interface RunSessions {
@@ -70,6 +76,15 @@ export interface RunBookingOptions {
   /** The run's stop (a stop, a cancel, a lost claim): every waiter but an owed step leaves the line at it, admitted for
    *  nothing. */
   stopped?: AbortSignal;
+  /** Whether the run's cap tells charges apart by who charges for them now (a run with allowances, or with charges billed
+   *  off its model key): each request is then asked with what each provider has charged (`spentByUsd`, by each
+   *  runner.request's `charged_by`), and each step in flight names its provider (InFlight.chargedBy: a paid call's
+   *  `charged_by`, a model request's admission's). False or absent: neither, as a run with no allowances is asked. */
+  charges?(): boolean;
+  /** The provider whose money a model request drew, by the host of the deployment its gateway's response said served it
+   *  (the runner.turn's `servedHost`): undefined for a host it does not name. A turn it names is booked to that provider,
+   *  whoever its admission held it against (the model's primary); one it does not keeps its runner.request's `charged_by`. */
+  servedBy?(host: string): string | undefined;
 }
 
 /** How soon a waiter reads the run's records again, first and at the slowest (it doubles between them). */
@@ -83,6 +98,25 @@ export const WAIT_STALL_MS = 10 * 60_000;
 export const RECORD_WAIT_MS = 30_000;
 
 const idOf = (key: string, turn: number) => `${key}\u0000${turn}`;
+
+/** `sessions` as a run's cap reads them on a run with rates (ratedRecords): each session's records at their providers'
+ *  rates, and what was spent beside them at `rateOf(undefined)`, the rate of a charge naming no provider. Read only by the
+ *  cap (runCap's booking, and its host's readers of the spend it judges: the end past the cap, the wrap-up). */
+export function ratedSessions(sessions: RunSessions, rateOf: RateOf, servedBy?: (host: string) => string | undefined): RunSessions {
+  const beside = sessions.beside;
+  return {
+    keys: () => sessions.keys(),
+    read: async (key) => ratedRecords(await sessions.read(key), rateOf, servedBy),
+    ...(beside
+      ? {
+          beside: async () => {
+            const usd = await beside.call(sessions);
+            return typeof usd === "number" ? usd * rateOf(undefined) : usd;
+          },
+        }
+      : {}),
+  };
+}
 
 /** The error a waiter leaves with when its client goes. */
 const gone = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new Error("the request's client went while it waited for room under the run's cap"));
@@ -110,6 +144,9 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // recorded or charged for it, and the next one asks.
       if (signal?.aborted) throw gone(signal);
       let spentUsd: number | null = 0;
+      // On a run with allowances, the part of that spend each provider charged (by its runner.request's charged_by).
+      const charging = options.charges?.() === true;
+      const spentByUsd: Record<string, number> = {};
       // The run's requests on free models so far, each counted once: every one whose runner.request says so, answered, in
       // flight or cut, in any session and any process, and below, each admitted here not yet recorded.
       let freeRequestsMade = 0;
@@ -126,9 +163,12 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // Each request's figure (sessionSpendOf's), but one this booking admitted and has not seen answered: that one is
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
+        const chargers = charging ? chargersOf(records, options.servedBy) : undefined;
         for (const { turn, usd } of spend.figures) {
           if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
           own = own === null || usd === null ? null : own + usd;
+          const by = chargers?.get(turn);
+          if (by !== undefined && usd !== null) spentByUsd[by] = (spentByUsd[by] ?? 0) + usd;
         }
         spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
       }
@@ -151,9 +191,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         if (!stays) settling.add(id);
         inFlight.push(stays ? { ...flight, stays: true } : flight);
       }
-      const verdict = await before({ ...request, spentUsd, inFlight, freeRequestsMade, localRequestsMade });
+      const verdict = await before({ ...request, spentUsd, ...(charging ? { spentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
       if (!(verdict && "refuse" in verdict)) {
         const holdUsd = verdict && "holdUsd" in verdict ? verdict.holdUsd : undefined;
+        const chargedBy = charging ? (request.paid?.charged_by ?? (verdict && "chargedBy" in verdict ? verdict.chargedBy : undefined)) : undefined;
         const freeRequest = !!verdict && "freeRequest" in verdict && verdict.freeRequest === true;
         const localRequest = !!verdict && "localRequest" in verdict && verdict.localRequest === true;
         const outputTokensMax = verdict && "outputTokensMax" in verdict ? verdict.outputTokensMax : request.outputTokensAsked;
@@ -173,6 +214,8 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           // ends, not when a call answers), or a pending step (a fal job its submit left running, settled only by a later
           // call that may itself be waiting here): never waited on.
           ...(request.paid?.hold || request.paid?.owed || request.paid?.pending ? { stays: true as const } : {}),
+          // Whose allowance its hold counts against, on a run with allowances.
+          ...(chargedBy === undefined ? {} : { chargedBy }),
         });
       }
       return { verdict, settling };

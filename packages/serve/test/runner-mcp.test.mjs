@@ -32,6 +32,7 @@ const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { GITHUB_UNUSABLE } = await import("../dist/runner/mcp-github.js");
 const { UNUSABLE } = await import("../dist/mcp-probe.js");
+const { forgetFetchBudgets, runnerAdmit } = await import("../dist/fetch-budget.js");
 
 test.after(() => closeOpenSessions());
 
@@ -68,7 +69,7 @@ function savePin({ url, tools, prices, grants }) {
  * `script` with the run's MCP (`grants`), its gate the tool gate's permissions over `settings` (an mcp: tool asks by
  * default). Runs until the run is not running, or `until(row)` says so.
  */
-async function mcpRun(t, { script, grants, settings = {}, tools = [ADD, PAID], prices, pin = savePin, seal = headers, capUsd, before, until, ms = 20_000, hostTools = {}, events, onCommand, network, auth = "bearer", fakeToken = TOKEN, githubAppAccess, launchInput, launchSealed, held, timing = STEADY, opened = [], serverNow, inspect, beforeIntent = async () => {}, revisionBody = {} }) {
+async function mcpRun(t, { script, grants, settings = {}, tools = [ADD, PAID], prices, pin = savePin, seal = headers, capUsd, before, until, ms = 20_000, hostTools = {}, events, onCommand, network, auth = "bearer", fakeToken = TOKEN, githubAppAccess, launchInput, launchSealed, held, timing = STEADY, opened = [], serverNow, inspect, beforeIntent = async () => {}, revisionBody = {}, fetchGroup }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-mcp-"));
   // `serverNow`: the test's own handle on the store reads its clock (a claim taken over when it is moved past the lease);
   // the runner's handle keeps the wall clock.
@@ -89,7 +90,8 @@ async function mcpRun(t, { script, grants, settings = {}, tools = [ADD, PAID], p
   const mcpPin = pin({ url: fake.url, tools, prices, grants });
   await server.agents.create({ id: "agent-1", name: "Mcp" }, { id: "rev-1", kind: "agentic", body: revisionBody, ...(mcpPin ? { mcpPin } : {}) });
   // `launchSealed(url)`: the run's launch row, its sealed column what the server's start writes for a run's mcp_auth.
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, ...(launchSealed ? [{ body: { input: { content: "go" }, title: "go", place: { mode: "runner" } }, sealed: launchSealed(fake.url) }] : []));
+  // `fetchGroup`: the group its start named (an AgentRun-Fetch-Group header), its web_fetch and MCP budget's other key.
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1", ...(fetchGroup ? { fetchGroup } : {}) }, ...(launchSealed ? [{ body: { input: { content: "go" }, title: "go", place: { mode: "runner" } }, sealed: launchSealed(fake.url) }] : []));
   await before?.({ server, store, fake });
   const sent = [];
   const origin = scriptedOrigin(script, sent);
@@ -230,6 +232,30 @@ test("R3: a denied MCP call is told in words, and nothing is sent", async (t) =>
   // The call's error result is main's words, by the call's catalog name.
   assert.equal(lastResult(run.sent), deniedText("mcp:fake/add", "not today"));
   assert.equal(toolCalls(run.fake).length, 0, "nothing sent");
+});
+
+test("R3b: a run's MCP call is counted on its web_fetch budget for the server's host, under the run and its group as the store names them: spent by the group's other run, it is refused unsent in words", async (t) => {
+  t.after(() => forgetFetchBudgets());
+  // Another run of the run's group reads the fake's host (127.0.0.1) once, which spends the group's hour; its own run's
+  // budget is untouched. A run of another group, or the run itself before this, would leave it room.
+  forgetFetchBudgets({ run: { minute: 100, hour: 100 }, workspace: { minute: 100, hour: 1 }, log: () => undefined });
+  assert.equal(await runnerAdmit("run-other", async () => ({ name: "user:9", by: "group" }))("127.0.0.1"), undefined);
+  const script = [{ call: "mcp__fake__add", args: { a: 1, b: 1 } }, { sayLastResult: true }];
+  const run = await mcpRun(t, { script, grants: ["mcp:fake/add"], settings: { "mcp:fake/add": { permission: "allow" } }, fetchGroup: "user:9" });
+  assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.match(lastResult(run.sent), /^this account's runs together reached the limit of 1 requests an hour to 127\.0\.0\.1 that MCP tool calls share with web_fetch's new pages, so this call was not sent\. 127\.0\.0\.1 can be called again in about \d+ minutes; other hosts are called as before\.$/);
+  assert.equal(toolCalls(run.fake).length, 0, "nothing sent");
+  assert.deepEqual(await entriesOf(run.server, TOOL_UNMETERED), [], "nor booked");
+});
+
+test("R3c: with room on its host, a run's MCP call is counted under its run on the runner: web_fetch's next read of that host is refused on the run's counter", async (t) => {
+  t.after(() => forgetFetchBudgets());
+  forgetFetchBudgets({ run: { minute: 100, hour: 1 }, workspace: { minute: 100, hour: 100 }, log: () => undefined });
+  const script = [{ call: "mcp__fake__add", args: { a: 2, b: 3 } }, { sayLastResult: true }];
+  const run = await mcpRun(t, { script, grants: ["mcp:fake/add"], settings: { "mcp:fake/add": { permission: "allow" } } });
+  assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.equal(lastResult(run.sent), "5");
+  assert.match((await runnerAdmit("run-1", async () => null)("127.0.0.1")) ?? "", /^this run reached web_fetch's limit of 1 new pages an hour from 127\.0\.0\.1/);
 });
 
 test("R4: a set-to-deny MCP call is refused in words before its intent, and nothing is sent", async (t) => {

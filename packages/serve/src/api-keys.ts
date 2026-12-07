@@ -22,6 +22,7 @@ import { UUIDV7, uuidv7 } from "./ids.js";
 import { registerSecretPage, registerSecretWrite, type SecretMeta, secretMeta, secretName } from "./secret-writes.js";
 import type { Settings } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 registerSecretWrite("createApiKey", () => true);
 registerSecretWrite("revokeApiKey", () => true);
@@ -107,7 +108,7 @@ export class ApiKeys {
       if (!isKept(kept) || row.key !== API_KEY_SETTING + kept.id) {
         const id = row.key.slice(API_KEY_SETTING.length);
         this.#unreadable.add(id);
-        this.#say({ condition: "api_key_unreadable", key: row.key, effect: `ignored: it opens nothing, and counts toward the limit until DELETE /v2/settings/api-keys/${encodeURIComponent(id)} removes it` });
+        this.#say({ condition: "api_key_unreadable", key: row.key, effect: `ignored: it opens nothing, and counts toward the limit until DELETE /v2/settings/api-keys/${encodeURIComponent(id)} removes it`, level: "warn" });
         continue;
       }
       const used = kept.last_used_at === null ? null : Date.parse(kept.last_used_at);
@@ -153,7 +154,7 @@ export class ApiKeys {
    *  the write; its words are the 403's. */
   async create(body: unknown, refused?: () => Promise<string | undefined>): Promise<ApiKeyView & { api_key: string }> {
     if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object: {\"name\": \"...\"}." }]);
-    const unknown = unknownFields(body, ["name"]);
+    const unknown = unknownFields(body, BODY_FIELDS.createApiKey);
     if (unknown.length) throw invalid(unknown);
     const name = typeof body.name === "string" ? body.name.trim() : undefined;
     if (name === undefined) throw invalid([{ field: "name", reason: body.name === undefined ? "required" : "wrong_type", message: "name is what this key is for, in a few words: the app or the person that will hold it." }]);
@@ -230,7 +231,7 @@ export class ApiKeys {
       .then((replaced) => {
         if (replaced) held.row = next;
       })
-      .catch((error: unknown) => this.#say({ condition: "api_key_use_not_saved", id: held.row.id, error: error instanceof Error ? error.message : String(error) }))
+      .catch((error: unknown) => this.#say({ condition: "api_key_use_not_saved", id: held.row.id, error: error instanceof Error ? error.message : String(error), level: "error" }))
       .finally(() => {
         held.saving = false;
         this.#writes.delete(write);

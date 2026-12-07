@@ -4,7 +4,7 @@
 // parked run raised goes on with one follow-up in the server's words.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CapRefused, checkRaise, followUpOf, parkOf, takeRaises } from "../dist/kernel/cap/index.js";
+import { CapRefused, capRule, checkRaise, followUpOf, parkOf, takeRaises } from "../dist/kernel/cap/index.js";
 import { capOn, modelRequest, SONNET } from "./kernel-cap-support.mjs";
 
 const refusedFor = async (capUsd, spentUsd = 0) => capOn(capUsd, { spentUsd }).cap.admit(modelRequest(SONNET, 10_000, 4_096)).catch((error) => error);
@@ -109,4 +109,24 @@ test("a parked run raised goes on: one follow-up in the server's words, under th
 test("pending figures are to a millionth of a dollar", async () => {
   const park = parkOf(await refusedFor(0.05, 0.0123456789), 0.05);
   assert.equal(park.pending.spent_usd, 0.012346);
+});
+
+test("on a run with allowances, a park's pending says what the refused step could draw: its provider's allowance and the pool", async () => {
+  // A paid call on a provider the run gives no allowance, with nothing left in the pool: a cap of $15 barely touched.
+  const room = { provider: "monid", allowanceLeftUsd: null, poolLeftUsd: 0 };
+  const refusal = await Promise.resolve()
+    .then(() => capRule.judge({ kind: "tool", id: "call-1", name: "monid:exa/search", holdUsd: 0.05, basis: "its quote" }, { capUsd: 15, spentUsd: 0.0017, heldUsd: 0, room }))
+    .catch((error) => error);
+  assert.ok(refusal instanceof CapRefused && !refusal.forGood, String(refusal));
+  const { pending } = parkOf(refusal, 15);
+  assert.deepEqual(pending.allowance, { provider: "monid", allowance_left_usd: null, pool_left_usd: 0 });
+
+  // openai past its allowance, the pool short of the request: each figure to a millionth, none below 0.
+  const short = new CapRefused("spend_cap_reached (out of budget): Not sent: short", { forGood: false, spentUsd: 2.505, figures: { spentUsd: 2.505, heldUsd: 0, needsUsd: 2.0512, leastCapUsd: 5.55, allowance: { provider: "openai", allowanceLeftUsd: -0.0000001, poolLeftUsd: 1.5013999999999998 } } });
+  assert.deepEqual(parkOf(short, 5).pending.allowance, { provider: "openai", allowance_left_usd: 0, pool_left_usd: 1.5014 });
+});
+
+test("a park on a run without allowances carries no allowance", async () => {
+  const { pending } = parkOf(await refusedFor(0.05, 0.01), 0.05);
+  assert.equal("allowance" in pending, false, JSON.stringify(pending));
 });

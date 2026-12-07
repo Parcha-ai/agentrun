@@ -13,9 +13,11 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { folderFiles, memoryFiles, readPackage } from "../dist/templates.js";
 import { schemaProblems } from "./schema-support.mjs";
+import { KEY as FAUX_MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const enc = encodeURIComponent;
+const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
 
 /** A check of an answer against the served document's schema for it. */
 async function documented(api) {
@@ -168,7 +170,7 @@ test("an upload is refused in the GitHub import's words, storing nothing: a path
   await refused({ files: [...files, ...Array.from({ length: 3 }, (_, i) => ({ path: `evals/big/f${i}.txt`, encoding: "utf8", content: "y".repeat(3 << 20) }))] }, "package", /The package's files are over the 8388608 bytes an import keeps\./);
   await refused({ files: filesOf(pkg(agentMd({ version: "1.0" }))) }, "package", /agent\.md: version is 1, a number: a package's version is SemVer text/);
   await refused({ files: filesOf(new Map([["skills/check/SKILL.md", Buffer.from(SKILL)]])) }, "package", /agent\.md: missing/);
-  await refused({ files: [...files, { path: "extra/x.md", encoding: "utf8", content: "x" }] }, "package", /a package's folders are skills\/, rules\/ and evals\//);
+  await refused({ files: [...files, { path: "extra/x.md", encoding: "utf8", content: "x" }] }, "package", /a package's folders are skills\/, rules\/, evals\/ and samples\//);
   // The body's own shape.
   await refused({ files, source: "github:acme/agents" }, "files", /source or files, not both/);
   await refused({ files: "agent.md" }, "files", /files is a list of \{path, encoding, content\}/);
@@ -308,8 +310,9 @@ test("a plan lists the monid key as missing where a monid grant is pinned when t
   assert.match(JSON.stringify(applied.body), /no monid key here/);
   assert.equal((await api("GET", "/agents")).body.agents.length, 0, "nothing made");
 
-  withEnv(t, { MONID_API_KEY: "fake-test-key" });
-  const keyed = await serve(t, { runner: false });
+  // With the key here the plan pins the grant as the apply's save does (saveRefusals), through faux Monid's listing.
+  withEnv(t, { MONID_API_KEY: FAUX_MONID_KEY });
+  const keyed = await serve(t, { runner: false, fauxMonid: FAUX_MONID });
   assert.deepEqual((await planOf(keyed.api)).plan.missing_secrets, []);
 });
 
@@ -426,4 +429,21 @@ test("on an API-only server, which serves no template list or delete, an upload 
   assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
   assert.deepEqual(await stored(), [], "the upload went with the only agent applied from it");
   assert.equal((await send("POST", `/templates/${enc("upload:pr-alert")}/apply`, { parameters: {} })).status, 404);
+});
+
+// A package's samples/ files are the package's: an upload keeps them, and lists its samples with each file's size.
+test("an upload keeps a package's samples/ files and lists its samples", { timeout: 60_000 }, async (t) => {
+  const { api } = await serve(t, { runner: false });
+  const workflow = { v: 2, name: "notes-check", input: { schemaId: "Input" }, output: { schemaId: "Count", path: "count" }, schemas: { Input: { type: "object", required: ["documents"], properties: { documents: { type: "array", items: { type: "string" } } } }, Count: { type: "object", properties: { documents: { type: "integer" } } } }, root: { node: "code", label: "count", as: "count", code: "(s) => ({ documents: s.documents.length })" } };
+  const sample = { name: "one-note", title: "One note", files: ["samples/a.txt"], input: { documents: ["inputs/a.txt"] } };
+  const files = [
+    { path: "agent.md", encoding: "utf8", content: `---\nname: notes-check\nversion: 0.1.0\ndescription: Counts the notes it is given.\nworkflow: notes.workflow.json\nsamples: ${JSON.stringify([sample])}\n---\n` },
+    { path: "notes.workflow.json", encoding: "utf8", content: JSON.stringify(workflow) },
+    { path: "samples/a.txt", encoding: "base64", content: Buffer.from("Buy milk.\n").toString("base64") },
+  ];
+  const imported = await api("POST", "/templates/import", { files });
+  assert.equal(imported.status, 201, JSON.stringify(imported.body));
+  assert.deepEqual(imported.body.template.samples, [{ ...sample, files: [{ path: "samples/a.txt", size: 10 }] }]);
+  const listed = (await api("GET", "/templates")).body.templates.find((one) => one.id === imported.body.template.id);
+  assert.deepEqual(listed.samples, imported.body.template.samples, "kept, and listed as it was imported");
 });

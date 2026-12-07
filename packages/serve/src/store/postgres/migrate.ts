@@ -15,6 +15,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type pg from "pg";
 import { RunnerBelowFloor, SchemaVersionUnknown } from "../store.js";
 import { SCHEMA_NAME } from "./connection.js";
+import { serveFile } from "../../serve-file.js";
 
 /** `schema` as SQL takes it here, unquoted: refused (TypeError) unless it is a store schema name (SCHEMA_NAME), before any
  *  statement is sent. Every entry point checks it too; this is the last line, for a caller that comes here directly. */
@@ -62,7 +63,7 @@ const FILE = /^(\d{4})_([a-z0-9_]+)\.sql$/;
 
 /** The migrations shipped beside this module (dist/store/postgres/migrations), in version order, numbered 1, 2, 3 … with
  *  no gap. */
-export function migrationsIn(dir: URL = new URL("./migrations/", import.meta.url)): Migration[] {
+export function migrationsIn(dir: URL = serveFile("dist/store/postgres/migrations/")): Migration[] {
   const found = readdirSync(dir)
     .map((file) => FILE.exec(file))
     .filter((match): match is RegExpExecArray => match !== null)

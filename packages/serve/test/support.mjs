@@ -4,7 +4,7 @@ import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink,
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import dnsPromises from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -30,6 +30,7 @@ import { dispatchRunner } from "../dist/runner/harness-loops.js";
 import { childLoops, isolationLoops } from "../dist/runner/run-child-host.js";
 import { runnerComputers } from "../dist/runner/main.js";
 import { routeOf } from "../dist/runner/model-route.js";
+import { keyRefusalsWriter } from "../dist/key-refusals.js";
 import { withoutFaux } from "../dist/model.js";
 import { runLine } from "../dist/print.js";
 import { bootSealKey } from "../dist/seal-key.js";
@@ -60,16 +61,23 @@ process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA = "1";
 /** The secret writes (secret-writes.ts registers them on the server) the client sends from the owner's session, as the
  *  console does: the token can't make one. A plane's tests add theirs with secretWritePath, and need no client of their
  *  own. A path here is matched under /v2, its query left off. */
+/** What a self-hosted server on loopback, with one token and no public URL, tells the runner beside it of whom it serves
+ *  (server.ts serverFacts): it serves its owner alone. A test of a local native run that builds its runner by hand gives
+ *  it these; a runner told nothing of its server refuses the run (serves-others-refusal.ts). */
+export const SELF_HOST_FACTS = () => ({ apiOnly: false, host: "127.0.0.1", tokens: 1 });
+
 export const SECRET_WRITE_PATHS = [
   { methods: ["PUT", "DELETE"], path: /^\/settings\/tool-keys\/[^/]+$/ },
   { methods: ["POST"], path: /^\/triggers$/ },
-  { methods: ["POST"], path: /^\/triggers\/[^/]+\/secret$/ },
+  { methods: ["POST", "PUT"], path: /^\/triggers\/[^/]+\/secret$/ },
   { methods: ["PUT"], path: /^\/settings\/webhook$/ },
   // MCP (mcp-secret-writes.ts): a saved server's PUT (a token or headers it carries, or one that drops its credential)
   // and DELETE, a sign-in's start, and the private-network OAuth hosts.
   { methods: ["PUT", "DELETE"], path: /^\/settings\/mcp-servers\/[^/]+$/ },
   { methods: ["POST"], path: /^\/settings\/mcp-servers\/[^/]+\/oauth\/start$/ },
   { methods: ["PUT"], path: /^\/settings\/mcp-servers\/oauth\/private-hosts$/ },
+  // The owner's grants of 1Password keys to agents' panes (onepassword/grants.ts).
+  { methods: ["PUT"], path: /^\/settings\/secret-grants$/ },
   // Connecting and disconnecting a GitHub App (github-connection.ts), and forgetting a saved sign-in (sign-ins-secrets.ts).
   { methods: ["POST"], path: /^\/integrations\/github\/connect$/ },
   { methods: ["DELETE"], path: /^\/integrations\/github$/ },
@@ -138,6 +146,9 @@ export const FAUX = new URL("./fixtures/faux-model.mjs", import.meta.url).pathna
  *  that still holds `canary` as text (base64url, which the key's decoding reads), and the hook's URL a start needs beside
  *  it (a port nothing answers; a test that fires no trigger never reaches it). */
 export const launchHookCanary = (canary) => (assert.ok(canary.length <= 43, canary), `whsec_${canary.padEnd(43, "k")}`);
+/** A relay signing key the server takes (an Ed25519 PKCS#8 PEM: it never starts on a bad one) that still holds its
+ *  canary: a PEM reader skips the text before the key's first line, so the canary leads it. */
+export const relaySigningCanary = (canary) => `${canary}\n${generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" })}`;
 export const LAUNCH_HOOK_URL = { AGENTRUN_LAUNCH_HOOK_URL: `${NO_SLACK}/firings` };
 
 // No test reaches a box provider: the boxes the environment running the suite lists are not the tests'. A server here,
@@ -376,8 +387,12 @@ const FAST_MODEL_RETRY = { retry: { enabled: true, maxRetries: 8, baseDelayMs: 1
  *  SQLite in `data`, or the Postgres AGENTRUN_STORE_URL names. `archil`: a test's Archil fakes for a Mode 2 claim, the
  *  disk's file API (`makeDisk`, AdapterSpecDeps.makeArchilDisk) and the control plane (`control`,
  *  AdapterSpecDeps.mountControl). `ownData`: a data directory of the runner's own, apart from the server's, for its
- *  scratch and everything a run's claim reads or writes on this machine (the store and the seal key stay the server's). */
-export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, ...switches } = {}) {
+ *  scratch and everything a run's claim reads or writes on this machine (the store and the seal key stay the server's).
+ *  `serverFacts`: what it knows of whom its server serves (AdapterSpecDeps.serverFacts; serve() passes its server's own,
+ *  Serve.serverFacts); none given, a runner beside a test's server on loopback, which serves its owner alone. `envWith`:
+ *  variables laid over the runner's own environment, which is this process's otherwise (a runner's AGENTRUN_SERVE_HARNESSES
+ *  apart from its server's). */
+export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
   const opened = await openStore({ dataDir: data, role: "runner" });
   // A runner commits to this store from this thread as a server does: the store is a live one from here until the runner
   // has closed (fixtures/sqlite-guard.mjs), also when its server closed before it.
@@ -439,7 +454,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // harness's run on a gateway or a vendor's fake runs on the table's harness, never on the real CLI.
   // `fauxVendorApi` (a test's): the module whose default export is the fetch the runner's own sign-in calls to a vendor
   // (a context or profile made at a launch, tools.ts) go through; the check fakes (fauxBrowserbase, fauxKernel) are the server's.
-  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(fauxVendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(fauxVendorApi) } : {}) };
+  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(fauxVendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(fauxVendorApi) } : {}), ...envWith };
   let seal;
   try {
     seal = await bootSealKey(store, data, { role: "runner" });
@@ -456,7 +471,9 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   let runner;
   let beats = 0;
   try {
-    const deps = { env, data: ownData ?? data, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}) };
+    const deps = { env, data: ownData ?? data, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, serverFacts, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}),
+      // As the runner beside a server (beside.ts): what a run's provider says of the server's own model key, kept for Settings.
+      keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}) };
     // `childRuns` (a test's): each run a process of its own (run-child-host.ts childLoops), as the CLI's start runs them,
     // its keys and calls the runner's across the channel; the same user unless `childRuns.isolation` says otherwise (a
     // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter).
@@ -542,7 +559,7 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
   // A --faux-github server's fake GitHub (Serve.fauxGitHub), its API and its repository's site, given to this test's runner
   // through the runner's one way in, a test runner's option: no run of a test reaches GitHub. A test's own githubApi or
   // githubWeb wins.
-  const runnerOptions = { ...(server.fauxGitHub ? { githubApi: server.fauxGitHub.api, ...(server.fauxGitHub.web ? { githubWeb: server.fauxGitHub.web } : {}) } : {}), ...options, faux: Object.hasOwn(options, "faux") ? options.faux : FAUX, mcpOwn: server.own, ...(computerForClaim ? { computerForClaim } : {}), ...(evalFakes ? { evalFakes } : {}), ...(childRuns ? { childRuns } : {}), ...(census ? { census } : {}) };
+  const runnerOptions = { ...(server.fauxGitHub ? { githubApi: server.fauxGitHub.api, ...(server.fauxGitHub.web ? { githubWeb: server.fauxGitHub.web } : {}) } : {}), ...options, faux: Object.hasOwn(options, "faux") ? options.faux : FAUX, mcpOwn: server.own, serverFacts: server.serverFacts, ...(computerForClaim ? { computerForClaim } : {}), ...(evalFakes ? { evalFakes } : {}), ...(childRuns ? { childRuns } : {}), ...(census ? { census } : {}) };
   // The store is a live server's from here until it closes: a test writes it through raw(), never a DatabaseSync of its own
   // (fixtures/sqlite-guard.mjs).
   const release = holdStore(data);
@@ -793,12 +810,13 @@ export function journalOf(data, runId) {
  *  Ledger.paid) over a fresh memory store, as a claim opens it: under `cap` (USD, or a function read at each check;
  *  undefined: no cap). Its `spend(usd)` books a step already settled at `usd` (owed: never refused), what the run spent
  *  before; `records()`, its runner records as written; `modelRequest(inputTokens)`, the run's one rule asked for a model
- *  request beside its paid calls (`model`'s, the kernel's CapModel): its verdict, `refuse` when it does not fit. */
-export async function toolLedger(cap, { model } = {}) {
+ *  request beside its paid calls (`model`'s, the kernel's CapModel): its verdict, `refuse` when it does not fit.
+ *  `allowances`: the run's per-provider allowances ({ provider, usd }[]), as a launch's limits hand them to its cap. */
+export async function toolLedger(cap, { model, allowances } = {}) {
   const [{ memorySessionStore }, kernelCap] = await Promise.all([import("@parcha/agentrun-kernel/testing"), import("@parcha/agentrun-kernel/kernel/cap")]);
   const store = memorySessionStore();
   const writer = await store.open(kernelCap.TOOL_SESSION);
-  const run = kernelCap.runCap({ sessions: store, capUsd: typeof cap === "function" ? cap : () => cap, modelOf: (id) => (id === model?.id ? model : undefined) });
+  const run = kernelCap.runCap({ sessions: store, capUsd: typeof cap === "function" ? cap : () => cap, modelOf: (id) => (id === model?.id ? model : undefined), ...(allowances ? { allowances: () => allowances } : {}) });
   const paid = await run.tools(writer);
   let turns = 0;
   const modelRequest = (inputTokensMax) => run.before({ key: "run:test", label: "run:test", model: model?.id, turn: (turns += 1), maxTurns: null, spentUsd: 0, inputTokensMax });
@@ -959,12 +977,13 @@ export async function responsesEndpoint(t, text, tokens, { incomplete = false, r
     req.on("end", () => {
       if (req.method === "POST") bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null"));
       if (req.method === "POST") models.push(bodies.at(-1)?.model);
-      // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer.
+      // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer. An
+      // `incomplete` that is a string is the provider's reason (content_filter); true, the output limit's.
       const { text: said = text, incomplete: cut = incomplete } = replies[bodies.length - 1] ?? {};
       const item = { type: "message", id: "msg_1", role: "assistant", status: cut ? "incomplete" : "completed", content: [{ type: "output_text", text: said, annotations: [] }] };
       const usage = { input_tokens: tokens, output_tokens: tokens, total_tokens: 2 * tokens };
       const end = cut
-        ? { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [item], usage } }
+        ? { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: typeof cut === "string" ? cut : "max_output_tokens" }, output: [item], usage } }
         : { type: "response.completed", response: { id: "resp_1", status: "completed", output: [item], usage } };
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const event of [

@@ -6,6 +6,7 @@
 // never under the faux model or a model gateway (model.ts asksOllama). Once a pull ends, the kept listing is dropped
 // (ollamaForget), so the model is in the picker at once.
 import { execFile } from "node:child_process";
+import { helperEnv } from "./helper-env.js";
 import { arch, platform, totalmem } from "node:os";
 import { ApiError } from "./errors.js";
 import { isLoopbackName } from "./host-check.js";
@@ -14,6 +15,7 @@ import { ollamaBase, ollamaModels, ollamaPull, type OllamaPullLine, ollamaVersio
 import { logLine } from "./print.js";
 import { registerSecretPage, registerSecretWrite } from "./secret-writes.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 // Owner-only: the machine's facts are the owner's, and a pull spends their disk and bandwidth.
 for (const operation of ["getLocalModel", "pullLocalModel"]) registerSecretWrite(operation, () => true);
@@ -115,7 +117,7 @@ export const NVIDIA_SMI_TIMEOUT_MS = 2_000;
 /** The first GPU nvidia-smi names (`name, memory.total` in MiB), or unknown where it is not there, fails or is slow. */
 async function nvidiaGpu(): Promise<Gpu> {
   const out = await new Promise<string | undefined>((resolve) => {
-    execFile("nvidia-smi", ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], { timeout: NVIDIA_SMI_TIMEOUT_MS, windowsHide: true }, (error, stdout) => resolve(error ? undefined : stdout));
+    execFile("nvidia-smi", ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], { timeout: NVIDIA_SMI_TIMEOUT_MS, windowsHide: true, env: helperEnv() }, (error, stdout) => resolve(error ? undefined : stdout));
   });
   return nvidiaOf(out);
 }
@@ -169,7 +171,7 @@ export function localPulls({ pull, finished, log, signal }: { pull: (tag: string
         })
         .catch((error: unknown) => {
           Object.assign(mine, { state: "failed", error: (error instanceof Error ? error.message : String(error)).slice(0, 500) });
-          log?.(logLine("local_model_pull_failed", { tag, bytes: mine.completed_bytes, ms: Math.round(performance.now() - started) }));
+          log?.(logLine("local_model_pull_failed", { tag, bytes: mine.completed_bytes, ms: Math.round(performance.now() - started), level: "warn" }));
         });
       return { ...mine };
     },
@@ -226,7 +228,7 @@ export async function localModelView({ env, notOwn, machine, pulls }: LocalModel
  *  words otherwise), none under way (409 local_model_pulling). Answers the read surface with the pull started. */
 export async function pullLocalModel(deps: LocalModelDeps, body: unknown) {
   if (!isObject(body) || typeof body.tag !== "string") throw new ApiError("input_invalid", "Name the tag to pull: { \"tag\": \"<tag>\" }.", { fields: [{ field: "tag", reason: "missing", message: "required, a string" }] });
-  const extra = unknownFields(body, ["tag"]);
+  const extra = unknownFields(body, BODY_FIELDS.pullLocalModel);
   if (extra.length) throw new ApiError("input_invalid", extra.map((issue) => issue.message).join(" "), { fields: extra });
   if (!LOCAL_MODEL_TAGS.includes(body.tag)) throw new ApiError("input_invalid", `Only the tags this server recommends are pulled from here: ${LOCAL_MODEL_TAGS.join(", ")}.`, { fields: [{ field: "tag", reason: "not_an_option", message: `one of ${LOCAL_MODEL_TAGS.join(", ")}` }] });
   const refused = pullRefusal(deps.env, deps.notOwn);

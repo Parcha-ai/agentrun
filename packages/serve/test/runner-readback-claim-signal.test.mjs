@@ -1,9 +1,9 @@
 // The read-back of what a run's computer mounts (attach.ts checkReadBack: the provider's read of the machine, Docker's
 // `docker inspect`) is cut by the claim's signal, aborted on a lost claim or the runner's shutdown: a provider that never
-// answers it holds no runner's close for its whole window. The attach that runs it in the run's start (run-tools.ts
-// runHands, through claimCut), the one a run's own process's runner runs for a Mode 2 run's MCP files
-// (run-child-host.ts, attachedIn) and the one a sandbox started in place of a lost one runs (computer-for-claim.ts
-// remake) all take it. Through the runner (its close is what a SIGTERM runs: main.ts runUntilSignalled), its store and
+// answers it holds no runner's close for its whole window. The attach that runs it when the run's first tool call starts
+// its sandbox (run-tools.ts runHands, through claimCut), the one a run's own process's runner runs for a Mode 2 run's MCP
+// files once that sandbox is made (run-child-host.ts, attachedIn) and the one a sandbox started in place of a lost one
+// runs (computer-for-claim.ts remake) all take it. Through the runner (its close is what a SIGTERM runs: main.ts runUntilSignalled), its store and
 // the spec builder pi really uses; the sandbox is a loopback stand-in for Docker's over the run's folder.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -26,6 +26,9 @@ const { claimComputer } = await import("../dist/workspace/index.js");
 const host = await import("../dist/runner/run-child-host.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+const { bookedIn } = await import("../dist/paid-calls.js");
+const { attachedIn } = await import("../dist/workspace/run-tools.js");
+const { localWorkspace } = await import("../dist/workspace/local.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -127,7 +130,8 @@ test("a runner closed while its run's start reads back what the run's computer m
   const docker = sandboxes();
   docker.hangRead = (ref) => ref.id === "c1";
   const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf } };
-  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ say: "done" }]) };
+  // The run's first tool call (a read) starts its sandbox, and its attach reads back the mount.
+  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ call: "read", args: { path: "notes.md" } }, { say: "done" }]) };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
   await until(() => docker.hung.length > 0, "the run's start reads back its computer's mount");
@@ -137,7 +141,10 @@ test("a runner closed while its run's start reads back what the run's computer m
   // The close's window is 40 s at least (the computer providers' cleanup bound and its margins); a close that waits on
   // the hung read sits all of it out. A quarter of the shipped bound is far above what the close takes once it ends.
   assert.ok(tookMs < runnerCloseBoundMs(0) / 4, `closed in ${tookMs} ms, not after its whole window`);
-  assert.deepEqual(docker.hung.map(({ id, signalled, ended }) => ({ id, signalled, ended })), [{ id: "c1", signalled: true, ended: true }], "the read was given the claim's signal, and cut by it");
+  // The run's end goes through the sandbox's folder too (its scratch, its background programs), each asking for the attach
+  // that failed again: each read is the claim's, cut by it at once.
+  assert.ok(docker.hung.length >= 1, "the start's read hung");
+  assert.deepEqual([...new Set(docker.hung.map(({ id, signalled, ended }) => JSON.stringify({ id, signalled, ended })))], [JSON.stringify({ id: "c1", signalled: true, ended: true })], "every read was given the claim's signal, and cut by it");
   const row = await server.runs.get(RUN);
   assert.deepEqual({ state: row.state, runner: row.runner }, { state: "running", runner: null }, "handed back, resumable");
   const db = new DatabaseSync(join(dir, STORE_FILE), { readOnly: true });
@@ -149,26 +156,29 @@ test("a runner closed while its run's start reads back what the run's computer m
   assert.deepEqual(docker.released, ["c1"], "its computer let go");
 });
 
-test("Mode 2, a run's own process's runner attaching the run's folder for its MCP files (attachedIn): a read-back that never answers ends with the claim's signal, and the computer is still handed to the run", { timeout: 60_000 }, async (t) => {
+test("Mode 2, a run's own process's runner attaching the run's folder for its MCP files (attachedIn): the claim hands the computer on with no read-back (its sandbox is not made yet); once a tool call makes it, a read-back for the folder that never answers ends with the claim's signal", { timeout: 60_000 }, async (t) => {
   const hung = [];
-  let hang = false;
   const disk = new FakeArchilDisk();
-  const run = await mode2Run(t, { disk, providerAttach: (ref, context, found) => (hang ? hangingRead(hung, ref.id)(context) : found) });
+  // Every read of the machine hangs.
+  const run = await mode2Run(t, { disk, providerAttach: (ref, context) => hangingRead(hung, ref.id)(context) });
   const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write"], computer: { kind: "sandbox", provider: "e2b" } } };
   const reads = { claim: { runId: MODE2_RUN, epoch: 1 }, run: { agentId: AGENT, revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "Do the thing." } }, revision, claimed: {} };
   const said = [];
   const side = host.heldFor(run.deps, reads, heldRedactor((text) => text), (line) => said.push(line));
   t.after(() => side.release());
   const claim = new AbortController();
-  // From the claim's computer on, every read of the machine hangs: the claim's own made the computer before it.
-  hang = true;
-  const going = side.held.computer({ hadComputer: async () => false, signal: claim.signal });
-  await until(() => hung.length > 0, "the runner's attach reads back the computer's mount", 30_000);
-  assert.equal(await within(going, 200), "pending", "the computer's handing waits on the read");
-  claim.abort(new Error("the runner is closing"));
-  const got = await within(going, 2_000);
-  assert.notEqual(got, "pending", "the claim's abort ends the read, and the attach with it");
+  const got = await within(side.held.computer({ hadComputer: async () => false, signal: claim.signal }), 5_000);
+  assert.notEqual(got, "pending", "the computer is handed on at once");
   assert.equal(got.value?.computer?.kind, "sandbox", `the computer is handed on: ${JSON.stringify(got)}`);
+  assert.deepEqual(hung, [], "the claim read nothing back: the sandbox starts at the run's first tool call that uses it");
+  assert.deepEqual(run.mounts, [], "and mounted nothing");
+  // The run's first tool call makes it; the runner's folder for the MCP's files then follows it, its attach reading back.
+  await bookedIn({ call: "toolu_0", pause: async () => {} }, () => got.value.computer.lazy.make());
+  const folder = await attachedIn(localWorkspace(run.scratch), got.value.computer, claim.signal);
+  const writing = folder.write("filed.json", "{}");
+  await until(() => hung.length > 0, "the folder's attach reads back the computer's mount", 30_000);
+  assert.equal(await within(writing, 200), "pending", "the write waits on the read");
+  claim.abort(new Error("the runner is closing"));
+  assert.notEqual(await within(writing, 2_000), "pending", "the claim's abort ends the read, and the write with it");
   assert.ok(hung.every((call) => call.signalled && call.ended), JSON.stringify(hung));
-  assert.ok(said.some((line) => line.includes("could not be attached for the MCP's files")), said.join(" | "));
 });

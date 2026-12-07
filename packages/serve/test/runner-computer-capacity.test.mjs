@@ -2,9 +2,10 @@
 // refusal, as Daytona's 400 "Total memory limit exceeded ... upgrade your organization's Tier" maps to): the run fails
 // computer_unavailable, retryable, in the server's own words, on its read and its Timeline; the vendor's words go to the
 // server's log alone. Any other create failure is said in serve's words for its class (provider-error-words.ts), the
-// provider's on the server's log, and is not retryable. Through the runner, its
-// store and the spec builder pi really uses (adapter-run-spec.ts); the provider is a stand-in whose create answers the
-// refusal, and the model a script.
+// provider's on the server's log, and is not retryable. The sandbox starts at the run's first tool call that uses it
+// (computer-for-claim.ts lazyLaunch), so the refusal ends the run at that call, after the model's first request. Through
+// the runner, its store and the spec builder pi really uses (adapter-run-spec.ts); the provider is a stand-in whose
+// create answers the refusal, and the model a script whose first answer writes a file.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -84,7 +85,7 @@ async function failedRun(t, refusal) {
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   stores.push(store);
   const requests = [];
-  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ say: "done" }], requests) };
+  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ call: "write", args: { path: "notes.txt", content: "x" } }, { say: "done" }], requests) };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   const onEvent = (event) => event.type === "released" && ends.push(event.end);
   runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
@@ -102,7 +103,7 @@ async function failedRun(t, refusal) {
 test("a create the provider refuses for capacity fails the run computer_unavailable, retryable, in the server's words on the run read and the Timeline; the vendor's words reach the server's log alone", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "limit", message: VENDOR });
   assert.deepEqual(run.creates, [`${run.whose}#1`], "one create, never sent again by the claim");
-  assert.equal(run.requests.length, 0, "no model request: the run ended before its first turn");
+  assert.equal(run.requests.length, 1, "the model's first request alone: the run ended at the call that needed the sandbox");
   assert.deepEqual(run.served.error, { code: "computer_unavailable", message: OURS, retryable: true, details: { reason: "capacity" } }, JSON.stringify(run.served.error));
   assert.equal(run.served.status, "failed");
   const rows = run.timeline.filter((row) => [row.summary, row.text].some((text) => typeof text === "string" && text.includes(OURS)));

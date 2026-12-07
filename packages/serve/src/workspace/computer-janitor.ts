@@ -51,7 +51,7 @@
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
 // Without the store's settings this server has no id, so no run's computer is this server's either: only the exception's.
 import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
-import { loadArchilSettings } from "../archil-settings.js";
+import { loadArchilSettings, providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
 import { FINAL_STATES, type Store } from "../store/index.js";
@@ -344,6 +344,8 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   // ending for the kept pass.
   const revokeMount = settings && deps.env ? keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock()) : undefined;
   const serverId = agents ? id : undefined;
+  // Archil's sandboxes in Mode 2's region, as the claim that made them had it.
+  const providerSettings = await providerSettingsNow(computers.settings, store, deps.env);
   const out: ProviderSweep[] = [];
   for (const entry of computers.kinds.PROVIDERS) {
     if (signal?.aborted) break;
@@ -352,7 +354,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     try {
       // Its keys not here: nothing of this server's can be listed there. A key that can't be read is this provider's
       // failure alone.
-      const options = providerOptions(entry.id, await keysOf(entry.id), computers.settings ?? {}, computers.keyTable ?? KEY_TABLE);
+      const options = providerOptions(entry.id, await keysOf(entry.id), providerSettings, computers.keyTable ?? KEY_TABLE);
       if (!options.ok) continue;
       const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
       // A vendor that ends its own computers needs no janitor.
@@ -423,7 +425,7 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "store" | "comp
   const providerOf = async (id: string): Promise<ComputerProvider | undefined> => {
     const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
     if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
-    const options = providerOptions(id, await keysOf(id), computers.settings ?? {}, computers.keyTable ?? KEY_TABLE);
+    const options = providerOptions(id, await keysOf(id), await providerSettingsNow(computers.settings, store, deps.env), computers.keyTable ?? KEY_TABLE);
     return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
   };
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };

@@ -199,9 +199,9 @@ test("every provider's descriptor declares network beside mounts: the network fo
 	}
 	// Which provider takes this server's allowlist, read from the descriptors alone: Docker and Local Chrome, each through
 	// its egress proxy, and the hosted computers whose init starts one (Daytona, Modal, E2B, Agent37, Morph, Cloudflare,
-	// Fly Machines, Render, smol cloud, Groundbox, Vercel, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle); Orgo's
-	// adapter starts none, so Orgo declares none alone.
-	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]);
+	// Fly Machines, Render, smol cloud, Groundbox, Vercel, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Archil);
+	// Orgo's adapter starts none, so Orgo declares none alone.
+	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]);
 	assert.deepEqual(index.descriptorOf("orgo").network, ["none"]);
 });
 
@@ -354,8 +354,9 @@ test("Docker's create() without options.daemonPath picks this package's daemon f
 	writeFileSync(cli, "#!/bin/sh\necho riscv64\n");
 	chmodSync(cli, 0o755);
 	await assert.rejects(docker.create({ docker: cli }), (error) => {
+		assert.equal(error.code, "no_daemon");
 		assert.match(error.message, /no daemon for Docker's riscv64 at \S*computerd-linux-riscv64/);
-		assert.match(error.message, /pnpm --filter @parcha\/agentrun-computer run build:daemon/);
+		assert.ok(error.message.endsWith(": run `pnpm --filter @parcha/agentrun-computer run build:daemon`"), error.message);
 		return true;
 	});
 	await assert.rejects(docker.create({ docker: join(dir, "no-such-docker") }), /cannot ask Docker its architecture/);
@@ -369,7 +370,7 @@ test("dockerDaemonOf names the daemon create() binds for Docker's architecture a
 	assert.deepEqual(docker.dockerDaemonOf("amd64", built), { path: join(built, "computerd-linux-amd64") });
 	assert.deepEqual(docker.dockerDaemonOf("amd64", none), {
 		path: join(none, "computerd-linux-amd64"),
-		missing: `no daemon for Docker's amd64 at ${join(none, "computerd-linux-amd64")}: run pnpm --filter @parcha/agentrun-computer run build:daemon`,
+		missing: `no daemon for Docker's amd64 at ${join(none, "computerd-linux-amd64")}: run \`pnpm --filter @parcha/agentrun-computer run build:daemon\``,
 	});
 	// A directory by that name is no daemon.
 	mkdirSync(join(none, "computerd-linux-arm64"));
@@ -378,7 +379,7 @@ test("dockerDaemonOf names the daemon create() binds for Docker's architecture a
 	assert.equal(docker.dockerDaemonOf("riscv64").path, fileURLToPath(new URL("../dist/computerd-linux-riscv64", import.meta.url)));
 	const cli = join(built, "docker");
 	writeFileSync(cli, "#!/bin/sh\necho riscv64\n", { mode: 0o755 });
-	await assert.rejects(docker.create({ docker: cli }), { message: docker.dockerDaemonOf("riscv64").missing });
+	await assert.rejects(docker.create({ docker: cli }), { code: "no_daemon", message: docker.dockerDaemonOf("riscv64").missing });
 });
 
 test("the conformance CLI's usage names every registry id, and an unknown id is a usage error that lists them", async () => {

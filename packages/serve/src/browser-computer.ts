@@ -157,7 +157,8 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
       const lifetimeS = Math.max(asked, Math.ceil((features.minLifetimeMs ?? 0) / 1000));
       let id: string;
       try {
-        id = await computer.open(spec.tag, lifetimeS, session, signal);
+        // An idle-ended session is still deleted at the session timeout, never at its idle release while in use.
+        id = await computer.open(spec.tag, lifetimeS, session, signal, Math.max(spec.maxLifetimeS, lifetimeS));
       } catch (error) {
         // A refusal made nothing, so no session saves. Any other failure may have left its computer running (the provider
         // looks it up by its create label and releases it, and may fail at that too): the claim stays, held by whether the
@@ -261,7 +262,7 @@ export async function planeComputer(vendor: string, env: NodeJS.ProcessEnv): Pro
 export type BrowserRun = { readonly runId: string; readonly epoch: number; readonly server: string; readonly startedAt: number };
 
 /** The labels beside the run's that a sweep of `run`'s sessions holds each one to: its server's and its run's start. */
-const whoseLabels = (run: BrowserRun): Record<string, string> => ({ [SERVER_LABEL]: run.server, [RUN_START_LABEL]: String(run.startedAt) });
+export const browserRunScope = (run: Pick<BrowserRun, "server" | "startedAt">): Record<string, string> => ({ [SERVER_LABEL]: run.server, [RUN_START_LABEL]: String(run.startedAt) });
 
 /** The run's browser sessions of a lower claim epoch released, as a computer's are when a claim starts it (the janitor's
  *  releaseOlder): a runner that died after the vendor made a session and before its id was kept left one this claim's
@@ -275,7 +276,7 @@ export async function releaseOlderBrowsers(
   run: BrowserRun,
   { signal, sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) }: { readonly signal?: AbortSignal; readonly sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ReadonlyMap<string, string>> {
-  const older = await releaseOlder(provider, run.runId, run.epoch, { labels: whoseLabels(run), ...(signal ? { signal } : {}) });
+  const older = await releaseOlder(provider, run.runId, run.epoch, { labels: browserRunScope(run), ...(signal ? { signal } : {}) });
   if (!older.ok) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${older.error.message}.`));
   const at = new Date().toISOString();
   const settleMs = provider.capabilities().browser?.profiles?.settleMs ?? 0;

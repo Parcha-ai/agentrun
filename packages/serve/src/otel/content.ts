@@ -1,0 +1,240 @@
+// Content capture on a run's GenAI trace: opt-in, off by default, on the runs whose loop traces its session's events (a
+// pi or CLI harness: runner/adapter-loop.ts). The pinned conventions (semantic-conventions-genai
+// v0.1.0, gen-ai-spans.md "Content capture configuration") keep a model's instructions, inputs and outputs, and a tool
+// call's arguments and result, off a span unless the person running the instrumentation opts in. Here that is the
+// runner's environment (contentOn), read where the runner makes its tracing (tracer.ts made); no run is handed the
+// variable (runner/main.ts runEnv drops every OTEL_*), and a run's own process captures only when its runner says so
+// (run-child-host.ts, tracer.ts postedTracing).
+//
+// On, a claim's trace carries:
+//   invoke_agent  gen_ai.system_instructions  the session's system prompt, a text part per piece
+//                 gen_ai.input.messages       each message the run's model was given in the claim (its input, a
+//                                             follow-up, a steer), as role `user`
+//                 gen_ai.output.messages      each message of the model's text in the claim, as role `assistant`
+//   execute_tool  gen_ai.tool.call.arguments  the call's arguments, as JSON
+//                 gen_ai.tool.call.result     its result, for a call that succeeded (the conventions' rule)
+// A chat span carries none: a request's body is its harness's wire, which the runner's proxy passes on unread.
+//
+// Every string goes through the run's redactor (the runner's, which holds the run's secrets) before it is cut, and so does
+// each attribute's whole value as it is written (checked), so a value split across strings or messages is cut too; each
+// attribute's value is at most CONTENT_MAX bytes of UTF-8, the JSON the conventions' schemas describe as a string (the
+// OpenTelemetry JS API holds no structured attribute value). A message list keeps its newest messages (MESSAGES_MAX at
+// most) and cuts each message's text alike until it fits; any other value is cut at its end. A cut ends in CUT_MARK.
+// No @opentelemetry module is imported here.
+import { cutDeep } from "../runner/redact.js";
+
+/** The most bytes (UTF-8) of one content attribute's value. */
+export const CONTENT_MAX = 16_384;
+
+/** The most messages of each list (input, output) one claim's span keeps: its newest. */
+export const MESSAGES_MAX = 64;
+
+/** What a cut value ends in. */
+export const CUT_MARK = "…[cut]";
+
+/** The most characters of one piece of content held before it is redacted and cut (a message's text as its deltas
+ *  come, a value a run's process posts): past it, the rest is dropped as it comes. Four times CONTENT_MAX: an attribute
+ *  keeps at most CONTENT_MAX bytes of a piece, so a held value split where the rest was dropped lies past half of what
+ *  is held (redacted), far past what is kept; and the runner's redactor reads no more than this of a piece on its event
+ *  loop, where a whole cut of a megabyte holds every claim's renewals for seconds. */
+export const HELD_MAX = 65_536;
+
+/** The values of the conventions' variable (OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT) that put content on spans. */
+const SPAN_VALUES: ReadonlySet<string> = new Set(["span_only", "span_and_event"]);
+
+/** Whether `env` (the runner's) opts in to content on spans: OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, the pinned
+ *  conventions' variable, decides when it is set (SPAN_ONLY or SPAN_AND_EVENT, in any case; NO_CONTENT, EVENT_ONLY and
+ *  any other value are off: no span event is ever made). Unset, OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true,
+ *  the variable OpenTelemetry's GenAI instrumentations read, turns it on. Nothing else does. */
+export function contentOn(env: NodeJS.ProcessEnv): boolean {
+  const semconv = env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT?.trim();
+  if (semconv) return SPAN_VALUES.has(semconv.toLowerCase());
+  return env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT?.trim().toLowerCase() === "true";
+}
+
+type Redact = (text: string) => string;
+const same: Redact = (text) => text;
+const bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+
+/** `text` held to HELD_MAX characters, never splitting a surrogate pair: what is kept of a piece of content before its
+ *  redaction (the rest dropped as it comes). */
+export function held(text: string): string {
+  return text.length <= HELD_MAX ? text : cutAt(text, HELD_MAX);
+}
+
+/** The first `units` UTF-16 code units of `text`, one fewer where the last would split a surrogate pair. */
+function cutAt(text: string, units: number): string {
+  let end = Math.max(0, Math.min(units, text.length));
+  const last = text.charCodeAt(end - 1);
+  if (end > 0 && end < text.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+/** `text` at most `max` bytes of UTF-8: as it is when it fits, else its longest head that fits with CUT_MARK after it. */
+export function cutBytes(text: string, max: number = CONTENT_MAX): string {
+  if (bytes(text) <= max) return text;
+  const budget = max - bytes(CUT_MARK);
+  if (budget <= 0) return "";
+  // Each code unit is a byte at least, so the head that fits is at most `budget` units.
+  let [low, high] = [0, Math.min(text.length, budget)];
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (bytes(cutAt(text, mid)) <= budget) low = mid;
+    else high = mid - 1;
+  }
+  return `${cutAt(text, low)}${CUT_MARK}`;
+}
+
+/** A redacted piece of content: `text` through `redact`, once whole. One that was held past HELD_MAX (`cut`) lost its
+ *  tail before it was redacted, where a held value may have been split; it is kept only while its redaction leaves more
+ *  than half of it, so that tail is far past the CONTENT_MAX its attribute keeps. */
+function redacted(text: string, redact: Redact, cut: boolean): string {
+  const out = redact(text);
+  return cut && out.length <= HELD_MAX / 2 ? CUT_MARK : out;
+}
+
+/** `text` (an attribute's value, its strings each redacted already) through `redact` once more, whole: a held value
+ *  split across its strings (a JSON value's, a message list's) is one the redactor's whole-text rule finds only here. As
+ *  it was when nothing is found; else the redactor's cut (`[redacted]` whole, where it cannot cut in place), at most
+ *  CONTENT_MAX bytes. */
+function checked(text: string, redact: Redact): string {
+  const out = redact(text);
+  return out === text ? text : cutBytes(out);
+}
+
+/** A tool call's arguments or result as its attribute holds it: JSON text read as JSON has each of its strings (and its
+ *  names) through `redact`, and is written again, then checked whole (checked); any other text is redacted whole. Then
+ *  cut at CONTENT_MAX. */
+export function capturedValue(text: string, redact: Redact = same): string {
+  const cut = text.length >= HELD_MAX;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return cutBytes(redacted(text, redact, cut));
+  }
+  if (cut) return CUT_MARK;
+  return checked(cutBytes(JSON.stringify(cutDeep(value, redact, true))), redact);
+}
+
+/** `texts` (each redacted already) as the conventions' JSON of `shape`, at most CONTENT_MAX bytes: the newest of them
+ *  (MESSAGES_MAX at most), each cut to the one length that lets them all fit, the oldest dropped while even their
+ *  marks do not. None: undefined. */
+function fitted(texts: readonly string[], shape: (text: string) => unknown): string | undefined {
+  let kept = texts.slice(-MESSAGES_MAX);
+  const written = (limit?: number) => JSON.stringify(kept.map((text) => shape(limit === undefined || text.length <= limit ? text : `${cutAt(text, limit)}${CUT_MARK}`)));
+  while (kept.length) {
+    const whole = written();
+    if (bytes(whole) <= CONTENT_MAX) return whole;
+    if (bytes(written(0)) <= CONTENT_MAX) {
+      let [low, high] = [0, Math.max(...kept.map((text) => text.length))];
+      while (low < high) {
+        const mid = (low + high + 1) >> 1;
+        if (bytes(written(mid)) <= CONTENT_MAX) low = mid;
+        else high = mid - 1;
+      }
+      return written(low);
+    }
+    kept = kept.slice(1);
+  }
+  return undefined;
+}
+
+const textPart = (content: string) => ({ type: "text", content });
+
+/** One claim's content for its invoke_agent span: the session's system prompt, the messages given to its model, the
+ *  model's text, each redacted as it is kept (`redact`, the run's redactor), and its attributes (CONTENT_MAX each) at
+ *  the claim's end. */
+export function claimContent(redact: Redact = same) {
+  let instructions: string[] | undefined;
+  const inputs: string[] = [];
+  const outputs: string[] = [];
+  // The model's message being said, its deltas held to HELD_MAX.
+  let saying = "";
+  let sayingCut = false;
+  const keep = (list: string[], text: string, cut: boolean) => {
+    list.push(cutBytes(redacted(text, redact, cut)));
+    if (list.length > MESSAGES_MAX) list.shift();
+  };
+  const said = () => {
+    if (saying) keep(outputs, saying, sayingCut);
+    [saying, sayingCut] = ["", false];
+  };
+  return {
+    /** The session's system prompt: the first said in the claim (a restart's is the same). */
+    instructions(parts: readonly string[]) {
+      instructions ??= parts.slice(-MESSAGES_MAX).map((part) => cutBytes(redacted(held(part), redact, part.length > HELD_MAX)));
+    },
+    /** A message the run's model was given. */
+    input(text: string) {
+      keep(inputs, held(text), text.length > HELD_MAX);
+    },
+    /** A piece of the model's message. */
+    text(delta: string) {
+      if (sayingCut) return;
+      saying += delta;
+      if (saying.length > HELD_MAX) [saying, sayingCut] = [held(saying), true];
+    },
+    /** The model's message ended (its text_end, a tool call after it, its turn's end): kept, unless it said nothing. */
+    said,
+    /** Its attributes, each at most CONTENT_MAX bytes; none for what the claim never said. */
+    attributes(): Record<string, string> {
+      said();
+      const out: Record<string, string> = {};
+      const system = instructions?.length ? fitted(instructions, textPart) : undefined;
+      if (system) out["gen_ai.system_instructions"] = checked(system, redact);
+      const given = fitted(inputs, (text) => ({ role: "user", parts: [textPart(text)] }));
+      if (given) out["gen_ai.input.messages"] = checked(given, redact);
+      const answered = fitted(outputs, (text) => ({ role: "assistant", parts: [textPart(text)] }));
+      if (answered) out["gen_ai.output.messages"] = checked(answered, redact);
+      return out;
+    },
+  };
+}
+
+/** `value` (a tool call's arguments, as its harness gives them) as JSON text, held to HELD_MAX: what a trace event
+ *  carries. One that is no JSON value (undefined, a function, a cycle) is none. */
+export function argumentsText(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    return typeof text === "string" ? held(text) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The request id a `send` (its options' `id`) or a `steer` (its second argument) places its message under, if any. */
+function requestIdOf(key: "send" | "steer", rest: readonly unknown[]): string | undefined {
+  const id = key === "steer" ? rest[0] : (rest[0] as { readonly id?: unknown } | null | undefined)?.id;
+  return typeof id === "string" ? id : undefined;
+}
+
+/** `session` with each message its model is given (`send`, `steer`) said to `given` once the session has placed it: how a
+ *  loop hears the input a claim's content keeps. A message placed again under the same request id (a steer the turn in
+ *  flight never took, placed again for the next: adapter-loop.ts cliSteerAnswered) is said once; one the session refused
+ *  (its call threw) is never said. Every other member is the session's own. */
+export function inputSaid<S extends { send(text: string, ...rest: never[]): Promise<void>; steer?(text: string, ...rest: never[]): Promise<void> }>(session: S, given: (text: string) => void): S {
+  const placed = new Set<string>();
+  return new Proxy(session, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown;
+      if ((key === "send" || key === "steer") && typeof value === "function") {
+        return async (text: string, ...rest: never[]) => {
+          const out = await (value as (text: string, ...rest: never[]) => Promise<void>).call(target, text, ...rest);
+          try {
+            const id = requestIdOf(key, rest);
+            if (typeof text === "string" && (id === undefined || !placed.has(id))) {
+              if (id !== undefined) placed.add(id);
+              given(text);
+            }
+          } catch {
+            // A trace's failure is never the run's.
+          }
+          return out;
+        };
+      }
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+}

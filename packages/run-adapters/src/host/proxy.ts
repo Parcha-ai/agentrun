@@ -16,12 +16,17 @@
 // Model spend is accounted only there, by the runner: the proxy keeps no ledger of its own.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
-import { CONTENT_FILTERED, type CapCut, type NoteRequest } from "../types.js";
-import { type Ended, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
+import type { Socket } from "node:net";
+import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare } from "../types.js";
+import { type Ended, type InputRead, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { SPEND_CAP_REACHED } from "../kernel/cap/words.js";
-import type { BilledRequest } from "./overhead.js";
+import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
+import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
+import { providerRefusalOf } from "./responses-end.js";
+import { holderNote, peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
+import { capCutOf, capCutTicketOf } from "../process/cap-cuts.js";
 
 /** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
  *  error (CapRefused, its `code`), or the runner's stop for the cap's verdict (HarnessRunError, its `refusal`: the
@@ -46,6 +51,10 @@ export interface ProxyRoute {
   readonly localJson?: string;
   /** Not a paid request (a token count): forwarded without asking the runner, and no usage is reported. */
   readonly free?: boolean;
+  /** The path it is forwarded to in place of `path`: for an API that names the model in its path (Gemini's
+   *  `/v1beta/models/<model>:streamGenerateContent`), a request on a model the session does not run is sent on the
+   *  session's own. Default: `path`. */
+  readonly upstreamPath?: string;
 }
 
 /** Token counts a response reports. */
@@ -93,6 +102,10 @@ export interface ProviderPolicy {
    *  the session's. A policy that reads something of the host's first (a tool's permission now) answers with a promise,
    *  which may reject the same way. */
   apply(body: unknown, route: ProxyRoute, context?: ProxyRequestContext): Record<string, unknown> | Promise<Record<string, unknown>>;
+  /** The body `apply` returned, made to fit within `max` bytes when it is larger (fit.ts fitResponsesBody): what of it was
+   *  left out, said in the proxy's log, or undefined when it can't be made to fit, which refuses it 413. Absent: a body
+   *  over the bound is refused 413 as it is. A policy with one reads a body up to MAX_READ_FITTED bytes. */
+  fit?(body: Record<string, unknown>, max: number): { body: Record<string, unknown>; report?: FitReport } | undefined;
   /** The usage a completed response reports, if it reports one: from its whole text, or, for a long one, its first and
    *  last 64 KiB (a provider may report input tokens as a stream starts and output tokens as it ends). `body`: the body
    *  its request was sent with (`apply`'s), so what the request offered (a hosted tool it did not offer never ran) is
@@ -147,15 +160,41 @@ export interface ProviderPolicy {
    *  count that failed or said none. That request's input bound when it is below the byte bound. Undefined: the body has
    *  no local count (a model whose tokenizer the policy does not have), and keeps its byte bound. Absent: never counted. */
   countInputLocally?(body: Record<string, unknown>): Promise<number | undefined> | number | undefined;
+  /** What the session's first request would otherwise wait on (the local count's vocabulary: o200kLoad), started when
+   *  the proxy starts. Never awaited and never throws: a failure is left for that request, which meets it as before. */
+  prepare?(): void;
   /** The most input tokens the body `apply` returned can be billed for, from `earlier`, the session's last request on
    *  the same model whose answer reported what its whole input billed (`messagesInputAfter`, `responsesInputAfter`): for a request the provider
    *  did not count, its input bound when it is below its other bounds. Undefined: the earlier request says nothing of this
    *  one (they differ in more than what this one adds). Absent: never used. */
   inputAfter?(earlier: BilledRequest, body: Record<string, unknown>): number | undefined;
+  /** The conversation the body `apply` returned is a request of, where a client sends several on one model (agy: its turn,
+   *  its title and its tool rater, each with its own system prompt and tools): the earlier billed request `inputAfter` and
+   *  `cachedAfter` read is the last of the same model and conversation. Undefined, or absent: the last of the same model. */
+  conversationOf?(body: Record<string, unknown>): string | undefined;
+  /** Numbers about what the body `apply` returned adds after `earlier`, where `inputAfter` set its input bound: reported
+   *  beside that bound on its log line, numbers only (agy: the bytes of thought text and thought signatures it adds). */
+  inputAfterParts?(earlier: BilledRequest, body: Record<string, unknown>): Readonly<Record<string, number>> | undefined;
+  /** What the client's next request adds to the input of the turn's own request (`answers`) `body`, when the run's cap
+   *  refuses it for room and the client asks again (ModelRequest.inputTokensAgain), in tokens: for agy, which keeps the
+   *  refusal's words (capRefusalAnswer) as the model's turn, those words and the prompt its person sends again. The cap
+   *  then names what sends that next request. Undefined, or absent: the refusal names what sends this one. */
+  againOf?(body: Record<string, unknown>): number | undefined;
+  /** Of the input of the body `apply` returned, the tokens its provider is expected to read from its cache after
+   *  `earlier`, the session's last request on the same model whose answer reported its whole input and the part of it
+   *  read from and written to the cache (`messagesCachedAfter`, `responsesCachedAfter`). Undefined: none expected (the
+   *  body does not carry all of `earlier`, or the provider cached none of it). Absent: never used. The proxy asks it only
+   *  within CACHE_WARM_MS of `earlier`'s answer, and hands its figure to the host (ProxyRequest.inputTokensCached). */
+  cachedAfter?(earlier: BilledRequest, body: Record<string, unknown>): number | undefined;
   /** The least output the body may be limited to and still answer: 1,024 tokens for the answer, plus the least thinking
    *  its provider takes when it thinks. Absent: 1,024. `seen`: what the session's model has reasoned in this run, given for
    *  a request on it (ReasoningSeen.most). */
   outputLeast?(body: Record<string, unknown>, seen?: ReasoningSeen): number;
+  /** How its harness sends a turn's requests on the session's model: up to `inFlight` at once, each asked for its share of
+   *  what the run has left (OutputShare), never less than `least` output tokens. A gateway that holds each request's
+   *  output asked against the run's key before sending it then has room for all of them. Absent: each request asks what
+   *  its body asks, cut only to what the run has left. */
+  outputShare?: OutputShare;
   /** The reasoning effort the body asks its model at, as its provider names it (Responses' `reasoning.effort`,
    *  Messages' `output_config.effort`): what `outputLeast` read it at, handed to the host beside it (ProxyRequest.effort).
    *  Absent, or undefined for a body: it names none. */
@@ -164,6 +203,13 @@ export interface ProviderPolicy {
    *  summary of its reasoning, or none): its effort's or its thinking's budget, else its output limit when it reasons at
    *  an effort the body does not say. A stopped request counts them beside what streamed. Absent or 0: none. */
   reasoningHidden?(body: Record<string, unknown>): number | undefined;
+  /** The most output tokens a second, reasoning included, the body's model can stream (read from each request's own
+   *  model: a session's small model may be another's): a stopped request, or an answer that ended with no usage, counts
+   *  of its reasoning budget that never streamed at most this many for each second it was open (sent to the provider until
+   *  its client left, or its answer ended), never past the budget. Only while none of its content streamed: once some did
+   *  (`contentBytesOf`), it counts that content and none of the budget. Absent, or undefined for a body: the proxy's own
+   *  figure for any model (OUTPUT_TOKENS_PER_SECOND_MOST). */
+  outputTokensPerSecondMost?(body: Record<string, unknown>): number | undefined;
   /** The bytes of reasoning one whole server-sent event of the response carries (a reasoning summary's or a thinking
    *  delta's text, UTF-8), 0 for any other event. A stopped request subtracts what reached its client from the budget
    *  `reasoningHidden` reads, so reasoning that streamed is not counted twice, and answer text never stands in for it. */
@@ -172,6 +218,11 @@ export interface ProviderPolicy {
    *  arguments, UTF-8, never the framing around them (ids, indexes, sequence numbers). A stopped request counts what of
    *  this reached its client, as pi counts the blocks it streamed. Absent: the bytes as sent. */
   contentBytesOf?(event: string): number;
+  /** The input the response reported before its end (Anthropic's message_start usage, Gemini's usageMetadata): its
+   *  uncached input and its cache reads and writes, from the response's text as kept (its start and its end). A stopped
+   *  request's input is priced by it (InputRead), its cache reads at the cache-read rate; none, or every count 0: its
+   *  whole input bound uncached. */
+  inputReadOf?(text: string): InputRead | undefined;
   /** The body `apply` returned with its output limited to `max` tokens, thinking included (what is left of a spend cap
    *  can buy): never more than it asked for, and never longer as sent, since its input bound was measured on it. A host
    *  that limits a request's output needs it: without it such a request is refused, never sent unlimited. */
@@ -180,13 +231,50 @@ export interface ProviderPolicy {
    *  carrying no cache marker of its own, so the prefix the client built, and cached, stays byte for byte as sent. Absent:
    *  the policy cannot place one, and a note waits for a request whose policy can. */
   addNote?(body: Record<string, unknown>, text: string): Record<string, unknown>;
+  /** Fields a gateway reads off a request and does not send on to its provider, added to the body as it leaves: after its
+   *  input bound, its hold and its output limit were fixed on the body without them, so they bill nothing and hold
+   *  nothing here. Read from the body as it leaves (a note and an output limit in it); a key the body has is never
+   *  replaced. A LiteLLM gateway's budget reservation reads a native Gemini request's prompt from `input`
+   *  (gemini-proxy.ts). Absent or undefined: the body leaves as it is. */
+  gatewayFields?(body: Record<string, unknown>): Record<string, unknown> | undefined;
   /** The status a request the runner refused gets: one the client does not retry. Default 400. */
   readonly refusedStatus?: number;
   /** An error answer of the provider's that no retry can mend (a subscription plan's limit reached), read from its status
    *  and its body: the words and code its client is answered with instead, at `refusedStatus`, so the client never asks
-   *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. */
-  finalError?(status: number, body: string): { message: string; code: string } | undefined;
+   *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. `request.answering`:
+   *  whether the request is the turn's answer request (`answers`) or a side call beside it. */
+  finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined;
+  /** The turn's own request (`answers`) the runner refused for the run's spend cap, answered to its client as this, at
+   *  200, in place of the refusal at `refusedStatus`: for a client that shows a provider's error only inside its own frame
+   *  (agy: "Error 400, Message: …, Status: …, Details: []") and an answer's text as it is. `refusal`: the cap's words, and
+   *  its figures when a raise sends the request; `request.path`: the path its client called. Nothing is sent or booked.
+   *  Undefined: refused at `refusedStatus`, as any refusal. */
+  capRefusalAnswer?(refusal: CapRefusalSaid, request: { path: string }): { contentType: string; body: string } | undefined;
+  /** The provider's answer to the turn's own request (`answers`) that the run's cap sent with less output than it asked
+   *  (ModelTicket.capCut), as its client gets it: for a client that discards an answer cut at its limit and asks again
+   *  (agy), one that ends it in the cut's words. Its usage must be the provider's, as it came: the answer is booked from
+   *  what this returns. `cut.again`: what its figure grows by when the step is asked again with more input (CapCutAgain:
+   *  agy keeps the cut answer whole in its history, and its person sends the prompt again), for a policy whose words name
+   *  the cap that sends that (capCutAgain); `request.body`: the body its client sent. Absent: the answer goes as it came. */
+  capCutAnswer?(response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown> }): Response;
 }
+
+/** A cap's refusal as the proxy read it from the admission's error (ProviderPolicy.capRefusalAnswer). */
+export interface CapRefusalSaid {
+  /** The cap's words, its code first ("spend_cap_reached (out of budget): Not sent: …"). */
+  readonly message: string;
+  /** What the run had spent, what the request needs at the least, and the least cap that sends it: present only when all
+   *  three are figures, as on a refusal a raise sends. */
+  readonly figures?: { readonly spentUsd: number; readonly needsUsd: number; readonly leastCapUsd: number };
+}
+
+/** The figures of a cap's refusal, read from its error's `figures` (CapRefused's, or the runner's Refusal's): only when
+ *  each is a finite figure. */
+const capFiguresOf = (error: unknown): CapRefusalSaid["figures"] => {
+  const figures = (error as { figures?: unknown } | undefined)?.figures as { spentUsd?: unknown; needsUsd?: unknown; leastCapUsd?: unknown } | undefined;
+  const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+  return figures && figure(figures.spentUsd) && figure(figures.needsUsd) && figure(figures.leastCapUsd) ? { spentUsd: figures.spentUsd, needsUsd: figures.needsUsd, leastCapUsd: figures.leastCapUsd } : undefined;
+};
 
 export interface ModelUsageReport extends ProxyUsage {
   /** The provider's (or its gateway's) own figure when the response gave one (`reportedCostOf`); else the price table's,
@@ -197,6 +285,8 @@ export interface ModelUsageReport extends ProxyUsage {
   tableUsd?: number | null;
   /** The ids the response's headers gave it (`providerIdsOf`), when they came. */
   providerIds?: Record<string, string>;
+  /** The host of the deployment its gateway says served it (`servedHostOf`), when the response named one. */
+  servedHost?: string;
   /** A response its client left before its end (a stop), with what of it the client was sent: the content of its events
    *  (text, reasoning, tool arguments, UTF-8 bytes) where the policy reads it (`contentBytesOf`), else the bytes as sent.
    *  Not set for one the provider ended early (an error part way), nor for one the client read whole. */
@@ -592,10 +682,18 @@ export interface ProxyRequest {
   model: string;
   /** The most input tokens it can be billed for (see `inputTokensMaxOf`), undefined when that could not be measured. */
   inputTokensMax?: number;
+  /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the policy's `cachedAfter`), never
+   *  more than it: an expectation, never a bound. Absent: none expected. */
+  inputTokensCached?: number;
+  /** When that cache is no longer expected warm, in ms since the epoch: CACHE_WARM_MS after the earlier answer was read,
+   *  told on the wall clock (Date.now) so a host that admits the request later reads it against its own. */
+  inputTokensCachedUntil?: number;
   /** The most output tokens it asks for (the policy's `outputAsked`), when the body says. */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer (the policy's `outputLeast`). */
   outputTokensLeast?: number;
+  /** Its harness's output share (the policy's `outputShare`), on a request on the session's own model. */
+  outputShare?: OutputShare;
   /** The reasoning effort its body names (the policy's `effortOf`), when it names one. */
   effort?: string;
   /** What it may charge beside its tokens at most (the policy's `feeMaxUsd`), in USD: held with them. */
@@ -627,17 +725,122 @@ export interface ModelProxyHooks {
   /** When a paid request's response headers arrive, before its body: the ids they give it (`providerIdsOf`), so a
    *  request a crash cuts off after this point is known to have reached the provider, under those ids. */
   responded?(ids: Record<string, string>, ticket?: unknown): Promise<void>;
+  /** Once per paid request of the harness's own (never the host's side request), as its successful stream first shows
+   *  the model's output (outputBeganIn), read of each whole event (eventReader), before the client has the piece that
+   *  ends it: a timing mark, never awaited; a throw is dropped. */
+  began?(ticket?: unknown): void;
   /** A note the host has for the session's next main-model request (the spend cap's wrap-up), taken by this call: the
    *  proxy asks only for a paid request on the session's model whose policy can place one (`addNote`), with that request
    *  as its client sent it (NoteRequest: its input bound and output asks, measured before the note is placed). */
   note?(model: string, request?: NoteRequest): string | undefined;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
+  /** The host's cut of what a request carries (ModelPort.cutRequest): every string of the body its policy shaped (each
+   *  value, each object's name, and a number's digits) passes through it before anything reads the body (cutBody), so
+   *  the provider is sent, and the request is measured, counted and booked on, the cut body alone. A cut that throws
+   *  refuses the request unsent: a body is never sent uncut. Absent: the body goes as its policy shaped it. */
+  cutRequest?(text: string): string;
+}
+
+/** The text block an image whose data holds a value the cut changes is sent as, in its place; a document's, a file's
+ *  and an audio clip's, each named for what it was; and the one a turn whose every block was dropped keeps (blockOf). */
+export const IMAGE_REMOVED = "[an image was removed here: it held a secret the runner holds]";
+export const DOCUMENT_REMOVED = "[a document was removed here: it held a secret the runner holds]";
+export const FILE_REMOVED = "[a file was removed here: it held a secret the runner holds]";
+export const AUDIO_REMOVED = "[an audio clip was removed here: it held a secret the runner holds]";
+export const THINKING_REMOVED = "[a thinking block was removed here: it held a secret the runner holds]";
+
+/** What cutBody sends for a content block it reads whole (`block` as it came, `walked` each of its strings cut), or
+ *  undefined for any other object, which is sent as walked:
+ *  - an image, a document, a file or an audio clip whose base64 the cut changes (Messages' `source.data`; Responses'
+ *    `input_image` data URL and `input_file` `file_data`; Chat Completions' `image_url.url`, `file.file_data` and
+ *    `input_audio.data`): a text block in its place, named for what it was, since "[redacted]" inside base64 is no
+ *    image or file and its conversation fails at every later turn;
+ *  - a thinking block (Messages' `thinking` with its `signature`) whose text or signature the cut changes, a
+ *    `redacted_thinking` block whose data it changes, or a reasoning item (Responses' `reasoning`) whose summary,
+ *    content or encrypted content it changes: DROPPED whole, since none may change under the signature it was signed
+ *    with. A turn left with no block keeps THINKING_REMOVED (cutBody), as no API takes an empty content array.
+ *  A block whose data or text the cut keeps is sent as it came. */
+function blockOf(block: Record<string, unknown>, walked: Record<string, unknown>): unknown {
+  const changed = (path: string[]): boolean => {
+    let a: unknown = block;
+    let b: unknown = walked;
+    for (const key of path) {
+      a = (a as Record<string, unknown> | undefined)?.[key];
+      b = (b as Record<string, unknown> | undefined)?.[key];
+    }
+    return typeof a === "string" && a !== b;
+  };
+  switch (block.type) {
+    case "image":
+      return changed(["source", "data"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "document":
+      return changed(["source", "data"]) ? { type: "text", text: DOCUMENT_REMOVED } : undefined;
+    case "input_image":
+      return changed(["image_url"]) ? { type: "input_text", text: IMAGE_REMOVED } : undefined;
+    case "input_file":
+      return changed(["file_data"]) ? { type: "input_text", text: FILE_REMOVED } : undefined;
+    case "image_url":
+      return changed(["image_url", "url"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "file":
+      return changed(["file", "file_data"]) ? { type: "text", text: FILE_REMOVED } : undefined;
+    case "input_audio":
+      return changed(["input_audio", "data"]) ? { type: "text", text: AUDIO_REMOVED } : undefined;
+    case "thinking":
+      return typeof block.signature === "string" && (changed(["thinking"]) || changed(["signature"])) ? DROPPED : undefined;
+    case "redacted_thinking":
+      return changed(["data"]) ? DROPPED : undefined;
+    case "reasoning":
+      return JSON.stringify(block.summary) !== JSON.stringify(walked.summary) || JSON.stringify(block.content) !== JSON.stringify(walked.content) || changed(["encrypted_content"]) ? DROPPED : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** A block cutBody leaves out of the array it stood in (blockOf). */
+const DROPPED = Symbol("dropped");
+
+/** `body` with every string in it given to `cut` and sent as it returns it: each value, and each object's name (two
+ *  names cut to one are both kept, the later ones numbered " (2)", " (3)"). A number whose digits `cut` changes is sent
+ *  as REDACTED, a string (a held value of digits alone, written as a JSON number). A content block that cannot be sent
+ *  cut (an image's base64, a thinking block's signed text) is sent in another form, or left out (blockOf); a `content`
+ *  array left with no block that had some keeps one text block, THINKING_REMOVED. A tool call's arguments (`tool_use`,
+ *  `server_tool_use` and `mcp_tool_use` blocks' `input`) are never read as blocks. Everything else is as it was. */
+export function cutBody(body: unknown, cut: (text: string) => string): unknown {
+  // `args`: inside a tool call's arguments (a `tool_use` block's `input`), which are the model's own data, not content
+  // blocks: an argument shaped like one keeps its shape, and only its strings are cut.
+  const walk = (one: unknown, args: boolean): unknown => {
+    if (typeof one === "string") return cut(one);
+    if (typeof one === "number") {
+      const digits = String(one);
+      return cut(digits) === digits ? one : REDACTED;
+    }
+    if (Array.isArray(one)) return one.map((item) => walk(item, args)).filter((item) => item !== DROPPED);
+    if (one === null || typeof one !== "object") return one;
+    const type = (one as Record<string, unknown>).type;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(one)) {
+      const once = cut(key);
+      let name = once;
+      for (let n = 2; Object.hasOwn(out, name); n++) name = `${once} (${n})`;
+      const value = (one as Record<string, unknown>)[key];
+      let walked = walk(value, args || (key === "input" && typeof type === "string" && type.endsWith("tool_use")));
+      // Every block of a turn dropped (a thinking block alone): one text block, as no API takes an empty content array.
+      if (!args && key === "content" && Array.isArray(value) && value.length > 0 && Array.isArray(walked) && walked.length === 0) walked = [{ type: "text", text: THINKING_REMOVED }];
+      // Defined, not assigned: a name such as `__proto__` stays a name of the body's.
+      Object.defineProperty(out, name, { value: walked, enumerable: true, writable: true, configurable: true });
+    }
+    const block = !args && typeof type === "string" ? blockOf(one as Record<string, unknown>, out) : undefined;
+    return block === undefined ? out : block;
+  };
+  return walk(body, false);
 }
 
 export interface ModelProxyOptions {
   policy: ProviderPolicy;
   hooks: ModelProxyHooks;
+  /** The proxy's clock, in ms since the epoch: when a request's answer was read, against CACHE_WARM_MS. Default Date.now. */
+  now?: () => number;
   /** The session's turn budget (the harness's ResultBudget.turn): each answer of the turn's (ProviderPolicy.answers, the
    *  harness's own, never the host's) opens it with its facts, the input tokens its request held (the provider's usage,
    *  cached input included, else the request's input bound), its output, and the client tool calls it made, read from its
@@ -669,13 +872,21 @@ export interface ModelProxyOptions {
   /** Told the credential a request was sent with when the provider answered 401 to it, so a host whose credential
    *  renews (a sign-in's token) can renew it before the next request. Never logged. */
   credentialRefused?: (credential: string) => void | Promise<void>;
+  /** Told, once per paid request the provider answered with an error status (never a gateway's 504 or 524, which says
+   *  only that the gateway gave up), after its client has the answer: the status, the provider's own words (its error's
+   *  message, else the body's first words) as the harness was sent them (the credential and the host's header values
+   *  cut, then `redact`), and its error's `type` (else its `code`) when the body names one, cut as its words are. An
+   *  answer that says no words (an empty body, a page, an error with no message) is told too, its words empty: its
+   *  status alone can say the credential was refused. So a host can tell what the provider said of the credential
+   *  (refused, out of credit) from the answer itself. A throw is logged, never the request's. */
+  providerError?: (error: ProviderError) => void;
   /** Headers the host adds to every request it forwards (a gateway's spend tags, LiteLLM's `x-litellm-tags`, say):
    *  after the client's, so the client can neither set nor override them, and before the credential's. Checked when the
    *  proxy starts (`hostHeaderProblems`). */
   headers?: Readonly<Record<string, string>>;
   /** The fetch the proxy forwards with: the host's route for a model it translates onto the wire (a test's recorder,
    *  too); absent, the network. Each request's init carries `heard` (ProviderHeard), for a route that holds back what its
-   *  provider sends. */
+   *  provider sends, and `inputRead` (ProviderInputRead), for a route that writes its own start before its provider's. */
   fetch?: typeof fetch;
   /** Told, with CONTENT_FILTERED, once an answer the provider stopped on its content filter has been passed and booked
    *  (`ProviderPolicy.filtered`): the harness halts the turn with it, before its client asks for the answer again. */
@@ -691,15 +902,56 @@ export interface ModelProxyOptions {
    *  (MODEL_STALLED), as its client is answered those words: the harness ends the turn in them. Given, the turn's next
    *  answer request after a stall is refused until the harness opens its next turn. */
   onFinal?: (message: string, code: string) => void;
+  /** Told when the policy refuses a request of the session's own before it is sent (`ProviderPolicy.apply` threw), with
+   *  the status and words its client is answered, and the body as its client sent it (parsed; undefined when it was no
+   *  JSON): a host whose harness writes such a refusal up as its answer ends the turn on it. Only once the request is the
+   *  session's: its key, from a process the peer check admits. A side key's request, or one the check refuses (another
+   *  process that read the key), tells nothing. A throw is logged, never the request's. */
+  onRefused?: (refusal: { status: number; message: string; body: unknown }) => void;
   /** How long a forwarded request may go with nothing from the provider, before its answer begins or between two pieces
    *  of it, before this proxy stops it (MODEL_STALLED). Default MODEL_STALL_MS. */
   stallMs?: number;
+  /** Check who sends the session's key: only the exact processes the host names (`ModelProxy.admitProcess`, the harness
+   *  process that calls the provider), read from Linux's /proc by the connection's socket (peer.ts). The key alone can't
+   *  tell them from another process of the same user, which can read the harness's environment. `mode`: `log` (the
+   *  default, peerModeOf) admits and logs each connection it would refuse (`would_refuse`); `enforce` refuses it with a
+   *  403. Either way each such connection is logged once, with `session`, and never with a key. `runUid`: the user the
+   *  session's processes run as when the host starts them as another user than its own; a socket of that user is admitted
+   *  on the key alone (its open files can't be read from here), and one of any other user but the host's is refused (under
+   *  `log`, logged and admitted). A host that runs its proxy as one user and the harness as another must name that user
+   *  here, or under `enforce` every request is refused. A host whose /proc can't be read: under `enforce` on Linux the
+   *  proxy refuses to start; otherwise it logs once that the check is off and admits on the key alone. Side keys are the
+   *  host's own, never in a child's environment: not checked. */
+  peers?: { mode: PeerMode; session?: string; runUid?: number };
 }
 
 /** How long the provider may send nothing on a request before the proxy stops it: 4 minutes, under the 5 minutes Node's
  *  fetch waits for headers and between body pieces, so the proxy, not the transport, ends a stalled request and names
  *  it. A transport's cut reads as "terminated", which every client retries; a stall the proxy names ends the turn. */
 export const MODEL_STALL_MS = 240_000;
+/** The most output tokens a second any model streams, for a model whose policy states no speed of its own
+ *  (ProviderPolicy.outputTokensPerSecondMost): above the fastest published. Artificial Analysis measured Cerebras at
+ *  2,522 a second on Llama 4 Maverick (2025-05), the highest it has reported; GPU providers and the frontier models
+ *  (Claude, GPT, Gemini) stream well under 1,000. A stopped request, or an answer with no usage, counts of its unseen
+ *  reasoning budget at most this many tokens for each second it was open: an Esc 1.5 s in counts 4,500, never a
+ *  128,000-token budget. */
+export const OUTPUT_TOKENS_PER_SECOND_MOST = 3_000;
+
+/** Why a Linux host whose /proc can't be read starts no proxy that enforces the check of its callers. */
+export const PROC_UNREADABLE = "agentrun-kernel: the model proxy can't read /proc/self/net/tcp or /proc/self/stat, so it can't tell the session's process from another; it won't start without them";
+
+/** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
+const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
+
+/** `res` with its end (its last bytes and its close) held until `first` settles; what is written before it goes out at
+ *  once. An answer cut off (`destroy`) is not held. */
+function endAfter(res: ServerResponse, first: Promise<unknown>): void {
+  const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+  res.end = ((...args: unknown[]) => {
+    void first.then(() => end(...args), () => end(...args));
+    return res;
+  }) as ServerResponse["end"];
+}
 /** The stall bound for a model on the host's own machine (an Ollama model), which says nothing while it loads or reads a
  *  long prompt: 30 minutes, as long as the CLIs wait on one (their LOCAL_STREAM_IDLE_MS). Its route's own fetch must not
  *  cut it sooner. */
@@ -790,6 +1042,27 @@ const eventClose = (sentEnd: string): string =>
  *  it. */
 export type ProviderHeard = () => void;
 
+/** Called by a host's route (ModelProxyOptions.fetch), given it on the request's init as `inputRead`, with the input its
+ *  provider reported at its answer's start (a translation that writes its own start, its usage 0, before the provider's
+ *  came). A stop of that request prices its input by it, as the policy's `inputReadOf` reads a provider's own start. The
+ *  last call stands. A network fetch never calls it, so a provider cannot set it. */
+export type ProviderInputRead = (read: InputRead) => void;
+
+/** What a host's route read of an answer that ended in an error (ProviderAnsweredError): the usage its provider reported
+ *  before the error, and the cost it stated. */
+export interface AnsweredErrorRead {
+  usage?: { input: number; output: number; cacheRead: number; cacheWrite?: number };
+  usd?: number;
+}
+
+/** Called by a host's route (ModelProxyOptions.fetch), given it on the request's init as `answeredError`, when the error
+ *  answer it returns (a status that is not ok) stands for a request its provider answered and may have billed: a model
+ *  that ran, then failed in a way the route answers its client as an error whole (a request not streamed). With what the
+ *  route read of that answer (`read`). The proxy books the error answer as one that ended in its error, in its words: at
+ *  the cost stated, else the usage reported at the table's price, else at an unknown cost. Never a provider's error status
+ *  at nothing, nor a gateway's timeout. A network fetch never calls it. */
+export type ProviderAnsweredError = (read?: AnsweredErrorRead) => void;
+
 /** A header a host may not set on forwarded requests: the credential's, the transport's, and the provider's protocol. */
 const RESERVED_HEADER = /^(?:authorization|proxy-authorization|x-api-key|host|content-length|content-type|transfer-encoding|connection|cookie|anthropic-.*)$/i;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
@@ -819,6 +1092,13 @@ export interface ModelProxy {
    *  it is never the turn's answer request (a content-filter stop on it never halts the turn) and never watched. It opens
    *  the model routes only. */
   sideKey(label: string): string;
+  /** A process of the session's that calls the provider (the harness process the host started): with `peers`, a request
+   *  under the session's key is admitted only from such processes, never from their children. Pinned by its start time
+   *  when called, so a later process that takes its pid is not it. Call it as soon as the process is spawned, before it can
+   *  connect: a check waits for every pin asked before it. A pid the host learns only after it spawns something (the
+   *  harness a wrapper it started forks) is given as a promise, asked as soon as the wrapper is spawned: each check waits
+   *  for it too, so it must settle (undefined: no process). */
+  admitProcess(pid: number | Promise<number | undefined>): void;
   /** The harness opened its next turn: once the proxy has told it a turn's answer stopped (onCut, onFiltered), it refuses
    *  the session's answer requests, unsent and unbooked, until this is called. */
   openTurn(): void;
@@ -831,8 +1111,13 @@ export interface ProxyRequestContext {
   readonly host?: string;
 }
 
-const UNSAFE_PATH = /[^A-Za-z0-9/_.\-?=&]|\.\.|\/\/|^[^/]|\?.*\?/;
+// A colon is path text (Gemini's `/v1beta/models/<model>:generateContent`); a path still starts with one `/`, so a
+// scheme (`http:`) never matches.
+const UNSAFE_PATH = /[^A-Za-z0-9/_.\-?=&:]|\.\.|\/\/|^[^/]|\?.*\?/;
+/** The most a request's body may be, as it is sent. */
 const MAX_BODY = 32 * 1024 * 1024;
+/** The most a request's body may be, as it is read, for a policy that fits a larger one (ProviderPolicy.fit). */
+const MAX_READ_FITTED = 96 * 1024 * 1024;
 /** How much of a response's start and end the proxy keeps to read its usage from. */
 const USAGE_WINDOW = 64 * 1024;
 
@@ -897,6 +1182,28 @@ export function providerIdsOf(headers: Headers): Record<string, string> | undefi
     if (ID_HEADER.test(name) && ID_VALUE.test(value)) ids[name] = value;
   });
   return Object.keys(ids).length ? ids : undefined;
+}
+
+/** The header in which LiteLLM names the api_base of the deployment that served a response. */
+const API_BASE_HEADER = "x-litellm-model-api-base";
+/** A host as DNS writes one, lowercased: letters, digits, dots and dashes, at most 253 characters. */
+const HOST_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+
+/** The host of the deployment a response's gateway says served it (LiteLLM's `x-litellm-model-api-base`: a URL, or a
+ *  bare host), lowercased, so the host can say whose money the request drew. Only the host is kept, never a path or a
+ *  query; a value with credentials in it, or that is no host, is none. */
+export function servedHostOf(headers: Headers): string | undefined {
+  const value = headers.get(API_BASE_HEADER)?.trim();
+  if (!value) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value.includes("://") ? value : `https://${value}`);
+  } catch {
+    return undefined;
+  }
+  if (url.username || url.password) return undefined;
+  const host = url.hostname.toLowerCase();
+  return HOST_NAME.test(host) ? host : undefined;
 }
 
 /** LiteLLM's figures for what a response cost: its own (`x-litellm-response-cost`), and the figure before its discount
@@ -964,6 +1271,35 @@ export function usageCostOf(text: string): number | undefined {
 /** A provider's error inside a stream it began with a 200: its words, and whether it is a rate limit. */
 export type StreamError = { words: string; rateLimit: boolean };
 
+/** A provider's error answer as the host is told it (ModelProxyOptions.providerError). */
+export type ProviderError = { status: number; words: string; type?: string };
+
+/** The provider's words and error type in an error answer's body `text`: a whole JSON body's error object (its
+ *  `message`, and its `type`, else its `code`, as Messages and the OpenAI APIs write one), else an event stream's last
+ *  error event (streamErrorOf), else the body's first line of plain words (never a page). Its words are empty when it
+ *  says none (an empty body, a page, an error object with no message, whose type is still read). */
+export function providerErrorOf(text: string): { words: string; type?: string } {
+  const body = text.trim();
+  if (body.startsWith("{")) {
+    try {
+      const json = JSON.parse(body) as unknown;
+      if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+        const error = (json as { error?: unknown }).error;
+        const said = typeof error === "object" && error !== null ? error as { message?: unknown; type?: unknown; code?: unknown } : undefined;
+        const type = said && typeof said.type === "string" && said.type ? said.type : said && typeof said.code === "string" && said.code ? said.code : undefined;
+        const words = said && typeof said.message === "string" && said.message ? said.message : typeof error === "string" && error ? error : typeof (json as { message?: unknown }).message === "string" ? String((json as { message: string }).message) : "";
+        return { words: words.trim(), ...(type ? { type } : {}) };
+      }
+    } catch {
+      // A body cut part way: read as words below.
+    }
+  }
+  const streamed = streamErrorOf(body);
+  if (streamed) return { words: streamed.words };
+  if (body.startsWith("<")) return { words: "" };
+  return { words: body.split("\n")[0]!.trim() };
+}
+
 /** A parsed event's error, read from its fields alone, never its words, as each API writes one inside a stream and as
  *  OpenRouter writes one on each API it serves (https://openrouter.ai/docs/api-reference/errors, "Mid-stream errors" and
  *  "Skin-specific error formats"): Messages' `error` event (`error.type` `overloaded_error`, `api_error`,
@@ -1025,9 +1361,11 @@ export function wordsErrorOf(text: string): string | undefined {
 /** Whether a stream shows the model began its output, read from each event's data by its fields, never its words: a
  *  Messages block it opened (`content_block_start`), a Responses output item (`response.output_item.added`) or a
  *  Responses delta with something in it, a Chat Completions chunk whose delta holds content, reasoning, a refusal or a
- *  tool call. Its content need not have streamed: a model's hidden reasoning (a Responses reasoning item) shows none, and
- *  neither does a block a translation held until its end. An empty delta (a first chunk's `content: ""`, the one a
- *  mid-stream error comes in) is no output. */
+ *  tool call, a Gemini candidate's part with text, a function call or a thought signature, or a thought (hidden
+ *  reasoning, its text empty: what a translation sends for reasoning its client did not ask to see). Its content need not
+ *  have streamed: a model's hidden reasoning (a Responses reasoning item) shows none, and neither does a block a
+ *  translation held until its end. An empty delta (a first chunk's `content: ""`, the one a mid-stream error comes in)
+ *  is no output, and nor is a Gemini part of empty text alone. */
 export function outputBeganIn(text: string): boolean {
   const filled = (value: unknown) => (typeof value === "string" && value.length > 0) || (Array.isArray(value) && value.length > 0);
   for (const raw of text.replace(/\r\n|\r/g, "\n").split("\n\n")) {
@@ -1044,6 +1382,9 @@ export function outputBeganIn(text: string): boolean {
     if (typeof type === "string" && type.startsWith("response.") && type.endsWith(".delta") && filled(event.delta)) return true;
     const choices = Array.isArray(event.choices) ? (event.choices as { delta?: Record<string, unknown> }[]) : [];
     if (choices.some((choice) => ["content", "reasoning", "reasoning_content", "reasoning_text", "refusal", "tool_calls"].some((field) => filled(choice?.delta?.[field])))) return true;
+    const candidates = Array.isArray(event.candidates) ? (event.candidates as { content?: { parts?: unknown } }[]) : [];
+    const parts = candidates.flatMap((candidate) => (Array.isArray(candidate?.content?.parts) ? (candidate.content.parts as Record<string, unknown>[]) : []));
+    if (parts.some((part) => typeof part === "object" && part !== null && (part.thought === true || filled(part.text) || filled(part.thoughtSignature) || (typeof part.functionCall === "object" && part.functionCall !== null)))) return true;
   }
   return false;
 }
@@ -1145,6 +1486,14 @@ function baseOf(base: string): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
+/** The output share of a side request on a session whose turn requests share what the run has left (a request on the
+ *  session's model that is no answer of the turn: agy's title): one request, sent with its own least (`least`, the
+ *  policy's outputLeast for its body, at least the share's) and no more, so it holds only that. */
+export function sideShareOf(share: OutputShare, least: number | undefined): OutputShare {
+  const own = Math.max(share.least, typeof least === "number" && Number.isSafeInteger(least) ? least : 0);
+  return { inFlight: 1, least: share.least, most: Math.min(own, share.most) };
+}
+
 /** A provider's endpoint that counts a request's input tokens (ProviderPolicy.countInput). */
 export interface InputCounter {
   /** The provider's own base (`https://api.anthropic.com`): counted only when the session's upstream is exactly it. */
@@ -1213,15 +1562,25 @@ export async function localInputOf(policy: ProviderPolicy, body: Record<string, 
   }
 }
 
-/** A ticket's `capCut` (ModelTicket.capCut) when it is one: two money figures of 0 or more. */
-function capCutOf(value: unknown): CapCut | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
-  const money = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
-  return money(capUsd) && money(raiseToUsd) ? { capUsd, raiseToUsd } : undefined;
-}
-
 /** Start a session's model proxy on the loopback interface, admitting `key`. */
+
+/** `sent` with the policy's gateway fields (ProviderPolicy.gatewayFields) added beside the body's own, read from the body
+ *  as it leaves; `sent` itself when the policy has none for it, or they cannot be read (reported), so a gateway's hint
+ *  never stops a request. A key the body has already is never replaced. */
+export function withGatewayFields(policy: ProviderPolicy, sent: string, say: (message: string, detail?: Record<string, unknown>) => void = () => {}): string {
+  if (!policy.gatewayFields) return sent;
+  try {
+    const body: unknown = JSON.parse(sent);
+    if (typeof body !== "object" || body === null || Array.isArray(body)) return sent;
+    const fields = policy.gatewayFields(body as Record<string, unknown>);
+    if (fields === undefined) return sent;
+    const added = Object.entries(fields).filter(([key]) => !Object.prototype.hasOwnProperty.call(body, key));
+    return added.length ? JSON.stringify({ ...(body as Record<string, unknown>), ...Object.fromEntries(added) }) : sent;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the gateway's fields could not be added; the body leaves without them`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    return sent;
+  }
+}
 /**
  * The most input tokens a request with body `sent` (the body `apply` returned, as it is sent) can be billed for: its UTF-8
  * byte count, plus the input the policy says the provider adds that the body does not carry. A provider's tokenizer is a
@@ -1252,6 +1611,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
   const wrongHeaders = hostHeaderProblems(options.headers);
   if (wrongHeaders.length) throw new Error(`agentrun-kernel: ${wrongHeaders.join("; ")}`);
+  policy.prepare?.();
   const hostHeaders = { ...options.headers };
   const forward = options.fetch ?? fetch;
   const origin = baseOf(options.origin);
@@ -1268,9 +1628,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
   const inflight = new Set<AbortController>();
-  /** By model, the last request whose answer reported what its whole input billed: the body it was sent with and that
-   *  count (`policy.inputAfter` bounds a later request by it). */
+  /** By model, the last request whose answer reported what its whole input billed: the body it was sent with, that
+   *  count, the part of it read from and written to the cache, and when it was read (`policy.inputAfter` bounds a later
+   *  request by it; `policy.cachedAfter` says what of a later request its provider is expected to read from the cache). */
   const billed = new Map<string, BilledRequest>();
+  /** The most conversations kept a billed request for: the oldest is let go past it. */
+  const BILLED_KEPT = 16;
+  /** The session's requests on its own model this proxy admitted, numbered from 1 for the input bound's log line. */
+  let ownRequests = 0;
+  const clock = options.now ?? Date.now;
   /** The most reasoning tokens one answer of the session's model reported in this run (ProxyUsage.reasoning): a later
    *  request's least output is read from it (`policy.outputLeast`). Only the session's own answers, never a side call's or
    *  the host's. */
@@ -1288,6 +1654,52 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     return found;
   };
 
+  /** With `peers`: the session's processes (admitProcess), each pinned once read, and the connections already checked. */
+  const peerCheck = options.peers !== undefined && (await peerCheckable());
+  // Enforcing on Linux, a /proc the check can't read is refused, not passed over. Log-only, the check is off (said below).
+  if (options.peers?.mode === "enforce" && !peerCheck && process.platform === "linux") throw new Error(PROC_UNREADABLE);
+  const pins: Promise<ProcessPin | undefined>[] = [];
+  const checked = new WeakMap<Socket, Promise<boolean>>();
+  const accepted = new WeakMap<Socket, string | undefined>();
+  const uid = process.getuid?.() ?? -1;
+  /** Whether the client of `req` may send the session's key: checked, and a refusal logged, once per connection. Under
+   *  `log` every connection is admitted at once: the check runs, and its line is said when its verdict lands, after its
+   *  request may have been sent on; only the end of the answer, `res`, waits for it. */
+  const fromSession = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    if (!peerCheck || !options.peers) return true;
+    const { mode, session, runUid } = options.peers;
+    const socket = req.socket;
+    let admitted = checked.get(socket);
+    if (!admitted) {
+      admitted = (async () => {
+        const own = (await Promise.all(pins)).filter((pin): pin is ProcessPin => pin !== undefined);
+        const verdict: PeerVerdict = socket.localPort === undefined || socket.remotePort === undefined || !socket.localAddress || !socket.remoteAddress
+          ? { ok: false, step: "inode-not-found", holders: [], unknown: [] }
+          : await peerOf({ socket: accepted.get(socket), proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } }, own, uid, runUid ?? uid)
+            .catch((): PeerVerdict => ({ ok: false, step: "inode-not-found", holders: [], unknown: [] }));
+        if (verdict.ok) return true;
+        // One line per connection: the session, the step that refused it, and what /proc said. No key, no header, no body.
+        say(`model proxy (${policy.id}): ${mode === "enforce" ? "refused" : "would refuse"} the session's key from a process that is not the session's (${verdict.step})`, {
+          event: "model_proxy.peer", verdict: mode === "enforce" ? "refused" : "would_refuse", reason: verdict.step,
+          ...(session !== undefined ? { session } : {}),
+          ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
+          holders: await Promise.all(verdict.holders.map(holderNote)),
+          ...(verdict.childChecks ? { childChecks: verdict.childChecks } : {}),
+          ...(verdict.unknown.length > 0 ? { unknown: verdict.unknown.map((pin) => ({ pid: pin.pid, start: pin.start })) } : {}),
+          ...(verdict.rescans !== undefined ? { rescans: verdict.rescans } : {}),
+        });
+        return mode !== "enforce";
+      })();
+      checked.set(socket, admitted);
+    }
+    if (mode === "enforce") return admitted;
+    // Log-only, nothing waits for the verdict (it never refuses) but the answer's end: its head and its stream go out at
+    // once, its last bytes and its close once the verdict is in. A client that exits as soon as it has its answer is still
+    // there when its socket is read, so the line names it.
+    endAfter(res, admitted);
+    return true;
+  };
+
   /** The host's log, which must never break a request (a throw from it is dropped). */
   const say = (message: string, detail?: Record<string, unknown>) => {
     try { options.log?.(message, detail); } catch { /* the host's log failed; the request goes on */ }
@@ -1299,7 +1711,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The client's user-agent names who called: the session's own harness, or another local process that found the port.
     const agent = req?.headers["user-agent"];
     say(`model proxy (${policy.id}): refused`, {
-      status, method: String(req?.method ?? "").slice(0, 16), path: String(req?.url ?? "").slice(0, 200), reason: message.slice(0, 200),
+      status, method: String(req?.method ?? "").slice(0, 16), path: String(req?.url ?? "").slice(0, 200), ...(code ? { code } : {}), reason: message.slice(0, 200),
       ...(typeof agent === "string" && agent ? { userAgent: agent.slice(0, 120) } : {}),
     });
     res.writeHead(status, { "content-type": "application/json", connection: "close" });
@@ -1348,6 +1760,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       const sent = policy.keyOf(req.headers);
       if (!sameKey(sent, key) && sideOf(sent) === undefined) return refuse(res, 401, "this session's key is required", req);
+      if (sameKey(sent, key) && !(await fromSession(req, res))) return refuse(res, 403, NOT_THE_SESSION, req);
       res.writeHead(route.local, { "content-type": "application/json", "content-length": String(Buffer.byteLength(route.localJson)) });
       return res.end(route.localJson);
     }
@@ -1355,19 +1768,30 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const sentKey = policy.keyOf(req.headers);
     const host = sameKey(sentKey, key) ? undefined : sideOf(sentKey);
     if (host === undefined && !sameKey(sentKey, key)) return refuse(res, 401, "this session's key is required", req);
+    // The session's key, from a process of the session's: another process of the same user can read it in the harness's
+    // environment, so the key alone is not the session. Enforced, the check runs while the body is read and read by the
+    // policy, and is awaited before the provider's credential is read: a request it refuses reads no credential and sends
+    // nothing, not even its count.
+    const admitted = host === undefined ? fromSession(req, res) : undefined;
+    /** A refusal before the verdict is awaited: a client the check refuses is told only that. */
+    const refuseChecked = async (status: number, message: string) =>
+      admitted !== undefined && !(await admitted) ? refuse(res, 403, NOT_THE_SESSION, req) : refuse(res, status, message, req);
     // The conversation its client names for it, told to the host with its admission; no header sent on carries it.
     const conversation = conversationLabel(req.headers[CONVERSATION_HEADER]);
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > MAX_BODY) return refuse(res, 413, "the body is too large", req);
+      if (size > (policy.fit ? MAX_READ_FITTED : MAX_BODY)) return refuseChecked(413, "the body is too large");
       chunks.push(chunk as Buffer);
     }
     let body: Record<string, unknown>;
+    /** The body as its client sent it, parsed: what a refusal of the policy's is told with (onRefused). */
+    let sentBody: unknown;
     const headers: Record<string, string> = { "content-type": "application/json" };
     try {
-      body = await policy.apply(parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))), route, host === undefined ? {} : { host });
+      sentBody = parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+      body = await policy.apply(sentBody, route, host === undefined ? {} : { host });
       // The listed headers, as the policy keeps them (or refuses them), before the runner is asked.
       for (const name of route.headers ?? []) {
         const value = req.headers[name.toLowerCase()];
@@ -1376,7 +1800,35 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
     } catch (error) {
       const e = error as ProxyRefusal;
-      return refuse(res, e instanceof ProxyRefusal ? e.status : 400, e instanceof ProxyRefusal ? e.message : "the body was refused", req);
+      const status = e instanceof ProxyRefusal ? e.status : 400;
+      const message = e instanceof ProxyRefusal ? e.message : "the body was refused";
+      // The session's own request alone, once the peer check admitted it: another process that read the key ends nothing.
+      if (options.onRefused && admitted !== undefined && (await admitted)) {
+        try {
+          options.onRefused({ status, message, body: sentBody });
+        } catch (thrown) {
+          say(`model proxy (${policy.id}): onRefused threw`, { error: String((thrown as Error)?.message ?? thrown).slice(0, 200) });
+        }
+      }
+      return refuseChecked(status, message);
+    }
+    // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
+    // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
+    if (hooks.cutRequest) {
+      let heldHeader: string | undefined;
+      try {
+        body = cutBody(body, hooks.cutRequest) as Record<string, unknown>;
+        // A listed header the client sent (a version, an accept) is the client's text too. A header has no place to put
+        // "[redacted]" a provider reads, so one the cut changes refuses the request; its name alone is said.
+        heldHeader = Object.keys(headers).find((name) => name !== "content-type" && hooks.cutRequest!(headers[name]!) !== headers[name]);
+      } catch (error) {
+        say(`model proxy (${policy.id}): the host could not cut the request's body; it was not sent`, { error: String((error as Error)?.name ?? "Error") });
+        return refuseChecked(refusedStatus, "refused before it was sent: the runner could not cut its secrets from the request");
+      }
+      if (heldHeader !== undefined) {
+        say(`model proxy (${policy.id}): the request's ${heldHeader} header holds a secret the runner holds; it was not sent`);
+        return refuseChecked(refusedStatus, `refused before it was sent: the request's ${heldHeader} header holds a secret the runner holds`);
+      }
     }
     // The model this request is for, as the policy read it from the body it checked: the runner is asked about it, and
     // it is priced at its rate.
@@ -1390,16 +1842,37 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The body as its client sent it, and the most input tokens it can be billed for, measured before the runner is asked:
     // its bytes here, then the provider's count or the policy's local count below, and only then a note (the wrap-up's),
     // which is decided on that same figure.
+    // A body over the bound, fitted by the policy (fit.ts): what it left out is said, never what it was. One it can't fit,
+    // or a policy with no fit, is refused as before.
+    if (policy.fit && size > MAX_BODY) {
+      // Fitting reads every item of a body up to MAX_READ_FITTED: only for the session's own process, once the peer check
+      // has said so, never for another process that read the key.
+      if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
+      let fitted: ReturnType<NonNullable<ProviderPolicy["fit"]>>;
+      try {
+        fitted = policy.fit(body, MAX_BODY);
+      } catch (error) {
+        say(`model proxy (${policy.id}): the policy could not fit the body`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        fitted = undefined;
+      }
+      if (fitted === undefined) return refuseChecked(413, `the body is too large: over ${MAX_BODY} bytes even with its older reasoning, images and files left out`);
+      body = fitted.body;
+      if (fitted.report) say(`model proxy (${policy.id}): the body was over ${MAX_BODY} bytes, so its oldest part was fitted`, { ...fitted.report });
+    }
     let sent: string;
     try {
       sent = JSON.stringify(body);
     } catch (error) {
       say(`model proxy (${policy.id}): the body could not be serialized`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      return refuse(res, 500, "the body could not be serialized", req);
+      return refuseChecked(500, "the body could not be serialized");
     }
     let inputTokensMax = inputTokensMaxOf(policy, body, sent, say);
     /** Its byte bound, kept: a note adds to the bound what it adds to this. */
     const byteBound = inputTokensMax;
+    /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
+    let boundBy: "bytes" | "count" | "local" | "earlier" = "bytes";
+    /** What the policy reports of a bound read from an earlier bill (policy.inputAfterParts), for its log line. */
+    let afterParts: Readonly<Record<string, number>> | undefined;
     // What the body asks for at most, and the least it may be limited to, as the policy reads them. One the policy cannot
     // read leaves the request's worst case unknown: its input is unmeasured.
     const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
@@ -1440,6 +1913,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       say(`model proxy (${policy.id}): the request's fees have no bound; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       inputTokensMax = undefined;
     }
+    // The check's verdict, before anything of the credential's (above).
+    if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
     // refused without being admitted, so it is never booked and spends no turn.
     let credential = "";
@@ -1499,45 +1974,104 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         res.off("close", onGone);
       }
       if (gone.signal.aborted || res.destroyed) return;
-      if (counted !== undefined && inputTokensMax !== undefined && counted < inputTokensMax) inputTokensMax = counted;
+      if (counted !== undefined && inputTokensMax !== undefined && counted < inputTokensMax) {
+        inputTokensMax = counted;
+        boundBy = "count";
+      }
     }
     // A request its provider did not count (no counter, a gateway, a side or host request, a count that failed): its input
     // bound is the policy's local count (countInputLocally, its margin included) when that is below its bytes.
     if (counted === undefined && !route.free && inputTokensMax !== undefined && policy.countInputLocally) {
       const local = await localInputOf(policy, body, say);
       if (res.destroyed) return;
-      if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) inputTokensMax = local;
+      if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) {
+        inputTokensMax = local;
+        boundBy = "local";
+      }
     }
     // A request its provider did not count that carries an earlier one the provider billed (a session's next step, on a
     // model no local count reads: Claude through a gateway): its input bound is that bill and the bytes it adds
     // (policy.inputAfter), when that is below its bound so far.
-    const earlier = billed.get(asked);
+    // The session's last billed request on this model, of this request's conversation where the policy names one.
+    let billedKey = asked;
+    try {
+      const conversation = host === undefined ? policy.conversationOf?.(body) : undefined;
+      if (typeof conversation === "string") billedKey = `${asked}\u0000${conversation}`;
+    } catch (error) {
+      say(`model proxy (${policy.id}): the request's conversation could not be read; the model's last bill is read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+    const earlier = billed.get(billedKey);
     if (counted === undefined && !route.free && inputTokensMax !== undefined && earlier && policy.inputAfter) {
       try {
         const after = policy.inputAfter(earlier, body);
         if (after !== undefined && (!Number.isSafeInteger(after) || after < 0)) throw new Error(`not a token count: ${String(after).slice(0, 40)}`);
-        if (after !== undefined && after < inputTokensMax) inputTokensMax = after;
+        if (after !== undefined && after < inputTokensMax) {
+          inputTokensMax = after;
+          boundBy = "earlier";
+          try {
+            afterParts = policy.inputAfterParts?.(earlier, body);
+          } catch {
+            /* only a log line's numbers: the bound stands */
+          }
+        }
       } catch (error) {
         say(`model proxy (${policy.id}): the bound from the earlier billed request failed; the request keeps its bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
     }
+    /** Its place among the session's requests on its own model, for the input bound's log line (below). */
+    const ownIndex = ownModel ? ++ownRequests : undefined;
+    // What the client's next request adds to this one's input when the cap refuses it for room and the client asks again
+    // (policy.againOf), read from the body its client sent: the turn's own request's alone.
+    let inputTokensAgain: number | undefined;
+    if (!route.free && host === undefined && answering && policy.againOf) {
+      try {
+        const grows = policy.againOf(body);
+        if (grows !== undefined && (!Number.isSafeInteger(grows) || grows < 0)) throw new Error(`not a token count: ${String(grows).slice(0, 40)}`);
+        inputTokensAgain = grows;
+      } catch (error) {
+        say(`model proxy (${policy.id}): what asking again adds could not be read; a refusal names the cap that sends this request`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+    }
+    // Of its input bound, what its provider is expected to read from its cache (policy.cachedAfter): the earlier billed
+    // request it carries whole left that much in the cache, within CACHE_WARM_MS of its answer. Handed to the host, whose
+    // cap prices it at the cache-read rate where it prices "expected" (kernel/cap price.ts); never a bound, so the input
+    // bound above stays as it is. Only the harness's own request on its model: a host's (`host`) is never in `billed`.
+    let inputTokensCached: number | undefined;
+    let inputTokensCachedUntil: number | undefined;
+    const age = earlier?.at === undefined ? undefined : clock() - earlier.at;
+    if (!route.free && host === undefined && inputTokensMax !== undefined && earlier && policy.cachedAfter && age !== undefined && age >= 0 && age < CACHE_WARM_MS) {
+      try {
+        const cached = policy.cachedAfter(earlier, body);
+        if (cached !== undefined && (!Number.isSafeInteger(cached) || cached < 0)) throw new Error(`not a token count: ${String(cached).slice(0, 40)}`);
+        if (cached !== undefined && cached > 0) {
+          inputTokensCached = Math.min(cached, inputTokensMax);
+          // The host may admit it later (a wait for room under the run's cap): from then it prices the request uncached.
+          inputTokensCachedUntil = Date.now() + (CACHE_WARM_MS - age);
+        }
+      } catch (error) {
+        say(`model proxy (${policy.id}): the cache expected from the earlier billed request failed; the request is priced uncached`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+    }
     // A note the host has for the session's next main-model request (the spend cap's wrap-up): a paid request on the
     // session's model whose policy can place it takes it, once, now that it is measured as its admission reads it
-    // (NoteRequest: the input bound above, a count where there is one, and the output it asks for and needs), so the note
-    // comes due on the figures the cap admits it by, never on its bytes where it was counted. Only the turn's own request
-    // (ProviderPolicy.answers): a side call on the session's model (a title, a summary, when the client has no small model)
-    // takes none, nor does the host's own (`host`): the note is for the harness's model, in its own conversation. One the
+    // (NoteRequest: the input bound above, a count where there is one, the cache it is expected to read, and the output it
+    // asks for and needs), so the note comes due on the figures the cap admits it by, never on its bytes where it was
+    // counted. Only the turn's own request (ProviderPolicy.answers): a side call on the session's model (a title, a summary,
+    // when the client has no small model) takes none, nor does the host's own (`host`): the note is for the harness's
+    // model, in its own conversation. One the
     // policy fails to place, or whose body it cannot measure, is given back, said once; the request goes as the client sent
     // it. The noted request's bound is that figure and the note's own bytes (what the body grows by, with what its policy
     // says the provider adds for it): a token covers at least a byte, so it is never under what the noted request bills.
     // The body as the client sent it is kept (`plain`): a request the cap admits only without the note's bytes goes as
     // that (ModelTicket.noteDropped).
     let noted = false;
+    /** The note went with the request (placed, and not dropped at its admission): the body billed is `plain` and the note. */
+    let noteSent = false;
     let plain: Record<string, unknown> | undefined;
     let plainSent: string | undefined;
     let inputTokensMaxWithoutNote: number | undefined;
     if (!route.free && asked === model && host === undefined && answering && policy.addNote && hooks.note) {
-      const note = hooks.note(asked, { ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }) });
+      const note = hooks.note(asked, { ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }) });
       if (note) {
         // Taken: given back (serve) unless this request brings it to its admission, below.
         taken.note = note;
@@ -1555,6 +2089,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           body = withNote;
           sent = withNoteSent;
           noted = true;
+          noteSent = true;
         } catch (error) {
           say(`model proxy (${policy.id}): the host's note could not be placed; the request goes without it`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
           taken.note = undefined;
@@ -1578,10 +2113,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // A side call: on another model than the session's, or the host's own (it counts toward no typical request). One on
         // the session's model that is no answer of the turn (a title, a summary, a child's: `answering`, the policy's
         // answers) is `unanswered`: booked as any request, but no answer the host keeps its reserve back for.
-        model: asked, inputTokensMax, ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
+        model: asked, inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
         ...(noted ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
+        ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
+        // A turn's own request asks for its share of what the run has left; a side request beside it (a title: no answer
+        // of the turn) asks only its own least (sideShareOf), so it never holds a share the turn's next request needs.
+        ...(policy.outputShare && asked === model && host === undefined ? { outputShare: answering ? policy.outputShare : sideShareOf(policy.outputShare, outputTokensLeast) } : {}),
         ...(effort === undefined ? {} : { effort }),
         ...(feeUsd > 0 ? { feeUsd } : {}),
         ...(host === undefined ? {} : { host }),
@@ -1589,8 +2128,25 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(options.route === undefined ? {} : { route: options.route }),
       });
     } catch (error) {
+      const words = String((error as Error)?.message ?? error).slice(0, 300);
+      // The turn's own request refused for the cap, on a policy that answers that in its client's words: answered so.
+      if (answering && host === undefined && capRefusal(error) && policy.capRefusalAnswer) {
+        let answer: { contentType: string; body: string } | undefined;
+        try {
+          const figures = capFiguresOf(error);
+          answer = policy.capRefusalAnswer({ message: words, ...(figures ? { figures } : {}) }, { path: route.path });
+        } catch (failed) {
+          say(`model proxy (${policy.id}): the cap's refusal could not be put in the client's words; it is refused as it is`, { error: String((failed as Error)?.message ?? failed).slice(0, 200) });
+        }
+        if (answer) {
+          say(`model proxy (${policy.id}): refused, answered in the client's words`, { status: 200, method: String(req.method ?? "").slice(0, 16), path: String(req.url ?? "").slice(0, 200), code: SPEND_CAP_REACHED, reason: words.slice(0, 200) });
+          res.writeHead(200, { "content-type": answer.contentType, connection: "close" });
+          res.end(answer.body);
+          return;
+        }
+      }
       // Not 429: clients retry that, and the runner already refused this request (a turn cap, the host's budget).
-      return refuse(res, refusedStatus, `refused before it was sent: ${String((error as Error)?.message ?? error).slice(0, 300)}`, req, capRefusal(error) ? SPEND_CAP_REACHED : undefined);
+      return refuse(res, refusedStatus, `refused before it was sent: ${words}`, req, capRefusal(error) ? SPEND_CAP_REACHED : undefined);
     } finally {
       res.off("close", onLeft);
     }
@@ -1618,6 +2174,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (!plain || plainSent === undefined) return release(500, "the request was admitted without its note, which this proxy cannot take back out");
       body = plain;
       sent = plainSent;
+      noteSent = false;
     }
     // Admitted with an output limit (what is left of a spend cap can buy): written into the body, which is never sent
     // unlimited, nor longer than the body its input bound was measured on.
@@ -1684,6 +2241,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const heard: ProviderHeard = () => {
       if (stallRuns && !stalled) waitProvider();
     };
+    /** The input the host's route said its provider reported at its answer's start (ProviderInputRead). */
+    let routeInput: InputRead | undefined;
+    const inputRead: ProviderInputRead = (read) => {
+      routeInput = inputReadOf(read) ?? routeInput;
+    };
+    /** What the host's route said of its error answer (ProviderAnsweredError), once it said it. */
+    let answeredErrorRead: AnsweredErrorRead | undefined;
+    const answeredError: ProviderAnsweredError = (read) => {
+      answeredErrorRead = read ?? {};
+    };
     /** The last characters the client was written: whether it stands between two events, for the stall's own event. */
     let sentEnd = "";
     /** Set once the provider's content-filter stop was told: the answer is read on to its end for its usage, though the
@@ -1691,13 +2258,20 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let keepReading = false;
     /** That the client left before the answer reached it whole (the harness stopped the request). */
     let clientLeft = false;
+    /** When the request was sent to the provider, and when its client left: the time it was open, which bounds the
+     *  reasoning a stop counts (ProviderPolicy.outputTokensPerSecondMost). */
+    let sentAt: number | undefined;
+    let leftAt: number | undefined;
     /** The bytes of the answer the client was sent (and, for one read on after its content-filter stop, read after its
      *  client left: what the provider streamed). */
     let sentBytes = 0;
     /** That the answer ended because its client left part way, not because the provider or this proxy ended it. */
     let stoppedByClient = false;
     res.on("close", () => {
-      if (!answered) clientLeft = true;
+      if (!answered) {
+        clientLeft = true;
+        leftAt ??= clock();
+      }
       if (!keepReading) controller.abort();
     });
     let head = "";
@@ -1710,11 +2284,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let answered: { ok: boolean } | undefined;
     /** That the provider's answer began, with its status: what a client that left before the end had of it. */
     let began: { ok: boolean; status: number } | undefined;
+    /** Whether the host's `began` is still to be told of this request's first output (a paid stream of the harness's). */
+    let outputUntold = hooks.began !== undefined;
     /** The code of the provider's fetch failing before any response (rejectionCode): a connect-phase one never left. */
     let failedCode: string | undefined;
     let watchEnd: (() => void) | undefined;
     /** The ids its headers gave it. */
     let ids: Record<string, string> | undefined;
+    /** The host of the deployment its gateway says served it. */
+    let served: string | undefined;
     let reported: number | undefined;
     /** Whether the provider's content-filter stop was read (once an answer). */
     let filteredTold = false;
@@ -1819,8 +2397,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
       waitProvider();
-      let upstream = await forward(`${origin}${route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: sent, signal: controller.signal, heard } as RequestInit);
+      sentAt = clock();
+      // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard, inputRead, answeredError } as RequestInit);
       waitProvider();
+      // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
+      const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
+      if (capCut && policy.capCutAnswer) {
+        try {
+          upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plain ?? body });
+        } catch (error) {
+          say(`model proxy (${policy.id}): the cap's cut could not be put in the client's words; the answer goes as it came`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
       try {
@@ -1839,16 +2428,20 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // words at refusedStatus, a status it never asks again on, in place of the provider's. It was not paid: booked as
       // the provider's error answer is, at nothing.
       // A refusal of the request's model is one too, whatever the policy (modelRefusalOf): its client is answered this
-      // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run.
+      // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run. So is
+      // the provider's refusal of the request on its safety policies (providerRefusalOf), in CONTENT_FILTERED.
       if (!upstream.ok && (policy.finalError || upstream.status === 400 || upstream.status === 404)) {
         const text = await upstream.text();
         let final: { message: string; code: string } | undefined;
         try {
-          final = policy.finalError?.(upstream.status, text);
+          final = policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
         if (!final && modelRefusalOf(upstream.status, text, [asked, forwardedModelOf(sent)])) final = { message: modelRefusedWords(asked, upstream.status), code: MODEL_REFUSED };
+        // The provider's refusal of the turn's own request on its safety policies (PROVIDER_REFUSAL_CODES), whatever the
+        // policy: the turn ends as a content-filter stop does, never in the provider's words. A side call's is its client's.
+        if (!final && answering && providerRefusalOf(upstream.status, text)) final = { message: CONTENT_FILTERED, code: "content_filter" };
         if (final) say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: upstream.status, code: final.code });
         // The body read is decoded: passed on, it carries no encoding or length of the provider's.
         const headers = new Headers(upstream.headers);
@@ -1870,7 +2463,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // Its ids are kept before its body is read: from here the provider has seen it, whatever cuts it off.
       ids = route.free ? undefined : providerIdsOf(upstream.headers);
-      reported = route.free ? undefined : reportedCostOf(upstream.headers);
+      served = route.free ? undefined : servedHostOf(upstream.headers);
+      reported =route.free ? undefined : reportedCostOf(upstream.headers);
       if (ids && hooks.responded) {
         try {
           await hooks.responded(ids, ticket);
@@ -1972,8 +2566,20 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
               line = "";
             }
           }
-          // Then each event this piece ends, whole: an error event, and a stop whose data spans several lines.
-          if (upstream.ok) for (const event of events.push(text)) tellEvent(event);
+          // Then each event this piece ends, whole: an error event, a stop whose data spans several lines, and the model's
+          // first output, told once (a timing mark) of a paid stream of the harness's only: an event cut across pieces,
+          // mid-JSON included, is read once its last piece is here.
+          if (upstream.ok) {
+            for (const event of events.push(text)) {
+              tellEvent(event);
+              if (outputUntold && eventStream && !route.free && host === undefined && event.text !== undefined && outputBeganIn(event.text)) {
+                outputUntold = false;
+                try {
+                  hooks.began?.(ticket);
+                } catch {}
+              }
+            }
+          }
           // A whole JSON body (no event stream) may be printed across lines, so no one line holds its stop: while it fits the
           // window, it is read whole at each piece that may close it (ends in "}"), which is a few pieces, never one each.
           if (wholeBody === undefined && text.trimStart() !== "") wholeBody = (tail + text).trimStart().startsWith("{");
@@ -2055,9 +2661,17 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** The provider's words when its successful answer ended in its error after it reported tokens (or a cost, or after
      *  the model's content streamed): booked at what it reported, as an answer. */
     let erredIn: string | undefined;
+    /** That a successful answer said no usage it could read (`unread`): its cost unknown, as for an answer cut short. */
+    let noUsage = false;
     // A client may leave once it has read the response's usage (Codex does, at the completion event) while the provider
     // still holds the stream open: what was read of a successful answer is read for its usage as a whole one is. With none
     // in it, the cost is unknown, as for any answer cut short.
+    // In the provider's words, the credential and the host's header values cut, then the host's redactor, as its client
+    // was sent them.
+    const wordsOf = (said: string) => {
+      const words = errorCut("error", echoForms([credential, ...Object.values(hostHeaders)]), options.redact, (message) => say(`model proxy (${policy.id}): ${message}`));
+      return `${words.push(said)}${words.end()}`.slice(0, 300);
+    };
     // An error answer cut part way is still an error answer: its status says it was not paid.
     const seen = answered ?? began;
     if (!seen) {
@@ -2071,9 +2685,44 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A provider's error answer was not a paid response: it costs nothing. But a gateway's 504 or 524 says only that
       // the gateway gave up: the provider was still at work, and bills it.
       usage = { input: 0, output: 0, cacheRead: 0 };
-      if (!isGatewayTimeout(began?.status ?? 0)) {
+      // An error answer the host's route said its provider answered (ProviderAnsweredError): an answer that ended in its
+      // error, in its words, at the cost the route read (stated, else its usage at the table's price), else unknown.
+      if (answeredErrorRead !== undefined) {
+        erredIn = wordsOf(providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`).words ?? "");
+        const read = answeredErrorRead.usage;
+        const counts = read ? [read.input, read.output, read.cacheRead, read.cacheWrite ?? 0] : [];
+        if (read && counts.every((count) => Number.isSafeInteger(count) && count >= 0) && counts.some((count) => count > 0)) {
+          usage = { input: read.input, output: read.output, cacheRead: read.cacheRead, ...(read.cacheWrite === undefined ? {} : { cacheWrite: read.cacheWrite }) };
+          try {
+            const priced = options.price?.(asked, usage);
+            usd = typeof priced === "number" && Number.isFinite(priced) ? priced : null;
+          } catch (error) {
+            say(`model proxy (${policy.id}): the price could not be computed; the request is booked at an unknown cost`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+            usd = null;
+          }
+        }
+        const stated = answeredErrorRead.usd;
+        if (typeof stated === "number" && Number.isFinite(stated) && stated > 0) {
+          tableUsd = usd;
+          usd = stated;
+          own = true;
+        }
+      }
+      if (!isGatewayTimeout(began?.status ?? 0) && answeredErrorRead === undefined) {
         usd = 0;
         own = true;
+        // What the provider said, told to the host (providerError): from the body as it was read, whole or its ends.
+        // An answer that says no words is told too, its words empty: a 401's status alone says the credential was refused.
+        // Its type is cut as its words are: a provider that echoes the credential as its error's code hands the host none.
+        if (began && options.providerError) {
+          const said = providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`);
+          const type = said.type ? wordsOf(said.type) : "";
+          try {
+            options.providerError({ status: began.status, words: said.words ? wordsOf(said.words) : "", ...(type ? { type } : {}) });
+          } catch (error) {
+            say(`model proxy (${policy.id}): providerError threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+          }
+        }
       }
     } else {
       let unread = false;
@@ -2092,12 +2741,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (failed !== undefined && usage && usage.input + usage.output + usage.cacheRead + (usage.cacheWrite ?? 0) === 0) usage = undefined;
       // What the answer's own usage says it cost (OpenRouter's), when no header said: what was paid, as a gateway's header.
       if (reported === undefined && costStated) reported = usageCostOf(kept);
-      // In the provider's words, the credential and the host's header values cut, then the host's redactor, as its client
-      // was sent them.
-      const wordsOf = (said: string) => {
-        const words = errorCut("error", echoForms([credential, ...Object.values(hostHeaders)]), options.redact, (message) => say(`model proxy (${policy.id}): ${message}`));
-        return `${words.push(said)}${words.end()}`.slice(0, 300);
-      };
       if (!usage) {
         usage = { input: 0, output: 0, cacheRead: 0 };
         unread = true;
@@ -2118,11 +2761,18 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // A translation's failure in words (wordsErrorOf): an answer that ended in an error all the same, its client asking
       // again. Booked as before, as any answer cut short; only its end says the error.
+      noUsage = unread;
       const translated = failed === undefined ? wordsErrorOf(kept) : undefined;
       if (translated !== undefined) erredIn = wordsOf(translated);
       // An answer of the client's own that reached it whole and reported its usage: what its whole input billed, kept
       // with the body it was sent with, for the session's next request on its model (policy.inputAfter).
       const billedInput = usage.input + usage.cacheRead + (usage.cacheWrite ?? 0);
+      // Under a policy that bounds a request by an earlier bill (policy.inputAfter), each request's bound beside what it
+      // billed, numbers only, so a session's log shows the bound never under the bill.
+      if (ownIndex !== undefined && policy.inputAfter && !unread && Number.isSafeInteger(billedInput) && billedInput > 0 && inputTokensMax !== undefined) {
+        const parts = Object.entries(afterParts ?? {}).filter(([, value]) => typeof value === "number" && Number.isFinite(value));
+        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, billed: billedInput, ...Object.fromEntries(parts) });
+      }
       // The turn's facts, from an answer that reached its client whole: its input as billed (else the request's bound, the
       // provider's or the local count), its output, and its calls (a whole JSON body's read from it whole).
       if (turnSpan && answered?.ok && failed === undefined && translated === undefined && refusedIn === undefined) {
@@ -2130,7 +2780,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const read = !unread && Number.isSafeInteger(billedInput) && billedInput > 0;
         turnSpan.open({ ...(read ? { inputTokens: billedInput, outputTokens: usage.output } : inputTokensMax === undefined ? {} : { inputTokens: inputTokensMax }), ...(calls === undefined ? {} : { calls }) });
       }
-      if (answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) billed.set(asked, { body, inputTokens: billedInput });
+      if (answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
+        billed.delete(billedKey);
+        billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(noteSent && plain ? { clientBody: plain } : {}) });
+        if (billed.size > BILLED_KEPT) billed.delete(billed.keys().next().value as string);
+      }
       // The reasoning an answer of the session's model reported: the most one answer reasoned is what a later request's
       // least output is read from.
       const reasoned = usage.reasoning;
@@ -2138,6 +2792,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       try {
         usd = refusedIn !== undefined ? 0 : unread ? null : options.price?.(asked, usage) ?? null;
         if (refusedIn !== undefined) own = true;
+        // A price that is not a number (NaN from a usage it could not sum) is no price: said, and booked as unknown.
+        if (typeof usd === "number" && !Number.isFinite(usd)) {
+          say(`model proxy (${policy.id}): the price is not a number; the request is booked at an unknown cost`, { usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? null } });
+          usd = null;
+        }
       } catch (error) {
         say(`model proxy (${policy.id}): the price could not be computed; the request is booked at an unknown cost`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         usd = null;
@@ -2154,18 +2813,50 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // With the reasoning it never streamed, which the provider can have billed too.
       // What it streamed: its content where the policy reads it, never the provider's framing; else the bytes as sent.
       const streamed = policy.contentBytesOf ? sentOf.bytes("content") : sentBytes;
-      const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: hiddenTokens, stoppedReasoningBytes: sentOf.bytes("reasoning") } : {}) } : {};
+      // The part of its hidden reasoning budget that did not stream, max(0, budget - the reasoning sent): at most what its
+      // model can stream in the time it was open (its policy's speed, else OUTPUT_TOKENS_PER_SECOND_MOST, any model's), so
+      // an Esc a second in counts a second's reasoning, never the whole budget.
+      const reasonedBytes = sentOf.bytes("reasoning");
+      const unseen = Math.max(0, hiddenTokens - reasonedBytes);
+      const stated = policy.outputTokensPerSecondMost?.(body);
+      const rate = typeof stated === "number" && Number.isFinite(stated) && stated > 0 ? stated : OUTPUT_TOKENS_PER_SECOND_MOST;
+      const openMs = sentAt === undefined ? undefined : Math.max(0, (leftAt ?? clock()) - sentAt);
+      // Only for a streamed answer: a whole JSON body's content is not counted from it (contentBytesOf reads events), so
+      // one cut or with no usage keeps its budget and its hold.
+      const bounded = openMs !== undefined && wholeBody !== true;
+      // A millisecond more than the clock read: it counts whole milliseconds, so a stop that reads 0 ms open was open up
+      // to one, and the bound stays the most it can have streamed.
+      // Once the model's content streamed (where the policy reads it), the stop counts that content and nothing of the
+      // budget: the model was writing, and the time it was open is no price for what it wrote (a long answer stopped 12 s
+      // in is its text, never 12 s at the fastest speed). The time bound counts only for a stop with no content seen (an
+      // Esc during thinking that never streams), and there it is the most it counts, never more than the budget.
+      const contentSeen = policy.contentBytesOf !== undefined && wholeBody !== true && streamed > 0;
+      // The input a stopped answer reported at its start (its route's word, else the policy's reading of what was kept):
+      // the stop's input is priced by it, its cache reads at their rate, never its whole bound uncached.
+      let stopInput: InputRead | undefined;
+      if (stoppedByClient && usd === null) {
+        try {
+          stopInput = routeInput ?? inputReadOf(policy.inputReadOf?.(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`));
+        } catch (error) {
+          say(`model proxy (${policy.id}): the input its answer reported could not be read; the stop counts its whole input bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
+      const unseenCounted = contentSeen ? 0 : bounded ? Math.min(unseen, Math.ceil((rate * (openMs + 1)) / 1000)) : unseen;
+      // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
+      // part, bounded as above.
+      const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}) } : {};
       // How it ended, for the runner to book it by (booking.ts). A stop counts what the stop fields above say of it: its
-      // content, and the part of its hidden reasoning budget that did not stream, max(0, budget - the reasoning sent).
+      // content, and the part of its hidden reasoning budget counted above. A streamed answer that said no usage says the
+      // same of itself, so it is priced by them, never more than its hold.
       const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
-        : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + Math.max(0, hiddenTokens - sentOf.bytes("reasoning")) }
+        : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted, ...(stopInput === undefined ? {} : { input: stopInput }) }
         : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })
-        : !seen.ok ? (isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
+        : !seen.ok ? (answeredErrorRead !== undefined ? { end: "answered", usd, label: "error" as const, reason: erredIn ?? "", ...(tableUsd === undefined ? {} : { tableUsd }) } : isGatewayTimeout(began?.status ?? 0) ? { end: "lost", label: "gateway_timeout" } : { end: "nothing", label: "status" })
         : !answered && usd === null ? { end: "lost", label: "error_after", began: true }
-        : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filteredTold ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }) };
+        : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filteredTold ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }), ...(usd === null && noUsage && bounded ? { streamedTokens: streamed + unseenCounted } : {}) };
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
       const { reasoning: _reasoning, ...tokens } = usage;
-      await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...stopped }, ticket, ended);
+      await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...(served ? { servedHost: served } : {}), ...stopped }, ticket, ended);
     } catch (error) {
       say(`model proxy (${policy.id}): afterRequest threw; the request was answered and not booked`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     }
@@ -2175,12 +2866,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   };
 
   const server = createServer((req, res) => { void serve(req, res).catch(() => { if (!res.headersSent) refuse(res, 500, "the proxy failed", req); else res.destroy(); }); });
+  // Each connection's own socket, read as it is accepted: a later read by its fd could meet another connection that took
+  // the closed fd's number and the same ends.
+  if (peerCheck) server.on("connection", (socket: Socket) => accepted.set(socket, socketInodeNow(socket)));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => resolve());
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("agentrun-kernel: the model proxy has no port");
+  if (options.peers !== undefined && !peerCheck) say(`model proxy (${policy.id}): peer check off: this host's /proc can't be read for a caller; the session's key alone admits`);
   return {
     url: `http://127.0.0.1:${address.port}`,
     key,
@@ -2189,6 +2884,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       let minted = sideKeys.get(label);
       if (!minted) sideKeys.set(label, (minted = randomBytes(32).toString("base64url")));
       return minted;
+    },
+    admitProcess: (pid: number | Promise<number | undefined>) => {
+      pins.push(Promise.resolve(pid).then((known) => (known === undefined ? undefined : pinOf(known))).catch(() => undefined));
     },
     openTurn: () => {
       stopTold = undefined;

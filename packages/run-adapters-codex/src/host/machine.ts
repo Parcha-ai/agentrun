@@ -12,21 +12,24 @@
 //  - Each child runs in its own process group, which kill() and close() end whole, and dies with this process: started
 //    with a watch on its parent (./host's parentWatched, inside the host's confinement), so a host that is SIGKILLed,
 //    and runs no close, leaves no Codex behind.
-//  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it.
+//  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it. It
+//    checks that the session's key comes from a process this machine spawned, not from one of its children
+//    (ModelProxyOptions.peers).
 import { spawn as spawnChild } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
-import type { AcquireMachine, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
+import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
 import { codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
 import { UNWATCHED } from "../scripts.js";
 import { type CodexCommand, MODEL_CATALOG_FILE, patchlessCatalog } from "../catalog.js";
+import { readStateSeed } from "../state-seed.js";
 
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
@@ -58,8 +61,12 @@ function seedFiles(seed: MachineSeed | undefined): readonly CacheFile[] {
 }
 
 export interface LocalMachineOptions {
-  /** The session's own directory. The machine makes its private directories in it and deletes only those. */
+  /** The session's own directory. The machine makes its private directories in it and deletes only those. One machine
+   *  holds it at a time (a lease, in this process and in its numbered lease files `.lease-<n>`): an acquire on a
+   *  directory another machine holds waits for that one's close, up to `leaseWaitMs`, then refuses. */
   dir: string;
+  /** How long an acquire waits for the machine that holds its directory to close (LEASE_WAIT_MS). */
+  leaseWaitMs?: number;
   /** Codex's working directory: the host's workspace (absolute), where its file tools confine. Default `<dir>/work`.
    *  Never wiped: a drive wipes only the private directories. */
   cwd?: string;
@@ -85,6 +92,8 @@ export interface LocalMachineOptions {
     /** On a person's ChatGPT plan: its rules (CodexPolicyOptions.plan). */
     plan?: boolean;
     credentialRefused?: ModelProxyOptions["credentialRefused"];
+    /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
+    headers?: ModelProxyOptions["headers"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
     /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
@@ -100,6 +109,12 @@ export interface LocalMachineOptions {
    *  with the seed and named in Codex's config (`configure`, `model_catalog_json`); one that can't be read is logged, and the
    *  session runs on Codex's own. */
   catalog?: CodexCommand;
+  /** Codex's state databases as the host made them for this binary (../state-seed.ts, in `<root>/<version>`): read at
+   *  acquire, and written into codex-home with the seed, each a file of the session's own (mode 0600), so app-server
+   *  starts on them instead of making and migrating its own. Read only when the folder and its files are `owner`'s,
+   *  written by no one else, and stamped for `version` and `sha256` (the binary the session runs, as checked); else
+   *  Codex makes its own, as without one, and `log` says why. */
+  stateSeed?: { root: string; version: string; sha256: string; owner: number; log?: (message: string, fields?: Record<string, unknown>) => void } | { files: readonly CacheFile[] };
 }
 
 /** A command and its arguments, as the machine starts it. */
@@ -146,7 +161,7 @@ function inside(base: string, rel: string): string {
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
-function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch): SessionProcess {
+function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number) => void): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
   const run = confined(parentWatched({ command: options.command, args: options.args ?? [] }, watch), confine);
   const child = spawnChild(run.command, run.args, {
@@ -155,6 +170,8 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything.
+  if (child.pid !== undefined) admit?.(child.pid);
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => {
@@ -182,8 +199,14 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     }
   };
   if (options.signal) {
-    if (options.signal.aborted) kill("SIGKILL");
-    else options.signal.addEventListener("abort", () => kill("SIGKILL"), { once: true });
+    const signal = options.signal;
+    const onAbort = () => kill("SIGKILL");
+    if (signal.aborted) kill("SIGKILL");
+    else {
+      signal.addEventListener("abort", onAbort, { once: true });
+      // Off once the child is gone: the signal can outlive it (a session's), and the listener holds the child's frame.
+      void exited.then(() => signal.removeEventListener("abort", onAbort));
+    }
   }
   const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
   return {
@@ -217,6 +240,137 @@ export function withoutTurnsAfterStop<P extends Pick<SessionProcess, "send">>(pr
   } as P;
 }
 
+/** How long an acquire waits by default for the machine that holds its directory to close: a session's close kills its
+ *  Codex and waits for its tool calls, well within this. */
+export const LEASE_WAIT_MS = 30_000;
+
+/** The session directories a machine of this process holds (by their real path), each with what its close settles. */
+const leases = new Map<string, Promise<void>>();
+
+/** Whether process `pid` is there (one of another user's included). */
+const alive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/** Resolves when `held` settles or `ms` pass, whichever is first; rejects when `signal` aborts. Leaves nothing behind. */
+const waitOn = (held: Promise<void> | undefined, ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      done();
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => (done(), resolve()), Math.max(0, ms));
+    signal.addEventListener("abort", onAbort, { once: true });
+    void held?.then(() => (done(), resolve()));
+  });
+
+/** A lease file: `.lease-<n>`, n counting the machines that held the directory. */
+const LEASE_FILE = /^\.lease-([1-9][0-9]*)$/;
+
+/**
+ * The newest lease file in `base`: its number (0 when there is none) and the pid it holds (0 once released). A file of
+ * that name this harness cannot have made is refused, not read: one numbered past the largest safe integer (the next
+ * number would be the same one, and the acquire would loop on it without yielding), a link (opened without following
+ * it) or anything but a regular file (a FIFO's read would block the process).
+ */
+function newestLease(base: string): { n: number; pid: number } {
+  let n = 0;
+  for (const name of readdirSync(base)) {
+    const m = LEASE_FILE.exec(name);
+    if (!m) continue;
+    if (!Number.isSafeInteger(Number(m[1]) + 1)) throw notALease(base, name, "its number is past the last one a lease takes");
+    n = Math.max(n, Number(m[1]));
+  }
+  if (n === 0) return { n, pid: 0 };
+  const name = `.lease-${n}`;
+  let fd: number;
+  try {
+    fd = openSync(join(base, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ELOOP") throw notALease(base, name, "it is a link");
+    throw err;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw notALease(base, name, "it is not a regular file");
+    return { n, pid: Number(readFileSync(fd, "utf8")) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const notALease = (base: string, name: string, why: string): Error =>
+  new Error(`agentrun-harness-codex: ${name} in the session directory ${base} is not a lease file this harness made (${why}): remove it to use the directory`);
+
+/** `file` made with this pid in it, whole at once (a link of a written file), unless it is there: then false. */
+function claim(file: string): boolean {
+  const written = `${file}.${process.pid}.${randomBytes(6).toString("hex")}`;
+  writeFileSync(written, String(process.pid), { flag: "wx", mode: 0o600 });
+  try {
+    linkSync(written, file);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    rmSync(written, { force: true });
+  }
+}
+
+/**
+ * `base` held by the machine being acquired, alone: in this process (the leases map, by its real path, so a link to it
+ * is the same directory) and against any other (its lease files). The newest lease file holds the pid of the machine's
+ * process, or nothing once released; one released, or whose process is gone, is followed by the next number, made at
+ * once with O_EXCL. A lease file is never removed or made again, so of the processes that find the same one free, one
+ * makes the next and the others see it; none can take a lease file another one made. Another holder is waited for, up
+ * to `waitMs` and while `signal` holds, then refused. The release it resolves with is idempotent.
+ */
+async function lease(base: string, signal: AbortSignal, waitMs: number): Promise<() => void> {
+  const key = realpathSync(base);
+  const end = Date.now() + waitMs;
+  for (;;) {
+    signal.throwIfAborted();
+    const held = leases.get(key);
+    if (!held) {
+      const newest = newestLease(base);
+      // No machine of this process holds it, so a lease of this pid's is one an earlier process of the same pid left.
+      if (newest.pid === process.pid || !alive(newest.pid)) {
+        const file = join(base, `.lease-${newest.n + 1}`);
+        // Another took this number first: look at the newest again at once.
+        if (!claim(file)) continue;
+        let release!: () => void;
+        leases.set(key, new Promise<void>((resolve) => (release = resolve)));
+        let done = false;
+        return () => {
+          if (done) return;
+          done = true;
+          try {
+            truncateSync(file, 0);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          } finally {
+            leases.delete(key);
+            release();
+          }
+        };
+      }
+    }
+    const left = end - Date.now();
+    if (left <= 0) throw new Error(`agentrun-harness-codex: the session directory ${base} is held by another session's machine, still open after ${waitMs} ms: a session's Codex never shares its directory`);
+    // In this process its close is waited for; another process's is looked for again shortly.
+    await waitOn(held, held ? left : Math.min(left, 100), signal);
+  }
+}
+
 /** A machine factory for sessions under `options.dir`: each acquire makes the directories fresh and starts a proxy. */
 export function localMachine(options: LocalMachineOptions): AcquireMachine {
   const from = options.env ?? process.env;
@@ -226,6 +380,19 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("agentrun-harness-codex: the session directory must be an absolute path");
     mkdirSync(base, { recursive: true, mode: 0o700 });
+    // Before anything is written in it: a session still open on the directory (a session of the same key opened again
+    // while the first one closes) would have its codex-home made over, or wiped, under its Codex.
+    // A drive's context always has its signal; a bare one (a caller of the factory's own) waits unstopped.
+    const release = await lease(base, ctx.signal ?? new AbortController().signal, options.leaseWaitMs ?? LEASE_WAIT_MS);
+    try {
+      return await acquireOn(base, release, ctx, model);
+    } catch (err) {
+      release();
+      throw err;
+    }
+  };
+
+  async function acquireOn(base: string, release: () => void, ctx: AcquireMachineRequest["ctx"], model: NonNullable<AcquireMachineRequest["model"]>): Promise<SessionMachine> {
     const dirs = Object.fromEntries(DIRS.map((d) => [d, sessionDir(base, d)])) as Record<CacheDir, string>;
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("agentrun-harness-codex: the working directory must be an absolute path");
     const root = options.cwd === undefined ? join(base, "work") : normalize(options.cwd);
@@ -239,19 +406,35 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         writeFileSync(path, file.bytes, { mode: file.mode ?? 0o600 });
       }
     };
-    // Read in a CODEX_HOME of its own, not the session's, before anything else of the session starts.
+    // Read in a CODEX_HOME of its own, not the session's, before Codex starts: while the model proxy starts (below).
     const own = join(dirs.cache, "codex-catalog");
     if (options.catalog) mkdirSync(own, { recursive: true, mode: 0o700 });
-    const read = options.catalog ? await patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
-    const catalog = read?.bytes;
-    // A catalog that could not be read is never silent: the run is told why apply_patch stays listed (the machine's notes).
-    const notes = read?.why ? [read.why] : [];
+    const reading = options.catalog ? patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
+    // Handled from here on: the read can fail (a drive stopped while it runs) before acquire awaits it, while the proxy
+    // starts, and a rejection with no handler then ends the process. Acquire still gets that failure where it awaits.
+    void reading?.catch(() => {});
+    // Whatever else fails first, the read is waited for: nothing it started is left running.
+    const settled = () => (reading ?? Promise.resolve()).then(() => {}, () => {});
+    let catalog: Uint8Array | undefined;
+    // The state databases, read once for the session; never through a link, and only if they are the host's alone.
+    // Or the host's own bytes (the adapter checked what binary they are for), as they are: no folder is read.
+    const onDisk = options.stateSeed && "root" in options.stateSeed ? options.stateSeed : undefined;
+    const state = onDisk ? readStateSeed(onDisk.root, onDisk) : options.stateSeed && "files" in options.stateSeed ? { files: options.stateSeed.files } : undefined;
+    if (onDisk && state && "why" in state) onDisk.log?.(`codex: no state seed (${state.why}); Codex makes its own databases`, { root: onDisk.root, version: onDisk.version });
+    const stateFiles = state && "files" in state ? state.files : [];
     const seed = () => {
       if (options.seed) upload(options.seed.dir, seeded);
       if (catalog) upload("codex-home", [{ path: MODEL_CATALOG_FILE, bytes: catalog }]);
+      // Written, never linked or moved: each a file of this session's own, so what it writes stays in it.
+      if (stateFiles.length) upload("codex-home", stateFiles);
     };
     // Before the proxy starts: a seed that cannot be written is refused with nothing left running.
-    seed();
+    try {
+      seed();
+    } catch (err) {
+      await settled();
+      throw err;
+    }
 
     const key = randomBytes(32).toString("base64url");
     const route = model.options;
@@ -264,51 +447,75 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
-    const proxy = await startModelProxy({
-      policy: codexPolicy({
+    // Its options built inside the try too: a throw while they are (a route with no models) still waits for the read.
+    let proxy: Awaited<ReturnType<typeof startModelProxy>>;
+    try {
+      proxy = await startModelProxy({
+        policy: codexPolicy({
+          model: route.models.model,
+          tools: options.proxy.tools,
+          ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
+          ...(options.proxy.plan ? { plan: true } : {}),
+          ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
+          announce: {
+            // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
+            // next wait or exec gives.
+            // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
+            // ended: which of them carried which exec cannot be told. A failed watch, likewise, stands for an exec not seen.
+            response: () => {
+              open += 1;
+              announced = open > 1 ? UNWATCHED : undefined;
+            },
+            exec: (callId, input) => {
+              script = { callId, input: input ?? "" };
+              announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
+            },
+            failed: () => void (announced = UNWATCHED),
+            end: () => void (open = Math.max(0, open - 1)),
+          },
+        }),
+        hooks: options.proxy.hooks,
+        ...(options.proxy.turn ? { turn: options.proxy.turn } : {}),
         model: route.models.model,
-        tools: options.proxy.tools,
-        ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
-        ...(options.proxy.plan ? { plan: true } : {}),
-        ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
-        announce: {
-          // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
-          // next wait or exec gives.
-          // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
-          // ended: which of them carried which exec cannot be told. A failed watch, likewise, stands for an exec not seen.
-          response: () => {
-            open += 1;
-            announced = open > 1 ? UNWATCHED : undefined;
-          },
-          exec: (callId, input) => {
-            script = { callId, input: input ?? "" };
-            announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
-          },
-          failed: () => void (announced = UNWATCHED),
-          end: () => void (open = Math.max(0, open - 1)),
+        origin: route.target,
+        credential: async () => (await route.credential()) ?? "",
+        ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
+        ...(options.proxy.headers ? { headers: options.proxy.headers } : {}),
+        ...(price ? { price } : {}),
+        ...(options.proxy.log ? { log: options.proxy.log } : {}),
+        ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
+        ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
+        // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
+        onFiltered: (message) => ctx.halt?.(new Error(message)),
+        // The provider's error answer ends the run (a ChatGPT plan's limit reached), or the proxy stopped a request the
+        // provider sent nothing on for its stall bound: no retry or other key can pass it.
+        onFinal: (message) => ctx.halt?.(new Error(message)),
+        // The provider cut the turn's answer at its output limit: Codex would ask for it again (it retries an incomplete
+        // stream), so the harness ends the turn there, its answer cut.
+        onCut: (stop) => {
+          for (const listener of cutListeners) listener(stop);
         },
-      }),
-      hooks: options.proxy.hooks,
-      ...(options.proxy.turn ? { turn: options.proxy.turn } : {}),
-      model: route.models.model,
-      origin: route.target,
-      credential: async () => (await route.credential()) ?? "",
-      ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
-      ...(price ? { price } : {}),
-      ...(options.proxy.log ? { log: options.proxy.log } : {}),
-      ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
-      ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
-      // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
-      onFiltered: (message) => ctx.halt?.(new Error(message)),
-      // The provider's error answer ends the run (a ChatGPT plan's limit reached), or the proxy stopped a request the
-      // provider sent nothing on for its stall bound: no retry or other key can pass it.
-      onFinal: (message) => ctx.halt?.(new Error(message)),
-      // The provider cut the turn's answer at its output limit: Codex would ask for it again (it retries an incomplete
-      // stream), so the harness ends the turn there, its answer cut.
-      onCut: (stop) => {
-        for (const listener of cutListeners) listener(stop);
-      },
-    }, key);
+        // The key is in app-server's environment, which every process of its user can read: the proxy checks that it comes
+        // from a process this machine spawned (app-server), never from that process's children (its code-mode host, a
+        // tool). Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+        peers: { mode: peerModeOf(from), session: ctx.runId },
+      }, key);
+    } catch (err) {
+      await settled();
+      throw err;
+    }
+    // The read and the catalog's write, after the proxy started: either failing closes the proxy.
+    let read: Awaited<NonNullable<typeof reading>> | undefined;
+    try {
+      read = await reading;
+      catalog = read?.bytes;
+      if (catalog) upload("codex-home", [{ path: MODEL_CATALOG_FILE, bytes: catalog }]);
+    } catch (err) {
+      await proxy.close().catch(() => {});
+      throw err;
+    }
+    // A catalog that could not be read is never silent: the run is told why apply_patch stays listed (the machine's notes).
+    const notes = read?.why ? [read.why] : [];
     const lost = new AbortController();
     const children = new Set<SessionProcess>();
     let closed = false;
@@ -336,7 +543,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       notes,
       spawn: async (spawnOptions) => {
         if (closed) throw new Error("agentrun-harness-codex: the session machine is closed");
-        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), ctx.signal);
+        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch, (pid) => proxy.admitProcess(pid)), ctx.signal);
         children.add(proc);
         void proc.exited.then(() => children.delete(proc));
         return proc;
@@ -378,12 +585,17 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       close: async () => {
         if (closed) return;
         closed = true;
-        for (const proc of children) proc.kill("SIGKILL");
-        await Promise.all([...children].map((p) => p.exited));
-        lost.abort();
-        await proxy.close();
+        try {
+          for (const proc of children) proc.kill("SIGKILL");
+          await Promise.all([...children].map((p) => p.exited));
+          lost.abort();
+          await proxy.close();
+        } finally {
+          // Its processes gone: the directory is the next session's.
+          release();
+        }
       },
     };
     return brandMachine(machine);
-  };
+  }
 }

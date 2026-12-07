@@ -9,12 +9,15 @@
 // read answers without a round trip.
 import { decisionsOf } from "./decisions.js";
 import { ApiError, invalid } from "./errors.js";
-import { checkKey, type KeyCheck } from "./key-check.js";
+import { checkKey, type CheckOutcome, type KeyCheck } from "./key-check.js";
+import { checkVaultToken } from "./onepassword/check.js";
+import { type KeptRefusal, keyVersion } from "./key-refusals.js";
 import { type Opened, openSealed, putSealedKey, removeSealedKey, sealFingerprint, UNREADABLE, type Unreadable } from "./server-keys.js";
 import { rowSecrets, rowUnlocks, SEAL_KEY_ENV, sealKeyIn, type StartCheck, TOOL_KEYS } from "./tool-keys.js";
 import { toolsView } from "./tools.js";
 import { type SealedKeys, sealColumn, sealedAt, type Settings } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** Where the per-key checks and seal-key fingerprints live in store.settings: one row, outside the sealed values. */
 export const TOOL_KEY_CHECKS_KEY = "tool-key-checks";
@@ -58,6 +61,9 @@ class ToolKeysOverStore {
   private snapshot: Snapshot = { fields: new Map(), checks: new Map(), seals: new Map(), changed: new Map() };
   /** The checks of the keys the server was started with, by key id, each once it answered (checkServer). In memory only. */
   private readonly started: Record<string, StartCheck> = {};
+  /** When this server began: a refusal of the key it was started with is of this start's key once heard since (view's
+   *  run_refusal). */
+  private readonly startedAt = Date.now();
 
   constructor(private readonly store: ToolKeysStore, private readonly env: NodeJS.ProcessEnv, private readonly say: (fields: Record<string, string>) => void) {
     // There is always a seal key (seal-key.ts bootSealKey): no tool key is ever kept, or read, without one.
@@ -107,9 +113,11 @@ class ToolKeysOverStore {
     }));
   }
 
-  /** GET: each key's fields, whether set and where from (never a value), what it unlocks, its check, and what to enter
-   *  again, with why. Over the snapshot. */
-  view(offers: Parameters<typeof rowUnlocks>[3] = []) {
+  /** GET: each key's fields, whether set and where from (never a value), what it unlocks, its check, what a run last heard
+   *  its provider say of it (`run_refusal`: the store row's refusal, `refusals`, of the key in use by its version, and for
+   *  the key this server was started with, heard since it started; key-refusals.ts), and what to enter again, with why.
+   *  Over the snapshot. */
+  view(offers: Parameters<typeof rowUnlocks>[3] = [], refusals: ReadonlyMap<string, KeptRefusal> = new Map()) {
     const again: { name: string; why: Unreadable }[] = [];
     const tools = toolsView(this.env);
     const providers = decisionsOf(this.env);
@@ -126,12 +134,19 @@ class ToolKeysOverStore {
         const at = this.snapshot.changed.get(name);
         return at === undefined ? null : new Date(at).toISOString();
       });
-      return { id: row.id, kind: row.kind, label: row.label, ...rowUnlocks(row, tools, providers, offers), fields, secrets, check };
+      // A refusal of the key in use alone, by its version (key-refusals.ts keyVersion, as a claim's runner read it): one of
+      // a key it replaced, or of a key a runner's own environment holds, is another key's; one of the key the server was
+      // started with, heard before this start, may have been of another key started with before.
+      const version = keyVersion(fields[0].source === "server", fields[0].source === "stored" ? this.snapshot.changed.get(row.fields[0]) : undefined);
+      const refusal = refusals.get(row.id);
+      const ours = refusal && version !== undefined && refusal.key_version === version && (version !== "env" || Date.parse(refusal.at) > this.startedAt);
+      const run_refusal = ours ? { kind: refusal.kind, status: refusal.status, words: refusal.words, at: refusal.at, run_id: refusal.run_id } : null;
+      return { id: row.id, kind: row.kind, label: row.label, ...rowUnlocks(row, tools, providers, offers), fields, secrets, check, run_refusal };
     });
     const reason = UNREADABLE.find((why) => again.some((field) => field.why === why));
     const reenter = reason ? { reason, fields: again.map((field) => field.name) } : null;
     const said = JSON.stringify(reenter);
-    if (reenter && said !== this.said) this.say({ condition: reenter.reason, kept: "store", fields: reenter.fields.join(",") || "unknown", said: REENTER_SAID[reenter.reason] });
+    if (reenter && said !== this.said) this.say({ condition: reenter.reason, kept: "store", fields: reenter.fields.join(",") || "unknown", said: REENTER_SAID[reenter.reason], level: "warn" });
     this.said = said;
     return { keys, reenter };
   }
@@ -139,8 +154,15 @@ class ToolKeysOverStore {
   /** Each tool key the server is started with, checked against its provider once (key-check.ts), all at once; `answered`
    *  as each answers unless `stop` came first. Held in memory for this start. */
   async checkServer(fetchFor: (id: string) => Promise<typeof fetch | null>, stop: AbortSignal, answered: () => void): Promise<void> {
-    await Promise.all(TOOL_KEYS.filter((row) => row.kind === "tool" && this.env[row.fields[0]]).map(async (row) => {
+    await Promise.all(TOOL_KEYS.filter((row) => (row.kind === "tool" || row.kind === "vault") && this.env[row.fields[0]]).map(async (row) => {
       const name = row.fields[0];
+      if (row.kind === "vault") {
+        const outcome = await checkVaultToken(this.env[name] as string, this.env, undefined, stop, name).catch(() => undefined);
+        if (!outcome || stop.aborted) return;
+        this.started[row.id] = outcome.state === "refused" ? { state: "refused", reason: `${outcome.message} when this server started: set the right one where AgentRun starts, then restart it`, at: new Date().toISOString() } : outcome;
+        answered();
+        return;
+      }
       let fetcher: typeof fetch | null;
       try {
         fetcher = await fetchFor(row.id);
@@ -173,7 +195,8 @@ class ToolKeysOverStore {
     const { row, values } = this.admit(id, body);
     const name = row.fields[0];
     if (values[name] === undefined) return undefined;
-    const outcome = await checkKey(row, values[name] as string, this.env, await fetchFor(row.id), undefined, stop);
+    // A vault's token is checked by signing in with it (onepassword/check.ts), never with a provider's HTTP call.
+    const outcome: CheckOutcome = row.kind === "vault" ? await checkVaultToken(values[name] as string, this.env, undefined, stop) : await checkKey(row, values[name] as string, this.env, await fetchFor(row.id), undefined, stop);
     if (outcome.state === "refused") throw invalid([{ field: `values.${name}`, reason: "refused_by_provider", message: outcome.message }]);
     return outcome;
   }
@@ -220,7 +243,7 @@ class ToolKeysOverStore {
    *  holds a value. */
   private admit(id: string, body: Record<string, unknown>) {
     const row = this.row(id);
-    const issues = unknownFields(body, ["values"]);
+    const issues = unknownFields(body, BODY_FIELDS.saveToolKey);
     const values = isObject(body.values) ? body.values : {};
     if (!Object.keys(values).length) issues.push({ field: "values", reason: body.values === undefined ? "missing" : "wrong_type", message: `values holds one or more of ${row.fields.join(", ")}, by name` });
     for (const [name, value] of Object.entries(values)) {

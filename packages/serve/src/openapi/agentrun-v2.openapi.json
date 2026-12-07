@@ -20,7 +20,7 @@
   "servers": [
     {
       "url": "https://api.agentrun.ai/v2",
-      "description": "Hosted. Keys `ar_live_...`, or a console OAuth token."
+      "description": "Hosted: an AgentRun API key, whose prefix depends on the deployment, or a console OAuth token."
     },
     {
       "url": "http://127.0.0.1:7340/v2",
@@ -951,7 +951,7 @@
           "runs"
         ],
         "summary": "End the current turn",
-        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n",
+        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA TUI pane's run (`agentrun claude`, `codex`, `pi` or `agy`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -1557,7 +1557,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Hosted: an Agentrun API key (`ar_live_` prefix; `parcha-` keys stay valid) or a console OAuth token.\nLocal: the token `agentrun-serve` writes to its data directory, mode 0600.\n"
+        "description": "Hosted: an AgentRun API key (its prefix depends on the deployment) or a console OAuth token.\nLocal: the token `agentrun-serve` writes to its data directory, mode 0600.\n"
       }
     },
     "parameters": {

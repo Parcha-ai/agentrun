@@ -33,12 +33,12 @@ const script = ({ body }) => {
 
 /** A pi run of agent `id` whose learned workflow's one node names `tier`, on a gateway serving `env`'s models: the
  *  gateway's requests, and the run's booked requests (runner.request, with each one's runner.turn). */
-async function tiered(t, id, tier, env) {
+async function tiered(t, id, tier, env, { childRuns } = {}) {
   const gw = await startFauxGateway({ call: script, text: "done" });
   t.after(() => gw.close());
   const price = (model) => PRICES[model].join(",");
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_API_KEY: ["not-a-secret", "gateway"].join("-"), AGENT_MODEL: "gpt-run", AGENT_MODEL_PRICE: price("gpt-run"), ...env(price) }, ["ANTHROPIC_BASE_URL", "OPENROUTER_API_KEY", "AGENT_MODEL_FAST", "AGENT_MODEL_FAST_PRICE", "AGENT_MODEL_STRONG", "AGENT_MODEL_STRONG_PRICE"].filter((name) => !(name in env(price))));
-  const { api, data, store } = await serve(t, { learning: "on", faux: undefined });
+  const { api, data, store } = await serve(t, { learning: "on", faux: undefined, childRuns });
   const flow = answerFlow();
   if (tier) flow.root.steps[0].tier = tier;
   assert.equal((await api("POST", "/agents", agent(id, { learning: true, harness: "pi", instructions: ASK }))).status, 201);
@@ -62,8 +62,8 @@ async function tiered(t, id, tier, env) {
 const near = (a, b) => Math.abs(a - b) < 1e-12;
 
 for (const [tier, model, name] of [["fast", "gpt-fast", "AGENT_MODEL_FAST"], ["strong", "gpt-strong", "AGENT_MODEL_STRONG"]]) {
-  test(`a learned workflow's ${tier} node runs on the agent's ${tier} model (${name}) on the run's one route, booked at that model's own price under the run's cap`, { timeout: 120_000 }, async (t) => {
-    const { sent, booked, view } = await tiered(t, `tier-${tier}`, tier, (price) => ({ [name]: model, [`${name}_PRICE`]: price(model) }));
+  test(`a run in its own process books a learned workflow's ${tier} node at its ${tier} model's price (${name}_PRICE)`, { timeout: 120_000 }, async (t) => {
+    const { sent, booked, view } = await tiered(t, `tier-${tier}`, tier, (price) => ({ [name]: model, [`${name}_PRICE`]: price(model) }), { childRuns: {} });
     assert.deepEqual(sent.filter((one) => one.node).map((one) => one.model), [model], `the node's request asks the gateway for ${model}: ${JSON.stringify(sent)}`);
     assert.ok(sent.filter((one) => !one.node).every((one) => one.model === "gpt-run"), `pi's own requests stay on the run's model: ${JSON.stringify(sent)}`);
     const node = booked.filter((one) => one.host === LEARNED_WORKFLOW_TOOL);

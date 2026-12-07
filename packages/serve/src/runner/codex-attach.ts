@@ -1,0 +1,692 @@
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1, a run started with `pane: "codex"`, pane-loop.ts): a pane's live Codex
+// session, for the person's own Codex TUI to attach to through the server (agent-attach.ts).
+//
+// Three places: the TUI on the person's machine is a client alone; the agent loop is `codex app-server`, headless, on the
+// runner in the pane's jail (pane-jail.ts: its install to read, its home and folder to write, its proxy, bridge and MCP
+// ports to connect to, none of the runner's environment), at the attach pin (ATTACH_CODEX_VERSION, checked against its
+// npm integrity); every command runs in a sandbox, never here. Codex's only execution environment is `codex exec-server --listen stdio` started in the sandbox
+// through its computer client (process.start / write / read), behind a loopback WebSocket that the session's
+// environments.toml names (`include_local = false`).
+//
+// The sandbox is disposable: made when the session first needs one (sharedBox), with the run's folder mounted, and let go
+// once nothing has been asked of it for a while. Codex connects its environment again when it next runs a command, and a
+// new sandbox is made for that. Nothing of the session lives in a sandbox: its threads are in Codex's home on the runner
+// (`home`, which the pane keeps across claims), its files in the run's folder.
+//
+// Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, Codex's policy), admitted
+// and booked by the pane's booking (`hooks`): on the run's ledger and under its cap. The proxy holds the provider's
+// credential; Codex holds only the proxy's key.
+//
+// The session answers on the front's ephemeral port (codex-front.ts) behind a capability token minted here (32 random
+// bytes): handed over sealed under the run's claim (`hand`), checked by the front, held in this process's memory alone.
+// app-server listens on nothing: it speaks on its stdin and stdout (`--listen stdio://`), one connection the front
+// shares among the TUIs it lets in (codex-upstream.ts).
+import { randomBytes } from "node:crypto";
+import { execFile, type ChildProcess } from "node:child_process";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { WebSocketServer, type WebSocket } from "ws";
+import { startUpstream } from "./codex-upstream.js";
+import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
+import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import type { AttachHandover } from "../agent-attach.js";
+import { CODEX_CLI } from "../attach-clis.js";
+import { npmEnv } from "../harness-install.js";
+import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
+import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { activityClock, type ActivityClock } from "./activity-clock.js";
+
+/** Where the session's process works: the sandbox's folder, the run's folder mounted. */
+export const BOX_CWD = "/workspace";
+
+/** How long a sandbox stays with nothing asked of it before the session lets it go. */
+export const BOX_IDLE_MS = 5 * 60_000;
+
+/** The run's model route, as the codex harness would run on it (adapter-run-spec.ts route): the model's id, the provider
+ *  (origin and credential), its price, and whether it bills a ChatGPT plan. */
+export type CodexAttachModel = {
+  readonly model: string;
+  readonly origin: string;
+  readonly credential: () => string | Promise<string>;
+  readonly plan?: boolean;
+  readonly price?: (model: string, usage: { input: number; output: number; cacheRead: number; cacheWrite: number }) => number | null;
+  /** The route's own upstream, for a model it translates onto the wire; absent, the network. */
+  readonly fetch?: typeof fetch;
+  /** The host's headers on every request (a gateway's spend tags). */
+  readonly headers?: Readonly<Record<string, string>>;
+};
+
+/** A sandbox the session uses, made for it: its protocol client, and its release (it is deleted). */
+export type CodexBox = { readonly client: ComputerClient; release(): Promise<void> };
+
+export type CodexAttachOptions = {
+  readonly runId: string;
+  /** A new sandbox, made now, the run's folder mounted at BOX_CWD: asked when the session needs one and has none. `lost`
+   *  is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the next
+   *  need makes a new one (nothing found the loss inside a tool call of the run's, where one is started in its place). */
+  readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
+  /** Codex's home on the runner (CODEX_HOME): its threads under sessions/, kept by the caller. Never removed here. */
+  readonly home: string;
+  /** A private folder of this claim's: app-server's working folder. Removed at the stop. */
+  readonly dir: string;
+  readonly model: CodexAttachModel;
+  /** The pane's booking of each model request. */
+  readonly hooks: ModelProxyHooks;
+  /** Where the session listens: the runner's live bind and host when it is on another host than its server
+   *  (live-reach.ts); loopback otherwise. */
+  readonly live?: { readonly host: string; readonly bind: string };
+  /** The session handed over under the run's claim, and taken back (agent-attach.ts). */
+  readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
+  /** The session's activity clock, shared with the caller's own uses (its model requests). Default: a clock of its own. */
+  readonly clock?: ActivityClock;
+  /** The keys the owner granted the pane's agent (onepassword/pane-secrets.ts): a command Codex or a person runs that asks
+   *  for them with `agentrun-secret` gets them, and every value is cut from what commands print (codex-secrets.ts). None:
+   *  every such command is refused, saying why. */
+  readonly secrets?: PaneSecrets;
+  /** How long a sandbox stays with nothing worked on the clock. Default BOX_IDLE_MS. */
+  readonly boxIdleMs?: number;
+  /** The PATH Codex runs with. */
+  readonly path?: string;
+  /** The run's one redactor: a provider's own words in an error pass through it. */
+  readonly redact?: (text: string) => string;
+  readonly log?: (line: string) => void;
+  /** The run's effort (low, medium, high): the session's reasoning effort, as the TUI shows it. */
+  readonly effort?: string;
+  /** For tests: the Codex binary (else the pinned one, fetched and checked), and the box's (else fetched and checked in the box). */
+  readonly binary?: string;
+  readonly boxBinary?: string;
+  /** For tests: the pane's jail program (else the image's, PANE_JAIL). app-server runs under `<jail> pane ...` wherever
+   *  the jail holds (pane-jail.ts paneIsolation), and without it only for what the host can't give. */
+  readonly jail?: string;
+  /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
+  readonly policy?: (tools: readonly string[]) => ProviderPolicy;
+  /** EXPERIMENTAL: words every thread of the session is given (Codex's developer_instructions): the agent's own
+   *  instructions, then what the pane's claim found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and
+   *  how work leaves it. */
+  readonly instructions?: string;
+  /** EXPERIMENTAL: the agentrun MCP server (pane-mcp.ts) Codex is given as `[mcp_servers.agentrun]`: its URL, and its
+   *  bearer token, handed to app-server in `tokenEnv` (never written to its config). */
+  readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number; /** The agent's own MCP servers the pane serves (PaneMcp.servers), each its own `[mcp_servers.<name>]`, behind the same token. */ readonly servers?: readonly { readonly name: string; readonly url: string }[] };
+};
+
+/** A started session: its stop, and its end of its own (app-server exited when nobody stopped it), with why. */
+/** `stop(end)`: what attached clients are told (codex-front.ts SessionEnd; SESSION_GONE when not said). */
+export type CodexAttach = { stop(end?: SessionEnd): Promise<void>; readonly ended: Promise<string> };
+
+/** The most of app-server's own stderr lines a session puts in the run's log. */
+const LOGGED = 200;
+
+type CallResult<T> = { ok: true; value: T } | { ok: false; error?: unknown };
+async function call<T>(client: ComputerClient, method: string, params: unknown, options?: CallOptions): Promise<T> {
+  const r = (await (client.call as (m: string, p: unknown, o?: CallOptions) => Promise<CallResult<T>>)(method, params, options)) as CallResult<T>;
+  if (!r.ok) throw new Error(`computer ${method}: ${JSON.stringify((r as { error?: unknown }).error ?? null).slice(0, 300)}`);
+  return r.value;
+}
+
+const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+const unb64 = (s: string) => Buffer.from(s ?? "", "base64").toString("utf8");
+const toml = (s: string) => JSON.stringify(s);
+
+/** The Codex an attach session runs, on the runner and in the box: the release people run their own TUI at, so the TUI
+ *  and its session speak one protocol (an older session makes the TUI warn, and a newer TUI's features go missing). Its
+ *  own pin, apart from the codex harness's (the headless agent, tested at its own version): each platform package's npm
+ *  integrity, checked before the tarball is unpacked. */
+export const ATTACH_CODEX_VERSION = "0.172.0";
+export const ATTACH_CODEX_INTEGRITY: Readonly<Record<string, string>> = {
+  "@openai/codex-linux-x64": "sha512-YJq6Wz3PFXV5LZ0OQc3/o+gpM3pLmQ/8n8uM2zF/m0O/8zED+uSPT8Ln1KGRrqR8Q6eon9YdWlhueAunVTZ+eg==",
+  "@openai/codex-linux-arm64": "sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA==",
+  "@openai/codex-darwin-x64": "sha512-hrL9NQwH9E0WqK8Yofqe6fipE1XDSXx/C2fwSOagXdTRcjYXOrfQ9fSCKaKZXr/xm43ATdsRSjGGAn8IJhGmhA==",
+  "@openai/codex-darwin-arm64": "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ==",
+};
+
+/** Where an image carries the pinned Codex ahead of time (an E2B template made for Codex sessions): the platform
+ *  package unpacked under `<BAKED_CODEX>/<version>/`, as the script below unpacks it under its root. */
+export const BAKED_CODEX = "/opt/agentrun-codex";
+
+/** The pinned Codex's platform package: the image's own copy under `baked` when it has this version, else fetched once
+ *  per machine (a box, or the runner) with npm into `root` and checked against the pinned integrity before it is
+ *  unpacked: a tarball that is not the pinned one never runs. Prints the binary's path. A baked copy is the image's,
+ *  checked when the image was built; in a box it can only do what any program there can. */
+export function boxCodexScript(version: string, integrity: Readonly<Record<string, string>>, root = '"$HOME/.agentrun-codex"', baked = JSON.stringify(BAKED_CODEX)): string {
+  const pin = (p: string) => toml(integrity[`@openai/codex-${p}`] ?? "");
+  return [
+    "set -eu",
+    'case "$(uname -s)-$(uname -m)" in',
+    `  Linux-x86_64) T=x86_64-unknown-linux-musl; P=linux-x64; I=${pin("linux-x64")};;`,
+    `  Linux-aarch64|Linux-arm64) T=aarch64-unknown-linux-musl; P=linux-arm64; I=${pin("linux-arm64")};;`,
+    `  Darwin-x86_64) T=x86_64-apple-darwin; P=darwin-x64; I=${pin("darwin-x64")};;`,
+    `  Darwin-arm64) T=aarch64-apple-darwin; P=darwin-arm64; I=${pin("darwin-arm64")};;`,
+    '  *) echo "this machine runs no pinned Codex: $(uname -s) $(uname -m)" >&2; exit 3;;',
+    "esac",
+    `O=${baked}/${version}/package/vendor/$T/bin/codex`,
+    'if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
+    `D=${root}/${version}`,
+    'B="$D/package/vendor/$T/bin/codex"',
+    'if [ ! -x "$B" ]; then',
+    '  mkdir -p "$D" && cd "$D"',
+    `  npm pack --silent --json "@openai/codex@${version}-$P" > pack.json`,
+    '  GOT=$(node -e \'process.stdout.write(JSON.parse(require("fs").readFileSync("pack.json","utf8"))[0].integrity)\')',
+    '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; rm -f ./*.tgz pack.json; exit 4; fi',
+    '  tar -xzf ./*.tgz && rm -f ./*.tgz pack.json',
+    "fi",
+    'printf %s "$B"',
+  ].join("\n");
+}
+
+/** The pinned Codex on the runner, fetched and checked as the box's is, kept under `cache` across sessions. */
+export async function runnerCodex(cache: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    // npm's environment (harness-install.ts npmEnv), never the runner's whole one: the script runs npm, node and tar.
+    execFile("bash", ["-c", boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache))], { timeout: 300_000, maxBuffer: 1 << 20, env: npmEnv(process.env) }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`Codex ${ATTACH_CODEX_VERSION} on the runner: ${String(stderr).trim().slice(-400) || error.message}`));
+      else resolve(String(stdout).trim());
+    });
+  });
+}
+
+async function boxCodex(client: ComputerClient, version: string, integrity: Readonly<Record<string, string>>): Promise<string> {
+  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-lc", boxCodexScript(version, integrity)], timeoutMs: 300_000 });
+  if (r.exitCode !== 0) throw new Error(`Codex ${version} in the box: ${r.timedOut ? "timed out" : unb64(r.stderr).trim().slice(-400)}`);
+  return unb64(r.stdout).trim();
+}
+
+/** A sandbox the session holds now, with its Codex. */
+type Held = { readonly client: ComputerClient; readonly codex: string };
+
+/** The session's sandbox: one at a time, made on the first need and shared by every need until it is let go, once nothing
+ *  has worked on the session's clock for `idleMs`: never while a command or a model turn runs. Each user names what it does when the
+ *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again.
+ *  A need that comes while the last sandbox is being let go waits for that release before a new one is made: both would
+ *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused. */
+export type SharedBox<H = Held> = {
+  get(gone: () => void): Promise<H>;
+  /** Lets the sandbox go. `only`: only while that one is the current one (a loss found on one already let go drops
+   *  nothing). */
+  drop(why: string, only?: H): Promise<void>;
+};
+
+export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox<H> {
+  let current: Promise<H & { release(): Promise<void> }> | undefined;
+  // The current one once it is made.
+  let settled: H | undefined;
+  // The last sandbox's release while it runs: the next make waits for it, whatever it answers.
+  let releasing: Promise<void> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const users = new Set<() => void>();
+  const arm = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (clock.busy() || !current) return;
+    timer = setTimeout(() => void box.drop(`nothing worked for ${Math.round(idleMs / 1000)} s`), idleMs);
+    timer.unref?.();
+  };
+  clock.onWork((working) => {
+    if (!working) return arm();
+    clearTimeout(timer);
+    timer = undefined;
+  });
+  const box: SharedBox<H> = {
+    get(gone) {
+      if (!current) {
+        const before = releasing;
+        const making = before ? before.then(make) : make();
+        current = making;
+        making.then((made) => {
+          if (current === making) settled = made;
+          arm();
+        }, () => {
+          if (current === making) current = undefined;
+        });
+      }
+      users.add(gone);
+      return current;
+    },
+    async drop(why, only) {
+      if (only !== undefined && settled !== only) return;
+      settled = undefined;
+      clearTimeout(timer);
+      timer = undefined;
+      const was = current;
+      current = undefined;
+      for (const gone of [...users]) gone();
+      users.clear();
+      if (!was) return;
+      const made = await was.catch(() => undefined);
+      if (!made) return;
+      log?.(`the sandbox goes (${why})`);
+      const release = made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      releasing = release;
+      await release;
+      if (releasing === release) releasing = undefined;
+    },
+  };
+  return box;
+}
+
+/** A JSON-RPC frame's method and id, as far as it has them. */
+function rpc(frame: string): { method?: unknown; id?: unknown; params?: unknown } {
+  try {
+    const parsed = JSON.parse(frame) as unknown;
+    return parsed !== null && typeof parsed === "object" ? (parsed as { method?: unknown; id?: unknown; params?: unknown }) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** One environment connection of Codex's = one exec-server in the session's sandbox, its stdio relayed line by line to
+ *  WebSocket frames (both sides speak newline-delimited JSON-RPC). The sandbox is busy while a request of Codex's waits
+ *  for its answer. The process is killed when the connection ends, and the connection closed when the sandbox goes.
+ *  A connection that opens by resuming an exec-server session (Codex's reconnect right after the sandbox went) is closed
+ *  at once, no sandbox made: that session went with the sandbox, and Codex connects anew when it next runs a command.
+ *  A command that uses `agentrun-secret` is granted or refused on its way, and what each command prints is cut of the
+ *  pane's keys on its way back (codex-secrets.ts codexRelay). */
+export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => Promise<void>>, opts: { readonly log?: (line: string) => void; readonly clock: ActivityClock; readonly secrets?: PaneSecrets }): void {
+  const { log } = opts;
+  const relay = codexRelay(opts.secrets);
+  // Codex's frames go on in the order they came, each after the one before: a command's keys are read on its way.
+  let inbound = Promise.resolve();
+  let client: ComputerClient | undefined;
+  let id: string | undefined;
+  let closed = false;
+  let started = false;
+  // The frames not yet written: those before the process's start, and those that came while a write was on its way.
+  const queued: string[] = [];
+  let writing = false;
+  // Codex's requests still unanswered, by id.
+  const waiting = new Set<string>();
+  const asked = (frame: string) => {
+    const m = rpc(frame);
+    if (typeof m.method !== "string" || m.id === undefined) return;
+    if (waiting.size === 0) opts.clock.work.start();
+    waiting.add(JSON.stringify(m.id));
+  };
+  const answered = (frame: string) => {
+    const m = rpc(frame);
+    if (m.method !== undefined || m.id === undefined || !waiting.delete(JSON.stringify(m.id)) || waiting.size > 0) return;
+    opts.clock.work.end(Date.now());
+  };
+  const end = async (why: string) => {
+    if (closed) return;
+    closed = true;
+    live.delete(stop);
+    if (waiting.size > 0) {
+      waiting.clear();
+      opts.clock.work.end(Date.now());
+    }
+    if (started) log?.(`codex-attach: the sandbox's exec-server ${id ?? "-"} ends (${why})`);
+    // exec-server ignores TERM in some sandboxes: KILL, at once (its state is Codex's to rebuild on a new connection).
+    if (id && client) await call(client, "process.signal", { id, signal: "KILL" }).catch(() => undefined);
+    if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close();
+  };
+  const stop = () => end("session stopped");
+  live.add(stop);
+  // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the sandbox
+  // (over E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip
+  // each.
+  const flush = async () => {
+    if (writing || !id || !client) return;
+    writing = true;
+    try {
+      while (queued.length && !closed) {
+        const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
+        await call(client, "process.write", { id, data: b64(data) });
+      }
+    } catch (e) {
+      await end(`write: ${(e as Error).message}`);
+    } finally {
+      writing = false;
+    }
+  };
+  const begin = async () => {
+    started = true;
+    try {
+      const made = await box.get(() => void end("the sandbox went"));
+      if (closed) return;
+      client = made.client;
+      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
+      log?.(`codex-attach: the sandbox's exec-server ${id} started`);
+      if (closed) return void (await call(made.client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
+      void flush();
+      let offset = 0;
+      let pending = "";
+      while (!closed) {
+        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(made.client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 });
+        offset = r.nextOffset;
+        if (r.data) {
+          pending += unb64(r.data);
+          let at: number;
+          while ((at = pending.indexOf("\n")) >= 0) {
+            const line = pending.slice(0, at).replace(/\r$/, "");
+            pending = pending.slice(at + 1);
+            if (!line.trim()) continue;
+            answered(line);
+            if (ws.readyState === ws.OPEN) ws.send(relay.outbound(line));
+          }
+        }
+        if (r.exited) return void (await end("exec-server exited"));
+      }
+    } catch (e) {
+      await end((e as Error).message);
+    }
+  };
+  ws.on("message", (data) => {
+    const frame = data.toString();
+    if (!started) {
+      const m = rpc(frame);
+      const resuming = m.method === "initialize" && ((m.params as { resumeSessionId?: unknown } | undefined)?.resumeSessionId ?? null) !== null;
+      if (resuming) return void end("a resume of an exec-server that went with its sandbox");
+      void begin();
+    }
+    asked(frame);
+    inbound = inbound.then(async () => {
+      queued.push(await relay.inbound(frame));
+      void flush();
+    });
+  });
+  ws.on("close", () => void end("connection closed"));
+}
+
+/** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
+const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
+
+/** Codex 0.172's features that would run, install or reach something where app-server runs (the runner), each off in the
+ *  session's config. A TUI may turn a feature off for a thread, never on (codex-front-methods.ts). */
+export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies"];
+
+/** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
+ *  `keyEnv`), and the box as its sandbox and trusted folder. */
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
+  return [
+    // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
+    // stays the proxy's, which sets each request's model to it.
+    `model = ${toml(bareModel(opts.model))}`,
+    ...(opts.effort ? [`model_reasoning_effort = ${toml(opts.effort)}`] : []),
+    'model_provider = "agentrun"',
+    // The box is the sandbox: Codex's own would only fight it, and no command runs here.
+    'approval_policy = "never"',
+    'sandbox_mode = "danger-full-access"',
+    'web_search = "disabled"',
+    "check_for_update_on_startup = false",
+    // app-server runs on the runner: nothing of it may run a program there. No notify command (the front refuses a
+    // TUI's), and no feature that runs or installs one where it runs: hooks, plugins, apps, a browser or the computer, a
+    // daemon, dependency installs.
+    "notify = []",
+    ...(opts.instructions ? [`developer_instructions = ${toml(opts.instructions)}`] : []),
+    "",
+    "[features]",
+    ...RUNNER_FEATURES_OFF.map((feature) => `${feature} = false`),
+    "",
+    "[analytics]",
+    "enabled = false",
+    "",
+    // No sub-agents: the policy offers none of the collaboration tools (attachPolicy), and Codex sends a model its catalog
+    // marks V2 (luna, sol) a developer message saying it can spawn them unless agents are off. As the headless harness's
+    // config (run-adapters-codex config.ts) sets it.
+    "[agents]",
+    "enabled = false",
+    "max_depth = 0",
+    "",
+    "[model_providers.agentrun]",
+    'name = "AgentRun model proxy"',
+    `base_url = ${toml(`${opts.proxyUrl}/v1`)}`,
+    `env_key = ${toml(opts.keyEnv)}`,
+    'wire_api = "responses"',
+    "supports_websockets = false",
+    "",
+    `[projects.${toml(BOX_CWD)}]`,
+    'trust_level = "trusted"',
+    "",
+    // Streamable HTTP, its bearer token read from the environment app-server is started with (bearer_token_env_var).
+    // The agent's own servers the pane serves, each under its name, on the same token.
+    ...(opts.mcp
+      ? [opts.mcp, ...(opts.mcp.servers ?? [])].flatMap((server) => [`[mcp_servers.${toml(server.name)}]`, `url = ${toml(server.url)}`, `bearer_token_env_var = ${toml(opts.mcp!.tokenEnv)}`, "startup_timeout_sec = 30", `tool_timeout_sec = ${opts.mcp!.toolTimeoutSec ?? 600}`, ""])
+      : []),
+  ].join("\n");
+}
+
+/** The function and custom tools a Responses request offers, by name, its built-in families' (a namespace's) among them:
+ *  the session's own tools are Codex's built-ins, every one run in the box, so each it offers is admitted. */
+export function offeredToolNames(body: unknown): string[] {
+  const names: string[] = [];
+  const walk = (tools: unknown) => {
+    if (!Array.isArray(tools)) return;
+    for (const tool of tools) {
+      if (typeof tool !== "object" || tool === null) continue;
+      const t = tool as { type?: unknown; name?: unknown; tools?: unknown };
+      if (t.type === "namespace") walk(t.tools);
+      else if ((t.type === "function" || t.type === "custom") && typeof t.name === "string") names.push(t.name);
+    }
+  };
+  walk((body as { tools?: unknown } | null)?.tools);
+  return names;
+}
+
+/** What the TUI's Codex sends that its harness's never does, dropped before Codex's policy reads the body: `service_tier`
+ *  (an interactive client's choice of a provider's tier, which prices a request apart from the run's price: the request
+ *  goes at the default tier its price is for). */
+const CLIENT_DROPPED = ["service_tier"];
+
+/** Codex's policy (the codex harness's), admitting the tools each request offers: one policy for the session's fixed
+ *  parts, one per request for its tools. The client's own fields (CLIENT_DROPPED) are dropped first. */
+export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy, refused?: (fields: string[], error: unknown) => void): ProviderPolicy {
+  const base = make([]);
+  return {
+    ...base,
+    apply: (body, route, context) => {
+      // A refusal is told the body's field names (never their values): what the TUI's Codex sent that the policy keeps out.
+      const told = (error: unknown) => {
+        refused?.(body !== null && typeof body === "object" ? Object.keys(body).sort() : [], error);
+        throw error;
+      };
+      try {
+        const sent = body !== null && typeof body === "object" && !Array.isArray(body) ? Object.fromEntries(Object.entries(body).filter(([key]) => !CLIENT_DROPPED.includes(key))) : body;
+        const out = make(offeredToolNames(sent)).apply(sent, route, context);
+        return out instanceof Promise ? out.catch(told) : out;
+      } catch (error) {
+        return told(error);
+      }
+    },
+  };
+}
+
+/** Starts the pane's Codex session: the bridge, the run's model proxy, app-server behind its token over `home`, the front,
+ *  then the hand-over. No sandbox is made until the session needs one. A failure at any step leaves nothing running and
+ *  throws. */
+/** How long a stopped app-server has, after the end of its input, before its jail is sent SIGTERM; then SIGKILL. */
+const STOP_DRAIN_MS = 5_000;
+const STOP_KILL_MS = 3_000;
+
+export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
+  const { log } = opts;
+  const codex = await import("@parcha/agentrun-harness-codex");
+  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const version = ATTACH_CODEX_VERSION;
+  const stops: (() => Promise<void>)[] = [];
+  const stopAll = async () => {
+    for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
+  };
+  let stopped: Promise<void> | undefined;
+  let stopping = false;
+  let ending: SessionEnd = SESSION_GONE;
+  const stopOnce = (end?: SessionEnd) => (stopped ??= (async () => {
+    stopping = true;
+    if (end) ending = end;
+    await stopAll();
+    log?.("codex-attach: stopped");
+  })());
+  try {
+    const binary = opts.binary ?? (await runnerCodex(join(homedir(), ".cache", "agentrun", "codex")));
+    log?.(`codex-attach: Codex ${version} on the runner at ${binary}`);
+
+    // The session's sandbox, made when first needed, its Codex found in it, let go on the session's one clock.
+    const clock = opts.clock ?? activityClock();
+    const box = sharedBox(async () => {
+      let self: (Held & { release(): Promise<void> }) | undefined;
+      const made = await opts.makeBox((words) => {
+        if (self) void box.drop(`it was lost: ${words}`, self);
+      });
+      try {
+        const found = opts.boxBinary ?? (await boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY));
+        log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
+        self = { client: made.client, codex: found, release: () => made.release() };
+        return self;
+      } catch (error) {
+        await made.release().catch(() => undefined);
+        throw error;
+      }
+    }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, log && ((line) => log(`codex-attach: ${line}`)));
+    stops.push(() => box.drop("the session stopped"));
+
+    // The bridge: Codex's only environment, on loopback (app-server is this process's child).
+    const connections = new Set<() => Promise<void>>();
+    const bridge = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve, reject) => (bridge.once("listening", resolve), bridge.once("error", reject)));
+    stops.push(async () => {
+      for (const end of [...connections]) await end();
+      await new Promise<void>((resolve) => bridge.close(() => resolve()));
+    });
+    const bridgePort = (bridge.address() as AddressInfo).port;
+    bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { ...(log ? { log } : {}), clock, ...(opts.secrets ? { secrets: opts.secrets } : {}) }));
+
+    // The run's model proxy: the pane's booking admits and books each request.
+    const proxyKey = randomBytes(32).toString("base64url");
+    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
+    const proxy = await startModelProxy(
+      {
+        policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
+        hooks: opts.hooks,
+        model: opts.model.model,
+        origin: opts.model.origin,
+        credential: async () => (await opts.model.credential()) ?? "",
+        ...(opts.model.price ? { price: opts.model.price as never } : {}),
+        ...(opts.model.fetch ? { fetch: opts.model.fetch } : {}),
+        ...(opts.model.headers ? { headers: opts.model.headers } : {}),
+        ...(opts.redact ? { redact: opts.redact } : {}),
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`codex-attach model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+      },
+      proxyKey,
+    );
+    stops.push(() => proxy.close());
+
+    // Codex's home: its config and its environment written fresh at each start (the proxy and the bridge are this
+    // claim's), its threads (sessions/) as the caller left them.
+    const home = opts.home;
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    const keyEnv = "AGENTRUN_SESSION_MODEL_KEY";
+    await writeFile(join(home, "config.toml"), sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl: proxy.url, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) }), { mode: 0o600 });
+    await writeFile(
+      join(home, "environments.toml"),
+      ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, "initialize_timeout_sec = 120", ""].join("\n"),
+      { mode: 0o600 },
+    );
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
+    const token = randomBytes(32).toString("base64url");
+    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+
+    // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
+    // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
+    // logged as pane_isolation): it reads its own install, writes its home and its working folder (its temp folder in
+    // it), and connects to the model proxy, the bridge and the pane's MCP server alone. Where it doesn't, without it.
+    const bind = opts.live?.bind ?? "127.0.0.1";
+    const tmp = join(opts.dir, "tmp");
+    await mkdir(tmp, { recursive: true, mode: 0o700 });
+    const jail = opts.jail ?? PANE_JAIL;
+    const path = opts.path ?? "/usr/bin:/bin";
+    const isolation = await paneIsolation(jail, { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] });
+    log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
+    const app: ChildProcess = spawnPane({
+      program: binary,
+      args: ["app-server", "--listen", "stdio://"],
+      cwd: opts.dir,
+      env: { PATH: path, HOME: home, CODEX_HOME: home, TMPDIR: tmp, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
+      read: [installOf(binary)],
+      write: [home, opts.dir],
+      connect: [portOf(proxy.url), bridgePort, ...(opts.mcp ? [portOf(opts.mcp.url)] : [])],
+    }, isolation, jail);
+    const spawned = new Promise<never>((_resolve, reject) => app.once("error", reject));
+    spawned.catch(() => undefined);
+    // Its stop, as Codex ends itself: the end of its input, on which app-server drains and exits (its status the jail's).
+    // A signal to the jail kills the whole pane at once (pane.go reapPane), so it comes only if that end doesn't: SIGTERM
+    // after STOP_DRAIN_MS, SIGKILL STOP_KILL_MS after that.
+    stops.push(async () => {
+      if (app.exitCode !== null || app.signalCode !== null) return;
+      const gone = new Promise<void>((resolve) => app.once("exit", () => resolve()));
+      app.stdin?.end();
+      const term = setTimeout(() => app.kill("SIGTERM"), STOP_DRAIN_MS);
+      const late = setTimeout(() => app.kill("SIGKILL"), STOP_DRAIN_MS + STOP_KILL_MS);
+      await gone;
+      clearTimeout(term);
+      clearTimeout(late);
+    });
+    // Its stderr is its log, never read as protocol: the last of it says why, when it ends before it answers.
+    let tail = "";
+    app.stderr!.on("data", (d: Buffer) => (tail = (tail + d.toString()).slice(-4000)));
+    const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, ...(log ? { log } : {}) });
+    stops.push(async () => upstream.close());
+    // An end before the answer: its output's end comes before its exit, so the reason waits for the exit (and the last of
+    // its stderr) a moment, and is the jail's refusal when it was one (its probe held, and the start did not).
+    const closed = new Promise<number | null | NodeJS.Signals>((resolve) => app.once("close", (code, signal) => resolve(code ?? signal)));
+    const why = async (fallback: () => Error): Promise<Error> => {
+      const code = await Promise.race([closed, new Promise<undefined>((resolve) => void setTimeout(() => resolve(undefined), 2_000).unref())]);
+      const refused = typeof code === "number" ? jailRefusal(code, tail) : undefined;
+      return refused ? new Error(`the pane's jail refused to start codex app-server: ${refused}`) : fallback();
+    };
+    await new Promise<void>((resolve, reject) => {
+      upstream.ready.then(() => resolve(), (error: unknown) => void why(() => new Error(`${(error as Error).message}: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)).then(reject));
+      spawned.catch(reject);
+      void closed.then((code) => why(() => new Error(`codex app-server exited (${code}): ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)).then(reject));
+      setTimeout(() => reject(new Error(`codex app-server did not answer its initialize in 30 s: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)), 30_000).unref();
+    });
+    const ended = new Promise<string>((resolve) => app.once("exit", (code, signal) => {
+      if (!stopping) resolve(`app-server exited (${code ?? signal})`);
+    }));
+    // Its warnings and errors (RUST_LOG=warn) in the run's log, redacted, at most LOGGED lines: a failure inside the
+    // session (a TUI request it refused) is otherwise said nowhere.
+    let logged = 0;
+    let partial = "";
+    app.stderr!.on("data", (d: Buffer) => {
+      const lines = (partial + d.toString()).split("\n");
+      partial = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim() || logged >= LOGGED) continue;
+        logged += 1;
+        log?.(`codex-attach app-server: ${(opts.redact ?? ((t: string) => t))(line).slice(0, 600)}${logged === LOGGED ? " (no more of its lines are kept)" : ""}`);
+      }
+    });
+
+    // The front: the TUI's methods that app-server is offered (each screened, every other refused), and a person's
+    // `!command`, which it runs in the sandbox.
+    const front = await startCodexFront({
+      upstream,
+      token,
+      bind,
+      model: bareModel(opts.model.model),
+      cwd: BOX_CWD,
+      home,
+      // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.
+      // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
+      // A command that uses `agentrun-secret` is granted or refused, and both streams are cut of the pane's keys.
+      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
+        const { client } = await box.get(() => undefined);
+        const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) }, signal ? { signal } : undefined);
+        return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
+      }, opts.secrets),
+      clock,
+      ...(log ? { log } : {}),
+    });
+    stops.push(() => front.close(ending));
+
+    const handed = await opts.hand.put({ cli: CODEX_CLI, port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
+    if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
+    stops.push(() => opts.hand.drop());
+    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server ${app.pid} on its stdio)`);
+    return { stop: stopOnce, ended };
+  } catch (error) {
+    await stopAll();
+    throw error;
+  }
+}

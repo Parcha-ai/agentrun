@@ -5,7 +5,7 @@ import { BATCH_DURATION, batchRunAt, fixturePages, juryRun, kybRun } from "@/dem
 import type { Agent } from "@/lib/agentForm";
 import type { AgentLearning } from "@/lib/learning";
 import type { Stats } from "@/lib/mission";
-import type { RunGraph } from "@/lib/runGraph";
+import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import type { LearnedItem } from "@/lib/learning";
 import type { Firing, GradeAnswer, GradeBody, LearningAudits, LearningCost, LearningLoop, Promotions, RaiseAnswer, Run, RunLearningRead, TemplateApply, TemplateApplied, TemplateView, RunTrace, RunUsage, TimelineRow, Trigger, TriggerCreate, TriggerInput, TriggerSecret, WorkflowRevisions } from "@/lib/v2";
 import { nextFiring } from "./schedule";
@@ -572,7 +572,7 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
     if (!run.learning) return null;
     const merged = run.learning.state === "merged";
     const graded = h.grade ? { ...h.grade, feedback_status: h.grade.feedback ? (run.learning.state === "reflecting" ? "running" as const : "ended" as const) : null } : undefined;
-    return { ...(graded ? { graded } : {}), run: run.run_id, state: run.learning.state, reason: run.learning.reason, detail: run.learning.detail, at: run.learning.at, seed: hex("learn:1"), seed_failed: null, seed_waited: null, learned_chars: 0, merged: merged ? hex("learn:2") : null, workflows: [], corrections: merged ? 1 : 0, dropped_lines: 0, correction_applies: null, problems: [], compiled: null, draft_errors: [], used: { workflows: h.story.path && h.story.path !== "agent" ? [{ name: LEARNING_WORKFLOW, calls: 1, failed: 0 }] : [] } };
+    return { ...(graded ? { graded } : {}), run: run.run_id, state: run.learning.state, reason: run.learning.reason, detail: run.learning.detail, at: run.learning.at, seed: hex("learn:1"), seed_failed: null, seed_waited: null, learned_chars: 0, merged: merged ? hex("learn:2") : null, workflows: [], corrections: merged ? 1 : 0, dropped_lines: 0, correction_applies: null, problems: [], compiled: null, draft_errors: [], withheld: [], used: { workflows: h.story.path && h.story.path !== "agent" ? [{ name: LEARNING_WORKFLOW, calls: 1, failed: 0 }] : [] } };
   };
 
   // ---- Files ----

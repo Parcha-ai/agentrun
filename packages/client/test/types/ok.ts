@@ -41,6 +41,12 @@ export async function consumer(): Promise<void> {
   const archived: string[] = (await client.agents.list({ archived: true })).agents.map((listed) => listed.agent_id);
   const unpriced: number | undefined = (await client.usage()).unpriced_runs;
   void [warned, instructions, archived, unpriced];
+  // A held computer: start waits by reading, to the computer up; with wait: false, the route's 202.
+  const computer = await client.computers.start({ kind: "sandbox" }, { "Idempotency-Key": "box-1" }, { pollMs: 500 });
+  const held: string = computer.run_status;
+  const pending = await client.computers.start({ kind: "desktop", wait: false });
+  const pendingId: string = pending.id;
+  void [held, pendingId, await client.computers.release(computer.id)];
   try {
     await client.agents.get("notes");
   } catch (error) {

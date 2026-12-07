@@ -51,13 +51,15 @@
 // through the file API as the runner keeps it, its files and `dir/` markers, and its modes and links in sync.json beside
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
-import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage } from "./archil-disk.js";
+import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
 import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
+import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
-import { relativeSegments } from "./paths.js";
-import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { relativeSegments, skipSegments } from "./paths.js";
+import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
+import { archilAnswer, archilSaid } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -66,6 +68,54 @@ import {
 
 /** The most bytes one append call takes. */
 export const APPEND_MAX = 1024 * 1024;
+/** The bytes of each part a synced folder's file is put in where it comes in pieces (syncStore putStream): S3's least
+ *  part is 5 MiB, and two of these are SYNC_WINDOW_BYTES, what a sync grants such a file. */
+const SYNC_PART_BYTES = 8 * 1024 * 1024;
+
+/** `chunks` cut into parts of `size` bytes (the last one shorter), each a buffer of its own, so what is held is one part
+ *  and the chunk it is cut from. */
+class Parts {
+  readonly #iterator: AsyncIterator<Uint8Array>;
+  readonly #size: number;
+  #carry: Uint8Array | undefined;
+  #ended = false;
+
+  constructor(chunks: AsyncIterable<Uint8Array>, size: number) {
+    this.#iterator = chunks[Symbol.asyncIterator]();
+    this.#size = size;
+  }
+
+  async #chunk(): Promise<Uint8Array | undefined> {
+    while (this.#carry === undefined || this.#carry.length === 0) {
+      if (this.#ended) return undefined;
+      const step = await this.#iterator.next();
+      if (step.done) this.#ended = true;
+      else this.#carry = step.value;
+    }
+    return this.#carry;
+  }
+
+  /** The next part, or undefined at the end. */
+  async next(): Promise<Uint8Array | undefined> {
+    let part: Buffer | undefined;
+    let filled = 0;
+    while (filled < this.#size) {
+      const chunk = await this.#chunk();
+      if (chunk === undefined) break;
+      part ??= Buffer.allocUnsafeSlow(this.#size);
+      const n = Math.min(chunk.length, this.#size - filled);
+      part.set(chunk.subarray(0, n), filled);
+      filled += n;
+      this.#carry = chunk.subarray(n);
+    }
+    return part?.subarray(0, filled);
+  }
+
+  /** Whether a part follows. */
+  async more(): Promise<boolean> {
+    return (await this.#chunk()) !== undefined;
+  }
+}
 /** How much longer than its deadline grep waits for the disk's answer before it stops waiting ("time"). */
 const GREP_CALL_GRACE_MS = 2_000;
 
@@ -84,6 +134,11 @@ export type ArchilWorkspaceOptions = {
   readonly region?: string;
   /** The disk token a computer's mount takes, asked for when a mount is made (the claim's, archil-claim.ts). */
   readonly mountToken?: () => string | Promise<string>;
+  /** EXPERIMENTAL. A pane's folder on its workspace disk: a computer's mount has the whole disk read-only at /ws too. */
+  readonly view?: boolean;
+  /** The view's own token, asked for when a mount with the view is made: a read-only disk user's (the claim's
+   *  viewToken, archil-claim.ts), never mountToken's. A view without it is refused. */
+  readonly viewToken?: () => string | Promise<string>;
   /** The run whose files these are and the runner's log: where Archil's own words go when a call fails, the caller
    *  answered in serve's (provider-error-words.ts). Default: the runner's stderr, under no run. */
   readonly tell?: ProviderTell;
@@ -141,8 +196,8 @@ class FolderHeld extends Error {
  *  about the agent's own path, and one too big for a call (413) TOO_LARGE. A folder another client held past the wait
  *  (FolderHeld) says so in serve's words, Archil's status and code in them, and Archil's own message goes to the runner
  *  log. Any other failure, a disk that is not there at Archil (UNAVAILABLE, never a file or folder that is not there, so
- *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (providerFailed), its own on
- *  one runner log line through `tell`. */
+ *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (archil-again.ts archilSaid), and
+ *  all Archil answered (archil-again.ts archilAnswer) on one runner log line through `tell`. */
 function failed(error: unknown, path: string, what: string, tell: ProviderTell): WorkspaceError {
   if (error instanceof WorkspaceError) return error;
   if (error instanceof FolderNotMade) return error.why;
@@ -155,8 +210,11 @@ function failed(error: unknown, path: string, what: string, tell: ProviderTell):
   // Serve's words alone: Archil's own for a 404 add nothing the agent acts on, and name the disk's keys.
   if (status === 404 && !(error instanceof ArchilDiskMissing)) return new WorkspaceError("NOT_FOUND", `${show(path)} is not there (${what})`, at);
   if (status === 413 || (error as { code?: unknown })?.code === "EntityTooLarge") return new WorkspaceError("TOO_LARGE", `${what} ${show(path)}: more than the disk takes in one call`, at);
-  // A disk gone at Archil is the machine gone: its own words say so, and no status does.
-  const said = providerFailed(error instanceof ArchilDiskMissing ? { code: "gone", message: error.message } : error, DISK_AT, tell);
+  // A call Archil never answered is said as one, never as an answer that was an error; one it answered carries its status.
+  const said = archilSaid(error, DISK_AT);
+  // The runner log gets all Archil answered (archil-again.ts archilAnswer): its status, code, request id and body, or
+  // for a call that got no answer the cause under undici's "fetch failed".
+  tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error)}`, tell.secrets));
   const why = asOwnWords(new WorkspaceError("UNAVAILABLE", `${what} ${show(path)}: ${said.words}`, at));
   sortedAs.set(why, said.class);
   return why;
@@ -191,6 +249,8 @@ class ArchilWorkspace implements Workspace {
   readonly #onCleanupFailed: (message: string) => void;
   readonly #region: string | undefined;
   readonly #mountToken: (() => string | Promise<string>) | undefined;
+  readonly #view: boolean;
+  readonly #viewToken: (() => string | Promise<string>) | undefined;
   readonly #tell: ProviderTell;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
@@ -215,6 +275,8 @@ class ArchilWorkspace implements Workspace {
     this.#onCleanupFailed = options.onCleanupFailed ?? ((message) => process.emitWarning(message, "ArchilWorkspaceCleanup"));
     this.#region = options.region;
     this.#mountToken = options.mountToken;
+    this.#view = options.view === true;
+    this.#viewToken = options.viewToken;
     this.#tell = options.tell ?? NO_TELL;
   }
 
@@ -535,15 +597,25 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  /** The root made on the disk when it is not there yet; one already there is not put again, so a computer whose mount
-   *  holds it (Archil's write delegation refuses a put there) never stands in the way. A failure throws, in Archil's words. */
-  async ensureRoot(): Promise<void> {
+  /** The root made on the disk when it is not there yet: true when this call made it. One already there is not put
+   *  again, so a computer whose mount holds it (Archil's write delegation refuses a put there) never stands in the way.
+   *  A root not there is made from the top down: the folder above it is put first (a fresh run has neither, and a put
+   *  under a folder not there is 404 on an Archil that makes no parent, which #put then walks up from), so the root's
+   *  own put lands at once. That first put is only a head start: whatever it meets, the root's put decides. A failure
+   *  throws, in Archil's words. */
+  async ensureRoot(): Promise<boolean> {
     const marker = `${this.#root}/`;
     try {
       for await (const page of this.#pages(this.#root, false)) {
-        if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return;
+        if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return false;
+      }
+      const cut = this.#root.lastIndexOf("/");
+      if (cut > 0) {
+        const above = `${this.#root.slice(0, cut)}/`;
+        await this.#put(above, () => this.#disk.putObject(above, new Uint8Array(0))).catch(() => undefined);
       }
       await this.#put(marker, () => this.#disk.putObject(marker, new Uint8Array(0)));
+      return true;
     } catch (error) {
       throw this.#failed(error, "", "mkdir");
     }
@@ -563,18 +635,19 @@ class ArchilWorkspace implements Workspace {
     const timeMs = options.timeMs ?? GREP_TIME_MS;
     if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
     const from = relativeSegments(options.path ?? "").join("/");
+    const skip = options.skip === undefined ? undefined : skipSegments(options.skip);
     // ONE deadline for all of it, from now: the path's check, the disk's grep, and the size checks' listings. Past it,
     // grep returns what it has (truncated "time"), whatever the disk is still doing.
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), Math.min(timeMs, GREP_TIME_MS) + GREP_CALL_GRACE_MS); });
     try {
-      return await this.#grep(pattern, options, from, max, timeMs, late);
+      return await this.#grep(pattern, options, from, skip, max, timeMs, late);
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async #grep(pattern: string, options: GrepOptions, from: string, max: number, timeMs: number, late: Promise<"late">): Promise<GrepResult> {
+  async #grep(pattern: string, options: GrepOptions, from: string, skip: readonly string[] | undefined, max: number, timeMs: number, late: Promise<"late">): Promise<GrepResult> {
     const kind = await Promise.race([quiet(this.#kind(from)), late]).catch((error: unknown) => { throw this.#failed(error, from, "grep"); });
     if (kind === "late") return { matches: [], truncated: "time" };
     if (kind === undefined) throw new WorkspaceError("NOT_FOUND", `${show(from)} is not there`, { path: from });
@@ -600,6 +673,12 @@ class ArchilWorkspace implements Workspace {
         const regex = globRegex(options.glob);
         only = (path) => regex.test(path);
       }
+    }
+    // The disk's grep takes no folder to skip, and ripgrep's globs never fold names: the skipped folder's matches are
+    // dropped here, from as many as the disk gives (GREP_MAX), before `max` cuts.
+    if (skip !== undefined) {
+      const kept = only;
+      only = (path) => foldedBelow(path.split("/"), skip) === undefined && (kept === undefined || kept(path));
     }
     // The disk's deadline is in whole seconds, at least one.
     const seconds = Math.max(1, Math.ceil(Math.min(timeMs, GREP_TIME_MS) / 1000));
@@ -690,7 +769,8 @@ class ArchilWorkspace implements Workspace {
           await this.#settle(rel, () => this.#disk.deleteObject(refused.key)).catch((error: unknown) => {
             if (error instanceof FolderHeld) throw error;
             // Archil's words for the file it kept go to the runner log; the agent reads how many, and serve's words.
-            const said = providerFailed(error, DISK_AT, this.#tell);
+            const said = archilSaid(error, DISK_AT);
+            this.#tell.log(providerErrorLine(this.#tell.runId, DISK_AT.site, said.class, `remove ${show(refused.key)}: ${archilAnswer(error)}`, this.#tell.secrets));
             throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${errors.length} of ${files.length} files under ${show(rel)} were not removed: ${said.words}`, { path: rel, cause: error }));
           });
         }
@@ -845,22 +925,26 @@ class ArchilWorkspace implements Workspace {
   /** No computer: every background call is REFUSED, cause no-computer. */
   readonly process = noProcesses;
 
-  /** The Archil mount of the root with `token`: refused without a region and a token function. */
-  #mount(token: string): MountSpec {
+  /** The Archil mount of the root with `token` (and the view's `viewToken`): refused without a region and a token
+   *  function, and a view without its own token function. */
+  #mount(token: string, viewToken: string): MountSpec {
     if (this.#region === undefined || this.#mountToken === undefined) throw new WorkspaceError("REFUSED", NOT_IN_A_COMPUTER);
-    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token };
+    if (this.#view && this.#viewToken === undefined) throw new WorkspaceError("REFUSED", "the workspace view mounts with a read-only disk user of its own, and this workspace has none to mint");
+    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token, ...(this.#view ? { view: true, viewToken } : {}) };
   }
 
-  /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token. */
+  /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token; with
+   *  the view, the view's read-only token too. */
   async mountSpec(): Promise<MountSpec> {
-    this.#mount("");
-    return this.#mount(await this.#mountToken!());
+    this.#mount("", "");
+    const token = await this.#mountToken!();
+    return this.#mount(token, this.#view ? await this.#viewToken!() : "");
   }
 
   async attach(computer: AttachableComputer, check: MountCheck): Promise<Workspace> {
     // The computer module's read-back never holds the token, so the mount is compared without one. A synced folder
     // reads back with no source: the runner pushed this folder into it (synced-folder.ts).
-    await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount(""), check);
+    await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount("", ""), check);
     // The computer syncs the mount after each changing call (the attach contract), and a synced folder's client lands
     // the delta here before each answers: nothing more to make durable here.
     return attachedWorkspace(this, computer, { synced: async () => true });
@@ -891,6 +975,63 @@ class ArchilWorkspace implements Workspace {
     };
     return {
       put: (path, body) => wrote(path, "put", (key) => this.#disk.putObject(key, body)),
+      // A file in pieces, SYNC_PART_BYTES held at a time: one part alone is one put; more are a multipart upload, which
+      // puts nothing at the key until it completes, and is aborted where it does not. A try #put makes again (the folders
+      // above the key made after a 404) goes on from the part it stopped at. A failure of `chunks` (the computer's read)
+      // is thrown as it is, never sorted or logged as the disk's. Pieces that come to more or fewer bytes than `size` are
+      // refused before anything is committed, so a stream that ends early never replaces a file with its start.
+      putStream: async (path, size, chunks) => {
+        const parts = new Parts(chunks, SYNC_PART_BYTES);
+        let got = 0;
+        const counted = (part: Uint8Array | undefined): Uint8Array | undefined => {
+          got += part?.length ?? 0;
+          if (part === undefined ? got !== size : got > size) {
+            throw new WorkspaceError("REFUSED", `put ${show(path)}: its pieces came to ${part === undefined ? got : `more than ${size}`} bytes, not the ${size} it was given as; nothing was put`, { path });
+          }
+          return part;
+        };
+        let broke: { error: unknown } | undefined;
+        const source = async <T>(read: () => Promise<T>): Promise<T> => {
+          try {
+            return await read();
+          } catch (error) {
+            broke = { error };
+            throw error;
+          }
+        };
+        let key: string | undefined;
+        let uploadId: string | undefined;
+        const done: UploadedPart[] = [];
+        let pending: Uint8Array | undefined;
+        try {
+          const rel = relativeSegments(path).join("/");
+          const at = this.#key(rel);
+          key = at;
+          pending = counted(await source(() => parts.next()));
+          if (pending === undefined || !(await source(() => parts.more()))) {
+            if (pending !== undefined) counted(undefined);
+            const whole = pending ?? new Uint8Array(0);
+            await this.#put(at, () => this.#disk.putObject(at, whole));
+            return { ok: true, value: undefined };
+          }
+          await this.#put(at, async () => {
+            uploadId ??= await this.#disk.createUpload(at);
+            for (;;) {
+              pending ??= counted(await source(() => parts.next()));
+              if (pending === undefined) break;
+              done.push(await this.#disk.uploadPart(at, uploadId, done.length + 1, pending));
+              pending = undefined;
+            }
+            await this.#disk.completeUpload(at, uploadId, done);
+          });
+          uploadId = undefined;
+          return { ok: true, value: undefined };
+        } catch (error) {
+          if (key !== undefined && uploadId !== undefined) await this.#disk.abortUpload(key, uploadId).catch(() => undefined);
+          if (broke !== undefined) throw broke.error;
+          return refusedAs(this.#failed(error, path, "put"));
+        }
+      },
       mkdir: (path) => wrote(path, "mkdir", (key) => this.#disk.putObject(`${key}/`, new Uint8Array(0))),
       remove: (path, type) => wrote(path, "remove", (key) => this.#disk.deleteObject(type === "dir" ? `${key}/` : key)),
       meta: async (folder) => {
@@ -901,16 +1042,8 @@ class ArchilWorkspace implements Workspace {
           return refusedAs(this.#failed(error, "", "the folder's sync.json: write"));
         }
       },
-      entries: () => this.#syncEntries(),
-      read: async (path, size) => {
-        if (size === 0) return new Uint8Array(0);
-        try {
-          const got = await this.#disk.getRange(this.#key(relativeSegments(path).join("/")), `bytes=0-${size - 1}`);
-          return got.status === 416 ? new Uint8Array(0) : got.body;
-        } catch (error) {
-          throw this.#failed(error, path, "read");
-        }
-      },
+      entries: (onPage) => this.#syncEntries(onPage),
+      read: (path, size) => this.#syncRead(path, size),
       readMeta: async () => {
         let got: { readonly status: number; readonly body: Uint8Array };
         try {
@@ -924,10 +1057,39 @@ class ArchilWorkspace implements Workspace {
     };
   }
 
+  /** The first `size` bytes of file `path`, fewer where it is shorter now, as one ranged read's body streams: each chunk
+   *  handed on as it comes, so what is held is a chunk, never the file, and the file is one request. A read Archil fails
+   *  throws in serve's words. */
+  async *#syncRead(path: string, size: number): AsyncGenerator<Uint8Array> {
+    if (size === 0) return;
+    let key: string;
+    try {
+      key = this.#key(relativeSegments(path).join("/"));
+    } catch (error) {
+      throw this.#failed(error, path, "read");
+    }
+    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`)[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        let step: IteratorResult<Uint8Array>;
+        try {
+          step = await chunks.next();
+        } catch (error) {
+          throw this.#failed(error, path, "read");
+        }
+        if (step.done) return;
+        yield step.value;
+      }
+    } finally {
+      await chunks.return?.();
+    }
+  }
+
   /** Every file and directory under the root, each once, a directory before what is in it. A key the relative-path rule
    *  refuses throws in serve's own words, naming the fix; a listing Archil fails, in serve's words for its class, Archil's
-   *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's. */
-  async *#syncEntries(): AsyncGenerator<StoredEntry> {
+   *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's.
+   *  `onPage`: told each page of the listing read (FolderStore.entries). */
+  async *#syncEntries(onPage?: () => void): AsyncGenerator<StoredEntry> {
     const prefix = `${this.#root}/`;
     const seen = new Set<string>();
     const pages = this.#pages(prefix, true);
@@ -939,6 +1101,7 @@ class ArchilWorkspace implements Workspace {
         throw this.#failed(error, "", "list");
       }
       if (next.done) return;
+      onPage?.();
       const page = next.value;
       for (const [key, size] of [...page.objects.map((object) => [object.key, object.size] as const), ...page.commonPrefixes.map((common) => [common, 0] as const)]) {
         if (!key.startsWith(prefix)) continue;

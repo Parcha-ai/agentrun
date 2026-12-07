@@ -325,15 +325,15 @@ step is never run again; a write a crash cut off mid-call is marked interrupted 
 
 - **Approvals.** Each tool is allowed, asks you first, or is denied. A call that asks waits on the run's page until you
   answer. "Never ask" lets an agent run unattended, and a deny set on the server still holds over it.
-- **Spend caps.** Give a run a cap and it pauses there instead of failing, and tells you the least it needs to go on.
-  A cost AgentRun can't price reads "unknown", never $0.
+- **Spend caps, when you want one.** Give a run a cap and it pauses there instead of failing, and tells you the least it
+  needs to go on. A cost AgentRun can't price reads "unknown", never $0.
 - **Questions.** An agent can stop and ask you, and the run waits until you answer.
 - **One console.** Each run has a live Timeline, its files and, for a browser, a screen you can take over.
 
 ## Templates
 
-Six ready-made agents. Apply one in one screen, make it yours, and measure it with its own eval cases. Each template is
-one folder: the agent's instructions, its skills, its rules and its eval cases. **Templates → Apply** grants nothing
+Seven ready-made agents. Apply one in one screen, make it yours, and measure it with its own eval cases. Each template is
+one folder: the agent's instructions, its skills, its rules and its eval cases, or a workflow the agent runs. **Templates → Apply** grants nothing
 until you tick each MCP tool yourself.
 
 | Template | What it does |
@@ -345,6 +345,7 @@ until you tick each MCP tool yourself.
 | `market-monitor` | Every Monday, a digest of what changed at the companies you watch, each item dated and linked |
 | `inbound-lead` | Researches each lead a webhook sends and scores it 0 to 100 against your ideal customer profile |
 | `release-notes` | Turns the pull requests merged since the last release into release notes, left as a draft issue for a person |
+| `stream-router` | A workflow for a Sandbar Stream voice ring: one Jev decision on each note wakes your assistant (by the name you start the note with), a researcher or a coder, or no agent at all |
 
 `npx @parcha/agentrun template eval DIR` runs a template's eval cases as real runs on a throwaway server and grades
 them. [Template packages](packages/serve/templates/README.md) has the folder format.
@@ -422,8 +423,8 @@ computer:
 
 | Kind | What the agent can do | Providers |
 | --- | --- | --- |
-| `none` | Read and write files in its run folder; no shell (with Archil, commands run on Archil's exec) | none needed |
-| `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy) |
+| `none` | Read and write files in its run folder; no shell (with Archil in an AWS region, `bash` runs on Archil's exec; Archil's GCP region has no exec) | none needed |
+| `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Archil (with Archil on, in an AWS region), Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy) |
 | `desktop` | See a Linux screen, move the mouse, type | Orgo, E2B, Docker (your own image with an X server), and on dial Daytona, Modal, Cloudflare and Fly Machines (the box image's desktop) |
 | `phone` | Tap, swipe, type, open apps and read the screen on Android | phone harness (a rented cloud Android) |
 | `browser` | Browse the web, and hand the controls to you at any point | Browserbase, Kernel |
@@ -442,7 +443,9 @@ has Docker, and no computer otherwise. Remote computers bill through your own ac
   first run (the run waits once while the image is pulled), so they are ready once the keys work. A Modal sandbox starts
   from our public box image, which has it, so it is ready once the keys work too. An E2B sandbox and desktop start from
   our public box template, so they are ready once the keys work as well. Orgo's desktop, a phone and a browser mount
-  nothing and still run.
+  nothing and still run. Archil's own sandbox needs no other account: it runs on the Archil key and region the server
+  already holds (AWS regions only), mounts the run's folder from the agent's disk, and is paused while the run waits for
+  a person (kept up to 10 minutes), then resumed with its processes as they were.
 - **Watching and taking over.** A browser run streams to the run's **Screen** tab through your own server, never
   through a vendor link. Take the controls, then hand them back. The agent can also stop and ask you to take over, for
   a login or a captcha.
@@ -477,7 +480,7 @@ flowchart LR
 ## From the terminal and from code
 
 `npx @parcha/agentrun` is also the server's CLI. Run these in a second terminal while the server is up; the CLI finds
-it and its token by itself. The script makes an agent, starts a run capped at $1, lets the agent ask you a question,
+it and its token by itself. The script makes an agent, starts a run, lets the agent ask you a question,
 answers it, and reads the file the agent wrote. With Docker on, the first run waits for the sandbox image.
 
 ```sh
@@ -489,8 +492,8 @@ cat > agent.json <<'EOF'
 EOF
 npx @parcha/agentrun agents create --body @agent.json
 
-# 2. Start a capped run and wait. It stops to ask you which region (exit code 8: it waits on you).
-npx @parcha/agentrun runs start notes --max-cost-usd 1 --wait \
+# 2. Start a run and wait. It stops to ask you which region (exit code 8: it waits on you).
+npx @parcha/agentrun runs start notes --wait \
   --body '{"input": {"content": "Ask me which region to cover, then write region.md about it."}}' > out.json
 
 # 3. Answer, wait for it to finish, and read what it wrote.
@@ -520,7 +523,7 @@ export AGENTRUN_API_KEY=$(cat ~/.agentrun/.token)
 import { AgentRun } from "@parcha/agentrun-client";
 
 const client = new AgentRun(); // AGENTRUN_BASE_URL and AGENTRUN_API_KEY
-const started = await client.runs.start("notes", { input: { content: "Ask me which region to cover, then write region.md about it." }, max_cost_usd: 1 });
+const started = await client.runs.start("notes", { input: { content: "Ask me which region to cover, then write region.md about it." } });
 let run = await client.runs.wait(started.run_id);
 if (run.pending?.kind === "question") await client.runs.message(run.run_id, { content: "Europe" });
 run = await client.runs.wait(run.run_id);
@@ -682,7 +685,7 @@ The server counts itself anonymously (a random id, its version, its platform): n
 
 ## License and thanks
 
-Apache-2.0. Copyright 2026 Parcha Labs, Inc. Built by [Grep.ai](https://grep.ai).
+Apache-2.0. Copyright 2026 Parcha Labs, Inc. Built by the AgentRun team.
 
 AgentRun builds on [pi](https://github.com/earendil-works/pi) by Earendil Works (MIT), the agent loop and durable
 runtime under it; [Stagehand](https://github.com/browserbase/stagehand) and the

@@ -1,6 +1,6 @@
 // A Mode 2 run whose computer mounts the run's folder from its Archil disk, built through either spec builder over the
-// Archil fake (fixtures/archil-fake.mjs): the computer is an E2B sandbox started by the runner's own computerForClaim on
-// a fake provider, whose create takes the disk's write delegation for the run's folder (the FUSE mount's) and whose
+// Archil fake (fixtures/archil-fake.mjs): the computer is an E2B sandbox claimed by the runner's own computerForClaim on
+// a fake provider and made at the run's first tool call that uses it (firstToolCall), whose create takes the disk's write delegation for the run's folder (the FUSE mount's) and whose
 // release lets it go. Shared by the tests of what the claim and the release write to the folder while the mount holds
 // it (runner-mode2-skills-mount, runner-mode2-teardown-mount).
 import assert from "node:assert/strict";
@@ -20,6 +20,7 @@ const { sealColumn, sealedAt } = await import("../../dist/store/seal.js");
 const { OPENCODE_STANDIN_ENV } = await import("../../dist/adapters.js");
 const { computerForClaim, serverIdOf } = await import("../../dist/workspace/index.js");
 const { putSealedKey } = await import("../../dist/server-keys.js");
+const { bookedIn } = await import("../../dist/paid-calls.js");
 const { FakeArchilDisk } = await import("./archil-fake.mjs");
 const { readBackOf } = await import("./archil-readback.mjs");
 const { fakeComputer } = await import("../workspace-fake-computer.mjs");
@@ -176,4 +177,13 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
 
 /** The disk's puts at or under `key`. */
 export const putsOf = (disk, key) => disk.calls.filter((call) => call.op === "putObject" && (call.key === key || call.key.startsWith(`${key}/`)));
+
+/** The run's sandbox made as its first tool call that uses it makes it: the spec's `read` (of a file the folder need not
+ *  hold) called inside a tool call of the run's. The claim makes none, and filing (web_save, the MCP's files, monid's)
+ *  makes none either. Its answer is not the point. */
+export async function firstToolCall(spec, callId = "toolu_first") {
+  const read = spec.session.tools.find((one) => one.name === "read");
+  assert.ok(read, `the run has read: ${spec.session.tools.map((one) => one.name).join(", ")}`);
+  await bookedIn({ call: callId, pause: async () => {} }, () => read.call({ path: "notes.md" }, { callId, signal: new AbortController().signal })).catch(() => {});
+}
 

@@ -31,6 +31,7 @@ const REVIEWER_PARAMS: Record<string, Declared> = {
 };
 
 const REVIEWER: TemplateView = {
+  workflow: null,
   id: "pr-reviewer", bundled: true, source: null, sha: null, publisher: null,
   name: "pr-reviewer", display_name: "PR reviewer", version: "1.0.0", description: "Reviews a pull request and leaves one review.",
   license: "MIT", author: null, repository: null, output: null, harness: ["claude-agent"], model: { tier: "balanced" }, effort: null, tools: null, tool_policy: null, computer: null, needs: null, computer_here: null, model_tiers_here: { harness: "claude-agent", fast: null, strong: null, note: null }, checkout: null,
@@ -62,7 +63,7 @@ const LEAD_TRIGGERS = [{ trigger_id: "trg_hook", name: "lead-webhook", kind: "we
 
 // A saved MCP server as the list reads it: its name, and the source and toolkit a need is matched on.
 type Saved = { name: string; source: "composio" | "github" | "url"; toolkit: string | null };
-type Fake = { onDelete?: (id: string) => void; apply?: (name: string, body: unknown, key: string) => Promise<unknown>; servers?: Saved[]; serversDown?: { now: boolean }; templates?: TemplateView[]; triggers?: Record<string, unknown>; stallTriggers?: boolean; triggersAfter?: Promise<void>; imported?: (source: string, options: { dryRun?: boolean; trustPublisher?: boolean }) => Promise<unknown>; install?: string; playground?: boolean; marketplace?: () => Promise<MarketplaceList>; templatesDown?: { now: boolean } };
+type Fake = { agent?: (id: string) => unknown; onDelete?: (id: string) => void; apply?: (name: string, body: unknown, key: string) => Promise<unknown>; servers?: Saved[]; serversDown?: { now: boolean }; templates?: TemplateView[]; triggers?: Record<string, unknown>; stallTriggers?: boolean; triggersAfter?: Promise<void>; imported?: (source: string, options: { dryRun?: boolean; trustPublisher?: boolean }) => Promise<unknown>; install?: string; playground?: boolean; marketplace?: () => Promise<MarketplaceList>; templatesDown?: { now: boolean } };
 async function open(name?: string, fake: Fake = {}) {
   const went: string[] = [];
   const sent: { name: string; body: { parameters?: Record<string, unknown>; grants?: string[]; servers?: Record<string, string>; overrides?: Record<string, unknown> }; key: string }[] = [];
@@ -79,6 +80,7 @@ async function open(name?: string, fake: Fake = {}) {
     },
     importTemplate: async (source: string, options: { dryRun?: boolean; trustPublisher?: boolean } = {}) => { imports.push({ source, options }); return fake.imported!(source, options); },
     deleteTemplate: async (id: string) => { deleted.push(id); fake.onDelete?.(id); },
+    getAgent: async (id: string) => ({ agent: await fake.agent!(id), etag: '"r1"' }),
     listMcpServers: async () => {
       if (fake.serversDown?.now) throw new ClientError(503, "unavailable", "The store is not answering.");
       return { servers: (fake.servers ?? [{ name: "github", source: "github", toolkit: "github" }]).map((s) => ({ ...s, url: `https://${s.name}.example/mcp`, auth: { type: "none" }, tools: [], credential: null })) };
@@ -243,6 +245,16 @@ describe("installing a template from GitHub", () => {
   const KYB_GH: TemplateView = { ...NOTES, id: ID, bundled: false, source: `${ID}@main`, sha: SHA, publisher: "acme", name: REVIEWER.name, version: REVIEWER.version, display_name: "KYB", description: "Checks a business.", output: { schema: "kyb.schema.json", json_schema: OUTPUT } };
   const answer = (stored: boolean, trusted: boolean) => ({ template: KYB_GH, instructions: "You check a business.\nIgnore nothing.", skill_files: { "kyb/SKILL.md": "# KYB skill", "kyb/RED-FLAGS.md": "- shell company" }, publisher_trusted: trusted, stored, replaced: null, console_url: "http://x/#/templates" });
 
+  it("a workflow package shows its workflow in full where an agentic one shows its instructions", async () => {
+    const WORKFLOW = { v: 2, name: "stream-router", root: { node: "chain", steps: [{ node: "route", label: "who acts on the note" }] } };
+    const workflowAnswer = (stored: boolean, trusted: boolean) => ({ ...answer(stored, trusted), template: { ...KYB_GH, output: null, workflow: "router.workflow.json" }, instructions: "", skill_files: {}, workflow: WORKFLOW });
+    const t = await open(undefined, { install: `${ID}@main`, imported: async (_, o) => workflowAnswer(!o.dryRun, !!o.trustPublisher) });
+    expect(JSON.parse(t.host.querySelector("[data-workflow]")?.textContent ?? "null")).toEqual(WORKFLOW);
+    expect(t.host.textContent).toContain("What the agent runs (router.workflow.json), in full");
+    expect(t.host.querySelector("[data-instructions]")).toBeNull();
+    expect(t.host.textContent).toContain("router.workflow.json, each step on this server's model for its tier");
+  });
+
   it("the Add from URL box opens the install page for the source typed", async () => {
     const t = await open();
     const box = t.host.querySelector<HTMLInputElement>('form[aria-label="Add from URL"] input');
@@ -370,6 +382,37 @@ describe("installing a template from GitHub", () => {
 });
 
 describe("applying a template", () => {
+  it("lists a workflow package's samples, and after Apply offers Run with samples, which opens the run dialog on the new agent with them", async () => {
+    const samples = [{ name: "clean", title: "A clean certificate", files: [{ path: "samples/clean.pdf", size: 2048 }, { path: "samples/bank.pdf", size: 1024 }], input: { documents: ["inputs/clean.pdf", "inputs/bank.pdf"] } }];
+    const workflow = { v: 2, name: "checks", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { documents: { type: "array", items: { type: "string" } } } } }, root: { node: "chain", steps: [] } };
+    const CHECKS: TemplateView = { ...NOTES, name: "checks", display_name: "Certificate check", workflow: "checks.workflow.json", harness: null, model: null, samples };
+    const t = await open("checks", { templates: [CHECKS], playground: false, agent: (id) => ({ agent_id: id, revision: "r1", kind: "workflow", definition: { name: "Certificate check", workflow } }) });
+    expect(t.host.querySelector("[data-samples]")?.textContent).toContain("clean: A clean certificate, 2 files, 3.0 KB");
+    await t.click(t.button(/^Apply$/));
+    expect(t.went).toEqual([]);
+    await t.click(t.button(/^Run with samples$/));
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Run Certificate check");
+    expect(picker(document, "Sample")).toBeTruthy();
+  });
+
+  it("reads the agent once for Run with samples: the button waits while it reads, so a closed run dialog never opens again", async () => {
+    const samples = [{ name: "clean", title: "A clean certificate", files: [{ path: "samples/clean.pdf", size: 2048 }], input: { documents: ["inputs/clean.pdf"] } }];
+    const workflow = { v: 2, name: "checks", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { documents: { type: "array", items: { type: "string" } } } } }, root: { node: "chain", steps: [] } };
+    const CHECKS: TemplateView = { ...NOTES, name: "checks", display_name: "Certificate check", workflow: "checks.workflow.json", harness: null, model: null, samples };
+    const reads: (() => void)[] = [];
+    const agent = (id: string) => new Promise((resolve) => { reads.push(() => resolve({ agent_id: id, revision: "r1", kind: "workflow", definition: { name: "Certificate check", workflow } })); });
+    const t = await open("checks", { templates: [CHECKS], playground: false, agent });
+    await t.click(t.button(/^Apply$/));
+    await t.click(t.button(/^Run with samples$/));
+    expect(t.button(/^Run with samples$/)!.disabled).toBe(true);
+    await t.click(t.button(/^Run with samples$/));
+    expect(reads).toHaveLength(1);
+    await act(async () => { reads.splice(0).forEach((go) => go()); });
+    await t.click([...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel")!);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(t.button(/^Run with samples$/)!.disabled).toBe(false);
+  });
+
   it("says before Apply that the github server is not set up, and links to adding it as a GitHub App; set up, it says nothing", async () => {
     const missing = await open("pr-reviewer", { servers: [] });
     const note = missing.host.querySelector('[data-missing-mcp="github"]')!;
@@ -737,7 +780,9 @@ describe("applying a template", () => {
   it("a webhook trigger the apply kept (no webhook_secrets item): the server's warning in its words, and its row links that trigger for its signing secret", async () => {
     const LEAD: TemplateView = { ...REVIEWER, name: "inbound-lead", triggers: [{ name: "lead-webhook", source: { kind: "webhook" } }, { name: "weekly", source: { kind: "schedule" } }] };
     const SAYS = "This webhook trigger's signing secret is not in an apply answer. Open its trigger in the console to get it (Rotate).";
-    const t = await open("inbound-lead", { templates: [LEAD], apply: async () => ({ template: "inbound-lead", version: "1.0.0", agent_id: "lead-1", triggers: LEAD_TRIGGERS,
+    // Read back, it is a webhook whose secret is made here (the standard signature), so its row names Rotate alone.
+    const READ = { id: "trg_hook", name: "lead-webhook", enabled: true, source: { kind: "webhook", signature: "standard" }, target: { kind: "start_run", agent_id: "lead-1", input: { content: "A lead." } } };
+    const t = await open("inbound-lead", { templates: [LEAD], triggers: { trg_hook: READ }, apply: async () => ({ template: "inbound-lead", version: "1.0.0", agent_id: "lead-1", triggers: LEAD_TRIGGERS,
       warnings: [{ field: "triggers.0.secret", reason: "not_allowed", message: SAYS }] }) });
     await t.type(t.host.querySelector('[data-field="parameters.repo"] input'), "acme/web");
     await t.click(t.button(/^Apply/));
@@ -754,6 +799,41 @@ describe("applying a template", () => {
     // No secret is shown here any more.
     expect(made.textContent).not.toContain("You won't see this secret again.");
   });
+
+  it("a Stream webhook the apply made (its secret Stream's, so no webhook_secrets item): its row says Set secret and shows the hook URL the server serves, never Rotate", async () => {
+    const RING: TemplateView = { ...REVIEWER, name: "stream-router", triggers: [{ name: "stream-ring", source: { kind: "webhook" } }] };
+    const PUBLIC = "https://agents.example.test/v2/hooks/trg_ring";
+    const SAYS = "Stream makes this trigger's secret: give it on the trigger's page (Set secret).";
+    const READ = { id: "trg_ring", name: "stream-ring", enabled: true, source: { kind: "webhook", signature: "stream" }, hook_url: PUBLIC, target: { kind: "start_run", agent_id: "router-1", input: { content: "A note." } } };
+    const t = await open("stream-router", { templates: [RING], triggers: { trg_ring: READ }, apply: async () => ({ template: "stream-router", version: "0.1.0", agent_id: "router-1",
+      triggers: [{ trigger_id: "trg_ring", name: "stream-ring", kind: "webhook", enabled: true }], warnings: [{ field: "triggers.0.secret", reason: "not_set_up_here", message: SAYS }] }) });
+    await t.type(t.host.querySelector('[data-field="parameters.repo"] input'), "acme/web");
+    await t.click(t.button(/^Apply/));
+    const row = t.host.querySelector('section[aria-label="Applied"] ul[aria-label="Triggers"] li[data-trigger="trg_ring"]')!;
+    expect(row.textContent).toContain("Open it to give it Stream's secret (Set secret)");
+    expect(row.textContent).not.toContain("Rotate");
+    expect(row.textContent).toContain(PUBLIC);
+    expect([...row.querySelectorAll("button")].some((b) => /Copy URL/.test(b.getAttribute("aria-label") ?? b.textContent ?? ""))).toBe(true);
+  });
+
+  // Until a kept webhook is read back, its signature is unknown: its row may not send a Stream webhook to Rotate, which
+  // refuses it, so it names both ways. A read that fails stays so; one that hangs is so until it answers.
+  for (const [read, fake] of [["fails", {}], ["hangs", { stallTriggers: true }]] as const) {
+    it(`a kept webhook whose read-back ${read}: its row names Set secret for a Stream webhook and Rotate for another, never Rotate alone`, async () => {
+      const RING: TemplateView = { ...REVIEWER, name: "stream-router", triggers: [{ name: "stream-ring", source: { kind: "webhook" } }] };
+      const SAYS = "Stream makes this trigger's secret: give it on the trigger's page (Set secret).";
+      const t = await open("stream-router", { ...fake, templates: [RING], apply: async () => ({ template: "stream-router", version: "0.1.0", agent_id: "router-1",
+        triggers: [{ trigger_id: "trg_ring", name: "stream-ring", kind: "webhook", enabled: true }], warnings: [{ field: "triggers.0.secret", reason: "not_set_up_here", message: SAYS }] }) });
+      await t.type(t.host.querySelector('[data-field="parameters.repo"] input'), "acme/web");
+      await t.click(t.button(/^Apply/));
+      const row = t.host.querySelector('section[aria-label="Applied"] ul[aria-label="Triggers"] li[data-trigger="trg_ring"]')!;
+      expect(row.textContent).toContain("Open it for its secret: Set secret for a Stream webhook, Rotate for another");
+      expect(row.textContent).not.toContain("to get its signing secret (Rotate)");
+      expect(row.textContent).not.toContain("to give it Stream's secret (Set secret)");
+      // The trigger is still linked, so its page (which knows its signature) is a click away.
+      expect([...row.querySelectorAll('a[href="#/triggers/trg_ring"]')].map((a) => a.textContent)).toEqual(["stream-ring"]);
+    });
+  }
 
   const LEAD_T: TemplateView = { ...REVIEWER, name: "inbound-lead", triggers: [{ name: "lead-webhook", source: { kind: "webhook" } }, { name: "weekly", source: { kind: "schedule" } }] };
   const META = { name: "trigger:trg_hook", set: true, source: "console" as const, changed_at: "2026-11-10T08:00:00Z" };
@@ -1079,7 +1159,7 @@ describe("applying a template", () => {
   });
 });
 
-describe("the Templates page's marketplace (GRE-4834)", () => {
+describe("the Templates page's marketplace", () => {
   const section = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-marketplace]");
 
   it("lists the marketplace's templates that are not here after this server's own: one with its source installs through the install page, one with none from its marketplace page", async () => {

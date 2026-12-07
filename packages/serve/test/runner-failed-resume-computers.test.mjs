@@ -1,5 +1,6 @@
-// A run whose runner was lost mid-run, taken over by a later claim that ends before its computer starts (that claim never
-// reaches its release of the earlier claims' computers: computer-for-claim.ts releaseOlderClaims): by the time the runner
+// A run whose runner was lost mid-run, taken over by a later claim that ends before its computer starts (a sandbox's claim
+// lets the earlier claims' computers go at the claim, computer-for-claim.ts releaseOlderClaims, and starts its own at the
+// run's first tool call that uses it; where that release fails, it is the run's end's): by the time the runner
 // says the run ended, no computer of any of its claims is left running (workspace/run-end-computers.ts, through the
 // runner's runEnded). Each way such a claim ends: its image fails, its computer is refused here, a person cancels it
 // while it waits on its computer, it is refused before any loop (a harness this runner does not run), and it is lost
@@ -34,6 +35,8 @@ const SEAL_KEY = Buffer.alloc(32, 7);
 /** A lease short enough that a killed runner's claim runs out within the test. */
 const TIMING = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 800, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 after(closeOpenSessions);
+/** A model turn that runs a bash through codemode: the run's first tool call that uses its sandbox, which makes it. */
+const BASH = { call: "codemode", args: { script: "return await tools.bash({ command: 'true' });" } };
 
 const until = async (done, what, ms = 60_000) => {
   const end = Date.now() + ms;
@@ -57,6 +60,12 @@ function sandboxes() {
   const hung = { releases: false };
   let waiting = () => {};
   const waits = new Promise((resolve) => (waiting = resolve));
+  /** The image waits still open: a killed runner's claim never ends its own (its start, at a tool call of the run's,
+   *  waits on as the claim's tool call), so the test's end ends them. */
+  const open = [];
+  const unblock = () => {
+    for (const end of open.splice(0)) end();
+  };
   const provider = (prepare = "ok") => ({
     id: "docker",
     version: "0",
@@ -66,7 +75,7 @@ function sandboxes() {
       if (prepare === "fail") return { ok: false, error: { code: "unavailable", message: "the image could not be had" } };
       if (prepare === "wait") {
         waiting();
-        await new Promise((resolve) => (signal?.aborted ? resolve() : signal?.addEventListener("abort", resolve, { once: true })));
+        await new Promise((resolve) => (open.push(resolve), signal?.aborted ? resolve() : signal?.addEventListener("abort", resolve, { once: true })));
         return { ok: false, error: { code: "aborted", message: "the image wait was cut" } };
       }
       return { ok: true, value: "agentrun/computer:prepared" };
@@ -100,7 +109,7 @@ function sandboxes() {
   });
   /** The run's sandboxes still held, as "<id>@<epoch>". */
   const left = () => [...held.values()].filter((one) => one.labels["agentrun.run"] === RUN).map((one) => `${one.ref.id}@${one.labels["agentrun.epoch"]}`);
-  return { provider, made, held, left, waits, down, hung };
+  return { provider, made, held, left, waits, down, hung, unblock };
 }
 
 async function opened(t) {
@@ -112,22 +121,26 @@ async function opened(t) {
   const cuts = [];
   t.after(async () => {
     for (const cut of cuts) cut();
+    docker.unblock();
     for (const runner of runners) await runner.close().catch(() => {});
     for (const store of stores.reverse()) await store.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" } } });
+  // Its bash is what makes its sandbox: at the run's first call of it.
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } } });
   const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   const docker = sandboxes();
   const ended = [];
   const logged = [];
-  /** A runner named `name` on its own store connection: its model `fetch`, its provider's image step `prepare`, its
+  /** A runner named `name` on its own store connection: its model `fetch` (by default a bash at each of the run's first
+   *  two turns of the model, so a claim that resumes the run after the first starts its sandbox too, then an answer),
+   *  its provider's image step `prepare`, its
    *  computers' `hostWhy`, and `harness: false` for a runner that runs no pi. Its run's end lets go of the run's
    *  computers (runEndComputers) with the same computers its claims make them with, as the runner process composes it,
    *  bounded at `endMs` when given. */
-  const start = async (name, { fetch = scriptedOrigin([{ say: "done" }]), prepare = "ok", hostWhy, harness = true, endMs } = {}) => {
+  const start = async (name, { fetch = scriptedOrigin([BASH, BASH, { say: "done" }]), prepare = "ok", hostWhy, harness = true, endMs } = {}) => {
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
@@ -145,12 +158,16 @@ async function opened(t) {
     runners.push(runner);
     return runner;
   };
-  /** Runner a takes the run and makes its sandbox (epoch 1); with its model request in flight, it is killed: nothing of
-   *  its claim is stopped or let go, so its sandbox runs on, as a lost runner's does. */
+  /** Runner a takes the run and makes its sandbox (epoch 1) at its first tool call (a bash); with its next model request
+   *  in flight, it is killed: nothing of its claim is stopped or let go, so its sandbox runs on, as a lost runner's does. */
   const lose = async () => {
     let inFlight;
     const asked = new Promise((resolve) => (inFlight = resolve));
-    const hanging = async (_url, init = {}) => {
+    const opening = scriptedOrigin([BASH]);
+    let requests = 0;
+    const hanging = async (url, init = {}) => {
+      requests += 1;
+      if (requests === 1) return opening(url, init);
       inFlight();
       return await new Promise((_resolve, reject) => {
         const cut = () => reject(Object.assign(new Error("the runner is gone"), { name: "AbortError" }));
@@ -181,8 +198,10 @@ test("a resumed claim whose image fails (its computer never started): the lost r
   assert.equal(end.status, "failed");
   assert.deepEqual(run.docker.made.map((one) => one.epoch), ["1"], "the later claim made none");
   assert.deepEqual(end.left, [], "no sandbox of the run is left when its end is said");
-  assert.ok(run.logged.some((line) => line.includes("an earlier claim left on docker, c1")), `said: ${JSON.stringify(run.logged)}`);
-  // Its interval, in the store: opened by runner a's claim, ended by the run's end's delete (computer-intervals.ts).
+  // The resumed claim's sandbox starts at its first tool call, so the claim let the earlier one go before that call's
+  // image failed: the run's end finds none left to say.
+  assert.deepEqual(run.logged, [], "let go at the resumed claim, not left for the run's end");
+  // Its interval, in the store: opened by runner a's claim, ended by the resumed claim's delete (computer-intervals.ts).
   const [interval, ...more] = await run.server.computerIntervals.forRun(RUN);
   assert.deepEqual(more, []);
   assert.deepEqual([interval.provider, interval.providerId, interval.kind, interval.kept], ["docker", "c1", "sandbox", false]);
@@ -227,7 +246,8 @@ test("the resumed claim lost again while it waits on its image, and a third clai
   const second = await run.start("runner-b", { prepare: "wait" });
   await run.docker.waits;
   second.kill();
-  await run.start("runner-c", { prepare: "fail" });
+  // Its bash at whichever of the model's turns the third claim resumes at.
+  await run.start("runner-c", { prepare: "fail", fetch: scriptedOrigin([BASH, BASH, BASH, { say: "done" }]) });
   const end = await run.theEnd();
   assert.equal(end.status, "failed");
   assert.deepEqual(run.docker.made.map((one) => one.epoch), ["1"]);
@@ -250,6 +270,8 @@ test("the Docker that failed the resumed claim still does not answer at the run'
 test("a release that never answers at the run's end (a hung Docker delete takes no signal): the run's end is answered at its bound, said in the log, and the runner says the run ended", { timeout: 120_000 }, async (t) => {
   const run = await opened(t);
   await run.lose();
+  // The resumed claim's list of the run's earlier computers fails, so it lets none go and the run's end has c1 to delete.
+  run.docker.down.lists = 1;
   run.docker.hung.releases = true;
   await run.start("runner-b", { prepare: "fail", endMs: 300 });
   const end = await run.theEnd();
@@ -640,6 +662,7 @@ test("a run whose keep lapsed and that then completed: its end removes the ended
 
 test("a run whose only claim ends it lets its own sandbox go at its end, and the run's end asks the provider nothing more", { timeout: 120_000 }, async (t) => {
   const run = await opened(t);
+  // Its sandbox made at its first tool call (a bash).
   await run.start("runner-a");
   const end = await run.theEnd();
   assert.equal(end.status, "ended");

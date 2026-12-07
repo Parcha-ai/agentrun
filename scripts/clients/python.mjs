@@ -7,6 +7,7 @@
 // gets no method either, and stays in the table.
 // Python has no anonymous object type and no intersection, so an object type with no name of its own is named for where
 // it sits (`CreateAgentBodyDefinition`), and an allOf of objects is one TypedDict holding every part's fields.
+import { offered } from './offered.mjs';
 const JSON_TYPE = /^application\/(?:[\w.+-]+\+)?json$/;
 // Headers the runtime sets itself, as the CLI does.
 const OWN_HEADERS = ['authorization', 'content-type', 'accept'];
@@ -179,7 +180,7 @@ function typesOf() {
 
 /** Each offered operation's method: its group (none for a one-word command), its name, and what the runtime needs. */
 function methodsOf(ops, map, commandOf) {
-  return ops.filter((op) => !op.unsupported && map.omit[op.operationId] === undefined).map((op) => {
+  return ops.filter((op) => offered(op, map)).map((op) => {
     const command = commandOf(op, map);
     const [group, name] = command.length === 1 ? [null, pyName(command[0])] : [pyName(command[0]), pyName(command.slice(1).join('-'))];
     const pathParams = [...op.path.matchAll(/\{([^}]+)\}/g)].map((match) => match[1]);

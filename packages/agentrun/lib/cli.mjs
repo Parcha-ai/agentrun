@@ -9,7 +9,8 @@
 // package folder) is export.mjs's, share (a run's bundle published to a share host with --to, or shown with --dry-run)
 // and share delete are share.mjs's, and deploy (an agent's package sent to another AgentRun, with its lock, rollback and
 // delete) is deploy.mjs's, and race start and race show (one task on 2 to 4 harness and model lanes, as the console's
-// New race form starts one) are race.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
+// New race form starts one) are race.mjs's, and slack bridge (the Slack bridge, agentrun-slack, run against this
+// AgentRun) is slack.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
@@ -20,6 +21,7 @@ import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
 import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
+import { CLI_USER_AGENT } from "./own.mjs";
 import { apiBase, checkedBase, entitlementLine } from "./target.mjs";
 
 export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
@@ -79,7 +81,8 @@ const HELP = () => {
     "device code when the server offers one; agentrun login --to URL (or cloud) signs in with a device code when the",
     "server offers one, else reads the token from stdin; agentrun logout removes it. agentrun login --share URL keeps a",
     "share host's token in its own entry of the same file, which agentrun share --to and share delete alone read.",
-    "Keys and other secrets are set in the console, signed in: the token can't write one, so no command does.",
+    "Keys and other secrets are set in the console, signed in: the token can't write one, so no API command does;",
+    "npx @parcha/agentrun secrets connect 1password is the server's own command on its host, the token on stdin.",
     "Output: the response's JSON on stdout, a file's bytes as they are; an error's on stderr. Exit codes: 0 ok, 1 the",
     "server refused, 2 bad usage (a bad base URL among it), 3 the server cannot be reached, 4 no token, the token was",
     "refused, or the config file, the server's record or its token file was refused, 5 the server does not offer the",
@@ -97,6 +100,9 @@ const helpOf = (entry, flags) => {
   return [`Usage: ${usageOf(entry)}${flags.length ? " [flags]" : ""}`, "", `${entry.summary}${entry.method ? ` (${entry.method} ${entry.path})` : ""}`, ...(flags.length ? ["", ...flags.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`.trimEnd())] : [])].join("\n");
 };
 const defaultType = (types) => (types.includes("application/json") ? "application/json" : types.includes("*/*") ? "application/octet-stream" : types[0]);
+/** The body's type when --body-type is not given. A rawBody operation (a file's write, which also takes JSON for a
+ *  browser) sends --body as its bytes, and JSON only when a field flag builds the body; any other, defaultType. */
+const defaultTypeOf = (entry, fieldsGiven) => (entry.rawBody && !fieldsGiven ? "application/octet-stream" : defaultType(entry.bodyTypes));
 
 /** What a body made of flags alone carries besides them, as help says it. */
 const fillLine = (fill) => `Built from flags alone, the body also has: ${Object.entries(fill).map(([name, value]) => `${name} ${JSON.stringify(value)}`).join(", ")}.`;
@@ -109,7 +115,7 @@ function commandHelp(entry) {
   if (ALL.listing(entry)) flags.push(ALL.help);
   if (entry.hasBody) {
     flags.push([BODY, entry.secretBody ? "the body, from stdin or a file only: it holds a secret" : "the body, inline, from a file or from stdin; flags win over a JSON body's fields"]);
-    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${defaultType(entry.bodyTypes)}); any other than JSON is sent as given`]);
+    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)}); any other than JSON is sent as given`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
   const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
@@ -311,10 +317,11 @@ function secretAt(method, url) {
 function clientOf(target, io) {
   return {
     io,
-    // The caller's headers, by name in any case; the default Accept only when they set none; the token last, always.
+    // Send default headers only when absent and always use the target's token.
     fetch: (path, { method = "GET", headers = {}, body, signal } = {}) => {
       const sent = new Headers(headers);
       if (!sent.has("accept")) sent.set("accept", ACCEPT);
+      if (!sent.has("user-agent")) sent.set("user-agent", CLI_USER_AGENT);
       sent.set("authorization", `Bearer ${target.token}`);
       return fetch(`${target.base}${path}`, { method, signal, headers: sent, ...(body !== undefined ? { body } : {}) });
     },
@@ -623,7 +630,8 @@ async function command(entry, argv, env, io) {
     else if (h.required) throw usageError(`${usageOf(entry)} needs --${flag(h.name)}.`);
   }
   if (entry.secretBody) refuseInline(entry.command.join(" "), values.body);
-  const type = values["body-type"] ?? (entry.hasBody ? defaultType(entry.bodyTypes) : undefined);
+  const fieldsGiven = entry.bodyFlags.some((f) => values[flag(f.name)] !== undefined);
+  const type = values["body-type"] ?? (entry.hasBody ? defaultTypeOf(entry, fieldsGiven) : undefined);
   if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !entry.bodyTypes.includes("*/*")) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
   let body = values.body === undefined ? undefined : await readBody(values.body, io.stdin);
   const fields = entry.bodyFlags.filter((f) => values[flag(f.name)] !== undefined).map((f) => [f.name, coerce(f, values[flag(f.name)])]);
@@ -642,7 +650,9 @@ async function command(entry, argv, env, io) {
     body = withGrants(body, values.grant ?? []);
   }
   if (entry.bodyRequired && body === undefined) throw usageError(`${usageOf(entry)} needs a body: ${BODY}.`);
-  if (values.timeout !== undefined && !values.wait) throw usageError("--timeout goes with --wait.");
+  // --wait as FLAGS adds it (runs start, runs message): a body field of that name (computers start's) is the body's alone.
+  const waits = values.wait === true && FLAGS[entry.operationId]?.options?.wait !== undefined;
+  if (values.timeout !== undefined && !waits) throw usageError("--timeout goes with --wait.");
   const timeout = timeoutOf(values.timeout);
   const search = query.size ? `?${query}` : "";
   const target = targetOf(values, env);
@@ -662,7 +672,7 @@ async function command(entry, argv, env, io) {
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
   if (values.all) return listAll(client, req, entry);
-  if (!values.wait) {
+  if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
     const notice = FLAGS[entry.operationId]?.notice;
@@ -769,7 +779,8 @@ async function local(entry, argv, env, io) {
   const args = positionals.slice(entry.command.length);
   const count = entry.pathParams.length;
   // An entry whose arguments a flag can stand in for (`harness install --recipe FILE`) takes none too; its run checks.
-  if (args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
+  // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
+  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
   const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER };
   return entry.run({ values, args, env, io, cli });
 }

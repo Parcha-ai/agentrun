@@ -466,7 +466,7 @@ else
 fi
 [ -d "$HOME/.agentrun" ] || die "the data directory went with the service"
 
-# On a terminal the installer asks first (GRE-4837), No unless the person says yes; the steps above have no terminal to
+# On a terminal the installer asks first, No unless the person says yes; the steps above have no terminal to
 # ask in, so they install the service, as before.
 question='Keep AgentRun running as a service of this user (it starts again at login)? [y/N]'
 step "on a terminal, piped, Enter: asked, and No runs AgentRun in the background with no service"
