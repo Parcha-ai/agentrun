@@ -95,6 +95,14 @@ test("past a price tier, the cap a cut names for the step asked again prices all
   assert.ok(Math.abs(cut.capCut.again(30_000) - cut.capCut.again(0) - (price(220_000, 65_536) - price(190_000, 65_536))) < 1e-12, "the whole ask priced again at the tier");
   const grown = capCutAgain(cut.capCut, 30_000);
   assert.equal((await tiered(grown.raiseToUsd, { ...asked, inputTokensMax: 220_000, spentUsd: 0.1 + cut.holdUsd })).outputTokensMax, 65_536, `sent whole at $${grown.raiseToUsd}`);
+  // Under agy's share, with the side request's 4,096 output tokens kept back beside it: that reserve too is priced at
+  // the tier the larger input passes, so the step asked again gets the output the figure promised.
+  const share = { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 };
+  const shared = await tiered(1, { ...asked, outputTokensAsked: 65_535, outputTokensLeast: 1_024, outputShare: share });
+  assert.ok(shared.capCut, JSON.stringify(shared));
+  const named = capCutAgain(shared.capCut, 30_000);
+  const again = await tiered(named.raiseToUsd, { ...asked, inputTokensMax: 220_000, outputTokensAsked: 65_535, outputTokensLeast: 1_024, outputShare: share, spentUsd: 0.1 + shared.holdUsd });
+  assert.ok(again.outputTokensMax >= Math.min(2 * shared.outputTokensMax, 65_535), `cut at ${shared.outputTokensMax}, asked again at $${named.raiseToUsd}: ${again.outputTokensMax}`);
 });
 
 test("a request a share sends (agy's) is cut with its step priced again at the larger input, once for each request the share sends together", async () => {

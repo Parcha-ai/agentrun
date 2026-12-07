@@ -242,13 +242,15 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
           ? besideShare !== undefined && shareRaise !== undefined ? besideShare + inFlight + besideUsd + judged.heldUsd + shareRaise + keepBack : undefined
           : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? taken + judged.heldUsd + judged.uncutUsd : undefined;
         // The figure for the step asked again with more input than it had (CapCutAgain): the same, with the step's own part
-        // (shareRaiseUsd's twice its cut; else its whole ask, the rule's uncutUsd) priced at that input, its price's tier
-        // read again.
+        // (shareRaiseUsd's twice its cut, and what it keeps back for a side request where it counted that; else its whole
+        // ask, the rule's uncutUsd) priced at that input, its price's tier read again.
         const again = raiseFrom === undefined ? undefined : (tokens: number): number | undefined => {
           if (!Number.isSafeInteger(tokens) || tokens < 0) return undefined;
           if (shareCut) {
-            const grown = asked.inputTokens === undefined ? undefined : shareRaiseUsd({ ...asked, inputTokens: asked.inputTokens + tokens }, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!);
-            return grown === undefined || shareRaise === undefined ? undefined : raiseFrom - shareRaise + grown;
+            const larger = asked.inputTokens === undefined ? undefined : { ...asked, inputTokens: asked.inputTokens + tokens };
+            const grown = larger === undefined ? undefined : shareRaiseUsd(larger, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!);
+            const beside = larger !== undefined && besideUsd > 0 ? shareBesideUsd(larger, request.outputShare!) : besideUsd;
+            return grown === undefined || shareRaise === undefined ? undefined : raiseFrom - shareRaise - besideUsd + grown + beside;
           }
           const now = priced(sized);
           const more = input === undefined ? undefined : priced({ ...sized, inputTokens: input + tokens });
