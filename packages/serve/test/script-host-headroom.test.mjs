@@ -5,8 +5,8 @@
 // language at its start. Here each language's script runs in the real host, started as script-jail.ts starts it: through
 // the real jail where one is built (AGENTRUN_SCRIPT_JAIL_PATH, CI's runas job), else through a stand-in that sets the
 // same RLIMIT_AS and execs the host. Its VmPeak is read while the script waits on a tool call, and the room left
-// (backstop - peak) must hold one more Worker of this Node's: Monty's pool starts one Worker, and the next one, or a code
-// range of the same order, is what an upgrade adds.
+// (backstop - peak) must hold one more Worker of this Node's, and 1 GiB at the least: Monty's pool starts one Worker, and
+// the next one, or a code range of the same order, is what an upgrade adds.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -18,6 +18,8 @@ const { metaTools } = await import("../dist/runner/meta-tools.js");
 const { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
 
 const GiB = 2 ** 30;
+/** The least room a host's start leaves under its limit, whatever one Worker costs on this Node. */
+const ROOM_MIN = GiB;
 const REAL = process.env[SCRIPT_JAIL_PATH_ENV];
 const was = { mode: process.env[SCRIPT_JAIL_ENV], path: REAL };
 const linuxOnly = process.platform !== "linux" && "a jail is Linux's";
@@ -106,15 +108,16 @@ async function runIn(binary, language) {
 }
 
 for (const language of ["javascript", "python"]) {
-  test(`a ${language} script completes in the script host under the jail's address-space backstop, with room left for one more Worker`, { skip: linuxOnly, timeout: 60_000 }, async (t) => {
+  test(`a ${language} script completes in the script host under the jail's address-space backstop, with room left for one more Worker and 1 GiB at the least`, { skip: linuxOnly, timeout: 60_000 }, async (t) => {
     const limit = backstop();
-    const margin = workerCost();
+    const worker = workerCost();
+    const margin = Math.max(ROOM_MIN, worker);
     const { answer, peaks } = await runIn(REAL ?? standIn(limit), language);
     assert.equal(answer.structured, "done", `the ${language} host did not complete its script under ${gib(limit)}: ${answer.text}`);
     assert.equal(peaks.length, 1, `one ${language} host while the script ran`);
     const headroom = limit - peaks[0];
-    t.diagnostic(`${language} on Node ${process.version} via ${REAL ? "the jail" : "a stand-in"}: VmPeak ${gib(peaks[0])} under ${gib(limit)}, headroom ${gib(headroom)}; one Worker ${gib(margin)}`);
-    assert.ok(headroom >= margin, `${language}: headroom ${gib(headroom)} under the jail's ${gib(limit)} is less than one Worker (${gib(margin)}) on Node ${process.version}`);
+    t.diagnostic(`${language} on Node ${process.version} via ${REAL ? "the jail" : "a stand-in"}: VmPeak ${gib(peaks[0])} under ${gib(limit)}, headroom ${gib(headroom)}; one Worker ${gib(worker)}`);
+    assert.ok(headroom >= margin, `${language}: headroom ${gib(headroom)} under the jail's ${gib(limit)} is less than ${gib(margin)} (one Worker on Node ${process.version}: ${gib(worker)}; 1 GiB at the least)`);
   });
 }
 
