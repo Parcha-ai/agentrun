@@ -1,0 +1,52 @@
+name: fal models weekly
+
+# Says when serve's fal pricing table (packages/serve/src/fal-price.ts) falls behind fal's own model catalog
+# (scripts/fal-freshness.mjs): endpoints it names that fal retires, endpoints fal adds in a family billed by its settings,
+# the image, video and audio models fal added this week, and, where a fal key is a secret here, each named endpoint whose
+# unit or base rate on fal's pricing API is not the one the table decided. Report only: what is listed goes in one issue,
+# opened or rewritten each week and closed once nothing is. A check that fails keeps the issue open.
+on:
+  schedule:
+    - cron: '41 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time: each reads the open issue before it writes, so two at once could both open it.
+concurrency:
+  group: fal-freshness
+  cancel-in-progress: false
+
+jobs:
+  fal-freshness:
+    runs-on: ubuntu-latest
+    # fal's catalog is read with no key, about a page of 100 models a minute (its rate limit).
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      # The table is read from serve's build (fal-price.ts falTable, priceIn).
+      - run: node scripts/build-workspaces.mjs --only @parcha/agentrun-serve
+      # fal's catalog is public: read in a step with no secret, and only the fields the report checks
+      # (readFalCatalog) reach the step that holds the key.
+      - name: Read fal's catalog
+        continue-on-error: true
+        timeout-minutes: 30
+        run: node scripts/fal-freshness.mjs --catalog-out "$RUNNER_TEMP/fal-catalog.json"
+      - name: File what is listed in the one issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAL_KEY: ${{ secrets.MODEL_FRESHNESS_FAL_KEY }}
+        run: node scripts/fal-freshness.mjs --catalog "$RUNNER_TEMP/fal-catalog.json" --issue --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

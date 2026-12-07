@@ -1,0 +1,294 @@
+// Says when serve's fal pricing falls behind fal's own model catalog, in one GitHub issue, every week
+// (.github/workflows/fal-freshness.yml). serve prices a fal job by the table in packages/serve/src/fal-price.ts (falTable):
+// the endpoints whose length or settings set what fal bills, each with the unit and rate it was decided in. Against that
+// table, the report lists:
+// - retired: an endpoint the table names that fal's catalog no longer lists, or lists with a retirement date (and the
+//   replacement it names);
+// - undecided: an endpoint fal's catalog lists in a family fal bills by its settings, where the table decides some of the
+//   family's endpoints and not this one, so a job on it is refused under a cap until its rate is decided;
+// - new on fal: the image, video and audio models fal's catalog dates in the last NEW_DAYS days;
+// - price shape, with FAL_KEY in the environment: each named endpoint whose unit or base rate on fal's pricing API is not
+//   the one the table decided, or that has no price there.
+// It also counts the image, video and audio models fal lists that the table does not name, which serve could offer, and
+// with FAL_KEY how many of those fal prices in a unit serve counts from a job's input alone.
+// Changing the table's prices, units or rates is a money change: this only reports.
+//
+// fal's catalog (api.fal.ai/v1/models) is public, and is read with no key: `--catalog-out` writes what the report needs
+// of it as JSON, in a step with no secret, and the report reads that JSON (`--catalog`), checking that it holds only that
+// (readFalCatalog). Unkeyed reads are rate limited (a 429 names a Retry-After of about a minute): the reader waits as told,
+// within READ_DEADLINE_MS.
+//   node scripts/fal-freshness.mjs                          the report, on stdout, with the catalog read live
+//   node scripts/fal-freshness.mjs --catalog-out <file>     fal's catalog, as JSON, and nothing else
+//   GH_TOKEN=... [FAL_KEY=...] node scripts/fal-freshness.mjs --catalog <file> --issue --run-url <the run's URL>
+// The report reads the table from serve's build, so it needs serve built (packages/serve/dist).
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { isMain } from './is-main.mjs';
+
+export const ISSUE_TITLE = 'fal models: new, retired or repriced against serve\'s table';
+export const FAL_MODELS = 'https://api.fal.ai/v1/models';
+export const FAL_PRICING = 'https://api.fal.ai/v1/models/pricing';
+/** How far back a model fal dates counts as new: a week and a day, so a weekly run misses none. */
+export const NEW_DAYS = 8;
+/** The longest the catalog read may take, waits for the rate limit included. */
+export const READ_DEADLINE_MS = 25 * 60_000;
+/** How many endpoints one pricing request names. */
+export const PRICING_BATCH = 50;
+/** fal's catalog categories of the image, video and audio models the fal tool makes and saves. */
+export const MEDIA = new Set(['text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'video-to-video', 'audio-to-video', 'text-to-audio', 'audio-to-audio', 'video-to-audio', 'text-to-speech', 'speech-to-speech', 'speech-to-text', 'audio-to-text', 'video-to-text']);
+/** How many ids a list shows before it says how many more. */
+const SHOWN = 40;
+/** A fal endpoint id, as serve checks one (fal-gateway-models.ts falModelIdIssue): <owner>/<app>[/<path>]. */
+const ENDPOINT = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)+$/;
+const DATE = /^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$/;
+
+const listed = (ids) => (ids.length <= SHOWN ? ids.map((id) => `\`${id}\``).join(', ') : `${ids.slice(0, SHOWN).map((id) => `\`${id}\``).join(', ')} and ${ids.length - SHOWN} more`);
+const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** What the report needs of one entry of fal's catalog: its id, category, date, retirement date and replacement, and
+ *  whether it is a training endpoint. Undefined for an entry with no endpoint id. */
+export function entryOf(model) {
+  if (!isObject(model) || typeof model.endpoint_id !== 'string' || !ENDPOINT.test(model.endpoint_id)) return undefined;
+  const meta = isObject(model.metadata) ? model.metadata : {};
+  const text = (value, shape) => (typeof value === 'string' && (!shape || shape.test(value)) ? value : undefined);
+  return {
+    id: model.endpoint_id,
+    ...(text(meta.category, /^[a-z0-9-]{1,40}$/) ? { category: meta.category } : {}),
+    ...(text(meta.date, DATE) ? { date: meta.date } : {}),
+    ...(text(model.retires_at, DATE) ? { retires_at: model.retires_at } : {}),
+    ...(text(model.replacement, ENDPOINT) ? { replacement: model.replacement } : {}),
+    ...(meta.kind === 'training' ? { training: true } : {}),
+  };
+}
+
+/** `data` as a catalog `--catalog-out` wrote: `{ read_at, models }`, each model only entryOf's fields. Throws on anything
+ *  else, so the report reads ids and dates, never markup or a field it does not know. */
+export function readFalCatalog(data) {
+  if (!isObject(data) || Object.keys(data).some((key) => key !== 'read_at' && key !== 'models')) throw new Error('the catalog is not { read_at, models }');
+  if (typeof data.read_at !== 'string' || !DATE.test(data.read_at)) throw new Error('the catalog names no read_at time');
+  if (!Array.isArray(data.models) || data.models.length === 0) throw new Error('the catalog lists no models');
+  const fields = { id: ENDPOINT, category: /^[a-z0-9-]{1,40}$/, date: DATE, retires_at: DATE, replacement: ENDPOINT };
+  for (const model of data.models) {
+    if (!isObject(model) || typeof model.id !== 'string') throw new Error('a catalog model has no id');
+    for (const [key, value] of Object.entries(model)) {
+      if (key === 'training' ? value !== true : !(key in fields) || typeof value !== 'string' || !fields[key].test(value)) throw new Error(`catalog model ${JSON.stringify(model.id).slice(0, 200)} has a field the report does not read: ${key}`);
+    }
+  }
+  return { read_at: data.read_at, models: data.models };
+}
+
+/** Waits as a 429 says (Retry-After seconds, else a minute), within `deadline`; false when the wait would pass it. */
+async function waited(response, deadline, now, wait) {
+  const seconds = Number.parseInt(response.headers.get('retry-after') ?? '', 10);
+  const ms = (Number.isFinite(seconds) && seconds >= 0 ? seconds : 60) * 1000 + 1000;
+  if (now() + ms > deadline) return false;
+  await wait(ms);
+  return true;
+}
+
+/** fal's whole catalog, page by page (100 a page, by its cursor), with no key: entryOf each model. */
+export async function readCatalogPages({ fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS } = {}) {
+  const deadline = now() + deadlineMs;
+  const models = [];
+  let cursor;
+  for (let page = 0; page < 1000; page += 1) {
+    const url = `${FAL_MODELS}?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const response = await get(url, { signal: AbortSignal.timeout(30_000) });
+    if (response.status === 429) {
+      if (!(await waited(response, deadline, now, wait))) throw new Error(`fal's catalog stayed rate limited past ${deadlineMs / 60_000} minutes, after ${models.length} models`);
+      page -= 1;
+      continue;
+    }
+    if (!response.ok) throw new Error(`fal's catalog answered ${response.status}, after ${models.length} models`);
+    const body = await response.json();
+    if (!isObject(body) || !Array.isArray(body.models)) throw new Error('fal\'s catalog answered no models list');
+    models.push(...body.models.map(entryOf).filter(Boolean));
+    if (body.has_more !== true) return models;
+    if (typeof body.next_cursor !== 'string' || !body.next_cursor) throw new Error('fal\'s catalog said it has more and named no cursor');
+    cursor = body.next_cursor;
+  }
+  throw new Error('fal\'s catalog ran past 1,000 pages');
+}
+
+/** fal's unit price and unit for each of `ids` on its pricing API, on `key`, PRICING_BATCH a request: a Map of id to
+ *  `{ unit, unitPrice }`, read by serve's own reading of an answer (`priceIn`). An id fal answers no USD price for is not
+ *  in it. */
+export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS } = {}) {
+  const deadline = now() + deadlineMs;
+  const prices = new Map();
+  for (let at = 0; at < ids.length; at += PRICING_BATCH) {
+    const batch = ids.slice(at, at + PRICING_BATCH);
+    let cursor;
+    for (let page = 0; page < 100; page += 1) {
+      const query = new URLSearchParams(batch.map((id) => ['endpoint_id', id]));
+      if (cursor) query.set('cursor', cursor);
+      const response = await get(`${FAL_PRICING}?${query}`, { headers: { authorization: `Key ${key}` }, signal: AbortSignal.timeout(30_000) });
+      if (response.status === 429) {
+        if (!(await waited(response, deadline, now, wait))) throw new Error(`fal's pricing API stayed rate limited past ${deadlineMs / 60_000} minutes`);
+        page -= 1;
+        continue;
+      }
+      if (!response.ok) throw new Error(`fal's pricing API answered ${response.status}`);
+      const body = await response.json();
+      for (const id of batch) {
+        const price = priceIn(body, id);
+        if (price && !prices.has(id)) prices.set(id, price);
+      }
+      if (!isObject(body) || body.has_more !== true || typeof body.next_cursor !== 'string' || !body.next_cursor) break;
+      cursor = body.next_cursor;
+    }
+  }
+  return prices;
+}
+
+/** The table (falTable) against fal's catalog, at `now` (ms):
+ *  - `retired`: named endpoints the catalog does not list (`gone`) or lists with a retirement date;
+ *  - `undecided`: catalog endpoints in a family billed by its settings that the table decides part of, not named;
+ *  - `refusedFamilies`: families the table decides none of, each with how many endpoints the catalog lists in it;
+ *  - `fresh`: image, video and audio models (MEDIA, not training) the catalog dates in the last NEW_DAYS days, not named;
+ *  - `offer`: the image, video and audio models it lists that the table does not name, outside the families billed by
+ *    their settings and not retiring, which serve could offer. */
+export function diffTable(table, models, now) {
+  const named = new Set(table.endpoints.map((entry) => entry.endpoint));
+  const byId = new Map(models.map((model) => [model.id, model]));
+  const familyOf = (id) => table.families.find((family) => id === family || id.startsWith(`${family}/`));
+  const decided = new Set(table.endpoints.map((entry) => familyOf(entry.endpoint)).filter(Boolean));
+  const retired = table.endpoints.flatMap(({ endpoint }) => {
+    const model = byId.get(endpoint);
+    if (!model) return [{ endpoint, gone: true }];
+    return model.retires_at ? [{ endpoint, retires_at: model.retires_at, ...(model.replacement ? { replacement: model.replacement } : {}) }] : [];
+  });
+  const undecided = models.filter((model) => !named.has(model.id) && decided.has(familyOf(model.id))).map((model) => model.id).sort();
+  const refusedFamilies = table.families.filter((family) => !decided.has(family)).map((family) => ({ family, count: models.filter((model) => familyOf(model.id) === family).length }));
+  const media = (model) => !model.training && MEDIA.has(model.category) && !named.has(model.id);
+  const since = new Date(now - NEW_DAYS * 86_400_000).toISOString();
+  const fresh = models.filter((model) => media(model) && model.date && model.date >= since).map((model) => model.id).sort();
+  const offer = models.filter((model) => media(model) && !familyOf(model.id) && !model.retires_at);
+  return { retired, undecided, refusedFamilies, fresh, offer };
+}
+
+/** Each named endpoint whose price on fal's pricing API (`prices`, readPrices) is not the shape the table decided: none
+ *  there (`missing`), a unit it is not priced in here (`unit`), or a rate other than its tiers' base (`rate`). */
+export function priceShape(table, prices) {
+  return table.endpoints.flatMap((entry) => {
+    const price = prices.get(entry.endpoint);
+    if (!price) return [{ endpoint: entry.endpoint, missing: true }];
+    const changes = [];
+    if (entry.units && !entry.units.includes(price.unit)) changes.push(`priced per ${price.unit}, decided per ${entry.units.join(' or ')}`);
+    if (entry.base !== undefined && price.unitPrice !== entry.base) changes.push(`$${price.unitPrice} a unit, its tiers decided against $${entry.base}`);
+    return changes.length ? [{ endpoint: entry.endpoint, changes }] : [];
+  });
+}
+
+/** How many of `offer` fal prices (`prices`) in a unit serve counts from a job's input alone (`countedBefore`). */
+export const pricedOffers = (offer, prices, countedBefore) => offer.filter((model) => countedBefore.includes(prices.get(model.id)?.unit)).length;
+
+/** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
+ *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
+export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced }) {
+  const lines = [];
+  let behind = false, failed = false;
+  lines.push('## fal\'s catalog');
+  if (catalogFailed) {
+    failed = true;
+    lines.push(`fal's catalog could not be read: ${catalogFailed}. Nothing below is checked against it.`);
+  } else {
+    lines.push(`Read ${readAt}. serve's table (packages/serve/src/fal-price.ts) names ${table.endpoints.length} endpoints.`);
+    lines.push('', '### Retired');
+    if (!diff.retired.length) lines.push('fal lists every endpoint the table names, with no retirement date.');
+    for (const one of diff.retired) {
+      behind = true;
+      lines.push(one.gone ? `- \`${one.endpoint}\`: fal's catalog no longer lists it.` : `- \`${one.endpoint}\`: retires ${one.retires_at.slice(0, 10)}${one.replacement ? `; fal names \`${one.replacement}\` in its place` : ''}.`);
+    }
+    lines.push('', '### Undecided in a family billed by its settings');
+    if (!diff.undecided.length) lines.push('The table decides every endpoint fal lists in the families it prices by their settings.');
+    else {
+      behind = true;
+      lines.push(`A job on one is refused under a cap until its rate is decided: ${listed(diff.undecided)}.`);
+    }
+    const whole = diff.refusedFamilies.filter((one) => one.count);
+    if (whole.length) lines.push(`Refused as whole families, by decision: ${whole.map((one) => `\`${one.family}\` (${one.count})`).join(', ')}.`);
+    lines.push('', `### New on fal (dated in the last ${NEW_DAYS} days)`);
+    if (!diff.fresh.length) lines.push('None.');
+    else {
+      behind = true;
+      lines.push(`${diff.fresh.length} image, video or audio models: ${listed(diff.fresh)}.`);
+    }
+  }
+  lines.push('', '## Price shape (fal\'s pricing API)');
+  if (shape.skipped) lines.push(`Not checked (${shape.skipped}).`);
+  else if (shape.failed) { failed = true; lines.push(`The check failed (${shape.failed}).`); }
+  else if (!shape.length) lines.push(`Each of the table's ${table.endpoints.length} endpoints is priced in the unit, and at the base rate, the table decided.`);
+  else {
+    behind = true;
+    for (const one of shape) lines.push(one.missing ? `- \`${one.endpoint}\`: fal's pricing API answers no USD price.` : `- \`${one.endpoint}\`: ${one.changes.join('; ')}.`);
+  }
+  const offerable = catalogFailed ? undefined : diff.offer.length;
+  if (offerable !== undefined) {
+    lines.push('', '## Could offer');
+    lines.push(`fal lists ${offerable} image, video and audio models that the table does not name, outside the families billed by their settings and not retiring.${priced === undefined ? '' : ` fal prices ${priced} of them in a unit serve counts from a job's input alone (images, megapixels, audios or characters), so a capped run can hold them.`}`);
+  }
+  return { behind, failed, text: lines.join('\n'), offerable };
+}
+
+/** What to do with the issue: `{ action: 'open' | 'update' | 'close' | 'none', number?, body? }`. Closed only when every
+ *  configured check succeeded and nothing is listed; a failed check keeps it open, or opens it, with the failure in it. */
+export function issuePlan({ behind, failed = false, text, open, runUrl = '' }) {
+  const head = `The weekly fal model check ([run](${runUrl}))`;
+  if (!behind && !failed) return open === undefined ? { action: 'none' } : { action: 'close', number: open, body: `${head} finds serve's fal table current with fal's catalog.` };
+  const failure = 'Some of its checks failed; each failure is below.';
+  const says = behind
+    ? `finds fal's catalog ahead of serve's fal table (packages/serve/src/fal-price.ts). A change to the table's prices, units or rates is a money change and is reviewed as one.${failed ? ` ${failure} More may be listed once they pass.` : ''}`
+    : `could not finish, so whether serve's fal table is current is not known. ${failure}`;
+  const body = `${head} ${says}\n\n${text}`;
+  return open === undefined ? { action: 'open', body } : { action: 'update', number: open, body };
+}
+
+const argOf = (args, name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+
+if (isMain(import.meta)) {
+  const args = process.argv.slice(2);
+  const out = argOf(args, '--catalog-out');
+  if (out) {
+    const models = await readCatalogPages();
+    writeFileSync(out, `${JSON.stringify({ read_at: new Date().toISOString(), models })}\n`);
+    console.log(`fal's catalog: ${models.length} models, written to ${out}`);
+    process.exit(0);
+  }
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const { falTable, priceIn } = await import(pathToFileURL(join(root, 'packages', 'serve', 'dist', 'fal-price.js')).href);
+  const table = falTable();
+  const given = argOf(args, '--catalog');
+  let catalog, catalogFailed;
+  try {
+    catalog = given ? readFalCatalog(JSON.parse(readFileSync(given, 'utf8'))) : { read_at: new Date().toISOString(), models: await readCatalogPages() };
+  } catch (error) {
+    catalogFailed = error.code === 'ENOENT' ? 'the step that reads it wrote nothing' : error.message;
+  }
+  const diff = catalog && diffTable(table, catalog.models, Date.now());
+  let shape, priced;
+  if (process.env.FAL_KEY) {
+    try {
+      const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id)])];
+      const prices = await readPrices(ids, process.env.FAL_KEY, priceIn);
+      shape = priceShape(table, prices);
+      if (diff) priced = pricedOffers(diff.offer, prices, table.countedBefore);
+    } catch (error) { shape = { failed: error.message }; }
+  }
+  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced });
+  console.log(text);
+  if (args.includes('--issue')) {
+    const runUrl = argOf(args, '--run-url') ?? '';
+    const gh = (...rest) => execFileSync('gh', rest, { encoding: 'utf8' });
+    const found = JSON.parse(gh('issue', 'list', '--state', 'open', '--search', `in:title "${ISSUE_TITLE}"`, '--json', 'number,title', '--limit', '20'))
+      .filter((issue) => issue.title === ISSUE_TITLE).map((issue) => issue.number).sort((a, b) => a - b);
+    const plan = issuePlan({ behind, failed, text, open: found[0], runUrl });
+    if (plan.action === 'open') console.log(gh('issue', 'create', '--title', ISSUE_TITLE, '--body', plan.body).trim());
+    if (plan.action === 'update') gh('issue', 'edit', String(plan.number), '--body', plan.body);
+    if (plan.action === 'close') gh('issue', 'close', String(plan.number), '--comment', plan.body);
+    console.log(`The fal model issue: ${plan.action}${plan.number ? ` #${plan.number}` : ''}`);
+  }
+}
