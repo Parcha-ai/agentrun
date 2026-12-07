@@ -517,13 +517,14 @@ const failed = providerError;
  *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
  *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
  *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
-export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { readonly browser: ClaimBrowser; release(): Promise<void> } {
+export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
   if (lifetime === undefined) throw new TypeError("a run's browser needs lifetimeMs: the claim's spec carries none");
   // A provider of kind browser that declares no session features is opened as one that ends its sessions on a wall clock
   // and takes no option but a viewport.
-  const features = provider.capabilities().browser ?? { timeout: "wall-clock" as const };
+  const capabilities = provider.capabilities();
+  const features = capabilities.browser ?? { timeout: "wall-clock" as const };
   const kept = isBrowserProvider(provider) ? provider.downloads : undefined;
   const open = new Set<string>();
   // A provider whose sessions end on idle time alone (features.timeout "inactivity": Kernel's) sets them no wall clock: a
@@ -555,6 +556,9 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
   // The run and claim epoch its sessions are made under: what a let-go releases the unheld ones of (releaseUnheld).
   const run = spec.labels?.[RUN_LABEL];
   const epoch = spec.labels ? epochOf(spec.labels) : undefined;
+  const createLabels = run !== undefined && epoch?.ok && capabilities.lifetime === "vendor"
+    ? { ...spec.labels, ...runLabels(run, epoch.value, serverId) }
+    : spec.labels;
   const unheld = run !== undefined && epoch?.ok
     ? {
         async releaseUnheld(holds: () => BrowserHolds | Promise<BrowserHolds>, { signal, releasing, released }: UnheldOptions = {}) {
@@ -569,6 +573,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
               run,
               epoch.value,
               async (info) => {
+                if (!runServerMatches(info.labels, serverId)) return true;
                 const tag = info.labels[SESSION_TAG] ?? "";
                 if (creating.has(tag)) {
                   left.push(info.ref.id);
@@ -610,7 +615,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
         creating.set(label, (creating.get(label) ?? 0) + 1);
         // Each open is its own request: a session closed and opened again under one tag is a new one.
         const created = await provider
-          .create({ ...spec, lifetimeMs, labels: { ...spec.labels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) })
+          .create({ ...spec, lifetimeMs, labels: { ...createLabels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) })
           .finally(() => {
             const left = (creating.get(label) ?? 1) - 1;
             if (left > 0) creating.set(label, left);
@@ -629,8 +634,9 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
       async find(tag) {
         const listed = await provider.list({ ...spec.labels, [SESSION_TAG]: labelValue(tag) });
         if (!listed.ok) throw failed(listed.error);
-        for (const one of listed.value) if (one.createdAt instanceof Date) made.set(one.ref.id, one.createdAt.toISOString());
-        return listed.value.map((one) => one.ref.id);
+        const own = listed.value.filter((one) => runServerMatches(one.labels, serverId));
+        for (const one of own) if (one.createdAt instanceof Date) made.set(one.ref.id, one.createdAt.toISOString());
+        return own.map((one) => one.ref.id);
       },
       madeAt: (id) => made.get(id) ?? null,
       async running(id, signal) {
@@ -1854,9 +1860,10 @@ export async function computerForClaim(
       if (kind === "browser") {
         // The run's sessions of a lower claim epoch go first, as a computer's do (the janitor's releaseOlder); the ones it
         // released, by id and when, are the browser's sweptOlder.
-        const swept = await saying(releaseOlderClaims(provider, launch, signal, await cleanupServer(), { entry: entry.id, writes }));
+        const serverId = await cleanupServer();
+        const swept = await saying(releaseOlderClaims(provider, launch, signal, serverId, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
-        const opened = claimBrowser(provider, spec);
+        const opened = claimBrowser(provider, spec, serverId);
         madeBy = entry;
         const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };

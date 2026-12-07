@@ -167,6 +167,8 @@ export interface ComputerCapabilities {
 	kind: ComputerKind;
 	/** Who ends a computer at its deadline: the vendor, or our janitor by label. */
 	lifetime: "vendor" | "janitor";
+	/** Listing for recovery with ownership labels: bulk across runs with an empty filter, or scoped to one run. */
+	listing?: "bulk" | "scoped";
 	/** The network forms it makes: of its descriptor's network (the forms all its configurations make), its own. */
 	network: NetworkForm[];
 	/** With network "allow": what an allowlist may hold and which ports it opens. */

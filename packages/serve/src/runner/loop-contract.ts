@@ -133,6 +133,14 @@ export class PlatformEnded extends Error {
   override name = "PlatformEnded";
 }
 
+/** A run whose process is gone before its loop ended (it exited, or broke its channel), with no end of its own written:
+ *  its loop throws this, in the process's words. The runner ends the run failed in them, unless the runner is closing:
+ *  a machine that stops may signal every process in it, the run's beside its runner's, and then the run is handed back
+ *  for the next claim to resume, as a run its close stopped is (runner.ts). */
+export class RunProcessGone extends Error {
+  override name = "RunProcessGone";
+}
+
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
 export function endedBy(cancel: boolean | undefined): string {
   return cancel ? "cancelled" : "stopped by a person";

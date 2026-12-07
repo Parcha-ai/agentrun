@@ -24,7 +24,7 @@ import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, PlatformEnded, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, PlatformEnded, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun } from "./memory-pressure.js";
@@ -84,6 +84,10 @@ export const runnerCloseBoundMs = (drainMs: number): number => runnerStopBy(0, d
  *  ChatGPT renewal), unless its drain ends first: the least stop grace a shipped target gives (Render's fixed 30 s), less
  *  the 25 s a renewal sent then may take to save its pair (chatgpt-plan.ts RENEWAL_DRAIN_MS), less 1 s. */
 export const RUNNER_RENEWALS_SERVED_MS = 4_000;
+/** How long a run whose process is gone (RunProcessGone) waits for its runner's close to begin before it ends failed. A
+ *  machine that stops may signal the run's process and its runner at once, and the run's death can be heard first: the
+ *  runner's own signal is handled a moment later, and then the run is handed back, not failed. */
+export const RUN_GONE_CLOSE_WAIT_MS = 2_000;
 /** From a runner's close until what it tells at loopsStopping is over, with the default lease, whatever its drain: the
  *  tell comes RUNNER_RENEWALS_SERVED_MS in at the latest, with a whole window from then (the lease less its margin, 25 s).
  *  Every shipped stop grace holds it (runner-beside-flags.test.mjs scans them). */
@@ -597,6 +601,17 @@ export function startRunner(options: RunnerOptions): Runner {
   /** Each run's claims in a row, on this runner, that ended on a read with no room for its answer (ReadsBusy). */
   const busyInARow = new Map<string, number>();
   let closed = false;
+  /** Resolves once close() begins (RUN_GONE_CLOSE_WAIT_MS). */
+  let closeBegan: () => void = () => {};
+  const closeBegins = new Promise<void>((resolve) => (closeBegan = resolve));
+  /** Whether this runner is closing, or begins to within `ms`. */
+  const closingWithin = async (ms: number): Promise<boolean> => {
+    if (closed) return true;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([closeBegins, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+    clearTimeout(timer);
+    return closed && !killed;
+  };
   /** close() is letting its held runs go on to their own ends (drainMs): nothing is claimed, commands still reach them. */
   let draining = false;
   let killed = false;
@@ -1579,6 +1594,18 @@ export function startRunner(options: RunnerOptions): Runner {
           : error instanceof FrameTooLarge
           ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
           : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : "loop-threw", message: message(error) } };
+        // A run whose process is gone while this runner closes, or whose close begins within RUN_GONE_CLOSE_WAIT_MS: the
+        // machine stopping, which may signal every process in it, the run's beside the runner's. Handed back as a run the
+        // close stopped for the shutdown is (cut drain), for the next claim to resume, never failed for the machine's stop.
+        // The loop throws once the process's cleanup is done, and the close may have stopped it for the shutdown
+        // meanwhile (the drain's bound): that stop counts as one. A person's stop or a lost claim never does.
+        const stoppedOtherwise = held.stopping && held.stoppedFor !== "shutdown";
+        if (error instanceof RunProcessGone && !killed && !held.fence.lost && !stoppedOtherwise && (await closingWithin(RUN_GONE_CLOSE_WAIT_MS))) {
+          threw = false;
+          held.stopping = true;
+          held.stoppedFor ??= "shutdown";
+          end = { state: "interrupted" };
+        }
       }
       await finish(held, end, threw);
     })();
@@ -2091,6 +2118,7 @@ export function startRunner(options: RunnerOptions): Runner {
     async close(loopsStopping?: (by: number) => void) {
       if (closed || killed) return;
       closed = true;
+      closeBegan();
       const closedAt = Date.now();
       // What its caller stops when told (a ChatGPT renewal) is served RUNNER_RENEWALS_SERVED_MS at most, or to the drain's
       // end: a renewal sent then is over inside every shipped grace, whatever the drain (the CLI's is 30 s).
