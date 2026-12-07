@@ -1,0 +1,172 @@
+// Every ended run of a learning agent reads a receipt (GET /v2/runs/{id} `learning_receipt`): one line a person reads of
+// what learning did on that run, and the facts it is made of, derived by the server from the run's records alone
+// (learning-receipt.ts), so it is the same on every harness:
+//   - null while the run is not ended, for a run of an agent that does not learn, and for an audit's shadow;
+//   - `off` for an agent whose definition turned learning off, and for one that learns on a server whose learning is off;
+//   - an agent with no learned workflow yet counts toward its compile_after: "N more runs until I write my workflow",
+//     counted over its caller's completed runs up to the run read, so an older run reads the same later;
+//   - a correction kept reads as a count ("Learned 1 correction."), never its words, and a purge leaves none of them;
+//   - a run its learned workflow served reads what it cost against the agent by hand, its audit's shadow on its learning
+//     cost (unknown while the shadow is at work, never $0);
+//   - an agent's own call of a draft not checked yet, of a checked workflow, a hold by audits, and the money rule's stop.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { putLearning } from "./learn-support.mjs";
+import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { schemaProblems } from "./schema-support.mjs";
+import { agent, serve } from "./support.mjs";
+
+const DIGEST = "d".repeat(16);
+const DRAFT = "e".repeat(16);
+const CALLER = "key:receipt-test";
+const learns = (workflows = []) => ({ input: { content: "What is 1 plus 41?" }, title: "t", place: { mode: "runner" }, caller: CALLER, learning: { seed: "a".repeat(40), section: "", ...(workflows.length ? { workflows } : {}) } });
+const PLAIN = { input: { content: "What is 1 plus 41?" }, title: "t", place: { mode: "runner" }, caller: CALLER };
+const dropped = { state: "dropped", reason: "empty", detail: "Nothing new to keep from this run." };
+const merged = (corrections) => ({ state: "merged", reason: null, merged: "b".repeat(40), corrections, detail: "Kept your correction." });
+const call = (caller, digest = DIGEST, usd = 0.04) => ({ workflow: "answer", digest, caller, outcome: "answered", usd });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A server with no runner and agent `source` (its definition's `learning`), each run ended in the store as a runner ends
+ *  it: its cost, its record's metrics, and the learning its end kept (`kept`, a learning_proposals row). */
+async function world(t, learning, options = {}) {
+  const server = await serve(t, { learning: "on", runner: false, ...options });
+  const { api, store, baseUrl } = server;
+  assert.equal((await api("POST", "/agents", agent("source", learning === undefined ? {} : { learning }))).status, 201);
+  const revisionId = (await store.agents.get("source")).currentRevision;
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const end = async (id, { body = learns(), costUsd = 0.04, metrics = { path: "agent" }, kept = dropped, state = "ended" } = {}) => {
+    await store.runs.create({ id, agentId: "source", revisionId }, { body });
+    if (state === "queued") return;
+    const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+    if (state === "running") return;
+    await store.runs.update(claim, { state, costUsd, metrics }, kept ? { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] } : undefined);
+    // Runs are told apart by their start: one millisecond is enough.
+    await sleep(3);
+  };
+  /** Run `id`'s receipt, its read checked against the document. */
+  const receipt = async (id) => {
+    const { status, body } = await api("GET", `/runs/${id}`);
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.deepEqual(schemaProblems(doc, doc.paths["/runs/{run_id}"].get.responses["200"].content["application/json"].schema, body), [], JSON.stringify(body));
+    assert.ok(Object.hasOwn(body, "learning_receipt"), `the run read carries learning_receipt: ${JSON.stringify(Object.keys(body))}`);
+    return body.learning_receipt;
+  };
+  return { ...server, end, receipt };
+}
+
+test("off: an agent whose definition turned learning off reads it, so does one that learns on a server with learning off; an agent that does not learn and a run not ended read none", async (t) => {
+  {
+    const { end, receipt } = await world(t, false);
+    await end("off-1", { body: PLAIN });
+    assert.deepEqual(await receipt("off-1"), { text: "Learning is off for this agent.", items: [{ kind: "off", why: "agent" }] });
+  }
+  {
+    const { end, receipt } = await world(t, true, { learning: "off" });
+    await end("server-off-1", { body: PLAIN });
+    assert.deepEqual(await receipt("server-off-1"), { text: "Learning is off on this server.", items: [{ kind: "off", why: "server" }] });
+  }
+  {
+    const { end, receipt } = await world(t, undefined);
+    await end("plain-1", { body: PLAIN });
+    assert.equal(await receipt("plain-1"), null, "an agent that does not learn has no receipt");
+  }
+  {
+    const { end, receipt } = await world(t, { compile_after: 5 });
+    await end("at-work", { state: "running" });
+    await end("queued", { state: "queued" });
+    assert.equal(await receipt("at-work"), null, "not ended: none yet");
+    assert.equal(await receipt("queued"), null, "not started: none yet");
+  }
+});
+
+test("counting toward the threshold: each completed run of the caller's counts, read as of the run itself; a correction is a count, never its words", async (t) => {
+  const { end, receipt, store } = await world(t, { compile_after: 5 });
+  await end("count-1");
+  await end("count-2");
+  assert.deepEqual(await receipt("count-2"), { text: "3 more runs until I write my workflow.", items: [{ kind: "runs_until", what: "compile", n: 3 }] });
+  // The owner corrected the third run: its line is kept on the agent's learning, its receipt counts it.
+  const words = "Always answer in roman numerals, the receipt-canary way.";
+  await end("count-3", { kept: merged(1) });
+  await putLearning(store, "source", { "corrections.md": `- ${words}\n` }, { runId: "count-3" });
+  const third = await receipt("count-3");
+  assert.deepEqual(third, { text: "Learned 1 correction. 2 more runs until I write my workflow.", items: [{ kind: "corrections_added", count: 1 }, { kind: "runs_until", what: "compile", n: 2 }] });
+  assert.ok(!JSON.stringify(third).includes("roman"), "a correction is counted, never quoted");
+  // A failed run counts toward nothing; the earlier runs read as they did.
+  await end("count-4", { state: "failed" });
+  assert.equal((await receipt("count-4")).text, "2 more runs until I write my workflow.");
+  assert.equal((await receipt("count-1")).text, "4 more runs until I write my workflow.", "the first run still reads its own count");
+});
+
+test("a purged run's words never come back through a receipt: its own read is gone, and a later run's receipt holds none of them", async (t) => {
+  const { api, end, receipt, store } = await world(t, { compile_after: 5 });
+  const words = "Never mention the purge-canary-7c1 project.";
+  await end("taught", { kept: merged(1) });
+  await putLearning(store, "source", { "corrections.md": `- ${words}\n` }, { runId: "taught" });
+  await end("later", { body: { ...learns(), learning: { seed: "a".repeat(40), section: `- ${words}\n` } } });
+  assert.equal((await receipt("taught")).text, "Learned 1 correction. 4 more runs until I write my workflow.");
+  const deleted = await api("DELETE", "/runs/taught");
+  assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
+  assert.equal((await api("GET", "/runs/taught")).status, 410, "the purged run reads gone");
+  const later = await receipt("later");
+  assert.equal(later.text, "4 more runs until I write my workflow.", "the purged run counts no more");
+  assert.ok(!JSON.stringify(later).includes("purge-canary"), JSON.stringify(later));
+});
+
+test("served: a run its workflow answered reads what it cost against the agent by hand, and its learning cost: unknown while its audit's shadow is at work, its shadow's once it ended", async (t) => {
+  const { end, receipt } = await world(t, { audit_every: 1 });
+  await end("by-hand", { costUsd: 0.61 });
+  const served = { path: "workflow", workflow: "answer", workflow_digest: DIGEST, workflow_calls: [call("platform")], first_choice: "served" };
+  await end("served-1", { body: learns(["answer"]), metrics: served, kept: null });
+  // Its shadow is queued: what learning cost the run is not known yet.
+  await end("audit.served-1", { body: { ...PLAIN, audit: { of: "served-1", workflow: "answer", digest: DIGEST } }, state: "queued" });
+  assert.deepEqual(await receipt("served-1"), {
+    text: "Served by my workflow `answer`: $0.04 instead of $0.61 by hand. Learning's cost is not known yet.",
+    items: [{ kind: "workflow_served", workflow: "answer", served_usd: 0.04, by_hand_usd: 0.61 }, { kind: "learning_cost_usd", usd: null }],
+  });
+  assert.equal(await receipt("audit.served-1"), null, "a shadow has no receipt of its own");
+
+  await end("served-2", { body: learns(["answer"]), metrics: served, kept: null });
+  await end("audit.served-2", { body: { ...PLAIN, audit: { of: "served-2", workflow: "answer", digest: DIGEST } }, costUsd: 0.12, metrics: { path: "audit", audit: { of: "served-2", workflow: "answer", digest: DIGEST } }, kept: null });
+  assert.deepEqual(await receipt("served-2"), {
+    text: "Served by my workflow `answer`: $0.04 instead of $0.61 by hand. Learning cost $0.12.",
+    items: [{ kind: "workflow_served", workflow: "answer", served_usd: 0.04, by_hand_usd: 0.61 }, { kind: "learning_cost_usd", usd: 0.12 }],
+  });
+  // Handed back: the agent answered it.
+  await end("handed-1", { body: learns(["answer"]), metrics: { ...served, path: "handed_back", workflow_calls: [{ ...call("platform"), outcome: "handed_back" }] }, kept: null });
+  assert.equal((await receipt("handed-1")).text, "My workflow `answer` handed this run back to me.");
+});
+
+test("the agent's own call: a draft not checked yet says so, a checked one does not; a held workflow says why and whether it recompiles", async (t) => {
+  const { end, receipt, store } = await world(t, { compile_after: 5 });
+  await putPromotions(store, "source", [
+    { workflow: "answer", digest: DIGEST, at: new Date(1_000).toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] } },
+  ]);
+  await end("draft-call", { body: learns(["answer"]), metrics: { path: "workflow", workflow: "answer", workflow_digest: DRAFT, workflow_calls: [call("agent", DRAFT)], first_choice: "not_promoted" }, kept: null });
+  assert.deepEqual(await receipt("draft-call"), { text: "Called my draft workflow `answer` (not checked yet).", items: [{ kind: "workflow_called", workflow: "answer", checked: false }] });
+  await end("checked-call", { body: learns(["answer"]), metrics: { path: "workflow", workflow: "answer", workflow_digest: DIGEST, workflow_calls: [call("agent")], first_choice: "off" }, kept: null });
+  assert.deepEqual(await receipt("checked-call"), { text: "Called my workflow `answer`.", items: [{ kind: "workflow_called", workflow: "answer", checked: true }] });
+
+  // Its audits held it: 3 of the 10 rows read disagreed; one recompile is asked.
+  const disagreement = (n) => ({ run: `audit.r${n}`, served: `r${n}`, input: "", agent: null, draft: null });
+  await putPromotions(store, "source", [
+    { workflow: "answer", digest: DIGEST, at: new Date(1_000).toISOString(), decided: "promote", reason: "checked: promoted" },
+    { workflow: "answer", digest: DIGEST, at: new Date(2_000).toISOString(), decided: "hold", reason: "held: its audits disagreed", audit: { window: 10, disagree: 3, rows: 10, disagreements: [1, 2, 3].map(disagreement) } },
+  ]);
+  await end("held-1", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "held" }, kept: null });
+  assert.deepEqual(await receipt("held-1"), {
+    text: "My workflow `answer` is held: 3 of 10 audits disagreed; recompiling.",
+    items: [{ kind: "workflow_held", workflow: "answer", reason: "audits", recompiling: true, disagreed: 3, of: 10 }],
+  });
+});
+
+test("money rule: a workflow stopped for costing as much as the agent by hand says both sides", async (t) => {
+  const { end, receipt } = await world(t, true);
+  await end("by-hand", { costUsd: 0.61 });
+  const served = { path: "workflow", workflow: "answer", workflow_digest: DIGEST, workflow_calls: [{ ...call("platform"), usd: 0.7 }], first_choice: "served" };
+  for (let n = 1; n <= 10; n++) await end(`served-${n}`, { body: learns(["answer"]), costUsd: 0.7, metrics: served, kept: null });
+  await end("stopped-1", { body: learns(["answer"]), costUsd: 0.61, metrics: { path: "agent", workflow_calls: [], first_choice: "cost_stop" }, kept: null });
+  assert.deepEqual(await receipt("stopped-1"), {
+    text: "My workflow `answer` is held: it cost $0.70 a run against $0.61 by hand.",
+    items: [{ kind: "workflow_held", workflow: "answer", reason: "cost", recompiling: false, served_usd: 0.7, by_hand_usd: 0.61 }],
+  });
+});
