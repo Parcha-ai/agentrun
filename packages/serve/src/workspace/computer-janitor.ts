@@ -107,14 +107,28 @@ export interface JanitorDeps {
 /** One provider's sweep: what it ended, or why it could not sweep, in words. */
 export type ProviderSweep = { readonly provider: string; readonly swept: Result<Swept>; readonly terminalRecovery?: true };
 
-/** This store's runs by their hash (runHash), read once per sweep and only when a provider lists a hash. */
 type RunsByHash = () => Promise<ReadonlyMap<string, string>>;
-const runsByHash = (store: JanitorDeps["store"]): RunsByHash => {
-  let read: Promise<ReadonlyMap<string, string>> | undefined;
-  return () => (read ??= store.runs.list({}).then((rows) => new Map(rows.map((row) => [runHash(row.id), row.id]))));
-};
 
-/** The run a computer's labels name: by its run label, or its hash's (runsByHash); undefined for none of this store's. */
+/** One lazy store read for hash ownership and Render's native name filter. Deletes still check the run directly. */
+function sweepRunHashes(store: JanitorDeps["store"]) {
+  let listed: Promise<{ ids: ReadonlyMap<string, string>; terminal: ReadonlySet<string> }> | undefined;
+  const read = () => (listed ??= store.runs.list({}).then((runs) => {
+    const ids = new Map<string, string>();
+    const terminal = new Set<string>();
+    for (const run of runs) {
+      const hash = runHash(run.id);
+      ids.set(hash, run.id);
+      if (terminalRun(run)) terminal.add(hash);
+    }
+    return { ids, terminal };
+  }));
+  return {
+    byHash: async () => (await read()).ids,
+    recoveryRunHashes: async () => (await read()).terminal,
+  };
+}
+
+/** The run a computer's labels name: by its run label, or its hash; undefined for none of this store's. */
 async function runOf(labels: ComputerInfo["labels"], byHash: RunsByHash): Promise<string | undefined> {
   const named = labels[RUN_LABEL];
   const hash = labels[RUN_HASH_LABEL];
@@ -312,9 +326,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   const writes = intervalWrites(store, deps.log, deps.now);
   const at = (deps.now ?? Date.now)();
   const keysOf = providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined));
-  const byHash = runsByHash(store);
-  // Render narrows its bulk listing by native name before it reads any guest labels.
-  const recoveryRunHashes = async () => new Set((await store.runs.list({})).filter(terminalRun).map(({ id }) => runHash(id)));
+  const { byHash, recoveryRunHashes } = sweepRunHashes(store);
   // This server's id and its agents: its agents' own computers are swept by their owner (ownerGoneOf).
   const { settings, agents } = store;
   // A kept machine on Archil this sweep deletes has its park's mount credential removed before its row is marked ended,
