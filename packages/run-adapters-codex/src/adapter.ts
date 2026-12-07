@@ -13,7 +13,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, openDrive, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
@@ -23,7 +23,7 @@ import { verifyCodex } from "./verify.js";
 import { codexTarget } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
-import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
+import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
@@ -332,7 +332,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // Every drive of this session writes through one serialized writer, so a drive opened after an interrupt reads only
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
-      const open = () => openDrive({ writer, signal: io.signal, live });
+      // `attempt`: which rebuild of a drive whose app-server died mid-turn this is (harness.ts APP_SERVER_RESTARTS).
+      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
@@ -343,30 +344,54 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
       let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
       let closed = false;
+      // Each interrupt or close, counted: a turn whose drive is rebuilt reads whether one landed meanwhile.
+      let halts = 0;
       // The session's one close, which every caller waits for: a second close returns when the first is done.
       let closing: Promise<void> | undefined;
       const run = () => {
         const before = turnsIn(drive).length;
-        const current = drive;
         state = "idle";
         running = (async () => {
-          let outcome: { status: TurnStatus; error?: string };
+          let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose answer the model cut at its output limit says so on its turn_end: stopReason "length", with the cut
           // answer's output tokens when the provider said them, and the cap's figures when the limit was the cap's.
           let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
-          try {
-            await harness.drive(current);
-            const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
-            if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCutOf(ended.capCut) ?? {}) };
-            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
-          } catch (error) {
-            // Stopped by the session or its host: interrupted. Halted by anything else: failed, naming why.
-            outcome = current.signal.aborted
-              ? abortedOutcome(current.signal, io.signal)
-              : { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
-            // A stop that landed before this turn ran (while send() was still recording its prompt) found no turn to stop,
-            // and reads the session as it was: the turn is open now, its prompt pending, so it reads open_turn.
-            if (current.signal.aborted) state = holdsTurn(current.state()) ? "open_turn" : "idle";
+          for (let attempt = 0; !outcome; attempt += 1) {
+            const current = drive;
+            try {
+              await harness.drive(current);
+              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
+              if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCutOf(ended.capCut) ?? {}) };
+              outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            } catch (error) {
+              if (current.signal.aborted) {
+                // Stopped by the session or its host: interrupted. A stop that landed before this turn ran (while send()
+                // was still recording its prompt) found no turn to stop, and reads the session as it was: the turn is open
+                // now, its prompt pending, so it reads open_turn.
+                outcome = abortedOutcome(current.signal, io.signal);
+                state = holdsTurn(current.state()) ? "open_turn" : "idle";
+              }
+              // app-server died mid-turn (harness.ts `Restart`): the drive is rebuilt from the log and the turn resumes on a
+              // new app-server, as the Claude adapter restarts its CLI, APP_SERVER_RESTARTS times a turn at most (counted
+              // here, so each turn has its own). A stop that lands while the drive is rebuilt (interrupt, close: it halted
+              // the dead drive) halts the new one before it runs, and a rebuild that fails fails the turn.
+              else if (error instanceof Restart && attempt < APP_SERVER_RESTARTS) {
+                const seen = halts;
+                try {
+                  drive = await open(attempt + 1);
+                } catch (rebuild) {
+                  outcome = { status: "failed", error: `the turn's app-server died, and its drive could not be rebuilt: ${String((rebuild as Error)?.message ?? rebuild)}`.slice(0, 500) };
+                  continue;
+                }
+                if (halts !== seen || closed) {
+                  drive.halt?.(new SessionHalt(closed ? "closed" : "interrupted"));
+                  outcome = abortedOutcome(drive.signal, io.signal);
+                  state = holdsTurn(drive.state()) ? "open_turn" : "idle";
+                }
+              }
+              // Halted by anything else: failed, naming why.
+              else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
+            }
           }
           io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
           return outcome;
@@ -447,6 +472,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return running;
         },
         async interrupt() {
+          halts += 1;
           drive.halt?.(new SessionHalt("interrupted"));
           await running?.catch(() => {});
           // The turn it stopped is still open in the session (an interrupt writes no end, and a prompt it stopped before
@@ -455,6 +481,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         },
         close() {
           closed = true;
+          halts += 1;
           closing ??= (async () => {
             drive.halt?.(new SessionHalt("closed"));
             await running?.catch(() => {});

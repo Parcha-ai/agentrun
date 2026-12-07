@@ -15,7 +15,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { PROVIDERS, providerFor, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
+import { computerNameFor, PROVIDERS, providerFor, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilClaim, archilWorkspace, computerForClaim, computerProviderMakers } from "../dist/workspace/index.js";
@@ -64,7 +64,7 @@ test("computerProviderMakers builds each provider through the computer package's
 
 /** A Mode 2 claim of a sandbox on `provider` on the fakes, on the real registry: its saved keys and the Archil account key
  *  sealed, a fake control API, a fake disk. */
-async function archilSandbox(t, provider = "modal", { existing = [], saved = PROVIDER_KEYS[provider], named = {}, settings, checked = false } = {}) {
+async function archilSandbox(t, provider = "modal", { existing = [], saved = PROVIDER_KEYS[provider], named = {}, settings, checked = false, older } = {}) {
   const control = await archilControlFake({ existing });
   t.after(() => control.close());
   const { store } = await storeOn(t);
@@ -81,13 +81,18 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
   const synced = (provider === "daytona" && !named.AGENTRUN_DAYTONA_SNAPSHOT) || settings?.modalConnect === "dial";
   const computer = fakeComputer(scratch, synced ? { readBack: { kind: "sync", epoch: 3 } } : {});
   const record = { loaded: [], created: [], released: [] };
+  let listed = older;
   // `checked`: each spec is first held to the check of the provider the computer package builds from the same options,
   // as its create holds it before any vendor call.
   let real;
   const stand = {
     id: provider, version: "0", capabilities: () => ({ lifetime: "vendor", mount: "archil" }), check: () => [],
-    list: async () => ({ ok: true, value: [] }),
+    list: async (labels) => ({
+      ok: true,
+      value: listed && Object.entries(labels).every(([key, value]) => listed.labels[key] === value) ? [listed] : [],
+    }),
     create: async (spec) => {
+      assert.equal(listed, undefined, "the older computer was released before create");
       record.created.push(spec);
       const problems = real ? real.check(spec) : [];
       if (problems.length > 0) return { ok: false, error: { code: "invalid", message: problems.map((one) => one.message).join("; ") } };
@@ -95,7 +100,11 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
     },
     connect: async () => ({ ok: true, value: { client: computer.client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } }),
     attach: async () => ({ ok: true, value: { id: "d1", name: "d1", spec: { image: "i", user: "1000:1000", network: "none" } } }),
-    release: async (ref, how) => (record.released.push([ref.id, how]), { ok: true, value: undefined }),
+    release: async (ref, how) => {
+      record.released.push([ref.id, how]);
+      if (listed?.ref.id === ref.id) listed = undefined;
+      return { ok: true, value: undefined };
+    },
     // Modal's and E2B's descriptors declare prepareImage: their computers start from the box image (E2B's public template).
     ...(provider === "modal" || provider === "e2b" ? { prepareImage: async () => ({ ok: true, value: PREPARED_IMAGE }) } : {}),
   };
@@ -119,7 +128,7 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
     await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
-  return { run, record, control, controller };
+  return { run, record, control, controller, store };
 }
 
 /** Waits (bounded) for the remove on its way to land: the fake's users to come to `size`. */
@@ -136,14 +145,15 @@ async function fullArchilPath(t, provider, keyed = PROVIDER_KEYS[provider], name
   process.env.DATABASE_URL = "postgres://sentinel-db-credential@db.invalid/app";
   process.env.REDIS_URL = "redis://:sentinel-redis-credential@redis.invalid:6379";
   t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
-  const { run, record, control } = await archilSandbox(t, provider, { saved: keyed, named });
+  const { run, record, control, store } = await archilSandbox(t, provider, { saved: keyed, named });
   const answer = await run();
   assert.deepEqual(record.loaded, [[provider, keyed.options]], `built by providerFor('${provider}') from its saved keys`);
   const spec = record.created[0];
   // The mount's exact shape (the computer package's archil mount, #1994): the per-run minted token goes only here.
   assert.deepEqual(spec.mount, { kind: "archil", disk: SETTINGS.diskId, region: SETTINGS.region, folder: "agents/a/runs/run-1/work", token: "fake-minted-token-1" });
-  // The labels are the run's and the claim epoch's (runLabels), and never agentrun.mount, which the provider writes itself.
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" });
+  const identity = await store.settings.get("server_id");
+  assert.match(identity?.id ?? "", /^[a-f0-9]{12}$/);
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": identity.id });
   assert.ok(!Object.hasOwn(spec.labels, "agentrun.mount"), "agentrun.mount is the provider's own label");
   assert.equal(spec.env, undefined, "the box is given no environment of ours");
   // Modal and E2B start from the image their prepareImage() answers; Daytona from the one the server names (spec()).
@@ -223,6 +233,18 @@ test("a Mode 2 Modal run whose machines dial this server (modalConnect dial) get
   assert.equal(control.users.size, 0, "no token minted");
   await answer.release();
   assert.deepEqual(record.released, [["d1", "delete"]]);
+});
+
+test("a restarted runner releases the legacy computer before the new claim makes its own", async (t) => {
+  const name = computerNameFor("run-1#2");
+  const older = { ref: { id: name, name }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2" }, state: "running", network: "none" };
+  const { run, record, store } = await archilSandbox(t, "daytona", { older });
+  const answer = await run();
+  assert.deepEqual(record.released, [[name, "delete"]]);
+  const identity = await store.settings.get("server_id");
+  assert.match(identity?.id ?? "", /^[a-f0-9]{12}$/);
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": identity.id });
+  await answer.release();
 });
 
 test("a Mode 2 Daytona sandbox with DAYTONA_ARCHIL_EGRESS and AGENTRUN_DAYTONA_SNAPSHOT saved takes the same Archil path: its provider built with archilEgress, the Archil mount with the minted token", async (t) => {

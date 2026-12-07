@@ -364,6 +364,7 @@ levels, default model and console address. The other tools:
 | `computers_providers` | Which providers can give a sandbox, desktop or phone here, best first, and why each other one can't (its key to save, say). |
 | `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`) and waits until it is up; answers its `id`. |
 | `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
+| `computers_exec` | Starts a long command in the background (`argv`); the computer stays held while it runs. |
 | `computers_list` | The computers you started that are still held. |
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
 
@@ -379,15 +380,22 @@ laptop server as well; files go in and out through `computers_call` (`files.writ
    saved here: each `skipped` row says which key; tell the person, never guess one.
 2. `computers_start` with `{"kind": "sandbox", "idempotency_key": "<your task's id>"}` (add `gpu`, `image` or
    `isolation` only when the work needs them). It waits until one is up and answers its `id`; `tried` says what came of
-   any provider that couldn't. If the call is cut off, call it again with the same key: you get the same computer.
+   any provider that couldn't. A start not up within 50 s answers `state: "starting"` with its `idempotency_key` (one
+   made for you when you gave none): call `computers_start` again with the same arguments and that key until it answers
+   the computer. If the call is cut off, call it again with the same key: you get the same computer, never a second.
 3. `computers_call` with `{"id": "...", "method": "exec.run", "params": {"argv": ["sh", "-c", "..."]}}`, and
-   `files.read`, `files.write` or `process.start` for long work.
+   `files.read` or `files.write`. `exec.run` waits 50 s at most, and a command still running then is killed: for work
+   longer than that (a build, a training job), `computers_exec`
+   with `{"id": "...", "argv": ["sh", "-c", "..."]}`: the computer stays held while it runs, and its answer says how to
+   wait for it (`process.wait` with `timeoutMs` 50000 at most, again until it has ended: Claude Code cuts a tool call that answers
+   nothing for 60 s) and read its output.
 4. `computers_release` with `{"id": "..."}` once you are done. It is billed until then.
 
 The CLI calls the same routes (`GET /v2/computers/providers`, `POST /v2/computers/held` and the rest): `agentrun
 computers providers --kind sandbox`, `agentrun computers start --kind sandbox --idempotency-key <key>`, `agentrun
 computers call <id> --body '{"method":"exec.run","params":{"argv":["uname","-a"],"timeoutMs":10000}}'` (the route
-takes `timeoutMs` as given: name one), `agentrun computers list` and `agentrun computers release <id>`.
+takes `timeoutMs` as given: name one), `agentrun computers exec <id> --body '{"argv":["sh","-c","..."]}'`, `agentrun
+computers list` and `agentrun computers release <id>`.
 
 ## 4. Create an agent
 

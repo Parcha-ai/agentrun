@@ -11,7 +11,7 @@ import { type CallStartData, KINDS } from "./journal-kinds.js";
 import { callCostOf, callTurnsOf } from "./metrics.js";
 import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
 
-type CallRecord = { readonly call?: unknown; readonly workflow?: unknown; readonly digest?: unknown; readonly caller?: unknown; readonly ended?: unknown; readonly refused?: unknown };
+type CallRecord = { readonly call?: unknown; readonly workflow?: unknown; readonly digest?: unknown; readonly caller?: unknown; readonly ended?: unknown; readonly refused?: unknown; readonly draft?: unknown };
 const dataOf = (entry: EntryLike) => (entry.data ?? {}) as CallRecord;
 const callIdOf = (entry: EntryLike): string | undefined => {
   const id = (entry.data as { callId?: unknown } | undefined)?.callId;
@@ -204,7 +204,10 @@ export function workflowCallsOf(entries: readonly EntryLike[]): WorkflowCall[] {
     // A refused call ran nothing: its $ is 0, never a shared window's unknown (two denied calls in one pi answer). One an
     // attempt cut past its record failed at a cost its record's window can't hold: unknown.
     const usd = refused ? 0 : attempts.cut ? null : callUsdOf(entries, call, at);
-    return { at: firstRecord.get(call) ?? at, call: { workflow: data.workflow as string, digest: data.digest as string, caller: data.caller as WorkflowCaller, outcome, usd } };
+    // An agent's call of an unchecked draft keeps its record's `draft` (learned-workflow.ts), what agentRun reads to count
+    // a run the draft answered alone as the agent's own.
+    const draft = data.draft === true && data.caller === "agent" ? { draft: true as const } : {};
+    return { at: firstRecord.get(call) ?? at, call: { workflow: data.workflow as string, digest: data.digest as string, caller: data.caller as WorkflowCaller, outcome, usd, ...draft } };
   });
   // An agent's call its gate let go (its allow mark) that a crash cut before it kept any record, and that was never issued
   // again: it may have run nodes and spent, so it is no call the run can leave out. It failed, at a cost no record's

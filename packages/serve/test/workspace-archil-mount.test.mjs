@@ -8,6 +8,8 @@ import { test } from "node:test";
 import { archilWorkspace, openRunWorkspace, runKey, WorkspaceError } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const AGENT = "acme";
 const RUN = "r1";
@@ -124,12 +126,13 @@ test("archil mountSpec and attach: a workspace made without a region or a token 
 test("archil mountSpec through the run's Workspace: the region from the claim and the run's minted mount credential; none kept, none minted, no mount", async () => {
   const disk = new FakeArchilDisk();
   const claim = { disk, region: REGION, image: undefined, secrets: new Set(), release() {} };
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: { ...claim, token: async () => TOKEN }, log: () => {} });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: { ...claim, token: async () => TOKEN }, log: () => {} });
   assert.deepEqual(await run.workspace.mountSpec(), { kind: "archil", disk: disk.id, region: REGION, folder: runKey(AGENT, RUN), token: TOKEN });
-  const unminted = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claim, log: () => {} });
+  const unminted = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claim, log: () => {} });
   // It fails closed: still the Archil Workspace (never a fallback to a local run folder), and its mount refused in its own
   // words, with no token from anywhere (no disk token is kept to fall back on).
-  assert.equal(unminted.workspace.constructor.name, "ArchilWorkspace", "no local run folder in its place");
+  await unminted.workspace.write("probe.txt", "on the disk");
+  assert.equal(Buffer.from(disk.files.get(`${runKey(AGENT, RUN)}/probe.txt`) ?? []).toString("utf8"), "on the disk", "no local run folder in its place: it writes to the disk");
   await assert.rejects(unminted.workspace.mountSpec(), (error) => error instanceof WorkspaceError && error.code === "REFUSED" && /an Archil Workspace goes in a computer only when/.test(error.message));
 });
 

@@ -37,6 +37,7 @@ import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
 import { jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
+import { proxyLogLine } from "./proxy-log.js";
 
 /** The session's own MCP server of the sandbox's files, as the CLI's MCP config names it: with an underscore, which no
  *  saved MCP server's name may have (tool-names.ts MCP_SERVER_NAME), so an agent's own server never takes its place. */
@@ -203,7 +204,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
         ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
         redact,
         // Its run named on each line: a session's input bound lines (model proxy: input bound) are read by run.
-        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`${tag} run ${opts.runId} model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine(`${tag} run ${opts.runId} model: `, message, detail)) } : {}),
         // The key from the session's CLIs alone, never from another process that read it (the proxy's peer check): each
         // terminal's CLI is admitted as it starts. Under tier A the CLI is the jail's uid, whose sockets the key admits.
         // Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV), as every adapter's proxy.

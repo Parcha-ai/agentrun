@@ -59,6 +59,7 @@ import {
   withApprovalRows,
   windDownOf,
 } from "./run-view.js";
+import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -133,8 +134,6 @@ const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed:
 /** A settled run's v2 status from its row alone (STATUS_OF), the status its view reads (statusOf returns the outcome
  *  first); undefined for a run still going, whose status only its journal says. */
 export const settledStatusOf = (state: RunReadState): Status | undefined => (state === "running" ? undefined : STATUS_OF[state]);
-/** A run that has reached a last state (its view is its ended shape). */
-const TERMINAL = new Set<Status>(["completed", "failed", "cancelled"]);
 /** How long a run's listing waits before it is built again when its build could not read what it needed (ms): a listing
  *  that withheld the run for a sign-in it could not read back (listingOverStore), and the lister's build that failed
  *  (run-listing.ts). */
@@ -973,12 +972,14 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps)
 }
 
 /** viewOverStore's answer with, while the run is at work, what its absorbed lines cost as that read found them
- *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore). */
-export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; absorbedAtWork?: number | null } | undefined> {
+ *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
+ *  can't be read back here), so nothing of its learning is said beside it. */
+export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null } | undefined> {
   const run = await storeRunOf(store, runId, deps);
   if (!run) return undefined;
-  const view = await viewOfRun(store, runId, deps, run);
-  return run.absorbedAtWork === undefined ? { view } : { view, absorbedAtWork: run.absorbedAtWork };
+  const read = { withheld: false };
+  const view = await viewOfRun(store, runId, deps, run, read);
+  return run.absorbedAtWork === undefined ? { view, withheld: read.withheld } : { view, withheld: read.withheld, absorbedAtWork: run.absorbedAtWork };
 }
 
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the
@@ -986,7 +987,7 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
 async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }): Promise<Record<string, unknown>> {
   const { row, runRow, launch, view, unshown, values, output, review: kept, structured } = run;
   const { status, state } = statusOf(view, factsOf(run));
-  const terminal = TERMINAL.has(status);
+  const terminal = isTerminalStatus(status);
   // A cancel reads cancelled from its 202 (status terminal) while the runner is still cutting the turn: the run is settled
   // only once the store holds its end (its row no longer running), so its end time, poll hint, timeline `final` and learning
   // come from that end, never from the optimistic status. Later tool results, withdrawals and charges still stream in.
@@ -1204,7 +1205,7 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   const read = { withheld: false };
   const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, run, read));
   const status = String(summary.status);
-  const terminal = TERMINAL.has(status as Status);
+  const terminal = isTerminalStatus(status);
   const asks = terminal ? [] : [run.browserAsk?.expires_at, run.computerAsk?.expires_at].map((at) => (typeof at === "string" ? Date.parse(at) : Number.NaN)).filter((at) => Number.isFinite(at));
   const expiries = read.withheld ? [...asks, (deps.now ?? Date.now)() + LISTING_RETRY_MS] : asks;
   const flags = (run.shownEnd && holdsForOk(run.shownEnd as Learning) ? LISTING_HELD : 0) | (status === "failed" && run.row.kind !== "workflow" ? LISTING_KEYED : 0);
@@ -1271,7 +1272,7 @@ export async function factsOverStore(store: Store, runId: string, deps: ViewDeps
   const run = await storeRunOf(store, runId, deps);
   if (!run) return undefined;
   const { status } = statusOf(run.view, factsOf(run));
-  const endedAtMs = TERMINAL.has(status) && run.row.state !== "running" ? (run.runRow.endedAt ?? run.runRow.startedAt) : null;
+  const endedAtMs = isTerminalStatus(status) && run.row.state !== "running" ? (run.runRow.endedAt ?? run.runRow.startedAt) : null;
   return { kind: run.row.kind, revision: run.row.revision, agentId: run.row.agent, status, createdAt: iso(run.runRow.startedAt), endedAt: endedAtMs === null ? null : iso(endedAtMs), unshown: run.unshown };
 }
 

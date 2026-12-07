@@ -101,7 +101,9 @@ import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
+import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, heldComputersRoute, heldRunOf } from "./computers-held.js";
+import { execRoute, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -123,6 +125,7 @@ import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
+import { isRunStatus, STATUSES } from "./run-status.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, modeOf, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
@@ -157,7 +160,7 @@ import { observationOf } from "./factory-activity.js";
 import { factoryRunsPage } from "./factory-runs.js";
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
-import { watchRun } from "./live/stream.js";
+import { timelineWake } from "./live/timeline-wake.js";
 import { stats as statsOverStore } from "./store-reads/stats.js";
 import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -178,8 +181,6 @@ import { runModelRef } from "./model.js";
 import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine, pullLocalModel, pullThrough, readMachine } from "./local-model.js";
 import { ollamaForget, ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
 import { REDACTED } from "./secret-cut.js";
-// The v2 run statuses, as the run view names them (run-view.ts Status), for the list filter's validation. */
-const STATUSES = ["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] as const;
 import { runLines } from "./usage-lines.js";
 import { type BoxOffer, boxesByDefault, boxesLog, type ContainerFacts, DOCKER_NO_SOCKET, enabledBoxes, LOCAL_BOXES, placeOffers, withNetworks } from "./place-offers.js";
 import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_ENV, remoteDockerOnce } from "./box-paths.js";
@@ -208,6 +209,7 @@ import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
 import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, learningSpendOverStore, runLearningEnd } from "./store-reads/learning.js";
 import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
+import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "./learning-receipt.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
 import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
@@ -461,6 +463,9 @@ export type ServeOptions = {
   /** A test's seam: the table the held computers' routes rank providers by (default the computer package's ROUTE_TABLE). No
    *  environment variable, flag or setting maps onto it. */
   mcpRouteTable?: readonly RouteRow[];
+  /** A test's seam: the MCP endpoint's times shortened (mcp-tool.ts McpTiming; default MCP_TIMING). No environment
+   *  variable, flag or setting maps onto it. */
+  mcpTiming?: Partial<McpTiming>;
   /** Another Archil control plane than the key's region's, and its fetch, and another maker of a disk's file API: a
    *  test's fakes, for the server's own Archil calls (a launch's disk read, the settings' test, an agent's disk removed,
    *  a deleted agent's run folder removed from a disk its launch named). */
@@ -906,6 +911,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/computers\/held\/([^/]+)$/, name: "getHeldComputer" },
   { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -3074,8 +3080,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runRead = async (runId: string, origin: string): Promise<Record<string, unknown> | undefined> => {
     const read = await runViewOverStore(store, runId, runReadDepsFor(origin));
     if (!read) return undefined;
-    const { view, absorbedAtWork } = read;
-    return { ...view, ...(await runComputerRead(store, runId, view, { context: ctx })), ...(await allInViewOf(runId, view, absorbedAtWork)) };
+    const { view, absorbedAtWork, withheld } = read;
+    const whole = { ...view, ...(await runComputerRead(store, runId, view, { context: ctx })), ...(await allInViewOf(runId, view, absorbedAtWork)) };
+    return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole) };
+  };
+  /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own
+   *  fields and its records, its learning cost the read's `cost.learning_usd`; workflow names cut as the learning reads
+   *  cut them. Null when it has none, and when the agent's learning can't be shown here (learningShown's 403). */
+  const learningReceiptOf = async (runId: string, whole: Record<string, unknown>): Promise<Receipt | null> => {
+    const agentId = typeof whole.agent_id === "string" ? whole.agent_id : undefined;
+    if (agentId === undefined) return null;
+    try {
+      const receipt = await receiptOverStore(store, runId, whole as ReceiptView, { learning, shown: () => learningShown(agentId) });
+      return withLearningCost(receipt, (whole.cost as { learning_usd?: number | null } | undefined)?.learning_usd);
+    } catch (error) {
+      if (error instanceof ApiError) return null;
+      throw error;
+    }
   };
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):
@@ -5729,7 +5750,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const limit = limitOf(url.searchParams.get("limit"));
     const offset = cursorOf(url.searchParams.get("cursor"));
     const status = url.searchParams.get("status");
-    if (status !== null && !(STATUSES as readonly string[]).includes(status)) throw new ApiError("bad_request", `status is one of ${STATUSES.join(", ")}`);
+    if (status !== null && !isRunStatus(status)) throw new ApiError("bad_request", `status is one of ${STATUSES.join(", ")}`);
     for (const [key, value] of Object.entries(filter)) if (value !== undefined && !ID.test(value)) throw new ApiError("bad_request", `${key} is an id`);
     const archived = archivedParam(url);
     // `label=<key>:<value>`, once: only the runs holding it (run-labels.ts), filtered in the store.
@@ -5819,36 +5840,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     let cursor = last !== undefined ? Number(last) : after;
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
     const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
-    let open = true;
-    res.once("close", () => void (open = false));
-    // The live wake: watchRun (live/stream.ts) signals a new journal commit or the run's end, so the page is re-read at
-    // once instead of only on a poll. A run with no watch (gone, or a store with no live) falls back to a 1s re-read; the
-    // page it serves is byte-identical either way.
-    const stream = await watchRun(store, runId).catch(() => undefined);
-    let notify: (() => void) | undefined;
-    stream?.start(() => notify?.());
-    const nextChange = (ms: number): Promise<void> =>
-      new Promise<void>((resolve) => {
-        const t = setTimeout(() => ((notify = undefined), resolve()), ms);
-        t.unref?.();
-        notify = () => (clearTimeout(t), (notify = undefined), resolve());
-      });
+    const controller = new AbortController();
+    const { signal } = controller;
+    res.once("close", () => controller.abort());
+    const wake = timelineWake(store, runId, signal);
     try {
-      for (let first = true; open; first = false) {
+      let seen = await wake.mark();
+      for (let first = true; !signal.aborted; first = false) {
         const page = await timelines.page(store, runId, cursor, 0, limit, calls);
-        if (!open) break;
+        if (signal.aborted) break;
         if (first || !page.unchanged || page.final) res.write(`event: rows\nid: ${page.next_after}\ndata: ${JSON.stringify(page)}\n\n`);
         cursor = page.next_after;
         if (page.final && !page.has_more) {
           res.write(`event: end\ndata: ${JSON.stringify({ reason: "terminal" })}\n\n`);
           break;
         }
-        // Until the next commit, the run's end, or 15s (the keepalive cadence; a run with no watch re-reads every 1s).
-        await Promise.race([nextChange(stream ? 15_000 : 1_000), ...(stream ? [stream.closed] : [])]);
+        // A terminal run can still have rows left to send. The page tells us when its last one has been sent.
+        if (!page.final) seen = await wake.wait(seen);
       }
     } finally {
       clearInterval(beat);
-      await stream?.stop().catch(() => {});
+      controller.abort();
       res.end();
     }
   }
@@ -7181,13 +7193,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listHeldComputers":
       case "getHeldComputer":
       case "releaseHeldComputer":
-      case "callHeldComputer": {
+      case "callHeldComputer":
+      case "execHeldComputer": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "callHeldComputer") {
           // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler.
           const run = await heldRunOf(call, id);
           return send(res, 200, await heldRoute("callRunComputer", run.run_id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        }
+        if (found.name === "execHeldComputer") {
+          // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's.
+          const run = await heldRunOf(call, id);
+          const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
+          return send(res, 200, await execRoute(onComputer, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
         const key = req.headers["idempotency-key"];
@@ -8330,7 +8349,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings };
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION });
+  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
     const text = JSON.stringify(body);

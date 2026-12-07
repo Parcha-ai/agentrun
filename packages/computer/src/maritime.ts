@@ -214,7 +214,7 @@ function machineOf(sandbox: Sandbox): Machine | undefined {
 	};
 }
 
-/** Maritime's VMs as a dial MachineHost (../host.ts): no exec, no upload, no extend. */
+/** Maritime's VMs as a dial MachineHost (./host.ts): no exec, no upload, no extend. */
 class MaritimeHost implements MachineHost {
 	readonly descriptor = MARITIME;
 	readonly facts: HostFacts = {

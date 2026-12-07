@@ -13,7 +13,8 @@ import { test } from "node:test";
 
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 
-test("the launcher's server starts a worker thread from a file, and is the cli.js beside the launcher with its arguments", (t) => {
+/** The launcher of a package of its layout, reached through a link, run with `args`: what its cli.js saw. */
+function launch(t, args) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "launcher-worker-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const pkg = join(dir, "pkg");
@@ -29,16 +30,30 @@ test("the launcher's server starts a worker thread from a file, and is the cli.j
     `const worker = new Worker(new URL("./worker.js", import.meta.url));`,
     `const said = await new Promise((resolve) => { worker.once("message", resolve); worker.once("error", (error) => resolve("refused: " + error.message)); });`,
     `await worker.terminate();`,
-    `console.log(JSON.stringify({ said, main: process.argv[1], args: process.argv.slice(2) }));`,
+    `console.log(JSON.stringify({ said, main: process.argv[1], args: process.argv.slice(2), v8: process.execArgv.filter((arg) => arg.startsWith("--max-")) }));`,
   ].join("\n"));
   symlinkSync(join(pkg, "launcher", "agentrun-serve"), join(dir, "bin", "agentrun-serve"));
   const env = { ...process.env, PATH: `${join(process.execPath, "..")}:${process.env.PATH}`, TMPDIR: join(dir, "tmp") };
   delete env.NODE_TEST_CONTEXT;
   delete env.NODE_OPTIONS;
-  const ran = spawnSync(join(dir, "bin", "agentrun-serve"), ["--data", "x", "--port", "0"], { env, encoding: "utf8", timeout: 60_000 });
+  const ran = spawnSync(join(dir, "bin", "agentrun-serve"), args, { env, encoding: "utf8", timeout: 60_000 });
   assert.equal(ran.status, 0, ran.stderr.slice(0, 600));
-  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1));
+  return { pkg, out: JSON.parse(ran.stdout.trim().split("\n").at(-1)) };
+}
+
+test("the launcher's server starts a worker thread from a file, and is the cli.js beside the launcher with its arguments", (t) => {
+  const { pkg, out } = launch(t, ["--data", "x", "--port", "0"]);
   assert.equal(out.said, "worker ran", "the worker started from its file");
   assert.equal(out.main, join(pkg, "dist", "cli.js"), "the server is the cli.js beside the launcher's real path");
   assert.deepEqual(out.args, ["--data", "x", "--port", "0"], "with the launcher's arguments");
+  assert.deepEqual(out.v8, [], "the server's node keeps V8's own young generation");
+});
+
+// A runner's node starts with its young generation capped, as a run's process does (run-child-host.ts RUN_SEMI_SPACE_MIB):
+// a flag on node's command line, so no NODE_OPTIONS carries it on into a run's environment. Its worker threads still start.
+test("the launcher's runner starts with its young generation capped at 4 MiB a semi-space, and still starts a worker thread", (t) => {
+  const { out } = launch(t, ["runner", "--data", "x"]);
+  assert.equal(out.said, "worker ran", "the worker started from its file");
+  assert.deepEqual(out.args, ["runner", "--data", "x"], "with the launcher's arguments");
+  assert.deepEqual(out.v8, ["--max-semi-space-size=4"]);
 });

@@ -4,6 +4,7 @@ import type { MouseEvent } from "react";
 import { PLAN_NO_DOLLARS } from "./chatgpt";
 import { LOGIN_NO_DOLLARS } from "./claudeLogin";
 import { chipRedactions } from "./redaction";
+import { isTerminalStatus } from "./run-status";
 import type { Cost } from "./v2";
 
 /** The tags DOMPurify keeps: its own allowed-tag config, read once through its uponSanitizeElement hook (the tag list is
@@ -99,8 +100,7 @@ export const soFarNote = (c: { unpriced: number }, { ended = false }: { ended?: 
   `The charges priced${ended ? "" : " so far"}. ${c.unpriced} ${c.unpriced === 1 ? "charge has" : "charges have"} no price, so this is not the whole cost.`;
 
 /** A run's status once it has ended: its cost is said as its whole, never "so far" (cost's `ended`). */
-const ENDED_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
-export const runEnded = (status: string | undefined | null): boolean => typeof status === "string" && ENDED_STATUSES.has(status);
+export const runEnded = (status: string | undefined | null): boolean => typeof status === "string" && isTerminalStatus(status);
 
 /** A known $0 that is a free model's (the server's `free`, freemodel/1): every model request went to a model whose known
  *  price is $0 for every token. Said as the server's usage row says it. */
