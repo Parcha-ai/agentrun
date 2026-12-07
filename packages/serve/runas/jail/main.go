@@ -3,7 +3,7 @@
 // Command agentrun-jail starts a codemode script's host confined, on the runner, with no keys, no network and no way
 // to reach another process:
 //
-//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] -- PROGRAM [ARGS...]
+//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] -- PROGRAM [ARGS...]
 //
 // On one locked thread it refuses uid 0 and mixed ids, has the kernel kill it when its caller goes (--parent, the
 // caller's own pid: if that is no longer its parent, the caller is gone and nothing runs), drops every capability, caps
@@ -48,11 +48,22 @@ const (
 	exitRefused = 126
 	exitUsage   = 2
 
-	// Address space, a backstop: the engines' own limits bound what a script takes. Node with the script host's engines
-	// (pi-codemode's QuickJS, Monty, each WebAssembly in a worker thread, under --disable-wasm-trap-handler) reserved
-	// at most 6.0 GiB (JavaScript) and 6.6 GiB (Python), the same under 8 and 16 GiB. Under 4 GiB both still ran only
-	// because V8 shrank its reservations to fit, a path a Node upgrade may change; 1 GiB does not start Node.
-	defaultMemory  = 8 << 30
+	// Memory, by RLIMIT_DATA (--data): the program's private writable mappings, counted as they are mapped or made
+	// writable (Linux 4.7 on), so V8's PROT_NONE reservations (a WebAssembly memory's whole range, the heap's and the
+	// pointer cage's) count nothing until pages in them are made writable, while what the program writes to does. An
+	// isolate's code range counts whole (V8 maps it read-write-execute): 0.51 GiB per isolate on Node 24 and 26 alike.
+	// The engines' own limits end a script's memory first (256 MiB of WebAssembly memory, meta-tools.ts
+	// CODEMODE_MEMORY_BYTES), in their own words; this is the bound on the rest of the host. Measured, the script host
+	// holds (VmData) 0.61 GiB with JavaScript (QuickJS inline) and 1.75-1.77 GiB with Python (Monty and its one pool
+	// Worker: three isolates), on Node 24 and 26 alike, and needs at most 1.875 GiB to start; its resident peak is 0.17
+	// GiB. 4 GiB leaves Python more than 2 GiB, four more isolates. Under a limit the host's start or a script reaches,
+	// V8 aborts the host or its Worker instead of failing a call, so the limit sits well above both.
+	defaultData = 4 << 30
+	// Address space, a sanity cap: V8 reserves far more than it touches (each WebAssembly memory's whole range, 4 GiB
+	// for Monty's; each isolate's code range and cages), and Node 26 reserves 256 MiB more per isolate than Node 24 and
+	// does not shrink a reservation to fit, so a host under too little dies before it is ready. The script host
+	// reserves at most 5.46 GiB (JavaScript) and 7.41 GiB (Python, Node 26); 1 GiB does not start Node.
+	defaultMemory  = 16 << 30
 	defaultFiles   = 64
 	defaultThreads = 64
 	// CPU seconds, a backstop: the caller's own deadline ends a script first (the runner's is 600 s of wall clock).
@@ -61,7 +72,7 @@ const (
 	maxPid = 1<<22 - 1
 )
 
-const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N]" +
+const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N]" +
 	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]" +
 	" | pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
 	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
@@ -115,7 +126,7 @@ func number(flag, s string) (uint64, error) {
 }
 
 func cmdExec(args []string, stderr io.Writer) int {
-	p := policy{cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads}
+	p := policy{cpu: defaultCPU, memory: defaultMemory, data: defaultData, files: defaultFiles, threads: defaultThreads}
 	for {
 		if len(args) == 0 {
 			return usage(stderr)
@@ -152,6 +163,8 @@ func cmdExec(args []string, stderr io.Writer) int {
 			target = &p.cpu
 		case "--memory":
 			target = &p.memory
+		case "--data":
+			target = &p.data
 		case "--files":
 			target = &p.files
 		case "--threads":
@@ -242,7 +255,7 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	// It runs no script: its caller is its parent as it starts.
-	layers, err := confine(policy{parent: caller, reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
+	layers, err := confine(policy{parent: caller, reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, data: defaultData, files: defaultFiles, threads: defaultThreads})
 	said, _ := json.Marshal(layers)
 	if err != nil {
 		return printReport(stdout, stderr, report{Arch: native.name, Layers: layers})

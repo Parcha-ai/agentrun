@@ -27,6 +27,10 @@
 //     where the compiled one reads its compact facts and its draft alone;
 //   repick_max_chars: the most characters of state that second pass sends, its longest strings cut first.
 // Each is read when a draft is committed, so a change reaches the workflows compiled after it, never one already kept.
+// A claim reads one more (runner/promotion.ts, learn/step-down.ts), off by default:
+//   answer_step_down: once a revision is promoted and serving, its answering step is tried on the fast tier: that
+//     revision is checked as a promotion is, on the agent's own answers alone, audited on each of its first served runs,
+//     and serves only runs that can be audited; held, the revision on the agent's model serves again.
 
 /** The loop's settings as a definition may set them (each optional: its default stands in). */
 export interface LearningLoop {
@@ -45,6 +49,7 @@ export interface LearningLoop {
   readonly stop_window?: number;
   readonly repick?: boolean;
   readonly repick_max_chars?: number;
+  readonly answer_step_down?: boolean;
 }
 /** The re-pick's settings (learn/repick.ts), each at its default where the definition leaves it out. */
 export type RepickLoop = Required<Pick<LearningLoop, "repick" | "repick_max_chars">>;
@@ -76,7 +81,7 @@ export const REPICK_MAX_CHARS_DEFAULT = 150_000;
 export const REPICK_MAX_CHARS_MAX = 400_000;
 
 const AUDIT_KEYS = ["audit_every", "audit_every_later", "audit_later_after", "hold_window", "hold_disagree", "stop_window"] as const;
-const LOOP_KEYS = ["draft_after", "serve_after", "compile_after", "agree_min", "alone_min", "agree_on", ...AUDIT_KEYS, "repick", "repick_max_chars"] as const;
+const LOOP_KEYS = ["draft_after", "serve_after", "compile_after", "agree_min", "alone_min", "agree_on", ...AUDIT_KEYS, "repick", "repick_max_chars", "answer_step_down"] as const;
 /** The most paths agree_on names, the most characters of each, and the most segments of each. */
 export const AGREE_ON_MAX = 16;
 export const AGREE_ON_PATH_MAX = 128;
@@ -175,6 +180,10 @@ export function repickOf(learning: unknown): RepickLoop {
   return { repick: set.repick === true, repick_max_chars: set.repick_max_chars ?? REPICK_MAX_CHARS_DEFAULT };
 }
 
+/** Whether a revision's `learning` tries its promoted revisions' answering step on the fast tier (answer_step_down):
+ *  only an object that sets it true (`true` is every default, so off). */
+export const answerStepDownOf = (learning: unknown): boolean => isLoop(learning) && learning.answer_step_down === true;
+
 /** Whether `n` is a repick_max_chars a definition may set. */
 export const isRepickMaxChars = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= REPICK_MAX_CHARS_MAX;
 
@@ -210,6 +219,8 @@ export function learningSettingIssue(value: unknown, at = "learning"): string | 
   const { repick, repick_max_chars: maxChars } = value as Record<string, unknown>;
   if (repick !== undefined && typeof repick !== "boolean") return `${at}.repick is true or false: true, a quote re-pick's second pass reads the run's fetched pages`;
   if (maxChars !== undefined && !isRepickMaxChars(maxChars)) return `${at}.repick_max_chars is the most characters a re-pick's second pass sends: a whole number from 1 to ${REPICK_MAX_CHARS_MAX}`;
+  const { answer_step_down: stepDown } = value as Record<string, unknown>;
+  if (stepDown !== undefined && typeof stepDown !== "boolean") return `${at}.answer_step_down is true or false: true, a promoted workflow's answering step is tried on the fast tier, checked and audited before it serves`;
   const audit = auditLoopOf(value);
   if (audit.hold_disagree > audit.hold_window) return `${at}.hold_disagree is at most hold_window (${audit.hold_window}): the disagreements are counted in that many rows`;
   return undefined;

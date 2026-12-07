@@ -111,8 +111,11 @@ export type LoopEnd =
   /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. `died`:
    *  ended so because the run's own process died (run-child-host.ts), which its release says on the claim's attempt
    *  (store AttemptDeath), so the next claim counts it. `byStop`: that death is one a machine's stop makes (run-death.ts
-   *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean }
+   *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder).
+   *  `unstarted`: handed back before the run's harness started, for its runner's own cause (run-child-host.ts: no free
+   *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
+   *  selfClosed). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string } }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
