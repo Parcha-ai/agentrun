@@ -182,7 +182,8 @@ test("Browserbase recovery leaves a partial status list unusable and sends a ref
 	const provider = await VENDORS.browserbase.make({ fetch: async (input, { method }) => {
 		const status = new URL(input).searchParams.get("status");
 		calls.push(status ?? method);
-		return status === "PENDING" ? Response.json([]) : Response.json({}, { status: 429 });
+		return status === "PENDING" ? Response.json([{ id: "mine", projectId: "fixture-project", status, userMetadata: { agentrun_run: "run-1" } }]) :
+			Response.json({}, { status: 429 });
 	} }, { projectId: "fixture-project" });
 	const released = await provider.release({ id: "fixture", name: "fixture" }, "delete", { oneAttempt: true });
 	assert.equal(released.error.code, "limit");
