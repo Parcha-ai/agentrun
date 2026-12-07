@@ -5,10 +5,12 @@ import {unlink} from 'node:fs/promises';
 import fsPromises from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
 import {execFileSync} from 'node:child_process';
-import {nativeFixture} from './native-fixtures/setup.mjs';
+import {isolatedNativeFixtures} from './native-fixtures/setup.mjs';
 import {discoverNative} from '../dist/native/discovery.js';
 import {launchNative} from '../dist/native/connection.js';
 import {snapshotNativeInstructions,withSavedNativeInstructions} from '../dist/native/instructions.js';
+
+const nativeFixture=isolatedNativeFixtures();
 
 test('native grading snapshots standing policy and the selected main agent as evidence data, excluding other configuration',async t=>{
  const f=await nativeFixture(t,{parentInstructions:true});

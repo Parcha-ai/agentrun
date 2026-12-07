@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { serve, follow, journalOf, withEnv } from './support.mjs';
-import {nativeFixture} from './native-fixtures/setup.mjs';
+import {isolatedNativeFixtures} from './native-fixtures/setup.mjs';
+
+const nativeFixture=isolatedNativeFixtures();
+
 test('connect existing project is idempotent and normal learning edits retain its native reference', async t=>{
- const project=await mkdtemp(join(tmpdir(),'agentrun-native-api-')); t.after(()=>rm(project,{recursive:true,force:true}));
+ const {project}=await nativeFixture(t);
  await writeFile(join(project,'AGENTS.md'),'Keep the original project instructions.\n');
  const {api}=await serve(t,{runner:false});
  const connect=()=>api('POST','/native/connect',{project,runtime:'codex',selector:{kind:'project'}});
