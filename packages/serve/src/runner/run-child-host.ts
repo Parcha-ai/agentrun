@@ -166,16 +166,19 @@ export class RunIsolationRefused extends Error {
 /** The helper run once: its exit code and output, never a rejection. A spawn error Node throws from execFile itself
  *  (EPERM, say, where a platform forbids the helper's file capabilities; only EACCES, EAGAIN, EMFILE, ENFILE and ENOENT
  *  come to the callback) is `code` -1 with the error's words as `stderr`, so every caller reads it as the failure it is.
+ *  `said`: the helper's own words, trimmed: its error output, else its output, else the error's words.
  *  It reads no variable, so it is given a helper's (helper-env.ts): never the runner's whole environment. */
-const execText = (file: string, args: readonly string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> =>
+const execText = (file: string, args: readonly string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string; said: string }> =>
   new Promise((resolve) => {
     try {
       execFile(file, args, { timeout: timeoutMs, encoding: "utf8", env: helperEnv() }, (error, stdout, stderr) => {
         const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1) : 0;
-        resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : "")) });
+        const said = String(stderr).trim() || String(stdout).trim() || (error?.message ?? "");
+        resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : "")), said });
       });
     } catch (error) {
-      resolve({ code: -1, stdout: "", stderr: (error as Error)?.message ?? String(error) });
+      const words = (error as Error)?.message ?? String(error);
+      resolve({ code: -1, stdout: "", stderr: words, said: words });
     }
   });
 
@@ -202,10 +205,13 @@ export async function runIsolationOf(env: NodeJS.ProcessEnv, loops: number | und
   }
   const checked = await execText(helper, ["check"], 10_000);
   if (checked.code !== 0) {
+    // The helper's own words first, whole (execText `said`, else its exit code): it knows which of the causes below it
+    // hit, or another. Then the settings that commonly cause it, none of them asserted.
     throw new RunIsolationRefused(
-      `This runner will not claim runs: it cannot start a run as a user of its own (${checked.stderr.trim() || `${helper} check exited ${checked.code}`}). ` +
-        `The platform strips the image's file capabilities, or starts the container with no-new-privileges (Docker's security_opt no-new-privileges:true, Kubernetes' allowPrivilegeEscalation: false). ` +
-        `Allow them, or set ${RUN_USER_ENV}=same to run every run as the runner's own user.`,
+      `This runner will not claim runs: it cannot start a run as a user of its own (${checked.said || `${helper} check exited ${checked.code}`}). ` +
+        `The usual causes: the platform strips the image's file capabilities; it starts the container with no-new-privileges (Docker's security_opt no-new-privileges:true, Kubernetes' allowPrivilegeEscalation: false); ` +
+        `or the container's seccomp profile or an LSM (AppArmor, SELinux) blocks user namespaces. ` +
+        `Allow what the helper says it lacks, or set ${RUN_USER_ENV}=same to run every run as the runner's own user.`,
     );
   }
   const firstText = env[RUN_SLOT_FIRST_ENV];
