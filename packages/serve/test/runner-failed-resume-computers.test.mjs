@@ -560,9 +560,8 @@ test("a stopped run's end that comes after a follow-up's claim took the kept mac
 
 // The end reads the run twice, before its mark and after it, and only those reads tell it a later claim has the run: the
 // machine a follow-up took back still carries its maker's label, at or below the ending claim's. A read that fails, or
-// finds no run, tells it nothing, so the end lets nothing go. Its line names the providers whose vendor ends its own
-// machines (capabilities().lifetime "vendor"), whose machines no janitor sweep ends unless a park kept them, so a lost
-// claim's machine there runs until the vendor's lifetime ends it. Rows: which read fails ("throws", or "none": no run found),
+// finds no run, tells it nothing, so the end lets nothing go. Its line leaves recovery to a later end or eligible
+// janitor sweep. Rows cover which read fails ("throws", or "none" when no run is found)
 // and when the follow-up comes: "between" the two reads (it claims the run and takes the kept machine back, the row
 // gone), or "claimed" before the end, taking the machine back only after it.
 test("a stopped run's end whose read of the run fails, or finds no run, lets nothing go: a follow-up's claim that took the kept machine back between its two reads, or that claimed the run before it and takes the machine after, keeps it", { timeout: 60_000 }, async (t) => {
