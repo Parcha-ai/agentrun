@@ -10,4 +10,4 @@ With the jail required, a session on a code-mode model opens only when the wrapp
 - `--group-leader-ok` runs a program that its caller started as its own process-group leader. Codex starts its host that way, and setsid answers EPERM there. The program then stays in its caller's session, and only with no controlling terminal. Its filter also refuses TIOCSTI and TIOCLINUX.
 - `--unix-pairs` lets the filter make an AF_UNIX socketpair, and nothing else of sockets.
 
-`--memory` now goes up to 2 TiB. The host's V8 reserves about 1.35 TiB that it never touches, so the wrapper passes `--memory` 2 TiB and `--data` 4 GiB. The defaults are unchanged.
+`--memory` now goes up to 2 TiB. The host's V8 reserves about 1.35 TiB that it never touches, so the wrapper passes `--memory` 2 TiB and `--data` 4 GiB. The defaults are unchanged. The host lives as long as Codex does and starts threads as it needs them, while RLIMIT_NPROC counts every task of its uid, so the wrapper passes `--threads` 65536, the most the jail allows. Its filter refuses any clone that is not a thread.
