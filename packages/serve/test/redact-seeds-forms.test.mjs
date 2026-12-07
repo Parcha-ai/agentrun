@@ -95,6 +95,13 @@ test("the short-secret check counts no credential pair's reading: each is a pref
   assert.deepEqual([canary(33), canary(34), canary(35)].filter((value) => !held.some((one) => one.includes(value))), [], "each key is still held");
 });
 
+test("a URL whose query or fragment holds a user and host (a mailto: contact) has no password there: the short-secret check counts none, and nothing of it is held", () => {
+  const env = { SCRUB_CONTACT_URL: "https://service.invalid?contact=mailto:ops@example.com", SCRUB_HELP_URL: "https://service.invalid#mailto:operations-team@example.com" };
+  assert.deepEqual(shortSecretNames(env), []);
+  const held = runnerSecrets(env);
+  assert.deepEqual(held.filter((value) => /ops|operations/.test(value)), []);
+});
+
 test("the start's refusal names a public address without the user and password written into it", async (t) => {
   withEnv(t, { AGENT_MODEL_API_KEY: "short-k", AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" });
   const userinfo = `ops:${canary(30)}`;

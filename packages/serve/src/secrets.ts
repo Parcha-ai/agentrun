@@ -497,8 +497,11 @@ const urlCredentials = (text: string, start = 0, end = text.length, queriesRead:
   // libpq's wider reading (urlParts `wide`): its password alone, at MIN_SECRET or more, since a `?` or `#` before an `@`
   // may as well be a query's or fragment's. `wideFloor` false (shortSecretNames): at any length, since where the RFC's
   // reading finds no `@` it is the only reading of the password there is.
+  // Its user and password split at a `:` before any `?` or `#`: one after them is the query's or fragment's own text (a
+  // `mailto:ops@host` contact), never a password.
   const colon = url.wide?.indexOf(":") ?? -1;
-  if (url.wide !== undefined && colon >= 0) userinfo.push(...password(url.wide.slice(0, colon), url.wide.slice(colon + 1)).filter((part) => !wideFloor || part.replace(/\s+/g, "").length >= MIN_SECRET));
+  const mark = url.wide?.search(/[?#]/) ?? -1;
+  if (url.wide !== undefined && colon >= 0 && (mark < 0 || colon < mark)) userinfo.push(...password(url.wide.slice(0, colon), url.wide.slice(colon + 1)).filter((part) => !wideFloor || part.replace(/\s+/g, "").length >= MIN_SECRET));
   return [...userinfo, ...[url.query, url.fragment].flatMap(([from, to]) => pairsRead(text, from, to, queriesRead))];
 };
 
