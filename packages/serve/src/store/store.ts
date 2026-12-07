@@ -48,11 +48,6 @@ export interface Claim {
   readonly attempt?: number;
 }
 
-export type Renewed = Claim & { readonly kind: "renewed" };
-/** A Postgres run row was skipped while another transaction held its lock. SQLite never returns Busy. */
-export type Busy = Pick<Claim, "runId" | "epoch"> & { readonly kind: "busy" };
-export type RenewResult = Renewed | Fenced | Busy;
-
 /** Why a claim let its run go while the run was still at work, so another claim does that work again: `drain`, its
  *  runner closed (a deploy, a scale-down) and handed the run back; `retry`, its loop ended interrupted on its own (or its
  *  end was refused) and the run was released to be tried again; `lease_lapse`, its runner was there but could not renew
@@ -2396,6 +2391,11 @@ export interface Store {
    *  (StoreClosed). */
   close(): Promise<void>;
 }
+
+export type Renewed = Claim & { readonly kind: "renewed" };
+/** A Postgres run row was skipped while another transaction held its lock. SQLite never returns Busy. */
+export type Busy = Pick<Claim, "runId" | "epoch"> & { readonly kind: "busy" };
+export type RenewResult = Renewed | Fenced | Busy;
 
 /** A write under a claim whose epoch is no longer the run's: refused, and nothing written. */
 export class Fenced extends Error {
