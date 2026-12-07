@@ -90,7 +90,7 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
   { kind: "format", id: "vault-service-token", name: "Vault service token", prefixes: ["hvs."], scan: "credential", tail: /^[A-Za-z0-9_-]{24,256}/, look: 256 },
   { kind: "format", id: "vault-batch-token", name: "Vault batch token", prefixes: ["hvb."], scan: "credential", tail: /^[A-Za-z0-9_-]{24,512}/, look: 512 },
   { kind: "format", id: "vault-recovery-token", name: "Vault recovery token", prefixes: ["hvr."], scan: "credential", tail: /^[A-Za-z0-9_-]{24,256}/, look: 256 },
-  { kind: "format", id: "vercel-token", name: "Vercel token", prefixes: ["vcp_", "vci_", "vca_", "vcr_", "vck_"], scan: "credential", tail: /^[A-Za-z0-9]{20,60}/, look: 60, body: "alnum" },
+  { kind: "format", id: "vercel-token", name: "deployment token", prefixes: ["vcp_", "vci_", "vca_", "vcr_", "vck_"], scan: "credential", tail: /^[A-Za-z0-9]{20,60}/, look: 60, body: "alnum" },
   { kind: "format", id: "databricks-token", name: "Databricks token", prefixes: ["dapi"], scan: "credential", tail: /^[A-Fa-f0-9]{32}(?:-\d)?/, look: 34 },
   { kind: "format", id: "figma-token", name: "Figma token", prefixes: ["figd_"], scan: "credential", tail: /^[A-Za-z0-9_-]{40,200}/, look: 200 },
   { kind: "format", id: "shopify-token", name: "Shopify token", prefixes: ["shppa_", "shpca_", "shpat_", "shpss_"], scan: "credential", tail: /^[A-Za-z0-9]{32,64}/, look: 64, body: "alnum" },
