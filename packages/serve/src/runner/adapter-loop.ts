@@ -77,7 +77,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
 import { journalSessions } from "./sessions.js";
-import { CAP_TOLERANCE, capReachOf, DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { PORT_PROVIDER, portModels, type PortModels, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -2539,11 +2539,23 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           if (settled) {
             const own = sessionSpendOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed)).chargedUsd;
-            return own === null ? undefined : overCapEnd(others + own, cap);
+            return own === null ? undefined : endPast(others + own, cap);
           }
           // Its model session read as the cap reads it (the kernel's overCapOf: a request cut by a crash at its hold plus its
           // bound, and that bound kept, so a possible cache miss pauses the run, never fails it).
-          return overCapOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed), others, cap);
+          const records = withoutAbsorbed(await capSessions.read(spec.session.key), absorbed);
+          if (!learnsPastCap()) return overCapOf(records, others, cap);
+          const own = sessionSpendOf(records).spentUsd;
+          return own === null ? undefined : endPast(others + own, cap);
+        };
+        /** overCapEnd of `spentUsd` at `ceiling`; while the run learns past its cap (learnsPastCap), said as learning's
+         *  bound, never "its cap": `ceiling` is then its cap and learning's runaway bound past it, and the cap a reader set
+         *  is the run's own. Same code, spend_cap_reached; the end-of-run step drops it as `learning_bound`. */
+        const endPast = (spentUsd: number, ceiling: number): string | undefined => {
+          const words = overCapEnd(spentUsd, ceiling);
+          const runCapUsd = capNow();
+          if (words === undefined || !learnsPastCap() || runCapUsd === undefined) return words;
+          return `${OVER_CAP_END}${centsMoney(spentUsd)}, past learning's safety bound of ${centsMoney(ceiling)}: its cap of ${centsMoney(runCapUsd)} and ${centsMoney(learningOverCapOf(runCapUsd))} past it.`;
         };
         /** A paid call's pending pause as it lands, at the model's next request: said again with the run's spend as it is
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
