@@ -40,6 +40,21 @@ test("the build writes the runner's bundle, and its bin.js refuses bad arguments
   assert.match(ran.stderr, /agentrun-serve runner: /);
 });
 
+test("both bins answer --help and -h as `agentrun-serve runner --help` does: the runner's usage on stdout, exit 0, the CLI not loaded", () => {
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME };
+  const cli = spawnSync(process.execPath, [join(PACKAGE, "dist/cli.js"), "runner", "--help"], { encoding: "utf8", env });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /^usage: agentrun-serve runner --data DIR/);
+  for (const bin of [BIN, join(BUNDLE, "bin.js")]) {
+    for (const flag of ["--help", "-h"]) {
+      const ran = spawnSync(process.execPath, ["--import", HOOK, bin, "--data", "/nowhere", flag], { encoding: "utf8", env });
+      assert.equal(ran.status, 0, `${bin} ${flag}: ${ran.stderr}`);
+      assert.equal(ran.stdout, cli.stdout, `${bin} ${flag}`);
+      assert.doesNotMatch(ran.stderr, /LOADED /);
+    }
+  }
+});
+
 test("each run's process starts where its runner started from, unless the runner's environment says 1 (the bundle) or 0 (tsc's files)", () => {
   // The V8 flag and the OOM score's import are run-child-argv.test.mjs's; here, which files.
   const tsc = (argv) => {

@@ -13,11 +13,19 @@ import "../secrets.js";
 import "../quiet-sqlite-warning.js";
 import { surviveClosedPipes } from "../closed-pipes.js";
 import { installEnvProxy } from "../env-proxy.js";
+import { asksHelp, runnerHelp } from "./usage.js";
 
 // As cli.ts for every command: a stdout or stderr its reader closed loses lines, never the process; every outbound call
 // through HTTPS_PROXY / HTTP_PROXY when one is set.
 surviveClosedPipes();
 installEnvProxy();
 
+// --help or -h: the runner's lines of the CLI's usage, as `agentrun-serve runner --help` prints them (exit 0).
+const args = process.argv.slice(2);
+if (asksHelp(args)) {
+  console.log(runnerHelp());
+  process.exit(0);
+}
+
 const { runnerMain } = await import("./main.js");
-process.exit(await runnerMain(process.argv.slice(2)));
+process.exit(await runnerMain(args));
