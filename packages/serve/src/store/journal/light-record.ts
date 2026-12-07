@@ -1,8 +1,8 @@
 // A journal record read for a view that never shows a call's input whole (a run's GET): each string of a call's input
-// longer than LIGHT_STRING_MAX bytes comes as its first and last LIGHT_STRING_KEEP bytes, the middle left unread, so a
-// run that wrote big files through its tools is read in time that follows its calls, not the bytes they wrote. The cut
-// is made on the record's UTF-8 text before it is parsed: a long string is found by its quotes (Buffer.indexOf, which
-// does not walk it byte by byte in JavaScript) and its middle never becomes a JavaScript string.
+// longer than four times `keep` bytes comes as its first and last `keep` bytes, the middle left unread, so a run that
+// wrote big files through its tools is read in time that follows its calls, not the bytes they wrote. The cut is made on
+// the record's UTF-8 text before it is parsed: a long string is found by its quotes (Buffer.indexOf, which does not walk
+// it byte by byte in JavaScript) and its middle never becomes a JavaScript string.
 //
 // Only a call's input is cut (LIGHT_FIELDS: an `agentrun.call.start` entry's `data`, a `pi.tool` task's `input`): a
 // message, an answer, a result and every other record read whole. The cut runs before a held value is cut from what it
@@ -12,18 +12,42 @@
 //   characters as \uXXXX) and 16 more;
 // - the tail: a value split across two strings (timeline.ts argsHeld) needs its part in the first string inside its tail.
 // As stored, a value's character written as \uXXXX text is seven bytes (its backslash escaped) and any other character six
-// at most, so LIGHT_STRING_KEEP is seven bytes for each character of the longest key taken (MAX_KEY), the widest text
-// shown and 16, and a string is cut only past four times that: what is not read is at least half of it.
+// at most, so `keep` is seven bytes for each character of the longest value the read's redactor holds, the widest text
+// shown and 16 (lightKeepOf: a run's view sizes it from the run's own cut, each read its own), and a string is cut only
+// past four times that: what is not read is at least half of it. A reader that cuts nothing by held values (a run's
+// spend) reads with LIGHT_STRING_KEEP, sized for the longest key taken (MAX_KEY).
 
 import { MAX_KEY } from "../../run-key-max.js";
 import { CAPS } from "../../timeline/timeline.js";
 
 /** The bytes as stored that hold any character of a call's input at most, a held value's written as \uXXXX text. */
 const STORED_BYTES_PER_CHARACTER = 7;
-/** What is read of each end of a cut string, in bytes as stored. */
-export const LIGHT_STRING_KEEP = STORED_BYTES_PER_CHARACTER * (MAX_KEY + CAPS.text + 16);
-/** A string of a call's input longer than this, in bytes as stored (UTF-8, JSON escapes included), is read cut. */
-export const LIGHT_STRING_MAX = 4 * LIGHT_STRING_KEEP;
+
+/** What a light read keeps of each end of a cut string, in bytes as stored, when the longest value its reader's redactor
+ *  holds is `longest` characters: that value's widest stored form past the widest text a row shows, and 16. */
+const keepFor = (longest: number): number => STORED_BYTES_PER_CHARACTER * (longest + CAPS.text + 16);
+
+/** What a reader that cuts nothing by held values (a run's spend) reads of each end of a cut string, in bytes as stored:
+ *  sized for the longest key taken. */
+export const LIGHT_STRING_KEEP = keepFor(MAX_KEY);
+/** A string of a call's input longer than this, in bytes as stored (UTF-8, JSON escapes included), is read cut by a
+ *  reader that keeps LIGHT_STRING_KEEP: four times what it keeps of each end. */
+export const LIGHT_STRING_MAX = lightMaxOf(LIGHT_STRING_KEEP);
+
+/** The longest string a light read that keeps `keep` bytes of each end reads whole, in bytes as stored. */
+export function lightMaxOf(keep: number): number {
+  return 4 * keep;
+}
+
+/** What a light read keeps of each end of a cut string for a reader whose redactor holds `values` (a run's cut,
+ *  run-cut.ts runCutValues), in bytes as stored: sized for the longest of them. Undefined when it holds none: such a
+ *  reader reads whole, as one whose values can't be read does. */
+export function lightKeepOf(values: readonly string[]): number | undefined {
+  if (values.length === 0) return undefined;
+  let longest = 0;
+  for (const value of values) longest = Math.max(longest, value.length);
+  return keepFor(longest);
+}
 
 /** The records whose strings may be cut: a record of `kind` whose top-level `key` holds them (a call's input). */
 export const LIGHT_FIELDS: readonly { readonly kind: string; readonly key: string }[] = [
@@ -80,7 +104,7 @@ function tailStart(bytes: Buffer, start: number, end: number, at: number): numbe
 /** `raw` (a record as the store keeps it: its JSON text, or that text's UTF-8 bytes) with each string of a call's input
  *  longer than `max` bytes cut to its first and last `keep` bytes, the middle said as `… [n bytes not read] …`. Its JSON
  *  text, ready to parse. A record of no LIGHT_FIELDS kind, or with no such string, is its text unchanged. */
-export function lightRecord(raw: string | Uint8Array, max: number = LIGHT_STRING_MAX, keep: number = LIGHT_STRING_KEEP): string {
+export function lightRecord(raw: string | Uint8Array, keep: number = LIGHT_STRING_KEEP, max: number = lightMaxOf(keep)): string {
   if (typeof raw === "string" && raw.length * 3 <= max) return raw;
   const bytes = typeof raw === "string" ? Buffer.from(raw, "utf8") : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
   if (bytes.length <= max) return typeof raw === "string" ? raw : bytes.toString("utf8");

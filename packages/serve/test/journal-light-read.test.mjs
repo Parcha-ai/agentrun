@@ -1,7 +1,8 @@
-// A light read of a run's journal (store.readJournal(runId, { light: true }), journal/light-record.ts), the read a run's
-// GET makes: each string of a call's input longer than LIGHT_STRING_MAX bytes comes as its first and last LIGHT_STRING_KEEP
-// bytes (sized for the longest held key in its widest stored form: light-record.ts), cut where neither an
-// escape nor a UTF-8 sequence is split, so it still parses and each end is the string's own. Nothing else is cut: a
+// A light read of a run's journal (store.readJournal(runId, { light: true, keep }), journal/light-record.ts), the read a
+// run's GET makes: each string of a call's input longer than four times `keep` bytes comes as its first and last `keep`
+// bytes (a run's view sizes `keep` from the longest value its cut holds, in its widest stored form; a run's spend reads
+// with LIGHT_STRING_KEEP, sized for the longest key taken: light-record.ts), cut where neither an escape nor a UTF-8
+// sequence is split, so it still parses and each end is the string's own. Nothing else is cut: a
 // message, a call's output, another record's long string. A whole read is unchanged.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -9,7 +10,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
-import { LIGHT_STRING_KEEP, LIGHT_STRING_MAX, lightRecord } from "../dist/store/journal/light-record.js";
+import { LIGHT_STRING_KEEP, LIGHT_STRING_MAX, lightKeepOf, lightRecord } from "../dist/store/journal/light-record.js";
 import { queue, stores } from "./runner-support.mjs";
 
 const context = BACKGROUND_CONTEXT;
@@ -100,9 +101,9 @@ test("a light read of a run's journal cuts its calls' long inputs and nothing el
   const content = mixed(2 * LIGHT_STRING_MAX);
   await writtenRun(server, "run-light", content);
   const whole = await journalRecords(server.readJournal("run-light"), context);
-  const light = await journalRecords(server.readJournal("run-light", { light: true }), context);
-  assert.equal(whole.light, undefined);
-  assert.equal(light.light, true);
+  const light = await journalRecords(server.readJournal("run-light", { light: true, keep: LIGHT_STRING_KEEP }), context);
+  assert.equal(whole.keep, undefined);
+  assert.equal(light.keep, LIGHT_STRING_KEEP);
   const start = (records) => records.entries.find((entry) => entry.kind === KINDS.callStart).data.input.content;
   assert.equal(start(whole), content, "a whole read: the input as written");
   assert.equal(whole.tasks[0].input.call.arguments.content, content);
@@ -302,8 +303,59 @@ test("what a view's light read keeps of each end follows the run's own longest h
   // Each end sized for a value of the secret's length (lightKeepOf): 7 bytes for each of its characters, each a row shows
   // and 16 more, about 14 KiB. Twice the four calls' ends leaves room for the rest of the run's records; ends sized for
   // the longest key taken are five times longer.
-  const end = 7 * (secret.length + 2000 + 16);
+  const end = lightKeepOf([secret]);
+  assert.equal(end, 7 * (secret.length + 2000 + 16));
   const most = 2 * (CALLS * 2 * end);
   assert.ok(most < CALLS * 2 * LIGHT_STRING_KEEP, "the bound tells the two apart");
   assert.ok(seen.bytes < most, `the view read ${seen.bytes} bytes; ends of ${end} bytes read about ${CALLS * 2 * end}`);
+});
+
+test("a light read keeps what its options say of each end, and reads whole when they say nothing it can cut by", async () => {
+  const { server } = await stores({ runners: 0 });
+  const content = mixed(2 * LIGHT_STRING_MAX);
+  await writtenRun(server, "run-keep", content);
+  const start = async (options) => (await journalRecords(server.readJournal("run-keep", options), context)).entries.find((entry) => entry.kind === KINDS.callStart).data.input.content;
+  const small = lightKeepOf(["a-short-value-0123"]);
+  const ends = partsOf(await start({ light: true, keep: small }));
+  assert.ok(ends && bytesOf(ends.head) <= small && bytesOf(ends.head) > small - 8, "the head is the first `keep` bytes, to a whole character");
+  assert.ok(bytesOf(ends.tail) <= small && bytesOf(ends.tail) > small - 8, "the tail is the last `keep` bytes");
+  for (const keep of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, undefined]) assert.equal(await start({ light: true, keep }), content, `keep ${keep}: read whole`);
+  assert.equal(lightKeepOf([]), undefined, "a cut that holds no value reads whole");
+  assert.ok(lightKeepOf(["x".repeat(20_000), "y"]) > lightKeepOf(["x".repeat(10_000)]), "sized for the longest value");
+});
+
+test("a read-ahead never serves a light read with another keep: a view's build never takes a read that kept less of each end than its own", async () => {
+  const { readAheadOf, ReadAheadMiss } = await import("../dist/read-ahead.js");
+  const { server } = await stores({ runners: 0 });
+  await writtenRun(server, "run-ahead", mixed(2 * LIGHT_STRING_MAX));
+  const small = { light: true, keep: lightKeepOf(["a-short-value-0123"]) };
+  const large = { light: true, keep: lightKeepOf(["v".repeat(20_000)]) };
+  await server.snapshot(async (snapshot) => {
+    const ahead = readAheadOf(snapshot);
+    const read = await journalRecords(ahead.store.readJournal("run-ahead", small), context);
+    ahead.freeze();
+    assert.equal((await journalRecords(ahead.store.readJournal("run-ahead", { ...small }), context)).keep, read.keep, "the same keep: served from the read made");
+    assert.throws(() => ahead.store.readJournal("run-ahead", large), ReadAheadMiss, "a larger keep: never served by the smaller read");
+    assert.throws(() => ahead.store.readJournal("run-ahead"), ReadAheadMiss, "a whole read: never served by a light one");
+    await ahead.release();
+  });
+});
+
+test("a private key block in a call's long input, longer than either end a light read keeps, is cut from its rows as from a whole read's when the run holds only short values", async () => {
+  const { randomBytes } = await import("node:crypto");
+  const { timelineOverStore } = await import("../dist/store-view.js");
+  const { server } = await stores({ runners: 0 });
+  const deps = { origin: "https://run.test", serverSecrets: () => ["a-server-secret-1234"] };
+  // Cut by its shape (key-refusal.ts keyWhole), held by no value: each end is sized for the run's short secret alone,
+  // and the block (about 40,000 characters) is past both.
+  const body = randomBytes(30_000).toString("base64").match(/.{1,64}/g).join("\n");
+  const pem = `-----BEGIN OPENSSH PRIVATE KEY-----\n${body}\n-----END OPENSSH PRIVATE KEY-----`;
+  assert.ok(pem.length > lightKeepOf(deps.serverSecrets()));
+  const pad = "p".repeat(4 * LIGHT_STRING_MAX);
+  await runWithInputs(server, "run-pem", [["bash", { command: `cat > id <<EOF\n${pem}\nEOF\n${pad}` }], ["run", { argv: [`${pad}\n${pem}`] }]]);
+  const previews = (rows) => rows.filter((row) => row.tool_name).map((row) => [row.tool_name, row.tool_input_preview]);
+  const light = await timelineOverStore(server, "run-pem", deps);
+  const whole = await timelineOverStore(wholeReads(server), "run-pem", deps);
+  assert.deepEqual(previews(light), previews(whole), "a light read: as a whole read");
+  for (const line of body.split("\n").filter((line) => line.length === 64)) assert.equal(JSON.stringify(light).includes(line), false, "no line of the key's body in a light read's rows");
 });

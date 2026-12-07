@@ -6,7 +6,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { decisionKey } from "../workflow/decisions.js";
-import type { JournalReads, Store } from "../store/store.js";
+import type { JournalReadOptions, JournalReads, Store } from "../store/store.js";
 
 type Address = Parameters<JournalReads["findDocument"]>[0];
 
@@ -46,7 +46,7 @@ export const booksDecisions = (entries: readonly { readonly kind: string; readon
 /** A run's decision receipts: the keyed `.count` and family rows in order, read through
  *  the one store's journal. `options`: Store.readJournal's, so a reader whose read-ahead read the journal light reads its
  *  receipts through the same read (receipts are documents, which a light read reads whole). */
-export async function decisionsOverStore(store: Store, runId: string, context: Context, options?: { readonly light?: boolean }): Promise<Array<Record<string, unknown>>> {
+export async function decisionsOverStore(store: Store, runId: string, context: Context, options?: JournalReadOptions): Promise<Array<Record<string, unknown>>> {
   return (await decisionsAfterOverStore(store, runId, undefined, context, options)).rows;
 }
 
@@ -59,7 +59,7 @@ export type DecisionsRead = { readonly countId: unknown; readonly next: number }
  *  `.count` document is the same incarnation. `from` is the place the rows start at: 0 when `known` read none or another
  *  incarnation, else `known.next`, or the count when that is lower (a read of an older snapshot). `whole`: every row from
  *  `from` to `next` was found. */
-export async function decisionsAfterOverStore(store: Store, runId: string, known: DecisionsRead | undefined, context: Context, options?: { readonly light?: boolean }): Promise<DecisionsRead & { from: number; rows: Array<Record<string, unknown>>; whole: boolean }> {
+export async function decisionsAfterOverStore(store: Store, runId: string, known: DecisionsRead | undefined, context: Context, options?: JournalReadOptions): Promise<DecisionsRead & { from: number; rows: Array<Record<string, unknown>>; whole: boolean }> {
   const reads = options ? store.readJournal(runId, options) : store.readJournal(runId);
   try {
     const record = await reads.findDocument({ kind: "agentrun.decisions.count", scope: { kind: "session" } } as Address, "current", context);

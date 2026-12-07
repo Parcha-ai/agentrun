@@ -19,23 +19,33 @@ import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
 import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf } from "../runner/metrics.js";
-import type { RunRow, Store } from "../store/store.js";
+import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
+import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 
-/** How a reader that never needs a call's input whole reads a run's journal (Store.readJournal): light, each string of a
- *  call's input longer than LIGHT_STRING_MAX read as its two ends (store/journal/light-record.ts). A run's view shows no input whole
- *  (a row's preview, a question, a waiting call's summary are all far shorter; an answer, a message or a result is never
- *  cut), and its spend reads no input at all. So a GET of a run whose tools wrote big files reads in time that follows its
- *  calls, not the bytes they wrote. One object, so a read-ahead keys the reads it makes and the build's alike. */
-export const LIGHT_JOURNAL = { light: true } as const;
+/** How a reader that never needs a call's input whole and cuts no held value from what it reads (a run's spend: it reads
+ *  no input at all) reads a run's journal (Store.readJournal): light, each long string of a call's input read as its two
+ *  ends, LIGHT_STRING_KEEP bytes each (store/journal/light-record.ts). A reader that cuts held values reads by
+ *  lightJournalOf instead. So a GET of a run whose tools wrote big files reads in time that follows its calls, not the
+ *  bytes they wrote. One object, so a read-ahead keys the reads it makes and the build's alike. */
+export const LIGHT_JOURNAL: JournalReadOptions = { light: true, keep: LIGHT_STRING_KEEP };
+
+/** How a reader that cuts `values` from what it shows (a run's view, by the run's cut: run-cut.ts runCutValues) and never
+ *  shows a call's input whole reads a run's journal: light, each end of a long string of a call's input sized for the
+ *  longest of `values` (lightKeepOf), so each end holds whole every value a whole read would cut there. Undefined (read
+ *  whole) when the cut can't be read or holds no value. */
+export function lightJournalOf(cut: { readonly values: readonly string[] } | "unreadable"): JournalReadOptions | undefined {
+  const keep = cut === "unreadable" ? undefined : lightKeepOf(cut.values);
+  return keep === undefined ? undefined : { light: true, keep };
+}
 
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
  *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. `options`: Store.readJournal's
- *  (LIGHT_JOURNAL for a reader that needs no call's input whole). */
-export async function runEntries(store: Store, runId: string, context: Context, options?: { readonly light?: boolean }): Promise<EntryLike[]> {
+ *  (LIGHT_JOURNAL for a reader that needs no call's input whole and cuts no held value). */
+export async function runEntries(store: Store, runId: string, context: Context, options?: JournalReadOptions): Promise<EntryLike[]> {
   return inLogOrder(await journalEntries(options ? store.readJournal(runId, options) : store.readJournal(runId), context));
 }
 
@@ -251,8 +261,9 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // its view's) takes the rows it rendered last, never renders them again.
   const render = async (catalog?: ReadonlyMap<string, string>) => {
     const asked = catalog ? { ...read, catalog } : read;
-    // Rows rendered from a light read (a call's long input strings cut) are kept apart from a whole read's.
-    const slot = renderSlotOf(store, options, asked, cwd?.cwd, records.light === true);
+    // Rows rendered from a light read (a call's long input strings cut) are kept apart from a whole read's, and from one
+    // that kept another length of each end.
+    const slot = renderSlotOf(store, options, asked, cwd?.cwd, records.keep);
     const at = slot && journalRevisionOf(entries);
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
@@ -667,7 +678,7 @@ export function journalRevisionOf(entries: readonly EntryLike[]): string {
 
 /** The render memo's slot for a render with `asked` (runTimeline's options, `given` the caller's): its cut's set and
  *  options, or undefined when it is not kept (rendersKept). */
-function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined, light: boolean): { readonly key: string; readonly since: number } | undefined {
+function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined, keep: number | undefined): { readonly key: string; readonly since: number } | undefined {
   const cut = given.redact && cutOfRedactor.get(given.redact);
   if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
@@ -676,7 +687,7 @@ function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptio
   }
   if (servedSince(store) !== cut.since) return undefined;
   const plain = JSON.stringify(asked, (name, value: unknown) => (value instanceof Map ? [...value] : value));
-  return { key: `${cut.set}\0${cwd ?? ""}\0${plain}${light ? "\0light" : ""}`, since: cut.since };
+  return { key: `${cut.set}\0${cwd ?? ""}\0${plain}${keep !== undefined ? `\0light ${keep}` : ""}`, since: cut.since };
 }
 
 /** For tests: the render memo's slots for `store` now (rendersKept), each key's run first. */

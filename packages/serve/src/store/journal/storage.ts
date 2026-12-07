@@ -41,7 +41,7 @@ import { wakeCommands } from "../command-wake.js";
 import { isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
-import { LIGHT_STRING_MAX, lightRecord } from "./light-record.js";
+import { lightMaxOf, lightRecord } from "./light-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
@@ -283,15 +283,16 @@ export class RunStorage implements Journal {
   /** Commits asked for and not yet settled: close waits for them. */
   readonly #pending = new Set<Promise<CommitResult>>();
   #readsDrained: (() => void) | undefined;
-  /** Whether its scans of entries and tasks read each long string of a call's input cut (light-record.ts): a reader for a
-   *  view that shows no input whole (Store.readJournal's `light`). */
-  readonly light: boolean;
+  /** What its scans of entries and tasks keep of each end of a long string of a call's input, in bytes as stored
+   *  (light-record.ts): a reader for a view that shows no input whole (Store.readJournal's `keep`). Undefined: read whole. */
+  readonly keep: number | undefined;
 
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
-   *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). `light`: see `light`. */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { light = false }: { light?: boolean } = {}) {
+   *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). `keep`: see `keep`; one
+   *  that is not a positive whole number reads whole. */
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, landing: JournalLanding = newLanding(), { keep }: { keep?: number } = {}) {
     this.#landing = landing;
-    this.light = light;
+    this.keep = keep !== undefined && Number.isSafeInteger(keep) && keep > 0 ? keep : undefined;
     this.#db = db;
     this.#where = where;
     this.#dialect = db.dialect ?? SQLITE;
@@ -308,12 +309,12 @@ export class RunStorage implements Journal {
   /** The record column a scan of entries or tasks selects: as kept, or for a light reader as its bytes when it is long
    *  enough to hold a string it cuts (#record). */
   get #recordColumn(): string {
-    return this.light ? `${this.#dialect.textOrBytesOver("record", LIGHT_STRING_MAX)} AS record` : "record";
+    return this.keep !== undefined ? `${this.#dialect.textOrBytesOver("record", lightMaxOf(this.keep))} AS record` : "record";
   }
 
   /** A record #recordColumn selected, parsed: a light reader's with each long string of a call's input cut. */
   #record<T>(value: SqliteValue | undefined): T {
-    return this.light ? (JSON.parse(lightRecord(value as string | Uint8Array)) as T) : parseJson<T>(value!);
+    return this.keep !== undefined ? (JSON.parse(lightRecord(value as string | Uint8Array, this.keep)) as T) : parseJson<T>(value!);
   }
 
   /** The journal of `claim`'s run on `db`, its id namespace read (and made on first use). */

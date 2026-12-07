@@ -1,6 +1,6 @@
 // How long a GET of a run takes once the run has written big files, end to end through the launcher: one codemode script
 // writes 48 files of 1 MiB to the run's folder, and the journal keeps each call's input. The run's view never shows an
-// input whole, so it reads each long one as its two ends (store-reads/journal.ts LIGHT_JOURNAL): its GET takes time that follows
+// input whole, so it reads each long one as its two ends (store-reads/journal.ts lightJournalOf): its GET takes time that follows
 // the run's calls, not the bytes they wrote. Before, each GET read and parsed all of it, about 800 ms at 48 MiB here.
 // The median of five GETs after the run is printed (about 200 ms here, was 780 ms), under a loose ceiling.
 import assert from "node:assert/strict";

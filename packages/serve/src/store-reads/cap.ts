@@ -4,7 +4,7 @@
 // (the money-parity rule). A run with no journal spends 0.
 import type { Context } from "@earendil-works/chord/context";
 import { type Meters, meterFiguresFromYielding, spentFromYielding } from "../cap.js";
-import type { PurgeKept, Store } from "../store/store.js";
+import type { JournalReadOptions, PurgeKept, Store } from "../store/store.js";
 import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costIsBooked } from "../runner/metrics.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
@@ -23,7 +23,8 @@ export async function purgeKept(store: Store, runId: string): Promise<PurgeKept 
 }
 
 /** What a run has spent, as the cap reads it, from the one store's journal: its model requests and its paid tool calls.
- *  Read light (LIGHT_JOURNAL): no figure it sums is in a call's input. */
+ *  Read light (LIGHT_JOURNAL, the fixed floor's ends): no figure it sums is in a call's input, and none is cut of a held
+ *  value. */
 export async function spentOverStore(store: Store, runId: string, context: Context): Promise<number | null> {
   const entries = await runEntries(store, runId, context, LIGHT_JOURNAL);
   if (!entries.length) {
@@ -33,10 +34,15 @@ export async function spentOverStore(store: Store, runId: string, context: Conte
   return spentOf(entries);
 }
 
+/** How spendOverStore reads a run's journal: light (Store.readJournal's options), or whole. On its own it reads light at
+ *  the fixed floor (LIGHT_JOURNAL); inside a run's view it reads as the view does (store-view.ts viewJournal), so a
+ *  running run's view reads its journal once. Any read serves it: no figure it sums is in a call's input. */
+export type SpendJournal = JournalReadOptions | "whole";
+
 /** What a run has spent (spentOverStore) and how its model requests were priced so far (metrics.ts costBasisOf), from one
- *  read of its journal; `basis` undefined while it booked no model request. */
-export async function spendOverStore(store: Store, runId: string, context: Context): Promise<{ usd: number | null; basis: CostBasis | undefined }> {
-  const entries = await runEntries(store, runId, context, LIGHT_JOURNAL);
+ *  read of its journal (`journal`: SpendJournal); `basis` undefined while it booked no model request. */
+export async function spendOverStore(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL): Promise<{ usd: number | null; basis: CostBasis | undefined }> {
+  const entries = await runEntries(store, runId, context, journal === "whole" ? undefined : journal);
   if (!entries.length) {
     const kept = await purgeKept(store, runId);
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
@@ -47,8 +53,8 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
 
 /** The reads spendOverStore makes of run `runId`, made and nothing summed (its journal, and a purged run's tombstone when
  *  that reads empty): a read-ahead's (read-ahead.ts outsideSnapshot), so the spend is summed after its snapshot commits. */
-export async function spendReads(store: Store, runId: string, context: Context): Promise<void> {
-  if (!(await runEntries(store, runId, context, LIGHT_JOURNAL)).length) await purgeKept(store, runId);
+export async function spendReads(store: Store, runId: string, context: Context, journal: SpendJournal = LIGHT_JOURNAL): Promise<void> {
+  if (!(await runEntries(store, runId, context, journal === "whole" ? undefined : journal)).length) await purgeKept(store, runId);
 }
 
 /** For tests: told each time spendOverStore sums a run's spend over its journal, with the run's id; never for a figure
