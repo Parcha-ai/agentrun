@@ -23,6 +23,7 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { LEARN_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
+import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
@@ -6199,7 +6200,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       oneOf: [
         closed({
           run_id: { type: "string" }, agent_id: { type: "string" },
-          state: { enum: ["ended", "stopped", "failed"], description: "The run's state as its row kept it: only a run that is not live is purged." },
+          state: { enum: [...FINAL_RUN_STATES], description: "The run's state as its row kept it: only a run that is not live is purged." },
           started_at: { type: "string", format: "date-time" }, ended_at: { type: ["string", "null"], format: "date-time" },
           cost_usd: { type: ["number", "null"], minimum: 0, description: "What it cost, as `/usage` sums it: its known cost, else its upper bound." },
           cost_upper_bound: { type: "boolean", description: "`cost_usd` is an upper bound, not a known cost." },

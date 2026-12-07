@@ -20,6 +20,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { DEFER_CATALOG_OVER } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { AnswerTaken, dropPostgresSchema, openPostgresStore, openStore, RunFinal, type RunRow, type Store, type StoreRole, storeTarget, Unanswered } from "../../store/index.js";
+import { isFinalRunState } from "../../store/run-states.js";
 import { sendCommand } from "../commands.js";
 import { callsOf, journalRecords, messagesOf, type CallRecord, type MessageRecord } from "../journal-reader.js";
 import { type AnswerData, type EndData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
@@ -366,7 +367,7 @@ async function world(subject: ConformanceSubject, t: { after(fn: () => unknown):
       if (done) return true;
       runOutUnknown();
       const row = await run();
-      if (["ended", "failed", "stopped"].includes(row.state)) throw new Error(`the run ${row.state} before ${what}`);
+      if (isFinalRunState(row.state)) throw new Error(`the run ${row.state} before ${what}`);
       return false;
     }, what, ms).catch((error: Error) => {
       throw new Error(`${error.message}; the runners said ${JSON.stringify(events)}`);
@@ -1343,7 +1344,7 @@ const META_CASES: ReadonlySet<ConformanceCase> = new Set(["meta-search", "meta-c
 async function settledRun(w: { run(): Promise<RunRow> }): Promise<RunRow> {
   return until(async () => {
     const row = await w.run();
-    return row.runner === null && (row.state === "ended" || row.state === "failed" || row.state === "stopped") && row;
+    return row.runner === null && isFinalRunState(row.state) && row;
   }, "the run ends and is released");
 }
 

@@ -29,9 +29,10 @@ import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { FINAL_STATES, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
+import { RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
+import { isFinalRunState } from "../store/run-states.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
@@ -479,8 +480,6 @@ interface Held {
 type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean };
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-/** The run states a run patch makes final: a commit that lands one is the run's end, and its release. */
-const FINAL = new Set<string>(["ended", "stopped", "failed"]);
 
 export function startRunner(options: RunnerOptions): Runner {
   const {
@@ -579,7 +578,7 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       await startLines.get(claim.runId);
       const run = await store.runs.get(claim.runId);
-      if (!run || !FINAL_STATES.includes(run.state)) return;
+      if (!run || !isFinalRunState(run.state)) return;
       await runEnded?.(claim).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "run end", message: message(error) }));
       emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}) });
     } catch {
@@ -742,7 +741,7 @@ export function startRunner(options: RunnerOptions): Runner {
             const result = value.call(target, given, ...rest);
             // As the store keeps it: a run patch or rows staged again replace the one staged before.
             if (staged?.run !== undefined || staged?.also !== undefined) {
-              finalEffect = FINAL.has(staged.run?.state ?? "") ? Number(staged.effect) : undefined;
+              finalEffect = isFinalRunState(staged.run?.state) ? Number(staged.effect) : undefined;
               finalStaged = finalEffect !== undefined && given ? { staged: given as never, census: censusFor(runId) } : undefined;
             }
             return result;
@@ -1337,7 +1336,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A loop that came back with a final end wrote it: its end commit landed, and a write that makes the run final is its
       // release (the store's rule). A renew answered Fenced after that commit is expected, never a lost claim: the end goes
       // on as any end does, made durable (a flush) before the runner says released. Any other lost claim writes nothing.
-      const endedItself = !threw && (end.state === "ended" || end.state === "stopped" || end.state === "failed");
+      const endedItself = !threw && isFinalRunState(end.state);
       if (held.fence.lost && !endedItself) return;
       // A parked run brought back (a raise, an approval) whose loop threw before it could start stays parked: its waking
       // row keeps one more try, and the run is claimable again after a backoff; after the last try that row is refused
@@ -1364,7 +1363,7 @@ export function startRunner(options: RunnerOptions): Runner {
           if (platform) held.platformEnded = "failed";
         }
       }
-      if (end.state === "ended" || end.state === "stopped" || end.state === "failed") {
+      if (isFinalRunState(end.state)) {
         // The write that made the run final refused its untaken rows itself, in that transaction (the store's rule), and
         // released the run: said here as the runner always said them. Nothing is taken after it (its claim is spent).
         const reason = endedReason(end.state);
@@ -1401,7 +1400,7 @@ export function startRunner(options: RunnerOptions): Runner {
       emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: end.state });
       // Left running for another claim: a hand-back, by its cause (this runner's close stopped its loop, or it ended so).
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: closed && !closedItself ? "drain" : "interrupted" });
-      if (end.state === "ended" || end.state === "stopped" || end.state === "failed") await announceEnd(claim);
+      if (isFinalRunState(end.state)) await announceEnd(claim);
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });
     } finally {

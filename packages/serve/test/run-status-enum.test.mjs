@@ -11,7 +11,10 @@ const waiting = ["input_required", "paused"];
 const graph = [...terminal, "stopped", "escalated"];
 const computer = [...terminal, "expired"];
 const signature = (words) => [...words].sort().join(", ");
-const groups = new Set([terminal, waiting, graph, computer, [...terminal, ...waiting], [...terminal, ...waiting, "queued", "working"]].map(signature));
+const wireGroups = new Set([terminal, waiting, graph, computer, [...terminal, ...waiting], [...terminal, ...waiting, "queued", "working"]].map(signature));
+
+const storedFinal = ["ended", "stopped", "failed"];
+const storedFinalSignature = signature(storedFinal);
 
 function statusSets(source, file) {
   const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
@@ -19,7 +22,7 @@ function statusSets(source, file) {
   const visit = (node) => {
     if (ts.isArrayLiteralExpression(node) && node.elements.every(ts.isStringLiteralLike)) {
       const key = signature(node.elements.map(({ text }) => text));
-      if (groups.has(key)) sets.push({ key, line: ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1 });
+      if (wireGroups.has(key) || key === storedFinalSignature) sets.push({ key, line: ast.getLineAndCharacterOfPosition(node.getStart(ast)).line + 1 });
     }
     ts.forEachChild(node, visit);
   };
@@ -27,16 +30,16 @@ function statusSets(source, file) {
   return sets;
 }
 
-test("serve has one set of wire run statuses", async () => {
+test("serve shares its wire statuses and stored run states", async () => {
   const problems = [];
   const entries = await readdir(src, { recursive: true, withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isFile() || !/\.tsx?$/.test(entry.name) || entry.name.endsWith(".d.ts")) continue;
     const path = join(entry.parentPath, entry.name);
     const file = relative(src, path).split(sep).join("/");
-    if (file === "run-status.ts") continue;
     for (const { key, line } of statusSets(await readFile(path, "utf8"), file)) {
-      problems.push(`${file}:${line} repeats ${key}. Use run-status.ts.`);
+      const owner = key === storedFinalSignature ? "store/run-states.ts" : "run-status.ts";
+      if (file !== owner) problems.push(`${file}:${line} repeats ${key}. Use ${owner}.`);
     }
   }
   assert.deepEqual(problems.sort(), []);
@@ -54,7 +57,7 @@ test("the wire statuses keep the order of the OpenAPI contract with serve's paus
 test("the final stored run states preserve both SQL orders", async () => {
   const { FINAL_RUN_STATES, FINAL_SQL, FINAL_SQL_BY_NAME, isFinalRunState } = await import("../dist/store/run-states.js");
   const { FINAL_STATES } = await import("../dist/store/store.js");
-  assert.deepEqual(FINAL_RUN_STATES, ["ended", "stopped", "failed"]);
+  assert.deepEqual(FINAL_RUN_STATES, storedFinal);
   assert.equal(FINAL_STATES, FINAL_RUN_STATES);
   assert.equal(FINAL_SQL, "'ended', 'stopped', 'failed'");
   assert.equal(FINAL_SQL_BY_NAME, "'ended', 'failed', 'stopped'");
