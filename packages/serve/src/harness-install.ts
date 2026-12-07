@@ -944,9 +944,9 @@ export function archiveBakeAt(env: NodeJS.ProcessEnv, id: string, version: strin
  *  reads them (an exec-only program by its seal, unread); undefined when they are. */
 export async function archiveBakeChanged(at: string): Promise<string | undefined> {
   // Held to its runner's look without owners: its files and seal are held to that look's stat lines again, never read.
-  const held = heldLookAt(at);
-  if (held) {
-    const again = heldWithoutOwners(held.seen, held.slotUid);
+  const looked = heldLookAt(at);
+  if (looked) {
+    const again = heldWithoutOwners(looked.seen, looked.slotUid);
     return again === undefined ? NOT_LOOKED : "why" in again ? again.why : undefined;
   }
   const seal = await readSeal(bakedSealOf(at));
