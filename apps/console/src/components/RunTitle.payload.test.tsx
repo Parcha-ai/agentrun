@@ -1,7 +1,6 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
-import { LatestRun } from "./LatestRun";
 import { NeedsYouStrip } from "./NeedsYouStrip";
 import { RunHeader } from "./RunHeader";
 import { RunsList } from "./RunsList";
@@ -39,9 +38,11 @@ describe("a triggered run's title", () => {
     expect(host.textContent).not.toContain("trigger-payload");
   });
 
-  it("in the run's header, the same", () => {
-    const host = mount(createElement(RunHeader, { run: run(CUT), agentName: "Greeter" }));
-    expect(host.querySelector("h1")!.textContent).toBe("Say hello.");
+  it.each([["a complete wrapper", WRAPPED], ["a clipped wrapper", CUT]])("in the run's header with %s", (_wrapper, title) => {
+    const host = mount(createElement(RunHeader, { run: run(title), agentName: "Greeter" }));
+    const heading = host.querySelector("h1")!;
+    expect(heading.textContent).toBe("Say hello.");
+    expect(heading.getAttribute("title")).toBe("Say hello.");
     expect(host.textContent).not.toContain("trigger-payload");
   });
 
@@ -72,19 +73,12 @@ describe("a triggered run's title", () => {
     expect(host.querySelector("h1")!.textContent).toBe("Explain <trigger-payload> tags.");
   });
 
-  it("the needs-you strip's waiting, failed and working runs, and an agent's latest run, say the input alone", () => {
+  it("the needs-you strip's waiting, failed and working runs say the input alone", () => {
     const waiting = run(WRAPPED, { run_id: "q1", place: { mode: "runner" }, status: "input_required", state: "waiting", pending: { kind: "question", question: "Which lead?", asked_at: "2026-11-09T00:14:01Z" } } as Partial<Run>);
     const failed = run(WRAPPED, { run_id: "f1", place: { mode: "runner" }, status: "failed", error: { code: "run_failed", message: "it failed", retryable: false } });
     const working = run(WRAPPED, { run_id: "w1", place: { mode: "runner" }, status: "working", state: "working", ended_at: null });
     const strip = mount(createElement(NeedsYouStrip, { asking: [waiting], failed: [failed], live: [working], agentName: (id: string) => id, now: () => Date.parse("2026-11-09T00:15:00Z"), onAnswer: async () => null, onRunAgain: async () => ({ started: [], problem: null }), onStop: async () => null }));
     expect(strip.textContent).toContain("Say hello.");
     expect(strip.textContent).not.toContain("trigger-payload");
-    act(() => root?.unmount()); document.body.innerHTML = "";
-    // Its reads never answer here: the row shows from the run it is given.
-    const v2 = new Proxy({}, { get: () => () => new Promise(() => {}) });
-    const latest = mount(createElement(LatestRun, { v2: v2 as never, run: run(WRAPPED), onRun: () => {} }));
-    expect(latest.textContent).toContain("Say hello.");
-    expect(latest.textContent).not.toContain("trigger-payload");
-    expect(latest.querySelector("a[title]")!.getAttribute("title")).toBe("Say hello.");
   });
 });

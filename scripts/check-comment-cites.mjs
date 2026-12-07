@@ -11,7 +11,7 @@ const BASELINE = 'scripts/check-comment-cites.baseline.txt';
 const SOURCE = /^(?:packages\/[^/]+\/src\/|apps\/console\/src\/)/;
 const CODE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 // Keep wildcards with their paths so a glob suffix stays part of the pattern.
-const PATH = /(?<![\w./@-])(?:[\w./-][\w./*-]*|\*+(?=\.)[\w.]*)\.(?:tsx?|mjs|md|sh)(?![\w/-]|\.[\w-])/g;
+const PATH = /(?<![\w./@-])(?:[\w./-]+-<[A-Za-z][\w-]*>\.test\.mjs|(?:[\w./-][\w./*-]*|\*+(?=\.)[\w.]*)\.(?:tsx?|mjs|md|sh))(?![\w/-]|\.[\w-])/g;
 const REPO_PATH = /^\/?(?:\.github|apps|changes|connector|docs|examples|packages|python|scripts|spec)\//;
 const RUNTIME_PATH = /^(?:\.?\/)?(?:desk|dist|inputs|node_modules|outputs|tmp|work)\//;
 const URLS = /\b(?:https?|file):\/\/[^\s)>`"']+/g;
@@ -55,14 +55,109 @@ function* comments(ast) {
   }
 }
 
-function missing(file, target, context, tracked, basenames) {
+function referenceRoots(cwd, tracked) {
+  const patterns = tracked.has('package.json')
+    ? JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')).workspaces ?? []
+    : [];
+  const packages = new Set();
+  const aliases = new Map();
+  for (const path of tracked) {
+    if (!path.endsWith('/package.json')) continue;
+    const root = posix.dirname(path);
+    if (!patterns.some((pattern) => posix.matchesGlob(root, pattern))) continue;
+    packages.add(root);
+    const { name } = JSON.parse(readFileSync(join(cwd, path), 'utf8'));
+    for (const alias of new Set([name, posix.basename(root)])) {
+      if (alias) aliases.set(alias, aliases.has(alias) ? null : root);
+    }
+  }
+  return { packages, aliases };
+}
+
+function upstreamSources(cwd, tracked, packages) {
+  const records = new Map();
+  for (const manifest of tracked) {
+    if (!manifest.endsWith('/UPSTREAM.json')) continue;
+    const { repo, commit, files } = JSON.parse(readFileSync(join(cwd, manifest), 'utf8'));
+    if (typeof repo !== 'string' || !/^[a-f0-9]{40}$/.test(commit ?? '') || !files) continue;
+    const dir = posix.dirname(manifest);
+    const owner = [...packages].find((root) => dir.startsWith(root + '/'));
+    for (const [local, entry] of Object.entries(files)) {
+      const near = typeof entry.from === 'string';
+      const base = near ? dir : owner;
+      const path = near ? entry.from : entry.upstream;
+      if (!base || typeof path !== 'string') continue;
+      const source = posix.join(base, local);
+      if (source.startsWith(base + '/') && tracked.has(source)) {
+        records.set(source, records.has(source) ? null : { repo, commit, path });
+      }
+    }
+  }
+  return records;
+}
+
+function recordedUpstream(record, target, text, previous) {
+  if (record?.path !== target) return false;
+  const { repo, commit } = record;
+  const prefix = `// From ${repo}, ${target} at `;
+  if (text.startsWith(prefix)) {
+    const revision = text.slice(prefix.length).match(/^[a-f0-9]{10,40}\b/)?.[0];
+    return revision !== undefined && commit.startsWith(revision);
+  }
+  return text.startsWith(`// ${commit}, ${target}.`)
+    && previous?.startsWith('// Adapted from ')
+    && previous.endsWith(`(https://${repo}) at commit`);
+}
+
+function completedPath(target, context, previous) {
+  const lineStart = context.lastIndexOf('\n') + 1;
+  const prior = lineStart && /^[ \t]*\*[ \t]*$/.test(context.slice(lineStart))
+    ? context.slice(context.lastIndexOf('\n', lineStart - 2) + 1, lineStart - 1).trimEnd()
+    : /^\/\/[ \t]*$/.test(context) ? previous : undefined;
+  const prefix = prior?.match(/(?:^|[^\w./@-])([\w./-]+[/-])$/)?.[1];
+  return prefix ? prefix + target : target;
+}
+
+function hasNumberedPath(target, owner, tracked) {
+  // <k> is the tree's numbered filename placeholder. This rule accepts no other wildcard syntax.
+  const match = /^([\w./-]*)<k>([\w.-]+)$/.exec(target);
+  if (!match) return false;
+  const [, prefix, suffix] = match;
+  const start = prefix.includes('/') ? prefix : `${owner}/test/${prefix}`;
+  const pattern = new RegExp(`^${RegExp.escape(start)}\\d+${RegExp.escape(suffix)}$`);
+  return [...tracked].some((path) => pattern.test(path));
+}
+
+function missing(file, target, context, tracked, basenames, roots) {
   if (target.includes('*')) return false;
   const folder = posix.dirname(file);
   const root = file.match(SOURCE)[0];
-  if (REPO_PATH.test(target)) return !tracked.has(posix.normalize(target.replace(/^\//, '')));
-  if (RUNTIME_PATH.test(target) || target.startsWith('/')) return false;
+  const owner = root.replace(/\/src\/$/, '');
+  if (target.includes('<')) return !hasNumberedPath(target, owner, tracked);
+  const repoPath = REPO_PATH.test(target);
+  const script = target.startsWith('scripts/');
+  if (RUNTIME_PATH.test(target) || (!repoPath && target.startsWith('/'))) return false;
   if (/^\.\.?\//.test(target)) return !tracked.has(posix.normalize(posix.join(folder, target)));
-  if ([folder, root, root.replace(/\/src\/$/, '')].some((dir) => tracked.has(posix.join(dir, target))) || tracked.has(target)) return false;
+  if (target.includes('/') && (!repoPath || script)) {
+    const slash = target.indexOf('/');
+    const [alias, path] = roots.aliases.has(target.slice(0, slash)) && /^(?:src|test|scripts)\//.test(target.slice(slash + 1))
+      ? [target.slice(0, slash), target.slice(slash + 1)]
+      : [context.match(/(?:^|[\s(\x60])(@[\w.-]+\/[\w.-]+|[\w.-]+)\s+$/)?.[1], target];
+    if (roots.aliases.has(alias)) {
+      const dir = roots.aliases.get(alias);
+      if (!dir) return true;
+      const froms = /^(?:src|test|scripts)\//.test(path) ? [dir] : [dir, posix.join(dir, 'src')];
+      return !froms.some((from) => {
+        const resolved = posix.join(from, path);
+        return resolved.startsWith(dir + '/') && tracked.has(resolved);
+      });
+    }
+  }
+  if (repoPath) {
+    const path = posix.normalize(target.replace(/^\//, ''));
+    return !tracked.has(path) && !(script && roots.packages.has(owner) && tracked.has(posix.join(owner, path)));
+  }
+  if ([folder, root, owner].some((dir) => tracked.has(posix.join(dir, target))) || tracked.has(target)) return false;
   if (target.includes('/')) return true;
   if (basenames.has(target)) return false; // Qualify these during cleanup so a live homonym cannot hide a stale citation.
   return CODE.test(target) || /\b(?:see|from|documented in|described in)\s+[`'"[(]*$/i.test(context);
@@ -71,10 +166,17 @@ function missing(file, target, context, tracked, basenames) {
 function scan(cwd) {
   const tracked = new Set(paths(git(cwd, 'ls-files', '-z')));
   const basenames = new Set([...tracked].map((file) => posix.basename(file)));
+  const roots = referenceRoots(cwd, tracked);
+  const upstream = upstreamSources(cwd, tracked, roots.packages);
   const hits = [];
   for (const file of [...tracked].filter(sourceFile)) {
     const ast = ts.createSourceFile(file, readFileSync(join(cwd, file), 'utf8'), ts.ScriptTarget.Latest, true);
+    const source = upstream.get(file);
+    let last;
     for (const { text, offset } of comments(ast)) {
+      const previous = last?.text.startsWith('//') && text.startsWith('//')
+        && /^\r?\n[ \t]*$/.test(ast.text.slice(last.end, offset)) ? last.text : undefined;
+      last = { text, end: offset + text.length };
       const fingerprint = sha(text.replace(/\r?\n[ \t]*\*?[ \t]*/g, ' ').replace(/\s+/g, ' ').trim());
       const add = (kind, target, index) => {
         const { line } = ast.getLineAndCharacterOfPosition(offset + index);
@@ -88,8 +190,10 @@ function scan(cwd) {
       }
       const withoutUrls = '  ' + text.slice(2).replace(URLS, (url) => ' '.repeat(url.length));
       for (const match of withoutUrls.matchAll(PATH)) {
-        const target = match[0];
-        if (missing(file, target, text.slice(0, match.index), tracked, basenames)) add('file', target, match.index);
+        const context = text.slice(0, match.index);
+        const target = completedPath(match[0], context, previous);
+        if (!recordedUpstream(source, target, text, previous)
+            && missing(file, target, context, tracked, basenames, roots)) add('file', target, match.index);
       }
     }
   }
