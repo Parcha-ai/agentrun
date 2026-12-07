@@ -961,11 +961,19 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
    *  process asks: no Archil claim (its Workspace the local one, Mode 1), no inputs laid, and its computer mounting no run's
    *  folder (noFolder), as its spec asks (adapter-run-spec.ts, cli-run-spec.ts). */
   const agentless = launch.hold?.agent === false;
-  const archilOf = () =>
-    (archil ??= (async () => {
+  /** The server's Archil settings, read once for the claim. A computer held with no agent claims no disk, yet takes the
+   *  region from them: an Archil sandbox needs it, as any other provider setting (withArchilRegion, below). */
+  let archilSettings: ReturnType<typeof loadArchilSettings> | undefined;
+  const archilSettingsOf = () =>
+    (archilSettings ??= (async () => {
       const at = stepNow();
       const settings = await loadArchilSettings(store, deps.env);
       stepMarks(claim.runId, log)("claim.archil.settings", at);
+      return settings;
+    })());
+  const archilOf = () =>
+    (archil ??= (async () => {
+      const settings = await archilSettingsOf();
       if (settings === undefined || agentless) return undefined;
       const minted = stepNow();
       const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
@@ -1306,7 +1314,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined)), workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
