@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { allowed, container, fakeDocker, idOf, proxyReport } from "../../computer/test/fake-docker.mjs";
 import { ofStore, startRunnerProcess } from "../dist/runner/main.js";
 import { ownerLabels, releaseOlder, runHash } from "@parcha/agentrun-computer";
+import { KernelProvider } from "@parcha/agentrun-computer/kernel";
 import { openSqliteStore } from "../dist/store/index.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
@@ -361,6 +362,47 @@ test("a rate-limited scoped list ends the provider's pass without a release", as
   assert.deepEqual(calls, ["run-mine"]);
   assert.equal(result.swept.error.code, "limit");
   assert.deepEqual(account.released, []);
+});
+
+test("a Kernel sweep uses at most four list pages, one release and seven confirmation reads", async () => {
+  const calls = [];
+  let active = 0;
+  let peak = 0;
+  let confirms = 0;
+  const made = new KernelProvider({
+    apiKey: "fake", sleep: async () => {},
+    fetch: async (input, { method }) => {
+      const url = new URL(input);
+      peak = Math.max(peak, ++active);
+      try {
+        await Promise.resolve();
+        if (url.pathname === "/browsers") {
+          const run = url.searchParams.get("tags[agentrun.run]");
+          const offset = url.searchParams.get("offset");
+          assert.equal(url.searchParams.get("status"), "active");
+          calls.push([method, run, offset]);
+          const rows = offset === "0" ? [] : [{ session_id: run, tags: stamped(run, 1, HERE) }];
+          return Response.json(rows, { headers: offset === "0" ? { "x-has-more": "true", "x-next-offset": "100" } : {} });
+        }
+        calls.push([method, url.pathname]);
+        if (method === "DELETE") return new Response(null, { status: 204 });
+        return ++confirms < 7 ? Response.json({ session_id: "run-mine" }) : new Response(null, { status: 404 });
+      } finally {
+        active--;
+      }
+    },
+  });
+  const first = { ...RUNS["run-mine"], startedAt: 2 };
+  const second = { ...first, id: "run-second", startedAt: 1 };
+  const db = store({ [first.id]: first, [second.id]: second });
+  db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { KERNEL_KEY: "fake" }) });
+  assert.deepEqual(calls, [
+    ["GET", first.id, "0"], ["GET", first.id, "100"], ["GET", second.id, "0"], ["GET", second.id, "100"],
+    ["DELETE", "/browsers/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/browsers/run-mine"]),
+  ]);
+  assert.equal(peak, 1);
+  assert.deepEqual(result.swept.value.deleted, ["run-mine"]);
 });
 
 test("the vendor sweep recovers a terminal run's computer after its end could not release it", async () => {
