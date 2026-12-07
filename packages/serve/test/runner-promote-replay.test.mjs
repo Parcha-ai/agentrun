@@ -224,13 +224,14 @@ test("a new digest is checked before it serves: the agent takes the run meanwhil
   const first = await start("run-1", "What is six times seven");
   assert.equal(first.state, "ended");
   assert.equal(first.metrics?.path, "agent", `the agent took the run while its workflow is checked: ${JSON.stringify(first.metrics)}`);
-  assert.ok(logs.some((line) => line.includes(`answer at ${DIGEST} is new: checking it on 6 inputs of the agent's last 20 completed runs against its own answers before it serves`)), logs.join("\n"));
-  // Nothing of the workflow serves while its only revision is checked: the agent's learned_workflow tool is not given it
-  // to run in the workflow's place either (chain14b: four runs ran a replaying draft through the tool).
+  assert.ok(logs.some((line) => line.includes(`answer at ${DIGEST} is new: checking it on 6 inputs of the agent's last 6 completed runs against its own answers before it serves`)), logs.join("\n"));
+  // Nothing of the workflow serves first while its only revision is checked. The agent's learned_workflow tool offers it
+  // as an unchecked draft (draft_after), the agent's to call or not; the check's inputs were read before this run, and a
+  // later check leaves out a run the agent answered through it (learn-draft-after.test.mjs).
   const asked = gw.requests.filter((request) => !isNode(request));
   assert.ok(asked.length > 0, "the agent took the run");
-  assert.deepEqual(asked.filter((request) => offers(request.body, "learned_workflow")).length, 0, "no learned_workflow tool: no revision of it is promoted");
-  assert.ok(logs.some((line) => line.includes(`the learned_workflow tool leaves out answer: ${DIGEST} is not promoted, and no revision of it serves`)), logs.join("\n"));
+  assert.ok(asked.some((request) => offers(request.body, "learned_workflow")), "the learned_workflow tool offers the draft");
+  assert.ok(logs.some((line) => line.includes(`the learned_workflow tool offers answer at ${DIGEST} as an unchecked draft: nothing serves it first until its check promotes it`)), logs.join("\n"));
   // One replay run an input, each the workflow alone: path replay, answered, at workflow cost, no end-of-run turn.
   const runs = await replaysEnded(6);
   for (const row of runs) {
