@@ -629,6 +629,14 @@ test("a process that hides its open files and calls with the session's key is re
   const [, detail] = peerLines()[0];
   assert.equal(detail.reason, 'unreadable-unknown-pid');
   assert.deepEqual(detail.unknown.map((u) => u.pid), [outsider.pid]);
+  // It is placed by its parent and its name, which /proc shows of a process that hides its files; nothing else of it.
+  const [named] = detail.unknown;
+  assert.deepEqual(Object.keys(named).sort(), ['comm', 'pid', 'ppid', 'start']);
+  assert.deepEqual([named.ppid, named.comm], [process.pid, 'python3']);
+  // So is the host the check let hide its files: this process, then each parent to the first.
+  assert.equal(detail.host[0].pid, process.pid);
+  assert.equal(detail.host.at(-1).ppid, 0);
+  for (const each of detail.host) assert.deepEqual(Object.keys(each).sort(), ['comm', 'pid', 'ppid', 'start']);
   noKeyIn(logs);
 });
 
