@@ -168,6 +168,8 @@ test('checks wrapped file paths and the tracked <k> filename family as whole tok
       ' *  policy.ts, ./miss-',
       ' *  ing.ts and work-<k>.test.mjs. */',
       '// See missing-<k>.test.mjs and work-<n>.test.mjs.',
+      '// See run-',
+      '// policy.ts. The workspace contains agents/<agent>/AGENTS.md.',
     ].join('\n'),
   });
   reportsMissing(repo, file, [[2, './missing.ts'], [5, './miss-ing.ts'], [6, 'missing-<k>.test.mjs'], [6, 'work-<n>.test.mjs']]);
