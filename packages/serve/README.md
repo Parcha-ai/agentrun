@@ -6721,7 +6721,7 @@ row holds the claim's turn and attempt, and `cause`, which says why the attempt 
 
 | `cause` | What cut the attempt before |
 | --- | --- |
-| `drain` | Its runner closed (SIGTERM) and handed the run back. |
+| `drain` | Its runner closed (SIGTERM) and handed the run back, including a run whose own process died while the runner closed (a machine that stops may signal every process in it). |
 | `crash` | Its lease ran out and nobody said why (its runner died). |
 | `lease_lapse` | Its runner was still there but could not renew the claim in time. |
 | `retry` | Its loop ended interrupted on its own, and the run was released to be tried again. A stopped run whose end was refused is no cut: the claim that retries the end runs no turn, so it starts a new one and redoes nothing. |
