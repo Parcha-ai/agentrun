@@ -464,12 +464,12 @@ interface Fence {
   revives: number;
 }
 
-/** The store fault a claim's journal (fenced) threw first since its last commit landed, as store/fault.ts judges it: the
- *  store's own error, seen where it was thrown, in this process, for a loop of its own and a run's process alike (that
- *  one's journal is this one, run-child-host.ts journalTarget). A commit that lands after it forgets it: the store took
- *  the run's next step, so the fault did not end it. */
+/** The first store fault a claim's journal (fenced) threw, as store/fault.ts judges it: the store's own error, seen where it
+ *  was thrown, in this process, for a loop of its own and a run's process alike (that one's journal is this one,
+ *  run-child-host.ts journalTarget). A commit's fault fails pi's Session, so it stands. A read's fails that read alone
+ *  (`read`): a commit that lands after it forgets it, the store having taken the run's next step. */
 interface FaultSeen {
-  seen?: { readonly kind: StoreFaultKind; readonly error: unknown };
+  seen?: { readonly kind: StoreFaultKind; readonly error: unknown; readonly read?: true };
 }
 
 interface Held {
@@ -783,19 +783,20 @@ export function startRunner(options: RunnerOptions): Runner {
    *  (RunStorage.commit): a group commit stores its batches in order up to the first it refuses, so the end's batch can
    *  land while a later sibling is refused, and an end whose own batch is refused has not landed. What it writes and
    *  stages is cut of the run's own tool keys (redact.ts carry), its names too: they are erased at its turn's end, so no
-   *  read could. A store fault any of its calls throws, a commit's or a read's, is noted in `faults` as it passes, never
-   *  changed (FaultSeen): pi fails its Session on it and says so in words of its own, so only here is the store's own
+   *  read could. A store fault its calls throw, a commit's or a read's, is noted in `faults` as it passes, never changed
+   *  (FaultSeen): pi fails its Session on a commit's and says so in words of its own, so only here is the store's own
    *  error seen. */
   const fenced = (journal: Journal, fence: Fence, runId: string, ended: () => void, faults: FaultSeen): Journal => {
+    // A commit's fault: the first stands (pi's Session failed on it), over any read's before it.
     const noted = (error: unknown) => {
-      if (faults.seen !== undefined) return;
+      if (faults.seen !== undefined && faults.seen.read !== true) return;
       const kind = storeFault(error);
       if (kind !== undefined) faults.seen = { kind, error };
     };
     // A read's refusal fails that read alone, never pi's Session (its StorageRequestError): only a fault a retry can mend
     // is noted from one, for a loop that throws it on (adapter-loop.ts). Any other is the loop's to end in its own words.
     const notedRead = (error: unknown) => {
-      if (faults.seen === undefined && storeFault(error) === "transient") faults.seen = { kind: "transient", error };
+      if (faults.seen === undefined && storeFault(error) === "transient") faults.seen = { kind: "transient", error, read: true };
     };
     /** The effect of the final patch staged and not yet landed, as the store keeps it until a commit stores it. */
     let finalEffect: number | undefined;
@@ -880,8 +881,8 @@ export function startRunner(options: RunnerOptions): Runner {
               return (await value.apply(target, sent)) as { stored?: number };
             }
           })().then((result) => {
-            // The store took the run's next step: a fault seen before it ended nothing.
-            faults.seen = undefined;
+            // The store took the run's next step: a read's fault seen before it ended nothing.
+            if (faults.seen?.read === true) faults.seen = undefined;
             return result;
           }, (error: unknown) => {
             noted(error);
