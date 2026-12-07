@@ -13,6 +13,8 @@
 // never hide another's section. At each claim a source has SECTION_MS to answer; one that throws or takes longer is
 // skipped and the pane starts without its section, said in the runner's log. A section it returns under an id it did not
 // declare is dropped the same way. A body is cut at SECTION_BYTES.
+import { keysSection } from "../onepassword/keys-section.js";
+import type { Settings } from "../store/index.js";
 
 /** One section the server generates for a pane's instructions: names and commands only, never a secret's value. */
 export interface GeneratedSection {
@@ -70,9 +72,10 @@ export function checkSectionSources(sources: readonly SectionSource[]): readonly
   return sources;
 }
 
-/** The sources a runner is composed with. Native 1Password's "keys" section joins here. */
-export function paneSectionSources(): readonly SectionSource[] {
-  return checkSectionSources([]);
+/** The sources a runner is composed with, reading what they write from the store's `settings`: native 1Password's "keys"
+ *  section (onepassword/keys-section.ts), the names of the keys the owner granted the pane's agent. */
+export function paneSectionSources(settings: Pick<Settings, "get">): readonly SectionSource[] {
+  return checkSectionSources([keysSection(settings)]);
 }
 
 const cut = (body: string, log: (line: string) => void, id: string): string => {

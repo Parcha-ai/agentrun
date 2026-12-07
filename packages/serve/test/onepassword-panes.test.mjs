@@ -5,7 +5,7 @@
 // this machine (workspace-fake-processes.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -81,7 +81,21 @@ async function bridged(t, secrets, wrap = (client) => client) {
     const code = await runInBox(command, bridge.env, (data) => out.push(data), () => undefined, new AbortController().signal);
     return { code, out: Buffer.concat(out).toString("utf8") };
   };
-  return { sh, made: () => made, root };
+  /** One call of the bridge's, its streamed output pieces and its answer. */
+  const call = async (path, body) => {
+    const token = readFileSync(bridge.env.AGENTRUN_PANE_BRIDGE_TOKEN_FILE, "utf8").trim();
+    const response = await fetch(`${bridge.env.AGENTRUN_PANE_BRIDGE}${path}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+    const output = [];
+    let done;
+    for (const line of (await response.text()).split("\n").filter(Boolean)) {
+      const message = JSON.parse(line);
+      if (message.output) output.push(Buffer.from(message.output, "base64"));
+      if (message.done) done = message.done;
+      if (message.failed) throw new Error(message.failed);
+    }
+    return { output, done };
+  };
+  return { sh, made: () => made, root, call };
 }
 
 /** Pane keys over the fake 1Password and a settings row of grants: the values carried, the audit lines written. */
@@ -104,8 +118,8 @@ const GRANTS = [
 test("a pane's command gets its granted keys in its own process's environment, bare or in Claude Code's invocation, pipes included; ls lists the names", async (t) => {
   const { fx, secrets, carried, audit } = await paneKeys(t, GRANTS);
   const { sh, root } = await bridged(t, secrets);
-  const bare = await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN");
-  assert.deepEqual(bare, { code: 0, out: `${fx.values.github}\n` });
+  const bare = await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN | tr -d '\\n' | wc -c");
+  assert.deepEqual(bare, { code: 0, out: `${fx.values.github.length}\n` });
   const piped = await sh(claudeWrapped("agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- printenv LINEAR_API_KEY | tr -d '\\n' | wc -c"));
   assert.deepEqual(piped, { code: 0, out: `${fx.values.envLinear.length}\n` });
   const listed = await sh("agentrun-secret ls");
@@ -172,6 +186,35 @@ test("a command's values go into the run's redactor before the sandbox is asked 
   assert.deepEqual(events, [], "nothing carried, nothing started");
 });
 
+test("what the CLI is sent of the sandbox is cut of every value the pane was given: a command that prints one, a later one that reads it back from a file, split across the output's chunks, each *s of its length", async (t) => {
+  const { fx, secrets } = await paneKeys(t, GRANTS);
+  const { sh, root } = await bridged(t, secrets);
+  const value = fx.values.github;
+  const stars = "*".repeat(value.length);
+  assert.deepEqual(await sh("agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN"), { code: 0, out: `${stars}\n` });
+  assert.deepEqual(await sh("agentrun-secret exec --keys GH_TOKEN -- sh -c 'printenv GH_TOKEN > held.txt'"), { code: 0, out: "" });
+  assert.equal(readFileSync(join(root, "held.txt"), "utf8"), `${value}\n`, "the sandbox's file holds the value: only what the CLI is sent is cut");
+  assert.deepEqual(await sh("cat held.txt"), { code: 0, out: `${stars}\n` }, "a later command without keys is cut too");
+  // Written in two pieces, a pause between: two chunks of the stream.
+  const split = await sh(`head -c 12 held.txt; sleep 0.3; tail -c +13 held.txt`);
+  assert.deepEqual(split, { code: 0, out: `${stars}\n` });
+  assert.deepEqual(await sh("echo nothing secret"), { code: 0, out: "nothing secret\n" });
+});
+
+test("a file read to be shown is cut; one read to be written back (an edit's) is not, so an edit of a file that holds a key keeps the key", async (t) => {
+  const { fx, secrets } = await paneKeys(t, GRANTS);
+  const { sh, root, call } = await bridged(t, secrets);
+  const value = fx.values.github;
+  assert.equal((await sh("agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf \"token=%s\\nmode=old\\n\" \"$GH_TOKEN\" > app.env'")).code, 0);
+  const read = async (body) => Buffer.concat((await call("/read", body)).output).toString("utf8");
+  assert.equal(await read({ path: "/workspace/app.env", shown: true }), `token=${"*".repeat(value.length)}\nmode=old\n`, "pi's read: cut");
+  // An edit: read whole, change one line, write back.
+  const whole = await read({ path: "/workspace/app.env" });
+  assert.equal(whole, `token=${value}\nmode=old\n`, "an edit's read: as it is");
+  await call("/write", { path: "/workspace/app.env", content: whole.replace("mode=old", "mode=new") });
+  assert.equal(readFileSync(join(root, "app.env"), "utf8"), `token=${value}\nmode=new\n`, "the key is still in the file");
+});
+
 test("a key not granted, one 1Password refuses, a malformed use, or a pane with no keys: refused by name, and nothing runs in the sandbox", async (t) => {
   const { fx, secrets, audit } = await paneKeys(t, GRANTS);
   const { sh, made } = await bridged(t, secrets);
@@ -206,6 +249,28 @@ test("the owner's grants: saved and read whole through the API, 422 in words for
   assert.equal(bad.status, 422);
   assert.match(JSON.stringify(bad.body), /grants\[0\]\.reference is not a 1Password reference/);
   assert.deepEqual(await readGrants(store.settings), GRANTS, "a refused PUT changes nothing");
+});
+
+test("a new claim cuts every value granted to the agent from the start: a key an earlier claim's command saved in the workspace is masked on a plain read, given to no command that does not ask, and on no timeline", async (t) => {
+  const grants = [...GRANTS, { agent: "triage", name: "BROKEN", reference: "op://Panes/No Such Item/password" }];
+  const { fx, secrets, carried, audit } = await paneKeys(t, grants);
+  const { sh, root } = await bridged(t, secrets);
+  // What an earlier claim's command left in the agent's workspace, which outlives the claim.
+  writeFileSync(join(root, "saved.env"), `GH_TOKEN=${fx.values.github}\nLINEAR=${fx.values.envLinear}\n`);
+  assert.deepEqual(secrets.shown(), [], "nothing given yet in this claim");
+  const primed = await secrets.prime();
+  assert.deepEqual(primed, { held: ["GH_TOKEN", "LINEAR_API_KEY"], unread: ["BROKEN"] }, "another agent's OPS_KEY is not read");
+  assert.deepEqual([...new Set(carried)].sort(), [fx.values.github, fx.values.envLinear].sort(), "each carried into the run's redactor");
+  assert.deepEqual(audit, [], "no command was given one: nothing on the timeline");
+  const read = await sh("cat saved.env");
+  assert.equal(read.out, `GH_TOKEN=${"*".repeat(fx.values.github.length)}\nLINEAR=${"*".repeat(fx.values.envLinear.length)}\n`);
+  assert.deepEqual(await sh("printenv GH_TOKEN; echo end"), { code: 0, out: "end\n" }, "a command that does not ask has none");
+  // The file keeps the value: only what leaves the sandbox toward the CLI is cut.
+  assert.equal(readFileSync(join(root, "saved.env"), "utf8").includes(fx.values.github), true);
+  // A claim of an agent granted nothing reads nothing.
+  const { secrets: none, carried: noneCarried } = await paneKeys(t, []);
+  assert.deepEqual(await none.prime(), { held: [], unread: [] });
+  assert.deepEqual(noneCarried, []);
 });
 
 test("a grant taken back while the claim runs reads as refused on the timeline, once; given back, granted again; a name never granted here stays off it", async (t) => {

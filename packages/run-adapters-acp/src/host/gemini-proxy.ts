@@ -63,12 +63,17 @@ const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "
 const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 /** The tokens a request keeps for its answer when its output is limited. */
 const ANSWER_TOKENS_LEAST = 1024;
-/** How agy's turn requests share what the run has left (ProviderPolicy.outputShare). agy sends up to two of a turn's
- *  requests at once; each asks for what half the run has left buys at its model's output price, at most 65,535 tokens
- *  (one under the 65,536 Gemini 4 takes), and never less than its least (geminiOutputLeast: its answer and its thinking).
- *  A gateway holds a request's output priced in full before it is sent, so asking past that share is what it refuses
- *  mid-run. */
-export const AGY_OUTPUT_SHARE = { inFlight: 2, least: ANSWER_TOKENS_LEAST, most: 65_535 } as const;
+/** What agy's turn request keeps back for its one side request (OutputShare.beside): its title, sent with the first
+ *  prompt at LOW thinking, at its own least (3,072 tokens: an answer and LOW's allowance) and its input (the title
+ *  generator's prompt and the person's first words), priced at the output price, which is five times the input's. */
+export const AGY_SIDE_TOKENS = 4_096;
+/** How agy's turn requests share what the run has left (ProviderPolicy.outputShare). agy's turn sends one request at a
+ *  time; beside it, a side request (its title, with the first prompt) is held at its own least (proxy.ts sideShareOf).
+ *  A turn's request asks for what the run has left, less AGY_SIDE_TOKENS kept back for that title when nothing else is
+ *  in flight, at its model's output price, at most 65,535 tokens (one under the 65,536 Gemini 4 takes), and never less
+ *  than its least (geminiOutputLeast: its answer and its thinking). A gateway holds a request's output priced in full
+ *  before it is sent, so asking past that share is what it refuses mid-run. */
+export const AGY_OUTPUT_SHARE = { inFlight: 1, least: ANSWER_TOKENS_LEAST, most: 65_535, beside: AGY_SIDE_TOKENS } as const;
 /** The thinking tokens a request may spend at its level, at most, beside its answer: Codex's allowances by effort
  *  (codex policy.ts REASONING_TOKENS_ALLOWED), Gemini publishing none. agy's turn asks HIGH. */
 export const GEMINI_THINKING_ALLOWED: Readonly<Record<string, number>> = Object.freeze({ LOW: 2_048, MEDIUM: 8_192, HIGH: 16_384 });
@@ -472,6 +477,23 @@ export function geminiUsage(text: string): ProxyUsage | undefined {
   return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(said !== undefined ? { reasoning: said } : {}) };
 }
 
+/** The input an answer reported before its end (its last `usageMetadata`, which Gemini writes on every piece): the prompt
+ *  less the tokens read from the provider's cache, and those, for a stop's price. Undefined when it counts no prompt (a
+ *  gateway's translation writes every count as 0, or none until its end). */
+export function geminiInputRead(text: string): { input: number; cacheRead: number } | undefined {
+  const usage = answerFields(text).usage;
+  if (!usage) return undefined;
+  const prompt = tokenCount(usage.promptTokenCount);
+  if (prompt === undefined || prompt === 0) return undefined;
+  // A cache count it names that is not a count makes the reading none, never 0 (which would price the cached tokens as
+  // fresh input and leave none at the cache rate: a different figure, not the bound). Absent (or null): none cached.
+  const said = usage.cachedContentTokenCount;
+  const cachedCount = said === undefined || said === null ? 0 : tokenCount(said);
+  if (cachedCount === undefined) return undefined;
+  const cached = Math.min(cachedCount, prompt);
+  return { input: prompt - cached, cacheRead: cached };
+}
+
 /** Whether an answer was stopped by the provider's content filter: a filter finish reason, or a blocked prompt. */
 function filtered(text: string): boolean {
   const { finish, blocked } = answerFields(text);
@@ -800,6 +822,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     limitOutput: limitGeminiOutput,
     addNote,
     usageOf: geminiUsage,
+    inputReadOf: geminiInputRead,
     // A stop has no usage (Gemini says it once a candidate finished): it counts the content that streamed, never the
     // framing, and the thinking it was not shown, at most a Gemini model's speed for the time it was open.
     contentBytesOf: geminiContentBytes,
