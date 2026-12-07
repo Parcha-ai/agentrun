@@ -1467,7 +1467,8 @@ export function startRunner(options: RunnerOptions): Runner {
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
       journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending()),
-      flush: () => store.flush(),
+      // The claim's own: its journal's lazy commits proven held by the store (Store.flush's claim).
+      flush: () => store.flush(claim),
       signal: abort.signal,
       // The claim's own fence (loseClaim), read at the run's end: a shutdown's abort leaves it held while its claim is
       // renewed, and a loss after it still says lost.

@@ -102,6 +102,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import { type ComputersDeps, heldComputersRoute, heldRunOf } from "./computers-held.js";
+import { execRoute, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -906,6 +907,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/computers\/held\/([^/]+)$/, name: "getHeldComputer" },
   { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -7181,13 +7183,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listHeldComputers":
       case "getHeldComputer":
       case "releaseHeldComputer":
-      case "callHeldComputer": {
+      case "callHeldComputer":
+      case "execHeldComputer": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "callHeldComputer") {
           // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler.
           const run = await heldRunOf(call, id);
           return send(res, 200, await heldRoute("callRunComputer", run.run_id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        }
+        if (found.name === "execHeldComputer") {
+          // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's.
+          const run = await heldRunOf(call, id);
+          const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
+          return send(res, 200, await execRoute(onComputer, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
         const key = req.headers["idempotency-key"];

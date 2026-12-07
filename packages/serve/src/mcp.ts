@@ -15,8 +15,8 @@ import { inProcess, type Route } from "./in-process.js";
 import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
-import { createdRunTask, declaresTasks, TASKS_EXTENSION } from "./mcp-tasks.js";
-import { COMPUTER_INSTRUCTIONS, computerTools } from "./mcp-computers.js";
+import { createdRunTask, declaresTasks, tasksExtension } from "./mcp-tasks.js";
+import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS } from "./mcp-computers.js";
 import { ArgumentError, type Context, id, json, MAX_TEXT, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, without, WRITE } from "./mcp-tool.js";
 
 export { MAX_TEXT };
@@ -50,7 +50,8 @@ export type Extension = {
   methods: Record<string, { named?: string }>;
   answer: (method: string, params: Json, context: Context, client: Json) => Promise<{ result: Json } | Failure>;
 };
-const EXTENSIONS: readonly Extension[] = [TASKS_EXTENSION];
+/** The Tasks extension over the runs and the computer tools' commands in the background. */
+const EXTENSIONS: readonly Extension[] = [tasksExtension(new Map([["exec", EXEC_TASKS]]))];
 const extensionOf = (method: string): Extension | undefined => EXTENSIONS.find((extension) => Object.hasOwn(extension.methods, method));
 const MAX_BODY = 1 << 20;
 /** `runs_events`' page when the caller names no limit: small enough for a client's tool output. */

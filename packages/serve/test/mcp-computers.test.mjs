@@ -20,7 +20,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const { computerTools, EXEC_MAX_MS, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
 const { WALK } = await import("../dist/computers-held.js");
 
-const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_list", "computers_release"];
+const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_list", "computers_release"];
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 
 /** One JSON-RPC message at a time to the endpoint, with the token. */
@@ -99,7 +99,7 @@ test("a route's input_invalid is the tool's error with its fields named as the t
   assert.deepEqual((await tool("computers_start").run({ kind: "desktop" }, recording(() => answered(other, 409)).context)).structuredContent, other);
 });
 
-test("the five tools are listed with their hints, and computers_providers ranks the ready providers by the table, skipping each other one with why", async (t) => {
+test("the six tools are listed with their hints, and computers_providers ranks the ready providers by the table, skipping each other one with why", async (t) => {
   const { mcp } = await onServer(t);
   const init = await mcp.request("initialize", INIT);
   assert.match(init.result.instructions, /computers_start.*computers_release/s);
@@ -111,6 +111,8 @@ test("the five tools are listed with their hints, and computers_providers ranks 
   assert.deepEqual([hints.computers_start.readOnlyHint, hints.computers_start.openWorldHint], [false, true]);
   assert.deepEqual([hints.computers_call.openWorldHint, hints.computers_call.destructiveHint], [true, true]);
   assert.deepEqual([hints.computers_release.destructiveHint, hints.computers_release.idempotentHint], [true, true]);
+  assert.deepEqual([hints.computers_exec.readOnlyHint, hints.computers_exec.destructiveHint, hints.computers_exec.openWorldHint], [false, true, true]);
+  assert.match(init.result.instructions, /computers_exec/, "the instructions name the command in the background");
 
   const desktop = (await mcp.tool("computers_providers", { kind: "desktop" })).structuredContent;
   assert.equal(desktop.kind, "desktop");

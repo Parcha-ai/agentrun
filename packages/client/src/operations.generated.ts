@@ -2858,6 +2858,18 @@ export type CallHeldComputerResponse = {
   };
 };
 
+/** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
+export type ExecHeldComputerBody = {
+  argv: Array<string>;
+  cwd?: string;
+  env?: Record<string, string>;
+};
+export type ExecHeldComputerResponse = {
+  id: Id;
+  process_id: string;
+  pid: number | null;
+};
+
 /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
 export type GetHeldComputerResponse = {
   id: Id;
@@ -8654,6 +8666,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   revokeCliLearning: {"method":"DELETE","path":"/cli-learning/connections/{connection_id}","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startCliLearningRun: {"method":"POST","path":"/cli-learning/connections/{connection_id}/runs","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callHeldComputer: {"method":"POST","path":"/computers/held/{id}/call","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8950,6 +8963,8 @@ export function resources(call: Call) {
     computers: {
       /** Send a held computer one protocol call (POST /computers/held/{id}/call). */
       call: (id: string, body: CallHeldComputerBody, options?: RequestOptions): Promise<CallHeldComputerResponse> => call("callHeldComputer", [id], body, undefined, options),
+      /** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
+      exec: (id: string, body: ExecHeldComputerBody, options?: RequestOptions): Promise<ExecHeldComputerResponse> => call("execHeldComputer", [id], body, undefined, options),
       /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
       /** The computers held for you now (GET /computers/held). */

@@ -1,9 +1,10 @@
 // The MCP Tasks extension (io.modelcontextprotocol/tasks, its 2026-07-28 revision) on the MCP endpoint (mcp.ts). A task
 // is a view of work the store already keeps, never a record of its own: its id is the work's kind and the work's own id
 // (`run:<run id>`), and every read, answer and cancel goes through that work's /v2 routes in process, with the caller's
-// token, so the routes' access checks are the task's and the store stays the truth. A run is the one kind so far: a
-// client that declares the extension gets a task from runs_start in place of the queued run. Another kind of long work
-// (a held computer's start, a long exec on it) is another entry in KINDS, with its own prefix.
+// token, so the routes' access checks are the task's and the store stays the truth. A run is a kind on every endpoint:
+// a client that declares the extension gets a task from runs_start in place of the queued run. Another kind of long
+// work is another entry of the kinds tasksExtension is given, with its own prefix: mcp.ts gives it the computer tools'
+// (`exec:`, a command in the background on a held computer, mcp-computers.ts EXEC_TASKS).
 import type { Extension, Failure } from "./mcp.js";
 import type { Context } from "./mcp-tool.js";
 import { sentence } from "./errors.js";
@@ -12,22 +13,24 @@ import { isObject, type Json } from "./validate.js";
 export const TASKS = "io.modelcontextprotocol/tasks";
 
 /** A tasks/* request refused: its JSON-RPC error. */
-class TaskError extends Error {
+export class TaskError extends Error {
   constructor(readonly code: number, message: string, readonly data?: unknown) {
     super(message);
   }
 }
 const INVALID_PARAMS = -32602;
-const INTERNAL = -32603;
+export const INTERNAL = -32603;
 const MISSING_CAPABILITY = -32021;
-const notFound = (taskId: string) => new TaskError(INVALID_PARAMS, `Failed to retrieve task: no task ${taskId} here`);
+export const notFound = (taskId: string) => new TaskError(INVALID_PARAMS, `Failed to retrieve task: no task ${taskId} here`);
+/** A task whose work is over and kept no longer (the extension lets a server forget a task): its computer let go. */
+export const gone = (taskId: string, why: string) => new TaskError(INVALID_PARAMS, `Failed to retrieve task: ${taskId} is over: ${why}`);
 
 /** Whether a request's client capabilities declare the extension: only then is a task returned or served. */
 export const declaresTasks = (client: Json): boolean => isObject(client.extensions) && isObject(client.extensions[TASKS]);
 
 /** One kind of work as a task, by the work's own id: its state now (a DetailedTask), an answer to the input it asked
  *  for, and a cancel. `client` is the caller's capabilities: the input requests it can show depend on them. */
-type TaskKind = {
+export type TaskKind = {
   get(id: string, context: Context, client: Json): Promise<Json>;
   update(id: string, responses: Json, context: Context): Promise<void>;
   cancel(id: string, context: Context): Promise<void>;
@@ -175,14 +178,11 @@ const RUNS: TaskKind = {
   },
 };
 
-/** Each kind of task, by the prefix of its ids. */
-const KINDS: ReadonlyMap<string, TaskKind> = new Map([["run", RUNS]]);
-
-/** A task id's kind and the work's own id; an id of no kind here is not found. */
-function taskOf(taskId: unknown): [TaskKind, string] {
+/** A task id's kind (of `kinds`, by the prefix of its ids) and the work's own id; an id of no kind here is not found. */
+function taskOf(kinds: ReadonlyMap<string, TaskKind>, taskId: unknown): [TaskKind, string] {
   if (typeof taskId !== "string" || !taskId) throw new TaskError(INVALID_PARAMS, "params.taskId is a non-empty string");
   const at = taskId.indexOf(":");
-  const kind = at > 0 ? KINDS.get(taskId.slice(0, at)) : undefined;
+  const kind = at > 0 ? kinds.get(taskId.slice(0, at)) : undefined;
   if (!kind || at === taskId.length - 1) throw notFound(taskId);
   return [kind, taskId.slice(at + 1)];
 }
@@ -191,24 +191,28 @@ function taskOf(taskId: unknown): [TaskKind, string] {
  *  store (so tasks/get finds it at once). */
 export const createdRunTask = (run: Json): Json => ({ resultType: "task", ...runTask(run, "working") });
 
-export const TASKS_EXTENSION: Extension = {
-  id: TASKS,
-  settings: {},
-  // Each method's Mcp-Name header carries its task id (the extension's routing header).
-  methods: { "tasks/get": { named: "taskId" }, "tasks/update": { named: "taskId" }, "tasks/cancel": { named: "taskId" } },
-  async answer(method, params, context, client): Promise<{ result: Json } | Failure> {
-    try {
-      if (!declaresTasks(client)) throw new TaskError(MISSING_CAPABILITY, `${method} needs the ${TASKS} extension in the request's clientCapabilities`, { requiredCapabilities: { extensions: { [TASKS]: {} } } });
-      const [kind, id] = taskOf(params.taskId);
-      if (method === "tasks/get") return { result: await kind.get(id, context, client) };
-      if (method === "tasks/update") {
-        if (!isObject(params.inputResponses)) throw new TaskError(INVALID_PARAMS, "params.inputResponses is an object of responses by key");
-        await kind.update(id, params.inputResponses, context);
-      } else await kind.cancel(id, context);
-      return { result: {} };
-    } catch (error) {
-      if (!(error instanceof TaskError)) throw error;
-      return { error: { code: error.code, message: error.message, ...(error.data === undefined ? {} : { data: error.data }) } };
-    }
-  },
-};
+/** The extension over the runs and `more` kinds of task, each by the prefix of its ids. */
+export function tasksExtension(more: ReadonlyMap<string, TaskKind> = new Map()): Extension {
+  const kinds: ReadonlyMap<string, TaskKind> = new Map([["run", RUNS], ...more]);
+  return {
+    id: TASKS,
+    settings: {},
+    // Each method's Mcp-Name header carries its task id (the extension's routing header).
+    methods: { "tasks/get": { named: "taskId" }, "tasks/update": { named: "taskId" }, "tasks/cancel": { named: "taskId" } },
+    async answer(method, params, context, client): Promise<{ result: Json } | Failure> {
+      try {
+        if (!declaresTasks(client)) throw new TaskError(MISSING_CAPABILITY, `${method} needs the ${TASKS} extension in the request's clientCapabilities`, { requiredCapabilities: { extensions: { [TASKS]: {} } } });
+        const [kind, id] = taskOf(kinds, params.taskId);
+        if (method === "tasks/get") return { result: await kind.get(id, context, client) };
+        if (method === "tasks/update") {
+          if (!isObject(params.inputResponses)) throw new TaskError(INVALID_PARAMS, "params.inputResponses is an object of responses by key");
+          await kind.update(id, params.inputResponses, context);
+        } else await kind.cancel(id, context);
+        return { result: {} };
+      } catch (error) {
+        if (!(error instanceof TaskError)) throw error;
+        return { error: { code: error.code, message: error.message, ...(error.data === undefined ? {} : { data: error.data }) } };
+      }
+    },
+  };
+}
