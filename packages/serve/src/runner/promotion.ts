@@ -51,7 +51,7 @@ import type { AuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { LearnedWorkflow } from "../learning.js";
 import { LEARNING_LABEL } from "../learning.js";
-import { draftsEarly, loopOf, runLearningOf } from "../learning-setting.js";
+import { type CheckLoop, draftsEarly, loopOf, runLearningOf } from "../learning-setting.js";
 import { learningOfAgentNow } from "../agent-run-learning.js";
 import { LEARNED_WORKFLOW_TOOL } from "../learned-workflow.js";
 import { launchBody, readLaunchBody, type RunLaunch } from "../run-launch.js";
@@ -460,9 +460,11 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
  *  launch's `learning.settings`, learning-setting.ts runLearningOf), else its revision's definition's `learning`, each one
  *  left out at its default, and the answer paths its check compares on (its agree_on; none, the whole answer). A read
  *  that fails throws: no check is saved on defaults (a bar with no agree_on would compare the whole answer for the
- *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). */
-async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>) {
-  return loopOf(await learningOfRevision(deps, deps.launch));
+ *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). `early`:
+ *  whether that `learning` drafts before its check (learning-setting.ts draftsEarly). */
+async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>): Promise<{ readonly loop: CheckLoop; readonly early: boolean }> {
+  const setting = await learningOfRevision(deps, deps.launch);
+  return { loop: loopOf(setting), early: draftsEarly(setting) };
 }
 
 /** The `learning` run `launch` reads (runLearningOf): its start's settings, else its revision's definition's. */
@@ -565,9 +567,8 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   // (the claimed run's caller's, as its inputs are; serveAfterOf, the bar's compile_after): until then it is an unchecked
   // draft the agent may call (toolFlowsFor), nothing recorded or reserved for it. Any other draft compiled at serve_after
   // and is checked now, as before draft_after.
-  const setting = await learningOfRevision(deps, deps.launch);
-  const loop = loopOf(setting);
-  if (draftsEarly(setting) && deps.launch.caller !== undefined) {
+  const { loop, early } = await loopOfRevision(deps);
+  if (early && deps.launch.caller !== undefined) {
     const has = (await lastOwnRuns(store, agentId, loop.compile_after, deps.runId, deps.launch.caller)).length;
     if (has < loop.compile_after) return void log(`workflow-first: ${workflow.name} at ${digest} is a draft: its check waits for ${plural(loop.compile_after, "completed run")} of the agent's own (serve_after; ${has} of ${loop.compile_after} so far); it does not serve this run, and the agent may call it`);
   }
@@ -808,7 +809,7 @@ async function settleCheck(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   const { name } = workflow;
   const read = await checkRows(deps, record);
   if (!read) return undefined;
-  const bar: CheckBar = record.check ?? { ...(await loopOfRevision(deps)), attempt: 1 };
+  const bar: CheckBar = record.check ?? { ...(await loopOfRevision(deps)).loop, attempt: 1 };
   const decided = await decideCheck(deps, name, digest, bar, read, (was) => sameReplay(was, record), { ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}) });
   if (decided.won) {
     const cancelled = await cancelUnended(deps, record);
