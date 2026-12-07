@@ -24,7 +24,7 @@ import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
 import { providerRefusalOf } from "./responses-end.js";
-import { peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
+import { holderNote, peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf } from "../process/cap-cuts.js";
 
@@ -1663,7 +1663,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           event: "model_proxy.peer", verdict: mode === "enforce" ? "refused" : "would_refuse", reason: verdict.step,
           ...(session !== undefined ? { session } : {}),
           ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
-          holders: verdict.holders.map((pin) => ({ pid: pin.pid, start: pin.start })),
+          holders: await Promise.all(verdict.holders.map(holderNote)),
           ...(verdict.unknown.length > 0 ? { unknown: verdict.unknown.map((pin) => ({ pid: pin.pid, start: pin.start })) } : {}),
           ...(verdict.rescans !== undefined ? { rescans: verdict.rescans } : {}),
         });
