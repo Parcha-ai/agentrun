@@ -34,6 +34,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { BAKED_ROOT_FILE, bakedRoot, heldWithoutOwnersAt, holdWithoutOwners, mappedAlone, rootNamedIn, type SealedExecOnly, sealedExecOnly, STAT_FIELDS, statFieldsDiffering, statLine } from "@parcha/agentrun-kernel/host";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
+import { codeModeHostJailOf, hostWrapperOf, installHostWrapper, isHostWrapper } from "@parcha/agentrun-harness-codex/host-jail";
 import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
 import { pickEnv } from "./helper-env.js";
 import { withoutSecrets } from "./secrets.js";
@@ -60,6 +61,8 @@ export type HarnessInstallEntry = {
   lock: string;
   lacking(dir: string, pins: HarnessPins): string | undefined;
   execOnly?(dir: string, pins: HarnessPins): string[];
+  /** What an install adds to its tree once npm is done, before it is put in place (and an image's, before it is sealed). */
+  finish?(dir: string, pins: HarnessPins): void;
 };
 
 /** The data's harnesses directory, and the one a harness installs into. */
@@ -268,8 +271,25 @@ const CODEX: HarnessInstallEntry = {
   label: "Codex",
   package: CODEX_PACKAGE,
   lock: fileURLToPath(serveFile("harnesses/codex/package-lock.json")),
-  // The launcher at the pin, and this platform's package at the pin with its binary.
-  lacking: (dir, pins) => (versionIn(dir, CODEX_PACKAGE) !== pins.version ? `${CODEX_PACKAGE}@${pins.version}` : !codexBinaryIn(dir, pins) ? `its binary for ${pins.platform}` : undefined),
+  // The launcher at the pin, and this platform's package at the pin with its binary; and where the script jail is
+  // required, the code-mode host's jail wrapper in it (an install made before the wrapper was is not whole there).
+  lacking: (dir, pins) => {
+    if (versionIn(dir, CODEX_PACKAGE) !== pins.version) return `${CODEX_PACKAGE}@${pins.version}`;
+    const binary = codexBinaryIn(dir, pins);
+    if (!binary) return `its binary for ${pins.platform}`;
+    const at = process.platform === "linux" ? hostWrapperOf(binary.path) : undefined;
+    if (at && isFileAt(at.host) && codeModeHostJailOf(process.env).mode === "required" && !isHostWrapper(at.wrapper)) return "its code-mode host's jail wrapper";
+    return undefined;
+  },
+  // The code-mode host's jail wrapper, where Codex looks for its host first (@parcha/agentrun-harness-codex's host-jail):
+  // with the script jail required, the adapter runs a code-mode model only with it there, and runs the host under the
+  // jail; with it off, the wrapper runs the host as Codex would. Linux only: the jail is. A package without Codex's
+  // layout or its host (no pinned one) gets none, and the adapter refuses its code-mode turns where the jail is required.
+  finish: (dir, pins) => {
+    const binary = process.platform === "linux" ? codexBinaryIn(dir, pins) : undefined;
+    const at = binary && hostWrapperOf(binary.path);
+    if (at && isFileAt(at.host)) installHostWrapper(binary.path);
+  },
   // Codex, and every program it starts from its platform package: its code-mode and voice hosts, its sandbox and its rg.
   execOnly: (dir, { platform, target }) => {
     if (!target) return [];
@@ -1092,6 +1112,7 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
     await copyFile(lock, join(staging, "package-lock.json"));
     // --include=optional: the CLI is an optional platform package, which a person's omit=optional would leave out.
     await runNpm(["ci", "--prefix", staging, "--ignore-scripts", "--include=optional", "--no-audit", "--no-fund", "--loglevel=error"], env, timeoutMs, signal, onKilled).catch((why: Error) => Promise.reject(fail(why.message)));
+    entry.finish?.(staging, pins);
     const missing = entry.lacking(staging, pins);
     if (missing) throw fail(`npm ended, and the install lacks ${missing}`);
     // Into place whole: what was there (an install cut short, one by hand) goes aside first, then away.

@@ -2797,6 +2797,11 @@ them. None of them goes around the run's tool settings:
   process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
   runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
   none. Unset or `off` (the default) runs scripts in the run's process, as before.
+  The same setting jails Codex's own code-mode host (`codex-code-mode-host`), where a Codex code-mode model's scripts
+  run. The server's install of Codex puts a wrapper where Codex looks for its host. The wrapper runs the host under
+  `agentrun-jail` with no environment, no socket but one AF_UNIX pair, and Landlock to the host alone. With the setting
+  required, a session on a code-mode model opens only when the wrapper and the jail are there. A classic model's session
+  still opens. With it off, the host runs as Codex starts it, and the run logs that once.
 
 A paid call made through `tools_call` or a script is held at its price before it is sent and settled once, as a direct
 call is, so the cap holds it. A run with a desktop or a phone has this same `codemode`, its computer's tools among

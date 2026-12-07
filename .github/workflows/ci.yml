@@ -616,8 +616,9 @@ jobs:
     # as root, the privileged ones, on real files. A job of its own beside image-custody, which they used to run before
     # its image build: they need Go and sudo, not the image. On an x64 and an arm64 runner: the jail's seccomp filter has a
     # table per architecture, and Node runs WebAssembly in the jail on each. Then the server's codemode suites with every
-    # script jailed (AGENTRUN_SCRIPT_JAIL=required) on the jail built here, on the build job's output. It runs when
-    # image-custody does (.github/actions/changed-paths).
+    # script jailed (AGENTRUN_SCRIPT_JAIL=required) on the jail built here, on the build job's output, and the Codex
+    # adapter's suite with its code-mode host jailed on it. It runs when image-custody does, or the Codex adapter changes
+    # (.github/actions/changed-paths).
     needs: [build]
     strategy:
       fail-fast: false
@@ -634,7 +635,7 @@ jobs:
         id: paths
         uses: ./.github/actions/changed-paths
         with:
-          paths: packages/serve/ .github/workflows/ci.yml
+          paths: packages/serve/ packages/run-adapters-codex/ .github/workflows/ci.yml
           what: server, runner, launcher or image
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.paths.outputs.run == 'true'
@@ -709,6 +710,22 @@ jobs:
         run: >-
           node --test --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
           test/pack-stage.test.mjs
+      # The Codex adapter's suite with Codex's code-mode host under the jail built here: the jail's wrapper written into the
+      # installed Codex package, as the server's install writes it, and the setting required, so every code-mode model's
+      # script runs in the jailed host or the session is refused. code-mode-host-jailed.test.mjs reads the jailed host
+      # from outside and runs the jail's probe under the wrapper's flags. As the runner's user, never root.
+      - name: The Codex adapter's tests with its code-mode host jailed (packages/run-adapters-codex, AGENTRUN_SCRIPT_JAIL=required)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/run-adapters-codex
+        env:
+          AGENTRUN_SCRIPT_JAIL: required
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_CODEX_REQUIRE_BINARY: '1'
+          AGENTRUN_CODEX_REQUIRE_JAIL: '1'
+          AGENTRUN_TELEMETRY: '0'
+        run: |
+          node --input-type=module -e "import { findCodex } from './dist/binary.js'; import { installHostWrapper } from './dist/host-jail.js'; console.log('wrapper:', installHostWrapper(findCodex().path))"
+          node --test --test-concurrency=4 'test/*.test.mjs'
       # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
       # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
       # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
