@@ -58,7 +58,7 @@ const labels = (run, epoch) => ({ "agentrun.run": run, "agentrun.epoch": String(
  *  runner left parked under its name at epoch 2, its claim run out. `held` is what the store says of each claim now, by
  *  its own clock (runs.heldAt); the rows' claimedUntil, read on this process's clock, would say otherwise. */
 const RUNS = {
-  "run-mine": { id: "run-mine", state: "ended", epoch: 1, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null },
+  "run-mine": { id: "run-mine", state: "ended", epoch: 1, endedAt: NOW, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null },
   "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3, purgedAt: null, importedFrom: null },
   "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined, purgedAt: null, importedFrom: null },
 };
@@ -346,6 +346,33 @@ test("scoped recovery visits two terminal runs per pass and releases one matchin
   await sweepServerComputers(deps, undefined, cursor);
   assert.deepEqual(visits, ["run-next", "run-later"]);
   assert.deepEqual(account.released, [["local", "delete"], ["next", "delete"]]);
+});
+
+test("scoped recovery wraps past the lifetime window and visits a newly ended run", async () => {
+  const account = provider("kernel", [], { lifetime: "vendor", listing: "scoped" });
+  const cutoff = NOW - account.made.capabilities().maxLifetimeMs;
+  const row = (id, startedAt, endedAt) => ({ ...RUNS["run-mine"], id, startedAt, endedAt });
+  const older = Array.from({ length: 120 }, (_, i) => row(`old-${i}`, cutoff - i - 1, cutoff - i - 1));
+  const boundary = row("on-boundary", cutoff, cutoff);
+  const rows = [row("recent", NOW - 1, NOW - 1), boundary, ...older];
+  const db = store();
+  db.runs.get = async (id) => rows.find((run) => run.id === id);
+  db.runs.list = async ({ state, before, limit }) => rows.filter((run) => run.state === state && (!before || run.startedAt < before.startedAt)).slice(0, limit);
+  const visits = [];
+  const list = account.made.list;
+  account.made.listForRecovery = async (runId) => {
+    visits.push(runId);
+    return list();
+  };
+  const deps = { store: { ...db, settings: settingsFor(HERE) }, computers: computers([account], { KERNEL_KEY: "fake" }), now: () => NOW };
+  const cursor = { state: 0, before: {} };
+  await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(visits, ["recent", "on-boundary"]);
+  rows.unshift(row("fresh", NOW, NOW));
+  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE) });
+  for (let pass = 0; pass < 3 && account.released.length === 0; pass++) await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(account.released, [["fresh-session", "delete"]], "the fresh session is found within three passes");
+  assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
 });
 
 test("a rate-limited scoped list ends the provider's pass without a release", async () => {
