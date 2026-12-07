@@ -121,6 +121,20 @@ test('resolves exact workspace qualifiers without searching sibling packages', (
   reportsMissing(repo, file, [[1, 'recovery/removed.ts'], [2, 'recovery/driver.ts'], [3, 'dsl/src/recovery/removed.ts']]);
 });
 
+test('a named workspace takes precedence over repository and caller scripts', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, {
+    'package.json': '{"workspaces":["packages/*"]}',
+    'packages/example/package.json': '{"name":"@example/tools"}',
+    'packages/dsl/package.json': '{"name":"@example/dsl"}',
+    'packages/dsl/scripts/generate.mjs': '',
+    'packages/example/scripts/build.mjs': '',
+    'scripts/root.mjs': '',
+    [file]: '// See dsl scripts/generate.mjs, dsl scripts/build.mjs and dsl scripts/root.mjs.\n',
+  });
+  reportsMissing(repo, file, [[1, 'scripts/build.mjs'], [1, 'scripts/root.mjs']]);
+});
+
 test('accepts only the recorded upstream path, revision and local source in an attribution header', (t) => {
   const file = 'packages/example/src/tool.ts';
   const sibling = 'packages/example/src/sibling.ts';
