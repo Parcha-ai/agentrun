@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { endianness } from 'node:os';
+import { test } from 'node:test';
+import { peerOf } from '../dist/host/peer.js';
+
+const UID = 1000;
+const PIN = { pid: 101, start: '100' };
+const CHILD = 102;
+const LINK = 'socket:[92]';
+const connection = {
+  socket: '91',
+  proxy: { address: '127.0.0.1', port: 4000 },
+  client: { address: '127.0.0.1', port: 5000 },
+};
+const loopback = endianness() === 'LE' ? '0100007F' : '7F000001';
+const tcp = `header
+0: ${loopback}:0FA0 ${loopback}:1388 01 0 0 0 ${UID} 0 91
+1: ${loopback}:1388 ${loopback}:0FA0 01 0 0 0 ${UID} 0 92
+`;
+
+function missing(code = 'ENOENT') {
+  throw Object.assign(new Error(code), { code });
+}
+
+// Each read of the process directory starts a scan. In the release case, the second scan observes the child after exec.
+async function checked(t, scenario) {
+  let scans = 0;
+  const released = () => scenario === 'release' && scans > 1;
+  const changed = () => scenario === 'changed' || released();
+  const childOwns = () => !released();
+  function intercept(module, method, read) {
+    const original = module[method];
+    t.mock.method(module, method, (path, ...rest) => typeof path === 'string' && path.startsWith('/proc')
+      ? read(path) : original(path, ...rest));
+  }
+  function contents(path) {
+    if (path === '/proc/self/net/tcp') return tcp;
+    if (path === '/proc/self/net/tcp6') return 'header\n';
+    const [, , pid, entry] = path.split('/');
+    const child = Number(pid) === CHILD;
+    if (entry === 'stat') {
+      const parent = child && scenario !== 'unrelated' ? PIN.pid : 1;
+      return `${pid} (fixture) S ${parent} ${'0 '.repeat(17)}${child ? 200 : PIN.start} 0\n`;
+    }
+    if (entry === 'comm') return child && changed() ? 'fixture-tool\n' : 'fixture-cli\n';
+    if (entry === 'cmdline') return child ? 'fixture child\0' : 'fixture parent\0';
+    return missing();
+  }
+  function executable(pid) {
+    if (pid === CHILD && scenario === 'unreadable') return missing('EACCES');
+    return pid === CHILD && changed() ? '/fixture/tool' : '/fixture/cli';
+  }
+  intercept(fsp, 'readFile', async (path) => contents(path));
+  intercept(fs, 'readFileSync', contents);
+  intercept(fs, 'readdirSync', (path) => {
+    if (path === '/proc') {
+      scans++;
+      return [String(PIN.pid), String(CHILD)];
+    }
+    if (path === `/proc/${PIN.pid}/fd`) return ['8'];
+    if (path === `/proc/${CHILD}/fd`) return childOwns() ? ['8'] : [];
+    return missing();
+  });
+  intercept(fs, 'readlinkSync', (path) => {
+    const [, , pid, entry, fd] = path.split('/');
+    if (entry === 'exe') return executable(Number(pid));
+    if (entry === 'fd' && fd === '8' && (Number(pid) === PIN.pid || childOwns())) return LINK;
+    return missing();
+  });
+  intercept(fsp, 'readlink', async (path) => executable(Number(path.split('/')[2])));
+  intercept(fs, 'statSync', (path) => {
+    const [, , pid, entry] = path.split('/');
+    if (entry === 'exe') return { dev: 1n, ino: executable(Number(pid)) === '/fixture/cli' ? 2n : 3n };
+    return { uid: UID };
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return peerOf(connection, [PIN], UID);
+}
+
+test('the pinned request is admitted after the child lets go', async (t) => {
+  const verdict = await checked(t, 'release');
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.step, 'pinned');
+  assert.equal(verdict.rescans, 1);
+  assert.deepEqual(verdict.holders, [PIN]);
+});
+
+test('a child still holding the socket at the end of the short wait is refused', async (t) => {
+  const verdict = await checked(t, 'keep');
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.step, 'pid-chain');
+  assert.equal(verdict.rescans, 5);
+});
+
+for (const scenario of ['changed', 'unreadable', 'unrelated']) {
+  test(`the ${scenario} holder is refused on the first scan`, async (t) => {
+    const verdict = await checked(t, scenario);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.step, 'pid-chain');
+    assert.equal(verdict.rescans, undefined);
+  });
+}
