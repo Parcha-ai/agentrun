@@ -102,7 +102,9 @@ test("a role with no CREATE on the database starts the server on a schema an adm
   const out = await printed(server, /^Open /m);
   const port = Number(/^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(out)[1]);
   const health = await fetch(`http://127.0.0.1:${port}/v2/health`);
-  assert.deepEqual({ status: health.status, body: await health.json() }, { status: 200, body: { status: "ok", checks: { store: "ok", disk: "ok" }, read_ahead: { missed: 0, failed: 0 } } });
+  // A server on a Postgres store serves others (serves-others.ts), and with no Archil settings its runs' files are on its
+  // own disk: health says so (runner/local-run-folders.ts).
+  assert.deepEqual({ status: health.status, body: await health.json() }, { status: 200, body: { status: "ok", checks: { store: "ok", disk: "ok" }, run_folders: "local", read_ahead: { missed: 0, failed: 0 } } });
   const applied = await admin(`SELECT version FROM ${schema}.schema_migrations ORDER BY version`);
   assert.deepEqual(applied.map((row) => Number(row.version)), migrationsIn().map((m) => m.version), "every migration applied to the schema");
   const [{ owner }] = await admin("SELECT pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = $1", [schema]);
@@ -333,7 +335,9 @@ test("a server started on AGENTRUN_STORE_URL opens that Postgres store under its
   assert.equal(existsSync(join(data, "store.sqlite")), false, "no SQLite store in the data directory");
   // Health reads that store (a compose's runners wait for it: depends_on service_healthy), never a file in the data dir.
   const health = await fetch(`http://127.0.0.1:${port}/v2/health`);
-  assert.deepEqual({ status: health.status, body: await health.json() }, { status: 200, body: { status: "ok", checks: { store: "ok", disk: "ok" }, read_ahead: { missed: 0, failed: 0 } } });
+  // A server on a Postgres store serves others (serves-others.ts), and with no Archil settings its runs' files are on its
+  // own disk: health says so (runner/local-run-folders.ts).
+  assert.deepEqual({ status: health.status, body: await health.json() }, { status: 200, body: { status: "ok", checks: { store: "ok", disk: "ok" }, run_folders: "local", read_ahead: { missed: 0, failed: 0 } } });
   const api = client(`http://127.0.0.1:${port}/v2`, TOKEN);
   // On the runner: the store is what is tested here, not a box (this machine's docker may be set up or not).
   assert.equal((await api("POST", "/agents", agent("plain", { place: { mode: "runner" } }))).status, 201);

@@ -2843,7 +2843,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const refusedNow = () => runnersRefused(store.runners);
   // Whether the runs of a server that serves others keep their files on its own disk now (runner/local-run-folders.ts):
   // GET /health says run_folders "local" while it holds, read at each answer, so saved Archil settings clear it at once.
-  const localRunFoldersNow = options.shareHost ? undefined : async () => servesOthers && (await runFoldersLocal(store, process.env));
+  // Read on the store's readiness connection where it has one, as health's other reads are, never behind its pool.
+  const localRunFoldersNow = options.shareHost ? undefined : async () => servesOthers && (await runFoldersLocal(store.readiness ?? store, process.env));
   // While it holds, the runs still queued fail in those words (Runs.failUnclaimed), every REFUSED_SWEEP_MS: a run queued
   // before the refusal was known never waits for good. A run a runner claimed is not one of them.
   let refusedSweep: Promise<void> = Promise.resolve();
