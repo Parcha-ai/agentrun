@@ -48,6 +48,9 @@ export function FalModels({ settings, onChange, search }: {
   const [found, setFound] = useState<{ page: FalModelsPage; models: FalModel[]; next?: string } | null>(null);
   // The operator's prices as the listing last answered them, by id: the agent's own models are shown at these.
   const [prices, setPrices] = useState<Map<string, number>>(new Map());
+  // The server's route as the listing last answered it, kept while a new search loads or fails: the controls it shows
+  // (the category picker on a server's own fal key) stay, so a failed category can be set back to every category.
+  const [route, setRoute] = useState<FalModelsPage["route"] | undefined>(undefined);
   const [failed, setFailed] = useState<string | undefined>(undefined);
   const [more, setMore] = useState(false);
   // The listing's own requests: a new query aborts them all, so no answer of an older query lands on the new one.
@@ -64,6 +67,7 @@ export function FalModels({ settings, onChange, search }: {
       (page) => {
         if (controller.signal.aborted) return;
         setFound({ page, models: page.models, ...(page.next_cursor ? { next: page.next_cursor } : {}) });
+        setRoute(page.route);
         // A search of the operator's list answers part of it: the prices it names are added to those known.
         if (page.route === "gateway") setPrices((was) => new Map([...(query.q ? was : []), ...page.models.flatMap((m) => (typeof m.price_usd === "number" ? [[m.id, m.price_usd] as const] : []))]));
       },
@@ -86,7 +90,6 @@ export function FalModels({ settings, onChange, search }: {
   const add = (id: string) => { if (!ids.includes(id)) set([...ids, id]); };
   const remove = (id: string) => set(ids.filter((x) => x !== id));
 
-  const route = found?.page.route;
   const gateway = route === "gateway";
   const direct = route === "direct";
   // On the gateway, a listed model the operator does not price: every job on it is refused unsent. Known only once the

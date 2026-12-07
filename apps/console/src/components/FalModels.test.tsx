@@ -131,6 +131,24 @@ describe("FalModels", () => {
     expect(page.host.querySelector('[role="alert"]')?.textContent).toBe("fal's model catalog is busy (it limits listings without a key): try again in 55 s. Nothing was listed.");
   });
 
+  it("a failed category request still shows the category picker, which goes back to every category", async () => {
+    const busy = new ClientError(424, "upstream_failed", "fal's model catalog is busy (it limits listings without a key): try again in 55 s. Nothing was listed.");
+    const page = await render({}, [DIRECT, busy, DIRECT]);
+    const pick = async (value: string) => {
+      await click(page.host.querySelector('button[aria-label="Category"]')!);
+      await act(async () => document.querySelector<HTMLElement>(`[role="option"][data-value="${value}"]`)!.click());
+      await flush();
+    };
+    await pick("text-to-video");
+    expect(page.asked[1]).toEqual({ category: "text-to-video" });
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("busy");
+    expect(page.host.querySelector('button[aria-label="Category"]')).toBeTruthy();
+    await pick("__every__");
+    expect(page.asked[2]).toEqual({});
+    expect(page.host.querySelector('[role="alert"]')).toBeNull();
+    expect(page.row("fal-ai/flux/schnell")).toBeTruthy();
+  });
+
   it("a page still being read when the search changes never lands on the new one", async () => {
     let release: (page: FalModelsPage) => void = () => {};
     const slow = (signal?: AbortSignal) => new Promise<FalModelsPage>((resolve, reject) => { release = resolve; signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))); });
