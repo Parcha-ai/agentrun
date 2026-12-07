@@ -71,7 +71,7 @@ test("the runner's bundle holds neither the usage counts nor the CLI", { timeout
   assert.ok("dist/runner/main.js" in inputs && "dist/runner/run-child.js" in inputs);
 });
 
-test("in a process started from the bundle, a workspace package imported by name, by its file's path or by require is the bundle's one instance", () => {
+test("in a process started from the bundle, a workspace package imported by name, by its file's path or by require, and this package's secrets.js by its path under dist/, is the bundle's one instance", () => {
   const computer = pathToFileURL(join(PACKAGE, "../computer/dist/index.js")).href;
   const script = `
 import assert from "node:assert/strict";
@@ -81,6 +81,8 @@ assert.equal(await import("@parcha/agentrun-computer"), own, "by name");
 assert.equal(await import(${JSON.stringify(computer)}), own, "by its file's path");
 assert.equal(createRequire(${JSON.stringify(pathToFileURL(join(PACKAGE, "package.json")).href)})("@parcha/agentrun-computer"), own, "by require");
 assert.equal(typeof own.recoverCreate, "function");
+const secrets = await import(${JSON.stringify(pathToFileURL(join(BUNDLE, "secrets.js")).href)});
+assert.equal(await import(${JSON.stringify(pathToFileURL(join(PACKAGE, "dist/secrets.js")).href)}), secrets, "dist/secrets.js by its path is the secrets the process was started with");
 assert.equal(typeof globalThis[Symbol.for("agentrun.runner-bundle")], "string", "the process says it is the bundle's");
 process.stdout.write("one instance");
 `;

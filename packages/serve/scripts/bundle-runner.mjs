@@ -151,7 +151,9 @@ function __bundleRoot(name) {
 // The resolve hook (HOOK), plain JavaScript written beside the bundles as it is here. It marks the process as the bundle's
 // (run-child-host.ts starts each run's process from the same bundle), then sends an import of a workspace export, by name
 // or by its file's path, to the bundle's entry for it. A package not installed beside the bundle has no path to match; its
-// name still does.
+// name still does. An import of one of this package's own entries by its file under dist/ (a module loaded in a run's
+// process that imports dist/secrets.js by its path, as the image's custody check does) gets the bundle's entry too: the
+// map's `own` names each by its path from the bundle's folder.
 const HOOK_SOURCE = `// Written by scripts/bundle-runner.mjs: the runner bundle's resolve hook (see that script).
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
@@ -159,13 +161,17 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 const here = new URL("./", import.meta.url);
 globalThis[Symbol.for("agentrun.runner-bundle")] = here.href;
-const map = JSON.parse(readFileSync(new URL(${JSON.stringify(WORKSPACE_MAP)}, here), "utf8"));
+const { packages: map, own } = JSON.parse(readFileSync(new URL(${JSON.stringify(WORKSPACE_MAP)}, here), "utf8"));
 const lookup = createRequire(import.meta.url).resolve.paths;
 const entry = (file) => new URL(file, here).href;
 let byFile;
 const files = () => {
   if (byFile) return byFile;
   byFile = new Map();
+  for (const [file, bundled] of Object.entries(own)) {
+    const at = new URL(file, here);
+    if (existsSync(at)) byFile.set(pathToFileURL(realpathSync(at)).href, entry(bundled));
+  }
   for (const [name, { entries }] of Object.entries(map)) {
     const folder = (lookup(name) ?? []).map((under) => join(under, name)).find((at) => existsSync(join(at, "package.json")));
     if (!folder) continue;
@@ -281,7 +287,8 @@ export async function bundleRunner(root = PACKAGE, { minify = true, meta, outDir
     logLevel: "warning",
   });
   writeFileSync(join(out, HOOK), HOOK_SOURCE);
-  writeFileSync(join(out, WORKSPACE_MAP), `${JSON.stringify(map)}\n`);
+  const own = Object.fromEntries(ENTRIES.map((entry) => [relative(out, join(root, "dist", `${entry}.js`)).split(sep).join("/"), `${entry.split("/").at(-1)}.js`]));
+  writeFileSync(join(out, WORKSPACE_MAP), `${JSON.stringify({ packages: map, own })}\n`);
   if (meta) writeFileSync(meta, JSON.stringify(result.metafile));
   const outputs = Object.entries(result.metafile.outputs);
   const written = [...outputs.map(([file]) => resolve(root, file)), join(out, HOOK), join(out, WORKSPACE_MAP)];
