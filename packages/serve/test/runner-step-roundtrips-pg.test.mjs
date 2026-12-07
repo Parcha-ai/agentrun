@@ -137,8 +137,10 @@ test("on Postgres a tool step waits for a few dozen store round trips, not one p
   const told = JSON.stringify({ one, four, perToolResult });
   t.diagnostic(told);
   assert.ok(perToolResult > 0, `a tool step goes to the store: ${told}`);
-  // ~190 on main: each of a step's ~12 journal commits waited for each of its 11-25 statements in turn.
-  assert.ok(perToolResult <= 45, `a tool step's round trips: ${told}`);
+  // ~190 once: each of a step's ~12 journal commits waited for each of its 11-25 statements in turn. Now 29: two per
+  // journal commit, two per flush (the proof that the step's lazy commits held is read inside the flush, behind its BEGIN),
+  // pi's entries read and the gate's settings read. 31 while that proof was a read of its own after the flush.
+  assert.ok(perToolResult <= 29, `a tool step's round trips: ${told}`);
 });
 
 test("a runner that dies after any one of a tool step's journal commits leaves every commit that returned in the store, and the next claim ends the run with one answer, the call run once", { ...PG, timeout: 600_000 }, async (t) => {
