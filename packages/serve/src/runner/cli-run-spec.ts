@@ -27,7 +27,7 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
-import { heldHarnessLook } from "./harness-look.js";
+import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
@@ -629,6 +629,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     }
     if (ownProcess && (await baked()) === undefined) dataRoot = await realpath(dir).catch(() => dir);
     mark("spec.install", installAt);
+  }
+  // An owner-installed harness (agy's) in a run's own process: the runner's look for this claim, from its channel alone,
+  // taken before its adapter's own check (harness-owned.ts missing). Where this process can't see owners it holds the
+  // image's install to that look, and a refusal of it (no look, another claim's, an install that changed since) fails the
+  // claim at once; elsewhere its own check is made, as before.
+  if (ownProcess && entry.ownedLook) {
+    const { found } = heldOwnedLook(await runnerSeam()!.harnessLook(), claim);
+    if (found && "why" in found) throw new HarnessUnavailable(`${entry.label} can't run here: its image's install of it can't be used (${found.why})`, "install");
   }
   // The folder the claim's look found holding, and the runner's pass of the harness's binary there, for its adapter; in a
   // run's own process with none baked, the data's install.

@@ -32,7 +32,7 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
-import { BAKED_ROOT_FILE, bakedRoot, holdWithoutOwners, mappedAlone, rootNamedIn, type SealedExecOnly, sealedExecOnly, STAT_FIELDS, statFieldsDiffering, statLine } from "@parcha/agentrun-kernel/host";
+import { BAKED_ROOT_FILE, bakedRoot, heldWithoutOwnersAt, holdWithoutOwners, mappedAlone, rootNamedIn, type SealedExecOnly, sealedExecOnly, STAT_FIELDS, statFieldsDiffering, statLine } from "@parcha/agentrun-kernel/host";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
 import { pickEnv } from "./helper-env.js";
@@ -725,10 +725,19 @@ async function bakedLook(entry: HarnessInstallEntry, pins: HarnessPins, env: Nod
   if (!(await lstat(at).catch(() => undefined))) return undefined;
   if (!heldAlone(root) || !heldAlone(at) || !aboveHeld(at)) return { why: NOT_HELD_ABOVE };
   if (entry.lacking(at, pins) !== undefined) return { why: NOT_WHOLE };
+  return sealedLookAt(named, at, async (sealed) => (sealed === (await sha256Of(lock).catch(() => undefined)) ? undefined : "it was not laid from the lock this server ships"));
+}
+
+/** bakedLook's look at the image's install at `at` (its root and every folder above it already held alone), from its
+ *  seal on: the seal the image's build wrote, laid from what this server pins (`lockWhy` of the seal's lock: why not,
+ *  else undefined), the folders' ids, one walk of it whose digest is the seal's, and (rootAlone) every entry's stat line
+ *  and the seal's where the image's root file named the root and they are all root's. */
+async function sealedLookAt(named: { fromFile?: true } | undefined, at: string, lockWhy: (lock: string) => Promise<string | undefined>): Promise<BakedSeen | { why: string }> {
   const sealBefore = await lstat(bakedSealOf(at), { bigint: true }).catch(() => undefined);
   const seal = await readSeal(bakedSealOf(at));
   if (!seal) return { why: "it has no seal from the image's build" };
-  if (seal.lock !== (await sha256Of(lock).catch(() => undefined))) return { why: "it was not laid from the lock this server ships" };
+  const notLaid = await lockWhy(seal.lock);
+  if (notLaid !== undefined) return { why: notLaid };
   const rootId = rootIdOf(at);
   if (rootId === undefined) return { why: NOT_HELD_ABOVE };
   const held = await heldTree(at);
@@ -854,8 +863,20 @@ export function heldWithoutOwners(seen: BakedSeen, slotUid: number): { at: strin
   const sealFields = statFieldsDiffering(seen.seal, statLine(sealNow));
   if (sealFields.length > 0) return { why: `its seal is not the one its runner looked at (${fieldWords(new Set(sealFields))})` };
   holdWithoutOwners(at, slotUid, fileLinesOf(entries), seen.seal);
+  heldLooks.set(at, { seen, slotUid });
   return { at };
 }
+
+/** The runner's looks this process held installs to without owners (heldWithoutOwners), by folder: what an
+ *  owner-installed harness's own check (archiveBakeAt, archiveBakeChanged) takes in place of a look of its own. */
+const heldLooks = new Map<string, { readonly seen: BakedSeen; readonly slotUid: number }>();
+
+/** The runner's look this process held the install at `at` to without owners, while it is still that slot's uid, so
+ *  mapped (the kernel's heldWithoutOwnersAt); else none. */
+const heldLookAt = (at: string): { readonly seen: BakedSeen; readonly slotUid: number } | undefined => {
+  const held = heldLooks.get(at);
+  return held && heldWithoutOwnersAt(at) ? held : undefined;
+};
 
 /** Why an install is not the one its runner looked at, in words that name no path. */
 const NOT_LOOKED = "its files are not the ones its runner looked at";
@@ -901,6 +922,11 @@ export async function sealArchiveBake(id: string, at: string, programs: readonly
  *  build's for that archive; else why not, in words that name no path. Its files are held to the seal by
  *  archiveBakeChanged. */
 export function archiveBakeAt(env: NodeJS.ProcessEnv, id: string, version: string, platform: string, archive: string): { at: string } | { why: string } | undefined {
+  // A run's process that held the image's install to its runner's look without owners (heldOwnedLook, runner/harness-
+  // look.ts): the runner made every check here in the host's view, and this process can make none of them by owner.
+  const namedRoot = rootNamedIn();
+  const heldAt = namedRoot === undefined ? undefined : bakedDirOf(namedRoot, id, { version, platform });
+  if (heldAt !== undefined && heldLookAt(heldAt)) return readSealSync(bakedSealOf(heldAt))?.lock === archive ? { at: heldAt } : { why: "it was not laid from the archive this server pins" };
   const named = bakedRootOf(env);
   if (named && "why" in named) return named;
   const root = named?.root;
@@ -917,11 +943,33 @@ export function archiveBakeAt(env: NodeJS.ProcessEnv, id: string, version: strin
 /** Why the files of the image's install at `at` (archiveBakeAt's) are not the ones its seal names, read as bakedLook
  *  reads them (an exec-only program by its seal, unread); undefined when they are. */
 export async function archiveBakeChanged(at: string): Promise<string | undefined> {
+  // Held to its runner's look without owners: its files and seal are held to that look's stat lines again, never read.
+  const held = heldLookAt(at);
+  if (held) {
+    const again = heldWithoutOwners(held.seen, held.slotUid);
+    return again === undefined ? NOT_LOOKED : "why" in again ? again.why : undefined;
+  }
   const seal = await readSeal(bakedSealOf(at));
   if (!seal) return "it has no seal from the image's build";
   const held = await heldTree(at);
   if ("why" in held) return held.why;
   return held.tree === seal.tree ? undefined : NOT_SEALED;
+}
+
+/** archiveBakeAt and archiveBakeChanged as a runner takes them for a claim (runner/harness-look.ts), as bakedLook for an
+ *  npm install: none when the image holds no folder at the pin; else the folder, when it, its root and every folder
+ *  above it are held alone, its seal is the build's for the archive pinned by `archive` and its files are the ones its
+ *  seal names, with every entry's stat line and the seal's where all are root's (rootAlone); else why not, in words that
+ *  name no path. The run's process holds the install to it (heldOwnedLook) where it can't see owners. */
+export async function archiveBakeLook(env: NodeJS.ProcessEnv, id: string, version: string, platform: string, archive: string): Promise<BakedSeen | { why: string } | undefined> {
+  const named = bakedRootOf(env);
+  if (named && "why" in named) return named;
+  const root = named?.root;
+  if (!root || !isAbsolute(root)) return undefined;
+  const at = bakedDirOf(root, id, { version, platform });
+  if (!(await lstat(at).catch(() => undefined))) return undefined;
+  if (!heldAlone(root) || !heldAlone(at) || !aboveHeld(at)) return { why: NOT_HELD_ABOVE };
+  return sealedLookAt(named, at, async (sealed) => (sealed === archive ? undefined : "it was not laid from the archive this server pins"));
 }
 
 /** What `dir` lacks to be `entry` installed whole at `pins`, undefined when nothing. Where the image holds an install
