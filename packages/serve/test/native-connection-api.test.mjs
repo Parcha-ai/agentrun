@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { serve, follow, journalOf, withEnv } from './support.mjs';
-import {nativeFixture} from './native-fixtures/setup.mjs';
+import {isolatedNativeFixtures} from './native-fixtures/setup.mjs';
+
+const nativeFixture=isolatedNativeFixtures();
+
 test('connect existing project is idempotent and normal learning edits retain its native reference', async t=>{
- const project=await mkdtemp(join(tmpdir(),'agentrun-native-api-')); t.after(()=>rm(project,{recursive:true,force:true}));
+ const {project}=await nativeFixture(t);
  await writeFile(join(project,'AGENTS.md'),'Keep the original project instructions.\n');
  const {api}=await serve(t,{runner:false});
  const connect=()=>api('POST','/native/connect',{project,runtime:'codex',selector:{kind:'project'}});
@@ -38,7 +40,7 @@ test('native source discovery rejects invalid directories and hosted servers exp
 });
 
 for(const imports of [true,false])test(`Claude ${imports?'imported':'direct AGENTS'} policy disables automatic learning but preserves ordinary native task dispatch`, {timeout:30_000},async t=>{
- const f=await nativeFixture(t);const policy=join(f.project,'CLAUDE.md'),imported=join(f.project,'AGENTS.md');
+ const f=await nativeFixture(t,{parentInstructions:!imports});const policy=join(f.project,'CLAUDE.md'),imported=join(f.project,'AGENTS.md');
  if(imports)await f.put(policy,'@AGENTS.md');await f.put(imported,'Never remove the owner review gate.');
  withEnv(t,Object.fromEntries(['PATH','HOME','CODEX_HOME','CLAUDE_CONFIG_DIR','NATIVE_TEST_LOG'].map(key=>[key,f.env[key]])),['NATIVE_TEST_AUTH','NATIVE_TEST_EVENTS','NATIVE_TEST_HOLD']);
  const {api,store,data}=await serve(t,{faux:undefined,harnesses:false});

@@ -1695,11 +1695,15 @@ agentrun computers release "$ID"
   hold_minutes?, max_cost_usd?, wait?}` tries the picks in order, up to 3: a provider at capacity, or whose computer is
   not up in 90 s, has its run let go and the next is tried, and `tried` says what came of each. A let-go run whose end
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
-  409 `computer_unavailable`, with what it skipped or tried. The answer is 201 once the computer is up: its `id`, the
+  409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
+  began: no other provider is tried after that. The answer is 201 once the computer is up: its `id`, the
   provider, `until` (when it is let go if no call comes), its image and GPUs as its run reads them, and why it was
   picked. With `wait: false` it is 202 at once, and each `GET /v2/computers/held/{id}` moves the start on, 202 while
-  it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none; a retry
-  that asks another computer is 409 `idempotency_mismatch`, and once that computer is let go the key starts none.
+  it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none, two
+  sent at once too; a retry that asks another computer is 409 `idempotency_mismatch`, and once that computer is let go
+  the key starts none. One start can take minutes (90 s for each provider tried), so the TypeScript client's
+  `computers.start` waits by reading: it sends `wait: false` and reads the start every second until the computer is up,
+  and no request outlives its timeout.
 - **Use.** `POST /v2/computers/held/{id}/call` sends one [computer protocol](../../spec/computer) call, answered as
   `POST /v2/runs/{id}/computer/call` answers it; each call holds the computer for its minutes again.
   `GET /v2/computers/held` lists the ones still held.
@@ -1709,6 +1713,8 @@ agentrun computers release "$ID"
   Follow it with `/call`: `process.wait {id, timeoutMs}`, `process.read {id, stream, offset}`, `process.signal`. A body
   field not right is 422 naming it, and nothing starts; the computer's refusal is 424 `upstream_failed` in its words.
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
+  The id of a start still coming up (the one a 202 answered) lets the whole start go: the provider's run it is on now
+  is let go, and no other provider is tried, by this server or another reading the same start.
   One nobody lets go goes once no call came for `hold_minutes` (30 by default, 120 at most) and no process its owner
   started with `process.start` still runs ([a long command keeps its computer](#for-coding-agents)), and the janitor
   ends any past its deadline.
@@ -3463,7 +3469,7 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
-In a pane (pi, Claude Code, agy), a command asks for granted names:
+In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
 ```sh
 agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
@@ -3476,8 +3482,11 @@ run's claim, and runs the command in the sandbox with them in that process's env
 environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
 run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
 (`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
-`agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
-and are not covered yet.
+`agentrun-secret` refuses the command by name, and nothing runs. Codex runs its commands through its own exec-server in
+the sandbox, whose stdio the runner relays: the relay finds the same syntax in each command Codex starts there, and in a
+person's `!command` and a view's command (the session's front), and does the same. Where the sandbox's shell is sh, as a
+hosted box's is, a command that uses `agentrun-secret` runs under bash, since sh takes no function of that name; every
+other command runs as Codex sent it.
 
 What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
 every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's
@@ -3486,13 +3495,17 @@ what commands were given. The bridge puts each value as `*`s of its own length i
 output and a file the CLI reads to show its model. So neither the CLI nor its model gets it. A read the CLI makes to edit
 or write a file gets the file as it is, so an edit never writes `*`s over a key. A terminal pane's screen (Claude Code,
 agy) and pi's lines to a person's pi are cut the same way before any viewer, or the screen kept for the next viewer,
-gets them, and a dialog a person answers is answered with what it hid. That cut also finds a value the CLI colours,
+gets them, and a dialog a person answers is answered with what it hid. A Codex pane's commands are cut the same way on
+their way back: each chunk of what a command prints through Codex's exec-server relay, and a person's `!command` or a
+view's command run by the session's front, so Codex's model, its rollout and the TUI never get the value. A file Codex
+reads itself (an @-mentioned file, a patch's read) gets the file as it is, so a patch never writes `*`s over a key. That
+cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
 
 A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
 LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
-value. An agent granted nothing, and a codex pane, get no such section.
+value. An agent granted nothing gets no such section.
 
 ## MCP servers
 
@@ -5558,7 +5571,7 @@ run is started, then polled with `runs_get`; no call is held open for one, and a
 page's session cookie is never taken there), refuses a browser `Origin` other than this server's own, and on loopback
 refuses a `Host` that is not a loopback name, as every route does.
 
-**Computer tools.** Always listed: six tools that get a client a held computer from the best provider here and let it go, each one of the [held computers' routes](#a-computer-held-for-you), so they rank, start, fall back and let go as the routes do: `computers_providers` (the providers whose keys and daemon are ready here, a vendor's sandbox on a server whose run folders are on its own disk too, since a held computer mounts no run folder; ranked by measured boot time, round trip and price, each with its isolation, GPU types and images, the image its operator names here, `AGENTRUN_E2B_TEMPLATE` or `AGENTRUN_DAYTONA_SNAPSHOT`, first), `computers_start` (falling back to the next pick when one is at capacity), `computers_call`, `computers_exec` (a long command in the background), `computers_list` and `computers_release`. `computers_exec` answers a client that declares the Tasks extension a task, `exec:<computer id>:<process id>`: `tasks/get` says `working` with the ends of its output, then `completed` with its `exitCode`, `signal` and the last 24 KiB of `stdout` and `stderr`, and `tasks/cancel` kills it (`process.signal` KILL); once the computer is let go the task is `-32602`. Any other client gets its `process_id` and a `poll` line: `process.wait` with `timeoutMs` 50000, under the 60 s Claude Code cuts a tool call that sends nothing at unless its `MCP_TOOL_TIMEOUT` raises it, then `process.read`. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`). `computers_start`'s `idempotency_key` is the start's `Idempotency-Key`: a retry answers the computer the first call got and makes no run. The first provider's run is created under the key in a key space of the routes' own that no client's `Idempotency-Key` can name (so a `POST /runs` under `job` is never a start's), each next one under an id made from the first's, and a retry reads them back (`AgentRun-Replay-Only`). A retry answers only a run a start made: any other is refused (`idempotency_mismatch`), never released or cancelled. What the tools add to the routes: their arguments' names (`minutes` for `hold_minutes`, `gpu`, `image` and `isolation` for `needs`), `computers_call`'s default exec timeout, a screen shot read whole and answered as an image, output as text where it is UTF-8, and an answer cut at 64 KiB. Every token holder can start computers on the providers whose keys this server has; with no provider ready, `computers_providers` says why for each one (its key to save, say) and `computers_start` is refused `computer_unavailable` with what it skipped. A server whose token holders must not spend those accounts saves no provider keys. A held computer is let go once no call came for its minutes (30 by default, 120 at most), its run's `max_cost_usd` caps what it spends, and the janitor ends any computer past its deadline or whose run is over.
+**Computer tools.** Always listed: six tools that get a client a held computer from the best provider here and let it go, each one of the [held computers' routes](#a-computer-held-for-you), so they rank, start, fall back and let go as the routes do: `computers_providers` (the providers whose keys and daemon are ready here, a vendor's sandbox on a server whose run folders are on its own disk too, since a held computer mounts no run folder; ranked by measured boot time, round trip and price, each with its isolation, GPU types and images, the image its operator names here, `AGENTRUN_E2B_TEMPLATE` or `AGENTRUN_DAYTONA_SNAPSHOT`, first), `computers_start` (falling back to the next pick when one is at capacity), `computers_call`, `computers_exec` (a long command in the background), `computers_list` and `computers_release`. The measured table ships in the package and is judged by its own dates, never by the clock: a provider whose last conformance pass is more than 14 days before the table's newest measurement is skipped, one measured with no pass is offered last saying why (`demoted`), and each pick's `age_days` shows how old its measurement is on this server's clock without changing the order. `computers_exec` answers a client that declares the Tasks extension a task, `exec:<computer id>:<process id>`: `tasks/get` says `working` with the ends of its output, then `completed` with its `exitCode`, `signal` and the last 24 KiB of `stdout` and `stderr`, and `tasks/cancel` kills it (`process.signal` KILL); once the computer is let go the task is `-32602`. Any other client gets its `process_id` and a `poll` line: `process.wait` with `timeoutMs` 50000, under the 60 s Claude Code cuts a tool call that sends nothing at unless its `MCP_TOOL_TIMEOUT` raises it, then `process.read`. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`). `computers_start`'s `idempotency_key` is the start's `Idempotency-Key`: a retry answers the computer the first call got and makes no run. The first provider's run is created under the key in a key space of the routes' own that no client's `Idempotency-Key` can name (so a `POST /runs` under `job` is never a start's), each next one under an id made from the first's, and a retry reads them back (`AgentRun-Replay-Only`). A retry answers only a run a start made: any other is refused (`idempotency_mismatch`), never released or cancelled. What the tools add to the routes: their arguments' names (`minutes` for `hold_minutes`, `gpu`, `image` and `isolation` for `needs`), `computers_call`'s default exec timeout, a screen shot read whole and answered as an image, output as text where it is UTF-8, and an answer cut at 64 KiB. Every token holder can start computers on the providers whose keys this server has; with no provider ready, `computers_providers` says why for each one (its key to save, say) and `computers_start` is refused `computer_unavailable` with what it skipped. A server whose token holders must not spend those accounts saves no provider keys. A held computer is let go once no call came for its minutes (30 by default, 120 at most), its run's `max_cost_usd` caps what it spends, and the janitor ends any computer past its deadline or whose run is over.
 
 A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`process.start` through `POST /runs/{id}/computer/call`, `POST /computers/held/{id}/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A `process.list` that fails counts as none running. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
 

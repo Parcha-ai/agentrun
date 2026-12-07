@@ -61,17 +61,18 @@ async function runnerOn(t, { archil = true } = {}) {
     await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0002"));
   }
   const given = [];
+  const asked = [];
   const deps = {
     store, sealKey: KEY, env: {}, data,
     makeArchilDisk: () => (disks += 1, disk),
     mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
-    computerForClaim: async (_claim, _store, computerDeps) => (given.push(computerDeps.workspace), { release: async () => {} }),
+    computerForClaim: async (_claim, _store, computerDeps) => (given.push(computerDeps.workspace), asked.push(computerDeps), { release: async () => {} }),
   };
-  const claimOf = (epoch) => {
-    const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-once", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const claimOf = (epoch, launch = { input: { content: "Hello." } }) => {
+    const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-once", signInHanded: null }, launch, revision: { kind: "agentic", body: {} }, claimed: {} };
     return host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
   };
-  return { disk, control, data, claimOf, given, disks: () => disks };
+  return { disk, control, data, claimOf, given, asked, disks: () => disks };
 }
 
 /** What a claim does before its run's first message: the inputs, then its process's archil and computer asks. */
@@ -124,6 +125,22 @@ test("a Mode 1 claim makes no Archil call", async (t) => {
   assert.equal(runner.disks(), 0, "no disk made");
   assert.deepEqual(runner.disk.calls, [], "no call on the disk");
   assert.deepEqual(runner.control.requests, [], "no call on Archil's control API");
+});
+
+test("a computer held with no agent on a Mode 2 server claims no Archil disk, yet its computer is handed the server's Archil region (an Archil sandbox needs it)", async (t) => {
+  const { NO_AGENT } = await import("../dist/computer-held.js");
+  const counted = countOpens(t);
+  const runner = await runnerOn(t);
+  const side = runner.claimOf(1, { input: { content: "hold it" }, hold: { minutes: 30, refused: NO_AGENT, agent: false } });
+  const archil = await toFirstMessage(side);
+  await side.release();
+  assert.equal(archil, undefined, "no archil answer");
+  assert.equal(runner.disks(), 0, "no disk made");
+  assert.deepEqual(runner.control.requests, [], "no call on Archil's control API");
+  assert.equal(counted.seen.length, 0, "no Archil Workspace opened");
+  assert.equal(runner.asked.length, 1);
+  const [computerDeps] = runner.asked;
+  assert.deepEqual([computerDeps.mode, computerDeps.noFolder, computerDeps.settings?.archilRegion, "mountDisk" in computerDeps], [1, true, DISK.region, false], "Mode 1, no folder, the server's Archil region, no disk");
 });
 
 test("a lost claim's spill is swept at the next claim's start, and each claim opens its own Workspace", async (t) => {

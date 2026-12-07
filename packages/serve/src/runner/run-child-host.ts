@@ -19,7 +19,9 @@ import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets } from "../secrets.js";
+import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
+import { forRun } from "./run-env.js";
+import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
@@ -44,7 +46,7 @@ import { learningEndOfRun } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
-import { GATEWAY_KEY_ENV } from "../model.js";
+import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
@@ -163,11 +165,12 @@ export class RunIsolationRefused extends Error {
 
 /** The helper run once: its exit code and output, never a rejection. A spawn error Node throws from execFile itself
  *  (EPERM, say, where a platform forbids the helper's file capabilities; only EACCES, EAGAIN, EMFILE, ENFILE and ENOENT
- *  come to the callback) is `code` -1 with the error's words as `stderr`, so every caller reads it as the failure it is. */
+ *  come to the callback) is `code` -1 with the error's words as `stderr`, so every caller reads it as the failure it is.
+ *  It reads no variable, so it is given a helper's (helper-env.ts): never the runner's whole environment. */
 const execText = (file: string, args: readonly string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> =>
   new Promise((resolve) => {
     try {
-      execFile(file, args, { timeout: timeoutMs, encoding: "utf8" }, (error, stdout, stderr) => {
+      execFile(file, args, { timeout: timeoutMs, encoding: "utf8", env: helperEnv() }, (error, stdout, stderr) => {
         const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1) : 0;
         resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : "")) });
       });
@@ -961,11 +964,19 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
    *  process asks: no Archil claim (its Workspace the local one, Mode 1), no inputs laid, and its computer mounting no run's
    *  folder (noFolder), as its spec asks (adapter-run-spec.ts, cli-run-spec.ts). */
   const agentless = launch.hold?.agent === false;
-  const archilOf = () =>
-    (archil ??= (async () => {
+  /** The server's Archil settings, read once for the claim. A computer held with no agent claims no disk, yet takes the
+   *  region from them: an Archil sandbox needs it, as any other provider setting (withArchilRegion, below). */
+  let archilSettings: ReturnType<typeof loadArchilSettings> | undefined;
+  const archilSettingsOf = () =>
+    (archilSettings ??= (async () => {
       const at = stepNow();
       const settings = await loadArchilSettings(store, deps.env);
       stepMarks(claim.runId, log)("claim.archil.settings", at);
+      return settings;
+    })());
+  const archilOf = () =>
+    (archil ??= (async () => {
+      const settings = await archilSettingsOf();
       if (settings === undefined || agentless) return undefined;
       const minted = stepNow();
       const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
@@ -1049,7 +1060,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           checkpoint = runProjectCheckpoint({ store, agentId: run.agentId, claim, launch, computer: projectComputer, ioHeld: true,
             tools: { get workspace() { if (!tools) throw new ClaimRefused("Project settlement has not opened its workspace."); return tools.workspace; },
               settleProject: async (options) => {
-                tools = await runTools(projectWorkspace!, projectComputer!.computer, { mode: projectMode, noExec: projectNoExec, context: BACKGROUND_CONTEXT });
+                tools = await runTools(projectWorkspace!, projectComputer!.computer, { mode: projectMode, noExec: projectNoExec, context: BACKGROUND_CONTEXT, ...(agentless ? { agentless: true } : {}) });
                 return tools.settleProject(options);
               } },
             // The settle's sweep asks projectOwns once the project's processes are ended, as the end's does (below).
@@ -1306,7 +1317,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined)), workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1647,8 +1658,6 @@ export function heldComputeLedgers(given: unknown, own: RunnerLedger): { readonl
   return run ? { ledger: run, runner } : { ledger: runner };
 }
 
-/** The environment a run's process starts with: the runner's run environment's plain values (runEnv: its secrets are
- *  not enumerable, so none is here), no key-shaped name, and where its keys come from. */
 /** The tool keys a claim reads that its runner keeps (an account's key that its runner makes the calls on for the run):
  *  never on a run's process's pipe. monid's: held.ts monidCall. */
 export const RUNNER_HELD_KEYS: readonly string[] = [MONID_KEY_ENV];
@@ -1660,11 +1669,14 @@ function withoutRunnerHeld(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+/** The environment a run's process starts with: of the runner's run environment's plain values (runEnv: its secrets are
+ *  not enumerable, so none is here), the ones run-env.ts names (each a setting the run's code reads; none a secret's or
+ *  key-shaped, run-env-names.test.mjs holds that) and, on a faux runner, its test's faux names, and where its keys come
+ *  from. */
 function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
-  const plain: NodeJS.ProcessEnv = {};
-  for (const name of Object.keys(base)) if (typeof base[name] === "string") plain[name] = base[name];
-  const env = withoutSecrets(plain);
-  for (const name of SECRET_NAMES) delete env[name];
+  const env: NodeJS.ProcessEnv = {};
+  const faux = Boolean(base[FAUX_ENV]);
+  for (const name of Object.keys(base)) if (typeof base[name] === "string" && forRun(name, base[name], faux)) env[name] = base[name];
   return { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
 }
 

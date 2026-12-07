@@ -4632,7 +4632,9 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     usd_per_hour: float | None
     measured_from: str | None
     measured_at: str | None
+    age_days: int | None
     conformance_passed_at: str | None
+    demoted: str | None
     isolation: str | None
     gpu: ListComputerProvidersResponseObject1PicksItemGpu | None
     images: list[str]
@@ -4672,7 +4674,9 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     usd_per_hour: float | None
     measured_from: str | None
     measured_at: str | None
+    age_days: int | None
     conformance_passed_at: str | None
+    demoted: str | None
     isolation: str | None
     gpu: ListComputerProvidersResponseObject2KindsItemPicksItemGpu | None
     images: list[str]
@@ -4752,7 +4756,9 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     usd_per_hour: float | None
     measured_from: str | None
     measured_at: str | None
+    age_days: int | None
     conformance_passed_at: str | None
+    demoted: str | None
     isolation: str | None
     gpu: StartHeldComputerResponseObject1WhyGpu | None
     images: list[str]

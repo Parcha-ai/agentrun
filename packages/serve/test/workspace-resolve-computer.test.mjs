@@ -299,11 +299,27 @@ test("noFolder (a computer held with no agent): no run's folder in either mode o
     assert.equal(started.computer.kind, "sandbox");
     assert.equal(started.computer.check, undefined, "no mount check");
     if (setting.gpu) assert.deepEqual(side.launched[0][1].gpu, setting.gpu);
-    const run = await runTools(local, started.computer, { mode: 1, context: ctx });
+    const run = await runTools(local, started.computer, { mode: 1, context: ctx, agentless: true });
     assert.equal(run.shell, "none", "no shell");
     assert.deepEqual(run.registry.list().map((def) => def.name), ["read", "write", "edit"], "no bash family");
     await run.end();
     assert.deepEqual(readdirSync(root), [], "nothing written in the run's folder");
+    await started.release();
+  }
+  // A desktop and a phone held with no agent: no mount, and the run's tools write nothing in the run's folder either (no
+  // scratch folder), in either mode; Docker's desktop, which mounts the folder for an agent, too.
+  for (const [setting, mode] of [[{ kind: "desktop", provider: "docker" }, 1], [{ kind: "desktop", provider: "e2b" }, 2], [{ kind: "phone", provider: "phone-harness" }, 1], [{ kind: "phone", provider: "phone-harness" }, 2]]) {
+    const root = scratch();
+    const local = localWorkspace(root);
+    const side = claim(scratch());
+    const resolved = await resolveComputer(setting, mode, KINDS, side, { noFolder: true });
+    assert.equal(resolved.folder, undefined, `${setting.kind} on ${setting.provider} in Mode ${mode}: no folder`);
+    const started = await resolved.start({ workspace: local, check: { readBackOf } });
+    assert.equal("mount" in side.launched[0][1], false, `${setting.kind} on ${setting.provider} in Mode ${mode}: launched with no mount`);
+    const run = await runTools(local, started.computer, { mode, context: ctx, agentless: true });
+    assert.equal(run.shell, "none", `${setting.kind} on ${setting.provider} in Mode ${mode}: no shell`);
+    await run.end();
+    assert.deepEqual(readdirSync(root), [], `${setting.kind} on ${setting.provider} in Mode ${mode}: nothing written in the run's folder`);
     await started.release();
   }
 });

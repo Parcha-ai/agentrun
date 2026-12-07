@@ -40,8 +40,12 @@ async function fakeDocker(t, answers) {
   return [bin, ...(process.env.PATH ?? "").split(delimiter)].join(delimiter);
 }
 
-/** The runner's claim-time computer: a fake sandbox over a scratch folder, with what each claim asked of it (its folder,
- *  its mode, whether it starts now) and what its Workspace held when it was asked. */
+/** A desktop's hello: its screen and input, and files and exec, as a Linux desktop's. */
+const DESKTOP_HELLO = { ...SANDBOX_HELLO, kind: "desktop", groups: ["screen", "input.pointer", "input.keys", "files", "exec", "process"] };
+
+/** The runner's claim-time computer: a fake sandbox (or desktop, as its setting asks) over a scratch folder, mounting no
+ *  run's folder, with what each claim asked of it (its folder, its mode, whether it starts now) and what its Workspace
+ *  held when it was asked. */
 function seamOf(root) {
   const seam = { seen: [], released: [] };
   seam.computerForClaim = async (launch, store, deps) => {
@@ -49,7 +53,7 @@ function seamOf(root) {
     const setting = revision.body.computer;
     seam.seen.push({ runId: launch.runId, provider: setting.provider, noFolder: deps.noFolder === true, startNow: deps.startNow === true, mode: deps.mode, listed: (await deps.workspace.list("")).map((one) => one.name) });
     const box = fakeComputer(root, { exec: ({ argv }) => ({ exitCode: 0, stdout: Buffer.from(`ran ${argv.join(" ")}\n`), stderr: new Uint8Array(0), timedOut: false, truncated: false }) });
-    return { computer: { kind: setting.kind, computer: box, hello: SANDBOX_HELLO }, release: async () => void seam.released.push(launch.runId) };
+    return { computer: { kind: setting.kind, computer: box, hello: setting.kind === "desktop" ? DESKTOP_HELLO : SANDBOX_HELLO }, release: async () => void seam.released.push(launch.runId) };
   };
   return seam;
 }
@@ -125,6 +129,12 @@ test("Mode 1: a Modal or E2B sandbox held with no agent is ready, comes up and m
   assert.deepEqual([auto.status, auto.body.provider, auto.body.why.provider], [201, "e2b", "e2b"], JSON.stringify(auto.body));
   assert.deepEqual(seam.seen.at(-1), { runId: auto.body.id, provider: "e2b", noFolder: true, startNow: true, mode: 1, listed: [] });
   await heldWithNoAgent(api, data, auto.body.id);
+
+  // A desktop held with no agent: no folder asked, and its claim's run tools write nothing in its local folder either.
+  const desk = await api("POST", "/computers/held", { kind: "desktop", provider: "e2b" });
+  assert.equal(desk.status, 201, JSON.stringify(desk.body));
+  assert.deepEqual(seam.seen.at(-1), { runId: desk.body.id, provider: "e2b", noFolder: true, startNow: true, mode: 1, listed: [] });
+  await heldWithNoAgent(api, data, desk.body.id);
 });
 
 test("Mode 2: Docker's sandbox held with no agent comes up with no Archil claim and no folder; an agent's held run of it is still refused in today's words", { timeout: 240_000 }, async (t) => {

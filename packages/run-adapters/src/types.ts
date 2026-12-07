@@ -270,6 +270,10 @@ export interface ModelRequest {
    *  `inputTokensMaxWithoutNote`: its input measured as its client sent it, before the note was placed. */
   noted?: true;
   inputTokensMaxWithoutNote?: number;
+  /** What its client's next request adds to its input when this one is refused for the cap's room and asked again
+   *  (ProviderPolicy.againOf: agy keeps the refusal's words as the model's turn, and its person sends the prompt again):
+   *  the refusal names the cap that sends that next request, not this one. */
+  inputTokensAgain?: number;
   /** A request the host sent beside the harness's own, on the session's own route (its model proxy, under a side key
    *  the proxy minted for this label: ModelProxy.sideKey): a learned workflow's model node, say. The harness's own
    *  requests carry none, and it cannot send one that does: it holds only the session's key. */
@@ -374,6 +378,12 @@ export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number;
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
 export type CapCut = { capUsd: number; raiseToUsd: number };
 
+/** A cap's cut figure (CapCut.raiseToUsd) for its step asked again with `tokens` more input than it had (agy keeps the
+ *  cut answer whole in its history, and its person sends the prompt again): the same figure before its rounding up to
+ *  the cent, the step priced at that input. Undefined when it cannot be priced. Held with the cut on its admission
+ *  (ModelTicket.capCut), never recorded. */
+export type CapCutAgain = (tokens: number) => number | undefined;
+
 /** A paid request's admission: the turn it was admitted as, which its answer is booked under. */
 export interface ModelTicket {
   turn: number;
@@ -384,8 +394,9 @@ export interface ModelTicket {
    *  request goes as its client sent it, and the note waits for another request. */
   noteDropped?: true;
   /** Limited below the output it asked (`outputTokensMax`) by what is left of its host's spend cap: an answer the provider
-   *  cuts at that limit is the cap's cut, said with these figures (turn_end's capCut), never a normal answer. */
-  capCut?: CapCut;
+   *  cuts at that limit is the cap's cut, said with these figures (turn_end's capCut), never a normal answer. `again`:
+   *  what its figure grows by when the step is asked again with more input (CapCutAgain). */
+  capCut?: CapCut & { again?: CapCutAgain };
 }
 
 /** What the host lends a session. */

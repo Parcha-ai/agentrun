@@ -26,18 +26,27 @@
 //
 // The walk: a start tries the picks in order, up to MAX_TRIES, each one a run of its own (an attempt). An attempt whose
 // computer is not up within START_MS, or whose run failed, is let go (letGo) and the next is made; when its end is not
-// seen, the walk stops there (computer_cleanup_unconfirmed), since it may still bring a computer up. The walk keeps no
-// record but its runs: its first attempt's run id is the walk's (minted here), each next attempt's run id is made from
+// seen, the walk stops there (computer_cleanup_unconfirmed), since it may still bring a computer up. The walk is its
+// runs and one record: its first attempt's run id is the walk's (minted here), each next attempt's run id is made from
 // it (attemptId), and every attempt carries the walk in its labels (WALK: the first's id, the providers in turn, how they
-// were ranked), so a read on any server finds where a walk is from the store alone. One step (stepOf) reads the
-// attempts made so far and moves the last one on; POST /computers/held with `wait` steps until the walk ends, and a GET
-// of the walk's first run steps once.
+// were ranked); its record (a setting, walkKey) says which attempt is on once it moved past its first, and that it was
+// let go (DELETE) once it was, so a read on any server, or after a restart, finds where a walk is from the store alone.
+// The record moves on before the attempt it leaves is let go: a cancelled attempt the record has left is no end of the
+// walk, and a reader that comes after a step stopped part way makes the next attempt that step would have.
+// The record goes once the start settles up or over; a stop, or a walk left starting, goes once the start is past
+// its deadline (WALK_MS) twice over, swept by a later start: past the deadline no attempt is made, so the runs and the
+// clock say it is over without the record.
+// One step (stepOf) reads the attempts made so far and moves the last one on; POST /computers/held with `wait` steps
+// until the walk ends, and a GET of the walk's first run steps once. DELETE of a walk still starting stops it (its
+// record) and lets go each attempt not ended: nothing more is made, by it or by a reader in the middle of a step.
 //
 // An Idempotency-Key makes a retry answer the computer the first call got: the first attempt is a create under the key
 // (POST /runs with AgentRun-Replay-Only reads it back), every next one has its own run id, so a retry reads the walk the
-// first call made and never makes another. The keys are in a space of their own (KEY_SPACE), which no client's
-// Idempotency-Key can name, and a run found under one is answered only when it is a computer these routes hold
-// (heldStart): any other is refused, never released or cancelled.
+// first call made and never makes another. Two starts under one key at once each mint a walk, and one create wins; the
+// other's is refused (idempotency_mismatch, or idempotency_in_progress), and it answers the winner's walk as a retry
+// does. The keys are in a space of their own (KEY_SPACE), which no client's Idempotency-Key can name, and a run found
+// under one is answered only when it is a computer these routes hold (heldStart): any other is refused, never released
+// or cancelled.
 //
 // What bounds a computer: the token on every call, the hold's idle minutes (computer-held.ts), the run's max_cost_usd,
 // and the janitor, which ends any computer past its deadline or whose run is over.
@@ -51,6 +60,7 @@ import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
+import type { Settings } from "./store/index.js";
 import { isObject, type Json } from "./validate.js";
 
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
@@ -61,24 +71,30 @@ registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends i
 
 /** What the held computers' routes read beyond the routes: the server's providers (its kind registry's, --faux's under
  *  --faux), each as this server has it now (registryHere: the image its operator names here, namedImage, as a run's
- *  start reads it), the measured table they are ranked by, and the clock a conformance pass's age is read on. `ready`:
- *  whether a computer of `kind` on `provider` can be had here now as one held with no agent, which holds no run's folder
- *  (server.ts computerReady with noFolder: its keys, its daemon, its program on this machine, the network), or why not. */
+ *  start reads it), the measured table they are ranked by, and the clock each pick's age_days is read on (shown only:
+ *  the rank and the skips are the table's own, judged against its newest measurement). `ready`: whether a computer of
+ *  `kind` on `provider` can be had here now as one held with no agent, which holds no run's folder (server.ts
+ *  computerReady with noFolder: its keys, its daemon, its program on this machine, the network), or why not. */
 export interface ComputersDeps {
   readonly providers: () => Promise<readonly ProviderEntry[]>;
   readonly ready: (setting: { readonly kind: string; readonly provider: string }) => Promise<{ readonly ok: true } | { readonly refused: string }>;
   readonly table: readonly RouteRow[];
   readonly now: () => Date;
-  /** How often a start and a release read the run while they wait, how long an attempt has to come up and a release
-   *  to land (defaults POLL_MS, START_MS, RELEASE_MS): a test's. */
-  readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number };
+  /** The store's settings, where a walk's record is (walkKey): read, set and removed by compare-and-set alone, and swept
+   *  by age (sweepWalks). */
+  readonly walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf" | "all">;
+  /** How often a start and a release read the run while they wait, how long an attempt has to come up, a release to
+   *  land and a whole start to end (defaults POLL_MS, START_MS, RELEASE_MS, walkMsOf): a test's. */
+  readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number; readonly walkMs?: number };
 }
 
 /** A route's answer: its status and JSON body, and any headers of its own. */
 export type HeldAnswer = { status: number; body: Json; headers?: Record<string, string> };
 
-/** A conformance pass older than this many days does not count: its provider is not offered. */
+/** A conformance pass more than this many days before the table's newest measurement does not count: its provider is
+ *  not offered. The clock never enters it. */
 export const MAX_AGE_DAYS = 14;
+const DAY_MS = 86_400_000;
 /** How long one attempt has to bring its computer up, and how many providers a start tries. */
 export const START_MS = 90_000;
 export const MAX_TRIES = 3;
@@ -87,6 +103,10 @@ export const RELEASE_MS = 30_000;
 /** How long a let-go attempt's run is read for its end. */
 const END_MS = 15_000;
 const POLL_MS = 1_000;
+/** How long a whole start has from its first attempt's create: each try's START_MS and the END_MS its let-go is read
+ *  for, and a minute more. Past it no attempt is made, and a start whose computer is not up is over. */
+export const WALK_MS = MAX_TRIES * (START_MS + END_MS) + 60_000;
+const walkMsOf = (deps: ComputersDeps): number => deps.timing?.walkMs ?? (deps.timing?.startMs === undefined ? WALK_MS : MAX_TRIES * (deps.timing.startMs + END_MS) + 60_000);
 
 /** The label every held computer's run carries, which the list finds them by. */
 export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as const;
@@ -221,12 +241,15 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
   };
 }
 
-/** A pick as these routes answer it: its numbers, where and when they were measured, and its last conformance pass
- *  (nulls for a provider the table has no row of); and what it offers (offersOf). */
-function pickOf(pick: RoutePick, offers: Json): Json {
-  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: null, measured_from: null, measured_at: null, conformance_passed_at: null, ...offers };
+/** A pick as these routes answer it: its numbers, where and when they were measured, how many whole days before `now` that
+ *  was (age_days, shown only: it never reorders or removes a pick), its last conformance pass, and why it is demoted when
+ *  the sweep measured it with no pass (nulls for a provider the table has no row of); and what it offers (offersOf). */
+function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
+  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: null, measured_from: null, measured_at: null, age_days: null, conformance_passed_at: null, demoted: null, ...offers };
   const row = pick.why;
-  return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, conformance_passed_at: row.conformancePassedAt ?? null, ...offers };
+  const measured = Date.parse(row.measuredAt);
+  const ageDays = Number.isFinite(measured) ? Math.max(0, Math.floor((now.getTime() - measured) / DAY_MS)) : null;
+  return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, age_days: ageDays, conformance_passed_at: row.conformancePassedAt ?? null, demoted: pick.demoted ?? null, ...offers };
 }
 
 type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason: string }[] };
@@ -242,6 +265,7 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
   if (answer.status >= 400) throw passed(answer);
   const view = bodyOf(answer) as { kinds?: { kind: string; providers?: { id: string; runs_refused?: string | null }[] }[] };
   const here = await deps.providers();
+  const now = deps.now();
   return Promise.all(kinds.map(async (kind) => {
     const listed = new Map((view.kinds?.find((one) => one.kind === kind)?.providers ?? []).map((one) => [one.id, one]));
     const providers = here.filter((one) => one.kinds.includes(kind as ComputerSettingKind));
@@ -254,9 +278,9 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
       return [one.id, "refused" in said ? said.refused : undefined];
     })));
     const ready = (provider: string): string | undefined => (reasons.has(provider) ? reasons.get(provider) : `this server does not offer it for a ${kind} computer`);
-    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { now: deps.now(), maxAgeDays: MAX_AGE_DAYS });
+    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick) => offersOf(providers.find((one) => one.id === pick.provider), kind as ComputerSettingKind, needs);
-    return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick))), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
+    return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
   }));
 }
 
@@ -338,21 +362,35 @@ export async function heldRunOf(call: Dispatch, runId: string): Promise<RunRead>
   return run;
 }
 
+/** A route's refusal's code. */
+const codeOf = (answer: Answered): string | undefined => (bodyOf(answer).error as { code?: string } | undefined)?.code;
+
+/** How long a start whose create under its key lost to another start's waits for that create to land. */
+const SETTLE_MS = 10_000;
+
 /** The run a start made under `key` (POST /runs with AgentRun-Replay-Only): its id, or none when no run was made under it.
- *  A create still at work under it (409 idempotency_in_progress) is passed on. */
-async function madeUnder(call: Dispatch, key: string): Promise<string | undefined> {
-  const answer = await call({ method: "POST", path: "/runs", body: {}, headers: { "idempotency-key": keyOf(key), "agentrun-replay-only": "true" } });
-  if (answer.status === 404) return undefined;
-  if (answer.status >= 400) throw passed(answer);
-  return String(bodyOf(answer).run_id);
+ *  A create still at work under it (409 idempotency_in_progress) is read again every pollMs for settleMs (none unless
+ *  given), then passed on. */
+async function madeUnder(call: Dispatch, key: string, pollMs = 0, settleMs = 0): Promise<string | undefined> {
+  const deadline = Date.now() + settleMs;
+  for (;;) {
+    const answer = await call({ method: "POST", path: "/runs", body: {}, headers: { "idempotency-key": keyOf(key), "agentrun-replay-only": "true" } });
+    if (answer.status === 404) return undefined;
+    if (answer.status === 409 && codeOf(answer) === "idempotency_in_progress" && Date.now() < deadline) {
+      await sleep(pollMs);
+      continue;
+    }
+    if (answer.status >= 400) throw passed(answer);
+    return String(bodyOf(answer).run_id);
+  }
 }
 
 const errorWords = (run: RunRead): string => (run.error?.code ? `${run.error.code}: ${run.error.message ?? ""}`.trim() : `the run ended ${run.status} before its computer came up`);
 
 /** Leaves nothing of run `runId`: its computer released where one is held, the run cancelled where it has not ended, and
- *  read until it has (END_MS). What was left, in words: "nothing", or the run's status when it did not end in time, or
+ *  read until it has (endMs). What was left, in words: "nothing", or the run's status when it did not end in time, or
  *  the read's refusal. */
-async function letGo(call: Dispatch, runId: string, pollMs: number): Promise<string> {
+async function letGo(call: Dispatch, runId: string, pollMs: number, endMs = END_MS): Promise<string> {
   const read = async (): Promise<RunRead | string> => {
     const answer = await call({ method: "GET", path: `/runs/${id(runId)}` });
     if (answer.status >= 400) return String((bodyOf(answer).error as { message?: string } | undefined)?.message ?? `GET /runs/${runId} answered ${answer.status}`);
@@ -363,7 +401,7 @@ async function letGo(call: Dispatch, runId: string, pollMs: number): Promise<str
   const held = run.computer?.held?.state;
   if (held !== undefined && held !== "released" && held !== "starting") await call({ method: "POST", path: `/runs/${id(runId)}/computer/release`, body: {} });
   if (!OVER.has(run.status)) await call({ method: "POST", path: `/runs/${id(runId)}/cancel` });
-  const deadline = Date.now() + END_MS;
+  const deadline = Date.now() + endMs;
   while (!OVER.has(run.status)) {
     if (Date.now() > deadline) return `the run still reads ${run.status}`;
     await sleep(pollMs);
@@ -416,48 +454,163 @@ async function walkOf(call: Dispatch, first: string): Promise<Walk> {
  *  refusal. `tried` says what came of each attempt so far. */
 type Step = { state: "starting"; provider: string; tried: Json[] } | { state: "up"; run: RunRead; provider: string; tried: Json[] } | { state: "over"; refusal: Error };
 
-/** One step of walk `first`: its last attempt read; up, the walk is done; failed, or not up within startMs, it is let go
- *  and the next provider's attempt made (none left: over); ended any other way (cancelled, or let go after it was up),
- *  the walk is over and nothing more is made. `replay`: the words of a retry under the start's key. */
+/** A walk's record (deps.walks, under walkKey): `at`, the attempt that is on, each one before it done for (let go, or
+ *  being let go); `stopped`, let go by DELETE, so nothing more is made. A walk has none until it first moves on to a
+ *  next provider or is let go: its first attempt is on. Set and removed by compare-and-set alone, so two readers or
+ *  servers agree on it. It goes once the start settles where the runs say the same without it: up, or over on its
+ *  last provider or a refusal; the rest (a stop, a walk left starting) are swept once their start is past its deadline
+ *  twice over (sweepWalks), when every read finds it over from the runs and the clock alone. */
+type WalkRecord = { at: number; stopped?: true };
+const WALK_PREFIX = "computers.walk.";
+export const walkKey = (first: string): string => `${WALK_PREFIX}${first}`;
+
+async function recordOf(deps: ComputersDeps, first: string): Promise<WalkRecord | undefined> {
+  const had = await deps.walks.get(walkKey(first));
+  return isObject(had) && Number.isSafeInteger(had.at) ? { at: had.at as number, ...(had.stopped === true ? { stopped: true } : {}) } : undefined;
+}
+
+/** Walk `first`'s record set to `next` where it still reads `had` (none: undefined): the record after, this one or the
+ *  one another reader set first; undefined when it was removed meanwhile (the step is read again next time). */
+async function recordSet(deps: ComputersDeps, first: string, had: WalkRecord | undefined, next: WalkRecord): Promise<WalkRecord | undefined> {
+  if (had === undefined) await deps.walks.putIfAbsent(walkKey(first), next);
+  else if (await deps.walks.replaceIf(walkKey(first), had, next)) return next;
+  return recordOf(deps, first);
+}
+
+/** Walk `first`'s record removed where it still reads `had`: its start settled. */
+async function recordDrop(deps: ComputersDeps, first: string, had: WalkRecord | undefined): Promise<void> {
+  if (had !== undefined) await deps.walks.removeIf(walkKey(first), had);
+}
+
+/** Every walk record written more than twice its start's deadline ago removed: its start is past its deadline, so any
+ *  read finds it over from its runs and the clock, a stop or not. Run before each start, so the records left are those
+ *  of the starts of the last two deadlines. */
+async function sweepWalks(deps: ComputersDeps): Promise<void> {
+  const keep = 2 * walkMsOf(deps);
+  const now = Date.now();
+  const rows = await deps.walks.all({ prefix: WALK_PREFIX });
+  await Promise.all(rows.filter((row) => now - row.updatedAt > keep).map((row) => deps.walks.removeIf(row.key, row.value)));
+}
+
+/** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create). */
+const late = (deps: ComputersDeps, walk: Walk): boolean => Date.now() - Date.parse(walk.first.created_at ?? "") > walkMsOf(deps);
+
+/** What words a step's refusal has, for `replay` (a retry under the start's key) or not. */
+function overWords(walk: Walk, replay: boolean) {
+  const words = (all: Json[]): string => all.map((one) => `${String(one.provider)} (${String(one.outcome)})`).join("; ");
+  const over = (message: string, all: Json[]): Step => ({ state: "over", refusal: new ApiError("computer_unavailable", message, { details: { tried: all } }) });
+  return {
+    unavailable: (all: Json[]): Step => over(replay ? `the computer started with this key is let go, or never came up: ${words(all)}. A new key starts another` : `no provider started a ${walk.kind} computer: ${words(all)}`, all),
+    stopped: (all: Json[]): Step => over(replay ? `the computer started with this key is let go, or never came up: ${words(all)}. A new key starts another` : `this ${walk.kind} computer was let go (DELETE /v2/computers/held/${walk.first.run_id}) before it came up: ${words(all)}`, all),
+    late: (all: Json[], walkMs: number): Step => over(replay ? `the computer started with this key is let go, or never came up: ${words(all)}. A new key starts another` : `no ${walk.kind} computer came up within the start's ${walkMs / 1000} s: ${words(all)}`, all),
+    unconfirmed: (run: RunRead, provider: string, left: string, all: Json[]): Step => ({
+      state: "over",
+      refusal: new ApiError("computer_cleanup_unconfirmed", `${provider} did not start a ${walk.kind} computer and its run ${run.run_id} was not seen to end (${left}), so no other provider was tried: let it go with DELETE /v2/computers/held/${run.run_id}, or read GET /v2/computers/held`, { details: { id: run.run_id, tried: all } }),
+    }),
+  };
+}
+
+/** What came of an attempt let go for good: its run's error where it failed, else `outcome`, and what was left. */
+const letGoOf = (run: RunRead, provider: string, outcome: string, left: string): Json => ({
+  provider, run_id: run.run_id, outcome: run.status === "failed" ? errorWords(run) : outcome, ...(run.error?.code ? { code: run.error.code } : {}), ...(run.error?.details?.reason ? { reason: run.error.details.reason } : {}), left,
+});
+
+/** One step of walk `first`: its last attempt read; up, the walk is done; failed, or not up within startMs, the record
+ *  moves on, the attempt is let go and the next provider's made (none left: over); ended any other way while the record
+ *  is on it (cancelled, or let go after it was up), the walk is over and nothing more is made. The record ahead of the
+ *  attempts made (a step stopped after it moved on) goes on from there; stopped (DELETE), or past the walk's deadline
+ *  with no computer up, every attempt not ended is let go and the walk is over. The record goes once the walk settles
+ *  up or over. `replay`: the words of a retry under the start's key. */
 async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay: boolean): Promise<Step> {
   const startMs = deps.timing?.startMs ?? START_MS;
-  const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const walk = await walkOf(call, first);
+  const record = await recordOf(deps, first);
+  if (record?.stopped) return endStep(call, deps, walk, replay, "stopped");
   const k = walk.attempts.length - 1;
+  const ahead = record !== undefined && record.at > k;
   const run = walk.attempts[k]!;
   const provider = walk.plan[k]!;
   const tried = walk.attempts.slice(0, k).map((one, i) => triedOf(one, walk.plan[i]!, startMs));
-  const unavailable = (all: Json[], why: string): Step => ({
-    state: "over",
-    refusal: new ApiError("computer_unavailable", replay ? `the computer started with this key is let go, or never came up: ${why}. A new key starts another` : `no provider started a ${walk.kind} computer: ${why}`, { details: { tried: all } }),
-  });
-  const words = (all: Json[]): string => all.map((one) => `${String(one.provider)} (${String(one.outcome)})`).join("; ");
-  if (isUp(run)) return { state: "up", run, provider, tried: [...tried, { provider, run_id: run.run_id, outcome: "up" }] };
+  if (!ahead && isUp(run)) {
+    // Up: the runs say so without the record (a later read finds the attempt up, or let go after it was).
+    await recordDrop(deps, first, record);
+    return { state: "up", run, provider, tried: [...tried, { provider, run_id: run.run_id, outcome: "up" }] };
+  }
+  if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
+  if (ahead) return moveOn(call, deps, walk, record!.at, replay, record);
   const over = OVER.has(run.status);
   if (over && run.status !== "failed") {
     // Let go once up, or cancelled before it came up: the walk ends here, and no other provider is tried.
-    const all = [...tried, { provider, run_id: run.run_id, outcome: `let go: its run ended ${run.status}`, left: "nothing" }];
-    return unavailable(all, words(all));
+    await recordDrop(deps, first, record);
+    return overWords(walk, replay).unavailable([...tried, { provider, run_id: run.run_id, outcome: `let go: its run ended ${run.status}`, left: "nothing" }]);
   }
   const age = Date.now() - Date.parse(run.created_at ?? "");
   // Still coming up; or released and its end on its way, read again next step.
   if (!over && (run.computer?.held?.state === "released" || !(age >= startMs))) return { state: "starting", provider, tried };
-  const outcome = over ? errorWords(run) : `its computer was not up within ${startMs / 1000} s`;
-  const left = await letGo(call, run.run_id, pollMs);
-  const all = [...tried, { provider, run_id: run.run_id, outcome, ...(run.error?.code ? { code: run.error.code } : {}), ...(run.error?.details?.reason ? { reason: run.error.details.reason } : {}), left }];
-  if (left !== "nothing") {
-    return { state: "over", refusal: new ApiError("computer_cleanup_unconfirmed", `${provider} did not start a ${walk.kind} computer and its run ${run.run_id} was not seen to end (${left}), so no other provider was tried: let it go with DELETE /v2/computers/held/${run.run_id}, or read GET /v2/computers/held`, { details: { id: run.run_id, tried: all } }) };
+  // Done for, its provider the last: let go, and the walk over. No record is needed: nothing comes after it.
+  if (k + 1 >= walk.plan.length) return moveOn(call, deps, walk, k + 1, replay, record);
+  // Done for. The record moves on first, so the attempt's end (the cancel that lets it go) is never read as the walk's:
+  // a reader after this one, here or on a server after this one stopped, makes the next attempt this step would have.
+  const now = await recordSet(deps, first, record, { at: k + 1 });
+  if (now?.stopped) return endStep(call, deps, walk, replay, "stopped");
+  if (now === undefined || now.at <= k) return { state: "starting", provider, tried };
+  return moveOn(call, deps, walk, now.at, replay, now);
+}
+
+/** Walk `walk` on to attempt `n` (its record's, `record`): attempt n - 1 let go, then attempt n made on the plan's next
+ *  provider (none left: over, the record gone). A DELETE that stopped the walk while it was made, or its deadline passed
+ *  meanwhile, lets it go at once. */
+async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number, replay: boolean, record: WalkRecord | undefined): Promise<Step> {
+  const startMs = deps.timing?.startMs ?? START_MS;
+  const pollMs = deps.timing?.pollMs ?? POLL_MS;
+  const first = walk.first.run_id;
+  const done = walk.attempts[n - 1]!;
+  const provider = walk.plan[n - 1]!;
+  const words = overWords(walk, replay);
+  const left = await letGo(call, done.run_id, pollMs);
+  const all = [...walk.attempts.slice(0, n - 1).map((one, i) => triedOf(one, walk.plan[i]!, startMs)), letGoOf(done, provider, `its computer was not up within ${startMs / 1000} s`, left)];
+  // Not seen to end: the record stays on the next attempt, so a later read lets this one go again and goes on.
+  if (left !== "nothing") return words.unconfirmed(done, provider, left, all);
+  if (n >= walk.plan.length) {
+    await recordDrop(deps, first, record);
+    return words.unavailable(all);
   }
-  if (k + 1 >= walk.plan.length) return unavailable(all, words(all));
-  const next = walk.plan[k + 1]!;
+  if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
+  const next = walk.plan[n]!;
   const had = walk.first.computer ?? {};
   const needs: Needs = { ...(had.gpu ? { gpu: had.gpu } : {}), ...(had.image ? { image: had.image } : {}) };
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, needs, had.held?.minutes, walk.first.cost?.cap_usd ?? undefined, attemptId(first, k + 1), walk.first.labels ?? {}), agentless: true });
-  // Another reader of the walk made it first: the same run.
-  if (created.status === 409 && (bodyOf(created).error as { code?: string } | undefined)?.code === "run_exists") return { state: "starting", provider: next, tried: all };
-  // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left.
-  if (created.status >= 400) return { state: "over", refusal: passed(created) };
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, needs, had.held?.minutes, walk.first.cost?.cap_usd ?? undefined, attemptId(first, n), walk.first.labels ?? {}), agentless: true });
+  // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
+  // the walk over: a later read finds its last attempt let go. 409 run_exists: another reader made it first, the same run.
+  if (created.status >= 400 && !(created.status === 409 && codeOf(created) === "run_exists")) {
+    await recordDrop(deps, first, record);
+    return { state: "over", refusal: passed(created) };
+  }
+  // Let go, or past its deadline, while it was made: the DELETE may not have seen it, so it is let go here.
+  const after = await recordOf(deps, first);
+  if (after?.stopped) return endStep(call, deps, await walkOf(call, first), replay, "stopped");
+  if (late(deps, walk)) return endStep(call, deps, await walkOf(call, first), replay, "late", after);
   return { state: "starting", provider: next, tried: all };
+}
+
+/** A walk that ends with no computer up: let go by DELETE (its record stopped, which the sweep removes) or past its
+ *  deadline (its record removed here). Each attempt not ended is let go (a DELETE's own work, again where it was cut
+ *  short), and the walk is over. */
+async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: boolean, why: "stopped" | "late", record?: WalkRecord): Promise<Step> {
+  const startMs = deps.timing?.startMs ?? START_MS;
+  const pollMs = deps.timing?.pollMs ?? POLL_MS;
+  const walkMs = walkMsOf(deps);
+  const words = overWords(walk, replay);
+  const all: Json[] = [];
+  for (const [i, run] of walk.attempts.entries()) {
+    const provider = walk.plan[i]!;
+    const left = OVER.has(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
+    all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, why === "stopped" ? "let go" : `not up within the start's ${walkMs / 1000} s`, left));
+    if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
+  }
+  if (why === "stopped") return words.stopped(all);
+  await recordDrop(deps, walk.first.run_id, record);
+  return words.late(all, walkMs);
 }
 
 /** A computer up as a start answers it: its id, provider and kind, when it is let go if no call comes, what it got as its
@@ -480,28 +633,33 @@ async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kin
   }
 }
 
+/** A retry under a start's key: the walk run `made` is the first of, read and stepped (`wait`: until it ends), its
+ *  answers marked replayed. A run that is no walk's first, or a walk of another computer than `ask`, is refused. */
+async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, ask: StartAsk): Promise<HeldAnswer> {
+  const run = await readRun(call, made);
+  if (!run) throw notHeld(made);
+  // A run no start made is never taken for one: answered, it would be let go once it did not read held.
+  if (!walkFirst(run)) throw new ApiError("idempotency_mismatch", `the run under this key, ${made}, is no computer a start holds, so it was left as it is: send a new key for a computer`, { details: { id: made } });
+  const other = differs(run, ask);
+  if (other !== undefined) throw new ApiError("idempotency_mismatch", `this key started ${other}, not ${ask.named === "auto" ? `a ${ask.kind} computer${needsWords(ask.needs)}` : computerWords(ask.kind, ask.named, ask.needs)}: send a new key for another computer`, { details: { id: made } });
+  if (!ask.wait) {
+    const at = await stepOf(call, deps, made, true);
+    if (at.state === "over") throw at.refusal;
+    return at.state === "up" ? { status: 201, body: upAnswer(at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: startingAnswer(made, ask.kind, at), headers: { "idempotent-replayed": "true" } };
+  }
+  return untilDone(call, deps, made, ask.kind, () => "replayed", true);
+}
+
 /** POST /computers/held: a computer of the kind asked, from the best provider here that gives what is needed, or the one
  *  named. A retry under `key` answers the walk its first call made, starting none. */
 async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key: string | undefined): Promise<HeldAnswer> {
   const ask = startAsk(body);
   if (key !== undefined && (key.length < 1 || key.length > MAX_KEY)) throw new ApiError("bad_request", `Idempotency-Key is 1 to ${MAX_KEY} characters`);
+  await sweepWalks(deps);
 
   // A retry: the walk the first call made under the key, read and stepped until it ends. Nothing new is made.
   const made = key === undefined ? undefined : await madeUnder(call, key);
-  if (made !== undefined) {
-    const run = await readRun(call, made);
-    if (!run) throw notHeld(made);
-    // A run no start made is never taken for one: answered, it would be let go once it did not read held.
-    if (!walkFirst(run)) throw new ApiError("idempotency_mismatch", `the run under this key, ${made}, is no computer a start holds, so it was left as it is: send a new key for a computer`, { details: { id: made } });
-    const other = differs(run, ask);
-    if (other !== undefined) throw new ApiError("idempotency_mismatch", `this key started ${other}, not ${ask.named === "auto" ? `a ${ask.kind} computer${needsWords(ask.needs)}` : computerWords(ask.kind, ask.named, ask.needs)}: send a new key for another computer`, { details: { id: made } });
-    if (!ask.wait) {
-      const at = await stepOf(call, deps, made, true);
-      if (at.state === "over") throw at.refusal;
-      return at.state === "up" ? { status: 201, body: upAnswer(at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: startingAnswer(made, ask.kind, at), headers: { "idempotent-replayed": "true" } };
-    }
-    return untilDone(call, deps, made, ask.kind, () => "replayed", true);
-  }
+  if (made !== undefined) return replayAnswer(call, deps, made, ask);
 
   let candidates: { provider: string; why: Json | "named" }[];
   if (ask.named === "auto") {
@@ -522,7 +680,15 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
   };
   const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, ask.needs, ask.minutes, ask.maxCost, first, labels), agentless: true, ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
-  if (created.status >= 400) throw passed(created);
+  if (created.status >= 400) {
+    // Another start under the key made its walk first (each minted a first run of its own, so the bodies differ): this
+    // start answers that walk, as a retry does, once its create has landed. A run under the key no start made is
+    // refused there.
+    const code = codeOf(created);
+    const won = key !== undefined && (code === "idempotency_mismatch" || code === "idempotency_in_progress") ? await madeUnder(call, key, deps.timing?.pollMs ?? POLL_MS, SETTLE_MS) : undefined;
+    if (won !== undefined) return replayAnswer(call, deps, won, ask);
+    throw passed(created);
+  }
   const whyOf = (provider: string): Json | string => candidates.find((one) => one.provider === provider)?.why ?? "named";
   if (!ask.wait) return { status: 202, body: { id: first, kind: ask.kind, state: "starting", provider: plan[0]!, tried: [] }, headers: { location: `/v2/computers/held/${first}` } };
   return untilDone(call, deps, first, ask.kind, whyOf, false);
@@ -572,11 +738,17 @@ async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
 /** DELETE /computers/held/{id}: lets the computer go (POST /runs/{id}/computer/release) and waits until its hold reads
  *  released and its run has ended (releaseMs); the computer is deleted with the run's end. {id, released: true,
  *  run_status}: "cancelled" for a held computer (its agent never started), still "queued" only when its end did not land
- *  in time. One already let go answers released too. */
+ *  in time. One already let go answers released too. A walk's first run, or an attempt of a walk still coming up, lets
+ *  the whole start go (stopAnswer). */
 async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Promise<HeldAnswer> {
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const releaseMs = deps.timing?.releaseMs ?? RELEASE_MS;
-  await heldRunOf(call, runId);
+  const held = await heldRunOf(call, runId);
+  const first = held.labels?.[WALK.first];
+  if (first !== undefined && (first === runId || (!isUp(held) && !OVER.has(held.status)))) {
+    const stopped = await stopAnswer(call, deps, first, runId);
+    if (stopped) return stopped;
+  }
   const answer = await call({ method: "POST", path: `/runs/${id(runId)}/computer/release`, body: {} });
   // 404 is a run that holds none, or one already let go: the read says which.
   if (answer.status >= 400 && answer.status !== 404) throw passed(answer);
@@ -593,6 +765,26 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
     if (state !== "released" && late) throw new ApiError("computer_not_released", `run ${runId}'s hold reads ${state ?? "nothing"} ${releaseMs / 1000} s after its release`);
     await sleep(pollMs);
   }
+}
+
+/** DELETE of walk `first`'s first run, or of `runId`, an attempt of it still coming up: the walk stopped (its record,
+ *  so no reader makes another attempt, and one making one now lets it go), then each attempt not ended let go and read
+ *  until it ended (releaseMs). {id, released: true, run_status: its last attempt's}; computer_not_released when one was
+ *  not seen to end. Undefined when `runId` is no attempt of that walk: it is let go as any held computer is. */
+async function stopAnswer(call: Dispatch, deps: ComputersDeps, first: string, runId: string): Promise<HeldAnswer | undefined> {
+  const pollMs = deps.timing?.pollMs ?? POLL_MS;
+  const releaseMs = deps.timing?.releaseMs ?? RELEASE_MS;
+  const before = await walkOf(call, first);
+  if (!before.attempts.some((one) => one.run_id === runId)) return undefined;
+  for (let had = await recordOf(deps, first); !had?.stopped; ) had = await recordSet(deps, first, had, { at: had?.at ?? 0, stopped: true });
+  const walk = await walkOf(call, first);
+  for (const run of walk.attempts) {
+    if (OVER.has(run.status)) continue;
+    const left = await letGo(call, run.run_id, pollMs, releaseMs);
+    if (left !== "nothing") throw new ApiError("computer_not_released", `run ${run.run_id}, an attempt of the start ${first}, was let go and not seen to end within ${releaseMs / 1000} s: ${left}`, { details: { id: run.run_id } });
+  }
+  const last = await readRun(call, walk.attempts.at(-1)!.run_id);
+  return { status: 200, body: { id: runId, released: true, run_status: last?.status ?? null } };
 }
 
 /** The operations served here, by operationId; callHeldComputer is server.ts's (after heldRunOf). */
