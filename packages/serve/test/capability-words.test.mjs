@@ -224,7 +224,7 @@ test("the scan sees each class of setup where the owner reads it, and finds none
 });
 
 test("the path class matches a path on the server's host wherever it is nested, and not a path a run sees", () => {
-  const planted = { tools: [{ name: "x", input_schema: { properties: { a: { description: "kept at /srv/agentrun/data/store.db" } } } }], held: [{ why: "see /home/ops/.claude" }] };
+  const planted = { tools: [{ name: "x", input_schema: { properties: { a: { description: "kept at /srv/agentrun/data/store.db" } } } }], held: [{ why: "see /home/user/.claude" }] };
   assert.deepEqual(wordFields(planted).filter(([, text]) => SETUP.path.test(text)).map(([path]) => path), [".tools[0].input_schema.properties.a.description", ".held[0].why"]);
   assert.equal(SETUP.path.test("Read a file in the run's work/; a render in /tmp)."), false, "a word like /tmp) is no host path");
 });
