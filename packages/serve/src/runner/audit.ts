@@ -8,9 +8,10 @@
 //     learning-end.ts shadowBesideOf); none left, no shadow (`skipped: "no allowance"`). A shadow never waits on a person: where
 //     it would park (an approval its owner's setting asks, a raise of that cap, a question) it ends at once in
 //     AUDIT_PARKED's words (AdapterRunSpec.neverWaits, the gate untouched: nothing is let through, no one is asked to
-//     answer), and its row is `parked`. Only a run started over the API (no trigger: its context is never rebuilt for a
-//     shadow) of an agent every tool of which only reads (learn/audit.ts auditWriterOf, the replay's readOnlyHint rule): a
-//     shadow never writes again.
+//     answer), and its row is `parked`. Only a run whose whole context is its input (learn/audit.ts auditableLaunch: over
+//     the API, or a schedule's or a plain webhook's; any other trigger's context is never rebuilt for a shadow), of an
+//     agent every tool of which only reads (learn/audit.ts auditWriterOf): a shadow never writes again. The shadow's
+//     launch carries no trigger and no origin: it is no run of the trigger, so it never answers through it.
 //   settleAudits: each open started line (no result row yet) whose two runs, read by id, ended writes its row (agreed:
 //     the audited answer, its `turn`'s, judged against the shadow's as the check judges a draft against the agent's
 //     answer, runner/promotion.ts answerJudged: on the served run's revision's agree_on, learning-setting.ts agreeOnOf,
@@ -137,7 +138,8 @@ const servedRuns = async (store: Pick<Store, "runs" | "settings">, agentId: stri
 };
 
 /** How many of the newest stop_window runs `workflow` at `digest` served were not auditable (auditableLaunch: a trigger
- *  started them): what the promotions read counts beside the audit line. */
+ *  other than a schedule or a plain webhook started them, or they were handed files): what the promotions read counts
+ *  beside the audit line. */
 export async function notAuditableOf(store: Pick<Store, "runs" | "settings">, agentId: string, workflow: string, digest: string, loop: Pick<AuditLoop, "stop_window">): Promise<number> {
   return (await servedRuns(store, agentId, loop.stop_window, workflow, digest)).filter((row) => (metricsOf(row) as { not_auditable?: unknown }).not_auditable === true).length;
 }
@@ -188,8 +190,8 @@ async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readon
 }
 
 /** Starts the shadow of run `runId`, at its end, when the learned workflow `serve` served it first and its id is drawn:
- *  never for a replay or a shadow, a run that does not learn, one not auditable (auditableLaunch: a trigger started it,
- *  or it was handed files), nor a run of an agent that can call a tool that writes (auditWriterOf). A capped run's shadow
+ *  never for a replay or a shadow, a run that does not learn, one not auditable (auditableLaunch: a trigger whose context
+ *  is more than its input started it, or it was handed files), nor a run of an agent that can call a tool that writes (auditWriterOf). A capped run's shadow
  *  is capped at what its cap leaves (`room`, read now: the served run spent all it will under it), so the two never
  *  spend past the served run's cap; with less than a run's smallest cap left (or a spend not known), no shadow is started
  *  and its row says `skipped: "no allowance"`. Its started line is appended first: a shadow is created only once the
