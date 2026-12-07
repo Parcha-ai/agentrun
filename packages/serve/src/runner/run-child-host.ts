@@ -87,8 +87,8 @@ import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
-import { isWorkflowRevision } from "./workflow-loop.js";
+import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
@@ -1498,8 +1498,11 @@ export interface ChildLoopsOptions {
   readonly tracing?: Promise<GenAiTracing | undefined>;
 }
 
-/** The node and module a run's process starts with. */
-export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
+/** A run's process's young generation cap: memory-claim.ts, which weighs the process by it. */
+export { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib };
+
+/** The node and module a run's process starts with, its young generation capped (runSemiSpaceMib). */
+export const childArgv = (env: NodeJS.ProcessEnv = process.env): string[] => [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,

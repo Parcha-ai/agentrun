@@ -175,15 +175,16 @@ function whereOf(file: string): string {
   return `sqlite:${realpathSync(file)}`;
 }
 
-/** The flags the store's worker is given when this process was started with code on its command line: this process's
- *  less those that apply only to that code (`--input-type`, `-e`/`--eval` and `-p`/`--print` with their code). A worker
- *  from a file refuses them ("--input-type can only be used with string input via --eval"), and a process started
- *  so (`node --input-type=module -e '…'`, as a test or a server's own `--` command may be) would have no worker. Undefined
- *  when there are none to drop: the worker then inherits this process's flags as Node gives them, untouched (a list given
- *  to Worker is checked flag by flag, and one a worker may not take, a process-wide one, is refused). */
+/** The flags the store's worker is given when this process was started with `--input-type` (`node --input-type=module -e
+ *  '…'`, as a test or a server's own `--` command may be): this process's less those that apply only to its command-line
+ *  code (`--input-type`, `-e`/`--eval` and `-p`/`--print` with their code). A worker from a file inherits --input-type
+ *  and refuses it ("--input-type can only be used with string input via --eval"), so such a process would have no
+ *  worker. Undefined otherwise, `-e` alone included (the launcher's `node -e`): the worker then inherits this process's
+ *  flags as Node gives them, which leaves out what a worker may not take. A list given to Worker is checked flag by flag
+ *  and a process-wide one refused, so a runner the launcher starts with `--max-semi-space-size=4 -e` would have no store
+ *  if it were given one. */
 export function workerExecArgv(given: readonly string[]): string[] | undefined {
-  const codeOnly = given.some((flag) => flag.startsWith("--input-type") || flag === "-e" || flag === "--eval" || flag === "-p" || flag === "--print" || flag.startsWith("--eval=") || flag.startsWith("--print="));
-  if (!codeOnly) return undefined;
+  if (!given.some((flag) => flag.startsWith("--input-type"))) return undefined;
   const out: string[] = [];
   for (let i = 0; i < given.length; i++) {
     const flag = given[i]!;
