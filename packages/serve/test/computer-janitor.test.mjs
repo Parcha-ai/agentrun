@@ -70,7 +70,7 @@ const EARLIER = START - 86_400_000;
 
 /** A run's computer's labels, as its claim made it: its run, its epoch, its server's id (this one's unless given) and
  *  its run's start (the store's rows' unless given). */
-const labels = (run, epoch, server = SERVER, start = START) => ({ "agentrun.run": run, "agentrun.epoch": String(epoch), "agentrun.server": server, "agentrun.run.start": String(start) });
+const labels = (run, epoch, server = SERVER, start = START) => ({ "agentrun.run": run, "agentrun.epoch": String(epoch), "agentrun.run.server": server, "agentrun.run.start": String(start) });
 /** The run hash a provider that keeps only that keeps (runHashOf), with this server's id and the run's start unless given. */
 const hashOf = (run, server = SERVER, start = START) => runHashOf(run, server, String(start));
 
@@ -117,7 +117,7 @@ test("a sweep ends only this server's computer past its deadline: never another 
 test("a claimed run's computer of an older epoch is a lost claim's, and is swept; one with no readable epoch is kept, and so is one of no run", async () => {
   const docker = provider("docker", [
     { name: "older-epoch", labels: labels("run-live", 2), deadline: PAST },
-    { name: "no-epoch", labels: { "agentrun.run": "run-live", "agentrun.server": SERVER, "agentrun.run.start": String(START) }, deadline: PAST },
+    { name: "no-epoch", labels: { "agentrun.run": "run-live", "agentrun.run.server": SERVER, "agentrun.run.start": String(START) }, deadline: PAST },
     { name: "no-run", labels: {}, deadline: PAST },
   ]);
   await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
@@ -182,7 +182,7 @@ test("another server's computer, or one with no server label, is ended by this s
     { name: "earlier-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: SKEWED_PAST },
     { name: "earlier-ahead", labels: labels("run-mine", 1, SERVER, EARLIER), deadline: AHEAD },
     { name: "earlier-just-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: PAST },
-    { name: "no-start-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1", "agentrun.server": SERVER }, deadline: AHEAD },
+    { name: "no-start-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1", "agentrun.run.server": SERVER }, deadline: AHEAD },
   ]);
   const swept = await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
   assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["other-late", "unlabelled-late", "other-hash-late", "earlier-late"], kept: 0 } } }]);

@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
+import { when } from "@/lib/format";
 import type { Run } from "@/lib/v2";
 
 const page = (run: Run, rows: ReturnType<typeof runFixture>["page"]["rows"]) =>
@@ -55,6 +56,15 @@ describe("RunDetail's Report tab before an answer", () => {
     renderToStaticMarkup(createElement(RunDetail, { run, agentName: "invoice-checker", messages, harnessSteers: true, rows, files: [], actions: {}, onMessage: () => {}, tab: "report" }))
       .replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
   const WRITING = "Writing the answer";
+
+  it("a queued run whose start the usage limit holds says when it starts on its own, never that it writes", () => {
+    const f = runFixture("run.queued.working.1");
+    const retryAt = "2026-12-07T08:12:00Z";
+    const shown = report({ ...f.run, queued_for: { kind: "usage_limit", since: "2026-12-07T07:47:00Z", retry_at: retryAt } }, f.page.rows);
+    expect(shown).not.toContain(WRITING);
+    expect(shown).toContain("Waiting for the usage limit");
+    expect(shown).toContain(`The usage limit holds its start until ${when(retryAt)}, then it starts on its own. Nothing is charged while it waits.`);
+  });
 
   it("a run that asked a question waits for the answer, and points at the box below", () => {
     const f = runFixture("run.input_required.waiting.1");

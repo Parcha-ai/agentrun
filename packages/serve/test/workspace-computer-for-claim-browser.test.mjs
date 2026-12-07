@@ -26,7 +26,7 @@ after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true
  *  start beside the run's labels, as every computer of the claim does. */
 const WHOSE = { server: "0123456789ab", startedAt: 1_764_547_200_000 };
 /** The labels a session of the run `runId` at `epoch` carries, of `whose` server and start. */
-const sessionLabels = (runId, epoch, whose = WHOSE) => ({ "agentrun.run": runId, "agentrun.epoch": String(epoch), "agentrun.server": whose.server, "agentrun.run.start": String(whose.startedAt) });
+const sessionLabels = (runId, epoch, whose = WHOSE) => ({ "agentrun.run": runId, "agentrun.epoch": String(epoch), "agentrun.run.server": whose.server, "agentrun.run.start": String(whose.startedAt) });
 
 /** A browser provider in the computer module's shape: each create a session under its labels, its connect handing over
  *  `url` as its CDP target (as Browserbase's, Kernel's and the local Chrome's do) or `gone` once it has ended. */

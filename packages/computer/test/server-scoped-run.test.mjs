@@ -1,5 +1,5 @@
 // A run id is one server's: two servers on one vendor account can each have a run of the same id. Each server's run
-// computers carry its id (agentrun.server) and are made under requests of its own (serve's claimRequestId: the server, the
+// computers carry its id (agentrun.run.server) and are made under requests of its own (serve's claimRequestId: the server, the
 // run's start, the run, the epoch). Against one fake account per provider, with two providers on it (one per server):
 // neither server's create is answered with the other's computer, and neither server's releaseOlder (the takeover's first
 // step, listing by the run and its server) releases, keeps or is fenced by the other's. The hosted adapter on its fake
@@ -21,7 +21,7 @@ const { Agent37Provider } = await import("../dist/agent37.js");
 
 const RUN = "run-1";
 const [A, B] = ["0123456789ab", "ba9876543210"];
-const SERVER = "agentrun.server";
+const SERVER = "agentrun.run.server";
 const STARTED = 1_764_547_200_000;
 /** serve's request for a claim of RUN on `server` at `epoch`: the server, the run's start, the run, the epoch. */
 const requestOf = (server, epoch) => `${server}:${STARTED}:${RUN}#${epoch}`;

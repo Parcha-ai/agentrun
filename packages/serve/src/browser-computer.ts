@@ -23,7 +23,7 @@
 // custody ends a create it refused at once.
 import type { AttachTarget, BrowserProvider, LeaseRef, ProviderCaps, RemoteFile, ResourceStatus, SessionSpec } from "@parcha/pi-browser";
 import { BrowserFailureError, browserFailure, cdpCall, type CdpSession } from "@parcha/pi-browser";
-import { BROWSER_IMAGE, type BrowserSpec, type ComputerProvider, isBrowserProvider, releaseOlder, RUN_START_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
+import { BROWSER_IMAGE, type BrowserSpec, type ComputerProvider, isBrowserProvider, releaseOlder, RUN_START_LABEL, runLabels, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { providerFromEnv } from "./computer-keys.js";
 import { claimBrowser } from "./workspace/computer-for-claim.js";
 import type { BrowserHolds, ClaimBrowser, UnheldOptions, UnheldSessions } from "./workspace/resolve-computer.js";
@@ -262,7 +262,7 @@ export async function planeComputer(vendor: string, env: NodeJS.ProcessEnv): Pro
 export type BrowserRun = { readonly runId: string; readonly epoch: number; readonly server: string; readonly startedAt: number };
 
 /** The labels beside the run's that a sweep of `run`'s sessions holds each one to: its server's and its run's start. */
-export const browserRunScope = (run: Pick<BrowserRun, "server" | "startedAt">): Record<string, string> => ({ [SERVER_LABEL]: run.server, [RUN_START_LABEL]: String(run.startedAt) });
+export const browserRunScope = (run: Pick<BrowserRun, "server" | "startedAt">): Record<string, string> => ({ [RUN_SERVER_LABEL]: run.server, [RUN_START_LABEL]: String(run.startedAt) });
 
 /** The run's browser sessions of a lower claim epoch released, as a computer's are when a claim starts it (the janitor's
  *  releaseOlder): a runner that died after the vendor made a session and before its id was kept left one this claim's

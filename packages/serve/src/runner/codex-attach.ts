@@ -147,6 +147,17 @@ export const ATTACH_CODEX_INTEGRITY: Readonly<Record<string, string>> = {
  *  package unpacked under `<BAKED_CODEX>/<version>/`, as the script below unpacks it under its root. */
 export const BAKED_CODEX = "/opt/agentrun-codex";
 
+/** Why npm could not fetch the package, for the script's stderr: npm's own code and summary from `--json`'s answer
+ *  (pack.json; `--silent` prints nothing else), one line, cut of anything that could be a credential: a URL's user and
+ *  password, its query, an npm token, an `_auth…` value. npm's `detail` (its config hints) is never shown. Single-quoted
+ *  in the script, so it holds no single quote. */
+const NPM_REASON = String.raw`let r = ""; try { const e = JSON.parse(require("fs").readFileSync("pack.json", "utf8")).error || {}; r = [e.code, e.summary].filter((x) => typeof x === "string" && x).join(": "); } catch {} r = (r || "no reason given").replace(/\s+/g, " ").replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1***@").replace(/(:\/\/[^\s?#]*)[?#]\S*/g, "$1").replace(/npm_[A-Za-z0-9]{20,}/g, "***").replace(/(_auth[A-Za-z]*\s*[=:]\s*)[^\s)]+/gi, "$1***").slice(0, 300); process.stdout.write("npm could not fetch the pinned Codex: " + r + "\n");`;
+
+/** One rename, `$FROM` to `$TO`, that does nothing when `$TO` is already there: rename(2) refuses a folder that is not empty,
+ *  so of fetches at once the first to rename puts its package in place and the rest use it. Nothing ever renames a
+ *  package out of place, so a path printed stays good. */
+const RENAME = String.raw`try { require("fs").renameSync(process.env.FROM, process.env.TO); } catch {}`;
+
 /** The pinned Codex's platform package: the image's own copy under `baked` when it has this version, else fetched once
  *  per machine (a box, or the runner) with npm into `root` and checked against the pinned integrity before it is
  *  unpacked: a tarball that is not the pinned one never runs. Prints the binary's path. A baked copy is the image's,
@@ -165,13 +176,25 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     `O=${baked}/${version}/package/vendor/$T/bin/codex`,
     'if [ -x "$O" ]; then printf %s "$O"; exit 0; fi',
     `D=${root}/${version}`,
-    'B="$D/package/vendor/$T/bin/codex"',
+    // `pinned/` only ever appears whole, by the one rename below. Earlier versions unpacked into `package/` in place, which
+    // an interrupted fetch could leave half done: it is never read or moved, so a machine fetches once more.
+    'B="$D/pinned/vendor/$T/bin/codex"',
     'if [ ! -x "$B" ]; then',
-    '  mkdir -p "$D" && cd "$D"',
-    `  npm pack --silent --json "@openai/codex@${version}-$P" > pack.json`,
+    // Each fetch in a folder of its own, removed at the end, so fetches at once (a runner's panes share the cache) never
+    // touch each other's files; the package is put in place by one rename, and a fetch that finds one there uses it.
+    '  mkdir -p "$D"',
+    '  W=$(mktemp -d "$D/fetch.XXXXXX")',
+    `  trap 'rm -rf "$W"' EXIT`,
+    '  cd "$W"',
+    `  if ! npm pack --silent --json "@openai/codex@${version}-$P" > pack.json; then`,
+    `    node -e '${NPM_REASON}' >&2 || echo "npm could not fetch the pinned Codex" >&2`,
+    "    exit 5",
+    "  fi",
     '  GOT=$(node -e \'process.stdout.write(JSON.parse(require("fs").readFileSync("pack.json","utf8"))[0].integrity)\')',
-    '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; rm -f ./*.tgz pack.json; exit 4; fi',
-    '  tar -xzf ./*.tgz && rm -f ./*.tgz pack.json',
+    '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; exit 4; fi',
+    "  tar -xzf ./*.tgz",
+    `  FROM="$W/package" TO="$D/pinned" node -e '${RENAME}'`,
+    '  if [ ! -x "$B" ]; then echo "the pinned Codex could not be put in place at $D" >&2; exit 6; fi',
     "fi",
     'printf %s "$B"',
   ].join("\n");

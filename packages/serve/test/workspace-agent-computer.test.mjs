@@ -156,7 +156,7 @@ test("a persistent setting's first run makes the agent's computer under its owne
   const server = await serverIdOf(store);
   assert.deepEqual(spec.owner, { agent: "agent-1", server });
   assert.equal(spec.lifetimeMs, undefined, "an agent's computer has no run deadline");
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": server, [START]: String(STARTED) });
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.run.server": server, [START]: String(STARTED) });
   assert.match(notes[0], /^Made this agent's own computer computer-c-1/);
   assert.deepEqual(agentComputerView(await agentComputerOf(store, "agent-1")), { provider: "orgo", image: "linux", id: "c-1", name: "computer-c-1", state: "held", run_id: "run-1", since: agentComputerView(await agentComputerOf(store, "agent-1")).since });
   await first.release();
@@ -184,7 +184,7 @@ test("a vendor whose list ignores the owner filter: the agent's claim never atta
   const other = "ba9876543210";
   computers.set("c-a", { id: "c-a", name: "computer-c-a", labels: { ...ownerLabels({ agent: "agent-0", server }) }, state: "stopped", owned: true });
   computers.set("c-b", { id: "c-b", name: "computer-c-b", labels: { ...ownerLabels({ agent: "agent-1", server: other }) }, state: "stopped", owned: true });
-  computers.set("c-x", { id: "c-x", name: "computer-c-x", labels: { "agentrun.run": "run-0", "agentrun.epoch": "1", "agentrun.server": server }, state: "running" });
+  computers.set("c-x", { id: "c-x", name: "computer-c-x", labels: { "agentrun.run": "run-0", "agentrun.epoch": "1", "agentrun.run.server": server }, state: "running" });
   const ignoring = { ...provider, list: async () => provider.list({}) };
   const first = await claim("run-1", 1, { providers: { orgo: () => ignoring } });
   assert.deepEqual(calls.filter(([verb]) => verb === "attach"), [], "no other owner's computer is attached");

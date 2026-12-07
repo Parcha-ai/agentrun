@@ -176,10 +176,10 @@ test("POST /computers/held with wait: false answers 202 at once, and each GET of
   assert.equal((await server.api("DELETE", `/computers/held/${read.body.id}`)).body.run_status, "cancelled");
 });
 
-test("the /computers/held/{id} routes answer 404 for any run that is not a computer they started: an agent's run, a held run of its own; nothing of it is touched", { timeout: 120_000 }, async (t) => {
+test("the /computers/held/{id} routes answer 404 for any run that is not a computer they started: an agent's run, a held run of its own (with their label too); nothing of it is touched", { timeout: 120_000 }, async (t) => {
   const { server } = await heldServer(t);
   const agentRun = (await startRun(server.api, "writer", "Write hi.")).run_id;
-  const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true });
+  const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true, labels: { "agentrun.mcp": "computer" } });
   assert.equal(plain.status, 202, JSON.stringify(plain.body));
   for (const id of [agentRun, plain.body.run_id, "no-such-run"]) {
     for (const [method, path, body] of [["GET", `/computers/held/${id}`], ["DELETE", `/computers/held/${id}`], ["POST", `/computers/held/${id}/call`, { method: "ping" }]]) {
@@ -227,10 +227,10 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   const walks = memoryWalks();
   const readOf = (runId, run, step) => {
     const { computer: setting } = run.body.definition;
-    const base = { run_id: runId, created_at: new Date(run.created).toISOString(), labels: run.body.labels, cost: { cap_usd: run.body.max_cost_usd ?? null }, computer: { ...setting, held: { minutes: run.body.hold_minutes ?? 30 } } };
+    const base = { run_id: runId, created_at: new Date(run.created).toISOString(), labels: run.body.labels, cost: { cap_usd: run.body.max_cost_usd ?? null }, computer: { ...setting, held: { minutes: run.body.hold_minutes ?? 30, ...(run.agentless ? { agent: false } : {}) } } };
     if (run.cancelled) return merged(base, { status: "cancelled", computer: { held: { state: "released" } } });
     const reads = script[setting.provider];
-    const at = Math.min(step ? run.reads++ : Math.max(run.reads - 1, 0), reads.length - 1);
+    const at =Math.min(step ? run.reads++ : Math.max(run.reads - 1, 0), reads.length - 1);
     return merged(base, reads[at]);
   };
   const call = async (request) => {
@@ -249,7 +249,8 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
       }
       if (runs.has(body.run_id)) return answer(409, { error: { code: "run_exists", message: "a run has this id" } });
       bodies.push(body);
-      runs.set(body.run_id, { body, created: Date.now(), reads: 0, cancelled: false });
+      // A run made with no agent only where the call says so (in-process.ts AGENTLESS), as POST /runs makes it.
+      runs.set(body.run_id, { body, created: Date.now(), reads: 0, cancelled: false, agentless: request.agentless === true });
       if (key !== undefined) byKey.set(key, { run_id: body.run_id, body });
       return answer(202, { run_id: body.run_id });
     }
@@ -266,7 +267,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, table, now, timing, walks });
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route };
 }
@@ -288,6 +289,7 @@ test("the walk: a provider whose computer is not up in time has its run cancelle
   assert.ok(!routes.calls.includes(`POST /runs/${first}/computer/release`), "a hold still starting has no computer to release");
   assert.ok(!routes.calls.some((one) => one.startsWith(`POST /runs/${second}/`)), "the second is left held");
   assert.deepEqual(routes.bodies[1].labels, routes.bodies[0].labels, "every attempt carries the walk");
+  assert.deepEqual([...routes.runs.values()].map((one) => one.agentless), [true, true], "every attempt is made with no agent");
 });
 
 test("the walk: a start that fails for any reason before the computer is up tries the next; when every pick failed, computer_unavailable names each", async () => {
@@ -337,6 +339,24 @@ test("GET /computers/providers with needs: only the providers that give them are
   const vm = await ask({ kind: "sandbox", isolation: "vm" });
   assert.deepEqual(vm.picks.map((one) => one.provider), ["e2b", "modal"], "a microVM meets vm");
   assert.equal(vm.skipped.find((one) => one.provider === "daytona").reason, "Daytona: its sandbox is isolated by container, less than vm");
+});
+
+test("a provider is ready for a held computer by deps.ready (one that mounts no run folder), not Settings' ready (an agent's run's): a vendor's sandbox Settings calls unready for the folder is a pick; one deps.ready refuses is skipped in its words; runs_refused still skips", async () => {
+  const asked = [];
+  const ready = async ({ kind, provider }) => (asked.push(`${kind}/${provider}`), provider === "daytona" ? { refused: "Daytona needs its key DAYTONA_API_KEY saved: add it in Settings → Computers." } : { ok: true });
+  const view = { kinds: [{ kind: "sandbox", providers: [
+    { id: "modal", ready: false, why: "Modal can't mount this server's run folders (they are on its own disk)", runs_refused: null },
+    { id: "daytona", ready: false, why: "Daytona can't mount this server's run folders (they are on its own disk)", runs_refused: null },
+    { id: "e2b", ready: true, runs_refused: "E2B's machines dial this server, and no runner here reaches it" },
+  ] }] };
+  const call = async ({ method, path }) => (assert.equal(`${method} ${path}`, "GET /computers"), answer(200, view));
+  const got = (await heldComputersRoute("listComputerProviders", call, { providers: async () => PROVIDERS, ready, table: [], now: () => new Date() }, { query: new URLSearchParams({ kind: "sandbox" }) })).body;
+  assert.deepEqual(got.picks.map((one) => [one.provider, one.unmeasured, one.measured_from]), [["modal", true, null]], `a pick with no row is offered, unmeasured: ${JSON.stringify(got)}`);
+  const why = Object.fromEntries(got.skipped.map((one) => [one.provider, one.reason]));
+  assert.equal(why.daytona, "Daytona needs its key DAYTONA_API_KEY saved: add it in Settings → Computers.");
+  assert.equal(why.e2b, "E2B's machines dial this server, and no runner here reaches it");
+  assert.equal(why.docker, "this server does not offer it for a sandbox computer", "a provider the view does not list");
+  assert.ok(!asked.includes("sandbox/e2b") && !asked.includes("sandbox/docker"), `a provider the view refuses or does not list is not asked: ${asked}`);
 });
 
 test("POST /computers/held with needs: they pick the provider, go into the run's computer setting, and the answer says what the run reads it got; a named provider that can't is refused in words, no run made", async () => {
@@ -417,13 +437,15 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
   assert.deepEqual(raw.bodies, [], "no run made");
 });
 
-test("a run found under a start's key that is no walk's first (an ordinary job, a hold of another caller's, a labelled run that holds none, a later attempt) is refused, never released or cancelled; the keys are in a space no header can name", async () => {
+test("a run found under a start's key that is no walk's first (an ordinary job, a hold of another caller's, a labelled run that holds none, a later attempt, an agent's held run with a walk's labels) is refused, never released or cancelled; the keys are in a space no header can name", async () => {
   const held = { state: "waiting", until: "2026-12-06T01:00:00.000Z" };
   const reads = [
     { status: "running", computer: { kind: "desktop", provider: "faux-desktop" } },
     { status: "queued", computer: { kind: "desktop", provider: "faux-desktop", held } },
     { status: "running", labels: { "agentrun.mcp": "computer" }, computer: { kind: "desktop", provider: "faux-desktop" } },
-    { status: "queued", labels: { "agentrun.mcp": "computer", [WALK.first]: "another-run" }, computer: { kind: "desktop", provider: "faux-desktop", held } },
+    { status: "queued", labels: { "agentrun.mcp": "computer", [WALK.first]: "another-run" }, computer: { kind: "desktop", provider: "faux-desktop", held: { ...held, agent: false } } },
+    // An agent's own held run (POST /runs with hold: true) carrying a walk's labels as its own: its hold has an agent.
+    { status: "queued", labels: { "agentrun.mcp": "computer", [WALK.first]: "run-job" }, computer: { kind: "desktop", provider: "faux-desktop", held } },
   ];
   for (const read of reads) {
     const calls = [];
@@ -433,7 +455,7 @@ test("a run found under a start's key that is no walk's first (an ordinary job, 
       if (method === "POST" && path === "/runs") return keys.push(headers["idempotency-key"]), answer(200, { run_id: "run-job" });
       return answer(200, { run_id: "run-job", ...read });
     };
-    const deps = { providers: async () => fauxComputers().kinds.PROVIDERS, table: tableNow(), now: () => new Date(), timing: { pollMs: 5, startMs: 60 }, walks: memoryWalks() };
+    const deps = { providers: async () => fauxComputers().kinds.PROVIDERS, ready: async () => ({ ok: true }), table: tableNow(), now: () => new Date(), timing: { pollMs: 5, startMs: 60 }, walks: memoryWalks() };
     await assert.rejects(heldComputersRoute("startHeldComputer", call, deps, { query: new URLSearchParams(), body: { kind: "desktop" }, key: "job" }), (error) => {
       assert.equal(error.code, "idempotency_mismatch");
       assert.match(error.message, /^the run under this key, run-job, is no computer a start holds, so it was left as it is/);
@@ -463,8 +485,8 @@ test("only a start's first attempt is made under its key: a retry while the walk
 
 test("DELETE /computers/held/{id}: once the hold reads released, the run is read until it ended; a run not ended in time answers released with its status; a hold never released is computer_not_released", async () => {
   const label = { "agentrun.mcp": "computer" };
-  const RELEASED = (status) => ({ status, labels: label, computer: { kind: "desktop", provider: "faux-desktop", held: { state: "released" } } });
-  const WAITING = { status: "queued", labels: label, computer: { kind: "desktop", provider: "faux-desktop", held: { state: "waiting" } } };
+  const RELEASED = (status) => ({ status, labels: label, computer: { kind: "desktop", provider: "faux-desktop", held: { state: "released", agent: false } } });
+  const WAITING = { status: "queued", labels: label, computer: { kind: "desktop", provider: "faux-desktop", held: { state: "waiting", agent: false } } };
   const releaseOf = (reads) => {
     const calls = [];
     let read = 0;
@@ -474,7 +496,7 @@ test("DELETE /computers/held/{id}: once the hold reads released, the run is read
       assert.equal(`${method} ${path}`, "GET /runs/run-1");
       return answer(200, { run_id: "run-1", ...reads[Math.min(read++, reads.length - 1)] });
     };
-    return { calls, release: (timing) => heldComputersRoute("releaseHeldComputer", call, { providers: async () => [], table: [], now: () => new Date(), timing, walks: memoryWalks() }, { id: "run-1", query: new URLSearchParams() }) };
+    return { calls, release: (timing) => heldComputersRoute("releaseHeldComputer", call, { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(), timing, walks: memoryWalks() }, { id: "run-1", query: new URLSearchParams() }) };
   };
   const ended = releaseOf([WAITING, RELEASED("queued"), RELEASED("queued"), RELEASED("cancelled")]);
   assert.deepEqual((await ended.release({ pollMs: 5 })).body, { id: "run-1", released: true, run_status: "cancelled" });

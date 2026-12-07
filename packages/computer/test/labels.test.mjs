@@ -59,7 +59,7 @@ test("runLabels refuses a run that is not a run id, or an epoch that is not one,
 test("runLabels(run, epoch, server, start) adds the server's id and the run's start, in decimal; a start with no server, or one that is not a start, throws in words", () => {
 	assert.equal(RUN_START_LABEL, "agentrun.run.start");
 	assert.match(RUN_START_LABEL, /^[a-z.]+$/, "letters and dots alone, as Browserbase's label keys take");
-	assert.deepEqual(runLabels("run-1", 3, "0123456789ab", 1_764_547_200_000), { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": "0123456789ab", "agentrun.run.start": "1764547200000" });
+	assert.deepEqual(runLabels("run-1", 3, "0123456789ab", 1_764_547_200_000), { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": "0123456789ab", "agentrun.run.start": "1764547200000" });
 	assert.deepEqual(runLabels("run-1", 3, "0123456789ab", 0)[RUN_START_LABEL], "0");
 	assert.throws(() => runLabels("run-1", 3, undefined, 1_764_547_200_000), /give the server too/);
 	for (const start of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, "1764547200000", null]) {

@@ -34,7 +34,7 @@ import { HostedProvider, type HostedOptions, type HostedTimeouts, mayHaveMade, N
 import { allPages, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
 import { dateOf, isWhole } from "./hosted/values.js";
-import { EPOCH_LABEL, RUN_LABEL, RUN_START_LABEL, runHashOf, SERVER_LABEL } from "./labels.js";
+import { EPOCH_LABEL, RUN_LABEL, RUN_START_LABEL, runHashOf, RUN_SERVER_LABEL } from "./labels.js";
 import type { CallContext, ComputerResources, ComputerSpec, Refusal } from "./provider.js";
 import { failFor, ok, type Result, vendorFail } from "./result.js";
 
@@ -141,16 +141,16 @@ const SANDBOX_NAME = /^(computer-[0-9a-f]{12})(?:-r([a-z2-7]{16}))?(?:-e(0|[1-9]
  *  where it carries them): "" for none. */
 function runPart(labels: Record<string, string>): string {
 	const run = labels[RUN_LABEL];
-	return typeof run === "string" && run !== "" ? runHashOf(run, labels[SERVER_LABEL], labels[RUN_START_LABEL]) : "";
+	return typeof run === "string" && run !== "" ? runHashOf(run, labels[RUN_SERVER_LABEL], labels[RUN_START_LABEL]) : "";
 }
 
 /** The server and start labels of `labels` that a name hashed with its run proves (runHashOf: a start only beside a
  *  server): none where it asks no run. */
 function hashedWithRun(labels: Record<string, string>): Record<string, string> {
-	const server = labels[SERVER_LABEL];
+	const server = labels[RUN_SERVER_LABEL];
 	if (labels[RUN_LABEL] === undefined || server === undefined) return {};
 	const start = labels[RUN_START_LABEL];
-	return { [SERVER_LABEL]: server, ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) };
+	return { [RUN_SERVER_LABEL]: server, ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) };
 }
 
 /** The epoch a sandbox of these labels is named with: "" for none, or one that is not a whole number. */
@@ -183,7 +183,7 @@ function wholeName(labels: Record<string, string>): string | undefined {
  */
 function misnamed(parts: NonNullable<ReturnType<typeof nameParts>>, file: Record<string, string>): string | undefined {
 	const found: string[] = [];
-	if ((parts.run ?? "") !== runPart(file)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(file[RUN_LABEL])} (server ${show(file[SERVER_LABEL])}, start ${show(file[RUN_START_LABEL])})`);
+	if ((parts.run ?? "") !== runPart(file)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(file[RUN_LABEL])} (server ${show(file[RUN_SERVER_LABEL])}, start ${show(file[RUN_START_LABEL])})`);
 	if ((parts.epoch ?? "") !== epochPart(file)) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(file[EPOCH_LABEL])}`);
 	return found.length === 0 ? undefined : found.join("; ");
 }

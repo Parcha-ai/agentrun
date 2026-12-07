@@ -595,12 +595,12 @@ test("two servers' sandboxes of one run id in one workspace: each server's relea
 	/** computer-<n> of run-1 at epoch 1, as `server`'s claim makes it (serve labels it with its server's id). */
 	const ofServer = (n, server) => {
 		const request = runRequest(n, "run-1", 1);
-		return { ...request, labels: { ...request.labels, "agentrun.server": server } };
+		return { ...request, labels: { ...request.labels, "agentrun.run.server": server } };
 	};
 	const { id: mine } = await maker.create(ofServer(1, "0123456789ab"), CTX);
 	const { id: theirs } = await maker.create(ofServer(2, "ba9876543210"), CTX);
 	// A restarted server's next claim of its run-1, at epoch 2: it lists by the run and its own server.
-	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.server": "0123456789ab" } });
+	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.run.server": "0123456789ab" } });
 	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
 	assert.deepEqual(released.value.released.map(({ name }) => name), ["computer-000000000001"]);
 	assert.equal(render.sandboxes.get(mine).record.status, "terminated");
@@ -615,13 +615,13 @@ test("a run made again under a freed id: its releaseOlder, listing by the run, i
 	/** computer-<n> of run-1 at `epoch`, as the claim of the run made at `start` makes it (serve labels it with both). */
 	const ofStart = (n, start, epoch) => {
 		const request = runRequest(n, "run-1", epoch);
-		return { ...request, labels: { ...request.labels, "agentrun.server": SERVER, "agentrun.run.start": start } };
+		return { ...request, labels: { ...request.labels, "agentrun.run.server": SERVER, "agentrun.run.start": start } };
 	};
 	const { id: old } = await maker.create(ofStart(1, EARLIER, 10), CTX);
 	const { id: one } = await maker.create(ofStart(2, LATER, 1), CTX);
 	const { id: two } = await maker.create(ofStart(3, LATER, 2), CTX);
 	// A restarted server's claim of the run made again, at epoch 2: no process memory, so each start is its file's.
-	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.server": SERVER, "agentrun.run.start": LATER } });
+	const released = await releaseOlder(provider(restarted(render), DIALED), "run-1", 2, { labels: { "agentrun.run.server": SERVER, "agentrun.run.start": LATER } });
 	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
 	assert.deepEqual([released.value.released.map(({ name }) => name), released.value.kept.map(({ name }) => name)], [["computer-000000000002"], ["computer-000000000003"]]);
 	assert.deepEqual([old, one, two].map((id) => render.sandboxes.get(id).record.status), ["running", "terminated", "running"], "the earlier run's sandbox is left for its lifetime");
@@ -634,7 +634,7 @@ const [SA, SB] = ["0123456789ab", "ba9876543210"];
 /** create's request for computer-<n> of run-1 at `epoch`, as `server`'s claim makes it (serve labels it with its server). */
 const ofServer = (n, server, epoch) => {
 	const request = runRequest(n, "run-1", epoch);
-	return { ...request, labels: { ...request.labels, "agentrun.server": server } };
+	return { ...request, labels: { ...request.labels, "agentrun.run.server": server } };
 };
 
 test("rt4440 Render: a guest root that rewrites its labels file's server (its run and epoch as its name says) is listed as the other server's, and fences that server's takeover", async () => {
@@ -643,14 +643,14 @@ test("rt4440 Render: a guest root that rewrites its labels file's server (its ru
 	const { id: aSbx } = await maker.create(ofServer(1, SA, 5), CTX); // A's run-1 reached epoch 5
 	const { id: bSbx } = await maker.create(ofServer(2, SB, 1), CTX); // B's run-1, epoch 1
 	// Unmodified: B's takeover at epoch 2 releases B's epoch-1 sandbox and is not fenced by A's epoch 5.
-	const clean = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.server": SB } });
+	const clean = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.run.server": SB } });
 	assert.equal(clean.ok, true, clean.ok ? "" : clean.error.message);
 	assert.deepEqual(clean.value.released.map(({ id }) => id), [bSbx]);
 	// A's guest root rewrites its labels file: the name's run and epoch kept (so misnamed() passes), the server B's.
 	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
-	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.server": SB }));
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.run.server": SB }));
 	const { id: b3 } = await maker.create(ofServer(3, SB, 3), CTX); // B's run-1 at epoch 3 now
-	const fenced = await releaseOlder(provider(restarted(render)), "run-1", 3, { labels: { "agentrun.server": SB } });
+	const fenced = await releaseOlder(provider(restarted(render)), "run-1", 3, { labels: { "agentrun.run.server": SB } });
 	assert.equal(fenced.ok, true, `B's takeover is fenced by A's sandbox: ${fenced.ok ? "" : fenced.error.message}`);
 	assert.equal(render.sandboxes.get(b3).record.status, "running");
 });
@@ -662,7 +662,7 @@ test("rt4440 Render: a guest root that rewrites its file with another epoch make
 	await maker.create(ofServer(2, SB, 1), CTX);
 	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
 	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.epoch": "9" }));
-	const listed = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.server": SB } });
+	const listed = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.run.server": SB } });
 	assert.equal(listed.ok, true, `B's takeover fails on A's sandbox: ${listed.ok ? "" : listed.error.message}`);
 });
 
@@ -677,14 +677,14 @@ test("a run's sandbox is named with the hash of its run with its server and its 
 	assert.equal(render.sandboxes.get(bSbx).record.name, `computer-000000000002-r${runHashOf("run-1", SB)}-e1`, "and with its server alone where it carries no start");
 	// A listing by the run and B's server: A's sandbox is left out by its name, its guest never asked.
 	const before = render.runs().length;
-	const listed = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.server": SB }, CTX);
+	const listed = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.run.server": SB }, CTX);
 	assert.deepEqual(listed.map(({ id }) => id), [bSbx]);
 	assert.equal(render.runs().slice(before).some(({ url }) => url.hostname.startsWith(`${aSbx}.`)), false, "A's guest is never read");
 	// A's guest root rewrites its file's server to B's: a listing that reads it (by B's server alone, no run) can't tell
 	// whose it is, so it fails closed, naming it, rather than list it as B's.
 	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
-	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.server": SB }));
-	const error = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.server": SB }, CTX).then((answer) => answer, (caught) => caught);
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.run.server": SB }));
+	const error = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run.server": SB }, CTX).then((answer) => answer, (caught) => caught);
 	assert.equal(error instanceof Error, true, `A's sandbox is listed as B's: ${JSON.stringify(error)}`);
 	assert.equal(error.message.includes(`the labels file of ${aSbx} does not match its name`), true, error.message);
 });

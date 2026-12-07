@@ -129,8 +129,8 @@ test("two servers' runs of one id on one vendor account, started at the same sto
   assert.equal(vendor.made.length, 2, `A's claim made a computer of its own: ${JSON.stringify(vendor.made)}`);
   const [, madeA1] = vendor.made;
   assert.notEqual(madeA1.name, madeB.name);
-  assert.equal(madeB.labels["agentrun.server"], b.id);
-  assert.equal(madeA1.labels["agentrun.server"], a.id);
+  assert.equal(madeB.labels["agentrun.run.server"], b.id);
+  assert.equal(madeA1.labels["agentrun.run.server"], a.id);
   assert.deepEqual(vendor.live(), [madeB.id, madeA1.id].sort());
 
   // A's runner is lost; its next claim (epoch 2) releases A's earlier computer first, never B's of the same run id.
@@ -327,7 +327,7 @@ test("rt4440 claim 2: a run id freed and made again: the old run's leaked comput
   assert.equal(second.epoch, 2);
   let fenced;
   try { await a.computer(second); } catch (error) { fenced = error; }
-  const direct = await releaseOlder(vendor.provider(), RUN, 2, { labels: { "agentrun.server": a.id, [START]: String(clock.now - 2_000) } });
+  const direct = await releaseOlder(vendor.provider(), RUN, 2, { labels: { "agentrun.run.server": a.id, [START]: String(clock.now - 2_000) } });
   assert.equal(direct.ok, true, `the claim's releaseOlder at epoch 2, by run, server and start: ${direct.ok ? "" : direct.error.message}`);
   // The new run ends at epoch 2 (releaseOlder at 3): the deleted run's epoch-3 computer is never taken as this run's own.
   await a.end(second);

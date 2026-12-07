@@ -3,7 +3,7 @@
 // epoch and the janitor's deadline; the labels a spec may give; Orgo's record of a computer; and the labels file each
 // keeps in the computer, the truth attach reads.
 import { COMPUTER_LABEL } from "./drift.js";
-import { EPOCH_LABEL, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, runHash, runHashOf, SERVER_LABEL } from "./labels.js";
+import { EPOCH_LABEL, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, runHash, runHashOf, RUN_SERVER_LABEL } from "./labels.js";
 import type { ComputerClaim, ComputerOwner, ComputerRef, ComputerResources } from "./provider.js";
 import { failFor, ok, type Result, vendorFail } from "./result.js";
 
@@ -326,7 +326,7 @@ export const show = (value: unknown) => (value === undefined ? "nothing" : JSON.
  *  start when it carries them), or "" for labels with no run. */
 export function runPartOf(labels: Record<string, string>): string {
 	const run = labels[RUN_LABEL];
-	return typeof run === "string" && run !== "" ? runHashOf(run, labels[SERVER_LABEL], labels[RUN_START_LABEL]) : "";
+	return typeof run === "string" && run !== "" ? runHashOf(run, labels[RUN_SERVER_LABEL], labels[RUN_START_LABEL]) : "";
 }
 
 /**
@@ -356,17 +356,17 @@ export function orgoName(labels: Record<string, string>, hex: string, deadline?:
  */
 export function runListing(parts: { run?: string; epoch?: string }, filter: Record<string, string>): { labels: Record<string, string>; unproved: string[] } | undefined {
 	const run = filter[RUN_LABEL];
-	const server = filter[SERVER_LABEL];
+	const server = filter[RUN_SERVER_LABEL];
 	// A start is in the hash only beside a server (runHashOf).
 	const start = server === undefined ? undefined : filter[RUN_START_LABEL];
 	if (run !== undefined && parts.run !== runHashOf(run, server, start)) return undefined;
 	if (filter[EPOCH_LABEL] !== undefined && parts.epoch !== filter[EPOCH_LABEL]) return undefined;
-	const proved = run === undefined ? [] : [SERVER_LABEL, ...(start === undefined ? [] : [RUN_START_LABEL])];
+	const proved = run === undefined ? [] : [RUN_SERVER_LABEL, ...(start === undefined ? [] : [RUN_START_LABEL])];
 	return {
 		labels: {
 			// The name keeps the run's hash, not the run: listed with no run to match, the hash is given, so a caller (serve's
 			// janitor) can still tell whose run a computer is.
-			...(run !== undefined ? { [RUN_LABEL]: run, ...(server === undefined ? {} : { [SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) } : parts.run !== undefined ? { [RUN_HASH_LABEL]: parts.run } : {}),
+			...(run !== undefined ? { [RUN_LABEL]: run, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) } : parts.run !== undefined ? { [RUN_HASH_LABEL]: parts.run } : {}),
 			...(parts.epoch !== undefined ? { [EPOCH_LABEL]: parts.epoch } : {}),
 		},
 		unproved: Object.keys(filter).filter((key) => key !== RUN_LABEL && key !== EPOCH_LABEL && !proved.includes(key)),

@@ -186,7 +186,7 @@ async function opened(t) {
   // The labels of a machine of this server's run made under `epoch`, as its claim makes them (runLabels).
   const serverId = await serverIdOf(server);
   const { startedAt } = await server.runs.get(RUN);
-  const labelsOf = (epoch) => ({ "agentrun.run": RUN, "agentrun.epoch": String(epoch), "agentrun.server": serverId, "agentrun.run.start": String(startedAt) });
+  const labelsOf = (epoch) => ({ "agentrun.run": RUN, "agentrun.epoch": String(epoch), "agentrun.run.server": serverId, "agentrun.run.start": String(startedAt) });
   return { server, docker, start, lose, theEnd, logged, labelsOf };
 }
 

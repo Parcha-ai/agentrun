@@ -556,7 +556,7 @@ test("a backend that dies while its client is checked out (a transaction open) f
   await holder.query("BEGIN");
   await holder.query("SELECT 1 FROM runs WHERE id = 'run-0' FOR UPDATE");
   const holderPid = (await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-  const renew = runner.renewMany([claim], { leaseMs: 30_000 });
+  const renew = runner.renew(claim, { leaseMs: 30_000 });
   renew.catch(() => undefined);
   // Watched from a session of its own: inside the holder's transaction pg_stat_activity is one snapshot, taken at its
   // first read, and would never show the renew's wait.

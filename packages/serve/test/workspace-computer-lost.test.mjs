@@ -343,18 +343,52 @@ test("a synced sandbox lost after an exec ran on it, found by that exec's sync: 
   await answer.release();
 });
 
-test("two calls in flight when a hosted provider's vendor deletes the sandbox (its not_found words): both fail code gone, saying it was lost and not run again, never not_found; one new sandbox serves the next call", async () => {
-  const { record, inCall, answer } = await claim();
-  const deleted = (id) => `the computer ${id} (${id}) was deleted: Daytona no longer has it`;
-  record.lostAnswer = (id) => ({ ok: false, error: { code: "not_found", message: deleted(id) } });
-  record.lose = (id) => id === "c1";
-  const both = await Promise.all([inCall(...STAT), inCall(...STAT)]);
-  const words = `the computer c1 was lost while this call ran, and it was not run again: ${MACHINE("Modal")}`;
-  assert.deepEqual(both, [{ ok: false, error: { code: "gone", message: words } }, { ok: false, error: { code: "gone", message: words } }], "a not_found would read as a file or program not there, and a shell's fallback would send its command again");
-  assert.equal(record.created.length, 1, "nothing made while they ran");
-  assert.equal((await inCall(...STAT)).ok, true, "the next call ran on the new sandbox");
-  assert.equal(record.created.length, 2);
-  await answer.release();
+test("confirmed deletion cuts both calls and replaces the sandbox once under either wording", async () => {
+  for (const message of ["the computer c1 (c1) was deleted: Daytona no longer has it", "The instance has been withdrawn."]) {
+    const { record, inCall, answer, store } = await claim();
+    record.lostAnswer = () => ({ ok: false, error: { code: "gone", goneReason: "provider_deleted", message } });
+    record.lose = (id) => id === "c1";
+    let probes = 0;
+    record.attachOf = async () => {
+      probes++;
+      return { ok: false, error: { code: "unreachable", message: "the instance directory is temporarily unavailable" } };
+    };
+    const before = record.sent.length;
+    const both = await Promise.all([inCall(...STAT), inCall(...STAT)]);
+    assert.deepEqual(both, [LOST("c1"), LOST("c1")], "confirmed loss survives a change of words and a failed recheck");
+    assert.equal(probes, 0, "the hosted adapter already confirmed deletion");
+    assert.deepEqual(record.sent.slice(before), [STAT, STAT], "each interrupted call was sent once");
+    assert.equal(record.created.length, 1, "nothing made while they ran");
+    assert.deepEqual(record.released, [], "the next tool call owns the replacement");
+    record.attachOf = undefined;
+    assert.equal((await inCall(...STAT)).ok, true, "the next call ran on the new sandbox");
+    assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"]);
+    assert.deepEqual(record.released, [["c1", "delete"]]);
+    assert.deepEqual(await intervalsOf(store), [["c1", true], ["c2", false]]);
+    await answer.release();
+    assert.deepEqual(await intervalsOf(store), [["c1", true], ["c2", true]]);
+  }
+});
+
+test("a lost transport probes the provider and ordinary not_found never marks a sandbox lost", async () => {
+  for (const code of ["gone", "not_found"]) {
+    const { record, inCall, answer, store } = await claim();
+    const failure = { ok: false, error: { code, message: "the computer c1 (c1) was deleted: text from a remote call" } };
+    record.lostAnswer = () => failure;
+    record.lose = (id) => id === "c1";
+    const probes = [];
+    record.attachOf = async (ref) => {
+      probes.push(ref.id);
+      return { ok: false, error: { code: "unreachable", message: "the instance directory is temporarily unavailable" } };
+    };
+    assert.deepEqual(await inCall(...STAT), failure);
+    assert.deepEqual(await inCall(...STAT), failure, "neither reply authorizes a replacement");
+    assert.deepEqual(probes, code === "gone" ? ["c1", "c1"] : []);
+    assert.deepEqual(record.requests, ["run-1#3"]);
+    assert.deepEqual(record.released, []);
+    assert.deepEqual(await intervalsOf(store), [["c1", false]]);
+    await answer.release();
+  }
 });
 
 test("a call outside the run's tool calls (the run's end, the owner's channel) gets the loss's answer and starts nothing", async () => {
@@ -389,7 +423,7 @@ test("the loss once `recreates` new sandboxes were started stops the run at once
   assert.deepEqual(paused, []);
   const words = `computer_unavailable: the run's sandbox was lost 2 times, and a run starts at most 1 new one in place of a lost one: ${MACHINE("Modal")}`;
   const stopped = await inCall(...STAT);
-  assert.deepEqual(stopped, { ok: false, error: { code: "not_found", message: words } }, "the call that lost the one new sandbox ends the run");
+  assert.deepEqual(stopped, { ok: false, error: { code: "gone", message: words } }, "the call that lost the one new sandbox ends the run");
   assert.equal(record.created.length, 2, "one new one, which is lost too");
   assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[words, true]], "stopped for good, with no later call needed");
   assert.deepEqual(await inCall(...STAT), stopped, "a later call answers the same, starting nothing");
@@ -475,7 +509,7 @@ test("a sandbox taken back from the run's park and then lost is started again un
   assert.deepEqual(await inCall(...STAT), LOST("c0"));
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on a new one");
   assert.deepEqual(record.requests, [`${CLAIM}#lost-1`], "this claim's request");
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": SERVER, "agentrun.run.start": String(STARTED) }, "this claim's labels, not the park's");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, "this claim's labels, not the park's");
   assert.equal(record.created[0].image, "agentrun/computer:prepared");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
   assert.equal(record.revoked, 1, "the inherited credential removed");

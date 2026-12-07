@@ -348,7 +348,7 @@ test("releaseUnheld() ends with the error of a record after a release that throw
 });
 
 test("releaseUnheld() with labels lists by the run and them, and holds each computer to every one, whatever the list gives: another server's computer of the run and epoch, or one of the run's earlier start, is never released", async () => {
-	const of = (server, start) => ({ "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": server, "agentrun.run.start": start });
+	const of = (server, start) => ({ "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.run.server": server, "agentrun.run.start": start });
 	// A list that ignores its filter, as a vendor whose filter a lane drops.
 	const { provider, calls } = fakeProvider(
 		[
@@ -359,7 +359,7 @@ test("releaseUnheld() with labels lists by the run and them, and holds each comp
 		],
 		{ lifetime: "vendor" },
 	);
-	const labels = { "agentrun.server": "ba9876543210", "agentrun.run.start": "2" };
+	const labels = { "agentrun.run.server": "ba9876543210", "agentrun.run.start": "2" };
 	const swept = await releaseUnheld(provider, "run-1", 1, () => false, { labels });
 	assert.equal(swept.ok, true, JSON.stringify(swept));
 	assert.deepEqual(swept.value.released.map(({ ref }) => ref.name), ["mine"]);

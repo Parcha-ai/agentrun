@@ -6,7 +6,7 @@
 //
 // Which computers it may end:
 // - a provider's whose keys this server has (saved, or in its environment); Docker takes none, so it is always asked;
-// - one whose agentrun.server label is this server's id and whose agentrun.run and agentrun.run.start labels name a run
+// - one whose agentrun.run.server label is this server's id and whose agentrun.run and agentrun.run.start labels name a run
 //   in this server's store and its start (or, where the provider keeps only a hash, agentrun.run.hash is the hash of one
 //   of them with this server's id and its start, runHashOf): a vendor account or a Docker host shared with another
 //   server lists that server's computers too, of runs whose ids may be this store's, and they are left to it; so is one
@@ -26,7 +26,7 @@
 //   (run-end-computers.ts), and this is for one a server that stopped before then left.
 // What a computer leaves outside itself (Docker's egress proxy and volume) goes with its release. One a release never
 // took (a server that stopped partway through a teardown) is the provider's sweepLeftovers', asked for this server's
-// alone (leftoverMine): one whose agentrun.server label is this server's and whose agentrun.run label (or its hash) names
+// alone (leftoverMine): one whose agentrun.run.server label is this server's and whose agentrun.run label (or its hash) names
 // a run in this store, or whose owner names this server, by the same labels the computers go by. Another server's on the
 // same Docker host is never touched; it goes at that server's own next sweep.
 //
@@ -50,7 +50,7 @@
 // id, never by its run: it goes only when its agent no longer wants it (ownerGoneOf: gone, archived, or no longer
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
 // Without the store's settings this server has no id, so no run's computer is this server's either: only the exception's.
-import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
+import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
 import { loadArchilSettings, providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
@@ -137,7 +137,7 @@ const runsByHash = (store: JanitorDeps["store"], serverId: string): RunsByHash =
 type RunRow = NonNullable<Awaited<ReturnType<JanitorDeps["store"]["runs"]["get"]>>>;
 
 /** The run of this server's a computer's labels name, as the store reads it now: by its run label beside this server's
- *  label (SERVER_LABEL) and the run's start (RUN_START_LABEL, its row's startedAt), or by its hash with both
+ *  label (RUN_SERVER_LABEL) and the run's start (RUN_START_LABEL, its row's startedAt), or by its hash with both
  *  (runsByHash); undefined for another server's, one with no server label, no server id here (`ours` undefined: a
  *  store with no settings), and a run gone from this store or made again under its id since: a computer of a run of
  *  another start is an earlier run's, which this store no longer has. */
@@ -148,7 +148,7 @@ async function runOf(store: JanitorDeps["store"], labels: ComputerInfo["labels"]
   let id: string | undefined;
   let start: string | undefined;
   if (typeof named === "string" && named !== "") {
-    if (labels[SERVER_LABEL] !== ours.serverId) return undefined;
+    if (labels[RUN_SERVER_LABEL] !== ours.serverId) return undefined;
     id = named;
     start = labels[RUN_START_LABEL];
   } else if (typeof hash === "string" && hash !== "") {

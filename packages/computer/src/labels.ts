@@ -4,7 +4,7 @@
 // only that (Orgo's names) lists it under RUN_HASH_LABEL, so a caller can still tell whose run a computer is.
 //
 // A run id is a caller's, unique only within one server's store, so a computer of a server's run carries that server's
-// id too (agentrun.server): two servers on one vendor account can each have a run of the same id, and neither ever
+// id too (agentrun.run.server): two servers on one vendor account can each have a run of the same id, and neither ever
 // takes, attaches or deletes the other's computer by it (serve lists and releases by the run and its server together).
 // Within one server a run id can be freed (its run removed) and made again, so the computer carries its run's start as
 // well (agentrun.run.start): a computer of the run's earlier start is another run's leftover, never a claim of this one,
@@ -15,19 +15,25 @@
 // the claim that holds it now.
 import { createHash } from "node:crypto";
 import { epochProblem } from "./mount.js";
-import { type ComputerOwner, ownerProblem } from "./provider.js";
+import { type ComputerOwner, ownerProblem, requestIdProblem } from "./provider.js";
 import { fail, ok, type Result } from "./result.js";
 
 export { epochProblem };
 
 /** The run a computer works for. */
 export const RUN_LABEL = "agentrun.run";
+/** The server that made this run's computer. */
+export const RUN_SERVER_LABEL = "agentrun.run.server";
+
+/** A create's request scoped to its server in a shared vendor account. */
+export function serverRequestId(requestId: string, server: string | undefined): string {
+	if (typeof server !== "string" || requestIdProblem(requestId) !== undefined) return requestId;
+	return createHash("sha256").update(RUN_SERVER_LABEL).update("\0").update(server).update("\0").update(requestId).digest("hex");
+}
 /** The claim epoch of the run's runner that made the computer, in decimal. */
 export const EPOCH_LABEL = "agentrun.epoch";
-/** The server whose run the computer works for (its id), beside RUN_LABEL: a run id names one run within one server. */
-export const SERVER_LABEL = "agentrun.server";
 /** When the run the computer works for was made, by its server (serve: the run row's started_at), in whole milliseconds,
- *  in decimal, beside RUN_LABEL and SERVER_LABEL: a run id freed and made again is a run of another start. Letters,
+ *  in decimal, beside RUN_LABEL and RUN_SERVER_LABEL: a run id freed and made again is a run of another start. Letters,
  *  digits and dots alone, so every provider's label keys take it (Browserbase's take no other). */
 export const RUN_START_LABEL = "agentrun.run.start";
 /** The run label's hash (runHashOf: with the server and start labels, where the computer carries them), listed in place
@@ -36,7 +42,7 @@ export const RUN_HASH_LABEL = "agentrun.run.hash";
 
 /**
  * The hash a provider that keeps only a hash (Orgo's names) keeps of a run's computer: of its run, and of its server's
- * before it after a NUL (which none may hold) when it carries one (SERVER_LABEL), and of its run's start between them
+ * before it after a NUL (which none may hold) when it carries one (RUN_SERVER_LABEL), and of its run's start between them
  * after another when it carries that too (RUN_START_LABEL): one run id on two servers, or made twice on one, has a hash
  * for each, and a computer of one is never listed under another's. A start with no server is no part of it.
  */
@@ -139,7 +145,7 @@ function startProblem(start: unknown): string | undefined {
 
 /**
  * The labels of a computer of this run, made under this claim epoch: { "agentrun.run": run, "agentrun.epoch": "<epoch>" },
- * with a server { "agentrun.server": server }, whose run it is, and with its start too { "agentrun.run.start":
+ * with a server { "agentrun.run.server": server }, whose run it is, and with its start too { "agentrun.run.start":
  * "<start>" }, when the run was made (serve gives every computer of its runs both). A run, an epoch, a server or a start
  * that is not one (a server id is held to a run id's rule), or a start with no server, is a caller's mistake, so it
  * throws, in words.
@@ -151,7 +157,7 @@ export function runLabels(run: string, epoch: number, server?: string, start?: n
 		(server === undefined || runProblem(server) === undefined ? undefined : "a server id must be a non-empty string with no NUL byte") ??
 		(start === undefined ? undefined : server === undefined ? "a run's start is its server's record of it: give the server too" : startProblem(start));
 	if (problem !== undefined) throw new TypeError(problem);
-	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch), ...(server === undefined ? {} : { [SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: String(start) }) };
+	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch), ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: String(start) }) };
 }
 
 /**

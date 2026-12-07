@@ -22,7 +22,7 @@ import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, typ
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
-import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_START_LABEL, SERVER_LABEL } from "../labels.js";
+import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, serverRequestId } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
@@ -838,7 +838,8 @@ export class HostedProvider implements ComputerProvider {
 		const name = "computer-5f3a9c1e7b2d";
 		const labels = this.#labelsOf(spec, name, "2026-11-16T04:15:29.481Z", "2026-11-17T04:05:29.481Z");
 		if (packed) {
-			const fit = this.#stored(labels, name);
+			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
+			const fit = this.#stored(labels[RUN_START_LABEL] === undefined ? required : labels, name);
 			return "problem" in fit ? { bytes: true, why: fit.problem } : undefined;
 		}
 		const keys = Object.keys(labels);
@@ -878,6 +879,14 @@ export class HostedProvider implements ComputerProvider {
 		// Before any call to the vendor, so a machine that could never reach this server is never made or billed.
 		const dialed = this.#dialing ? this.#dialed() : undefined;
 		if (dialed !== undefined && "problem" in dialed) return this.#fail("refused", dialed.problem);
+		const server = spec.labels?.[RUN_SERVER_LABEL];
+		if (server !== undefined && this.host.facts.labels?.named && spec.labels?.[RUN_START_LABEL] === undefined) {
+			// The vendor name cannot attest a server label in the guest file.
+			const { [RUN_SERVER_LABEL]: _, ...labels } = spec.labels!;
+			spec = { ...spec, labels };
+		} else if (server !== undefined && this.host.facts.lifetime === "vendor") {
+			context = { ...context, requestId: serverRequestId(context?.requestId, server) };
+		}
 		const refusals = this.check(spec);
 		return this.#requests.create(spec, context, {
 			refuse: (code, message) => this.#fail(code, message),
@@ -940,8 +949,9 @@ export class HostedProvider implements ComputerProvider {
 	#labelDiffer(spec: ComputerSpec, name: string, labels: Record<string, string>, seen: string): string[] {
 		const asked = this.#labelsOf(spec, name, labels[DEADLINE_LABEL] ?? "", labels[MAX_LABEL] ?? "");
 		const differ = Object.entries(asked)
-			// The GPUs' label is read back as the spec's gpu, held where the user and network are (#again).
+			// The GPU is checked in read-back. A packed host may have omitted the optional server label.
 			.filter(([key, value]) => key !== DEADLINE_LABEL && key !== MAX_LABEL && key !== GPU_LABEL && labels[key] !== value)
+			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || spec.labels?.[RUN_START_LABEL] !== undefined || packedRoom(this.host) === undefined)
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
@@ -1267,9 +1277,14 @@ export class HostedProvider implements ComputerProvider {
 		const lifetimeMs = runLifetimeMs(spec);
 		const deadline = new Date(now + lifetimeMs).toISOString();
 		const maxDeadline = new Date(now + this.#maxLifetimeMs).toISOString();
-		const labels = this.#labelsOf(spec, name, deadline, maxDeadline);
-		// check() packed stand-ins; these deflate a byte apart from them, so the host is never given labels that don't fit.
-		const stored = this.#stored(labels, name);
+		let labels = this.#labelsOf(spec, name, deadline, maxDeadline);
+		// Pack the actual create labels. The server marker is optional when the required labels alone fit.
+		let stored = this.#stored(labels, name);
+		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined && labels[RUN_START_LABEL] === undefined) {
+			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
+			labels = required;
+			stored = this.#stored(labels, name);
+		}
 		if ("problem" in stored) return this.#fail("refused", `labels: ${stored.problem}`);
 		const archil = spec.mount?.kind === "archil";
 		const user = this.#userOf(spec);
@@ -1687,7 +1702,7 @@ export class HostedProvider implements ComputerProvider {
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), server: spec.labels?.[SERVER_LABEL], start: spec.labels?.[RUN_START_LABEL] }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), server: spec.labels?.[RUN_SERVER_LABEL], start: spec.labels?.[RUN_START_LABEL] }, signal);
 		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
@@ -2051,7 +2066,7 @@ export class HostedProvider implements ComputerProvider {
 		{ mount, run, epoch, server, start }: { mount: ArchilMount; run: string; epoch: number; server: string | undefined; start: string | undefined },
 		signal?: AbortSignal,
 	): Promise<Result<void>> {
-		const labels: Record<string, string> = { ...(server === undefined ? {} : { [SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) };
+		const labels: Record<string, string> = { ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) };
 		return archilMount({
 			root,
 			mount,
@@ -3075,10 +3090,10 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
  * A connection that says its computer was deleted (the vendor's own API can delete it mid-run). Once its client answers
  * gone (the stream ended or failed), the machine is read once, and that one read answers every call in flight at that
  * moment and every later call. A machine the vendor no longer has, or reads gone with no why (going), makes each of them
- * not_found in these words; one still there, a failed one, or a read that failed, leaves the client's own answer, as does
- * a caller's abort or a close during the read. A call with no answer by its own timeout answers timeout at once, as the
+ * gone with reason provider_deleted. A machine still there, a failed machine, a failed read, or a caller's abort or
+ * close during the read leaves the client's own answer. A call with no answer by its own timeout answers timeout, as the
  * client says; the machine is read beside it, and a deleted one ends the connection, so every call still waiting on the
- * hung transport and every later call answers not_found. A connection its caller closed is never read back.
+ * hung transport and every later call answers the confirmed deletion. A connection its caller closed is never read back.
  */
 function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, requestMs: number, connection: ComputerConnection): ComputerConnection {
 	const { client } = connection;
@@ -3091,7 +3106,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 		// Gone with no why is being deleted; a failed machine (gone with its why) keeps the client's own answer.
 		if (got.ok && (got.value === undefined || (got.value.state === "gone" && got.value.why === undefined)) && deleted === undefined && !closing.signal.aborted) {
 			const how = got.value === undefined ? `${label} no longer has it` : `${label} reads it going`;
-			deleted = { code: "not_found", message: `the computer ${ref.name} (${ref.id}) was deleted: ${how}` };
+			deleted = { code: "gone", goneReason: "provider_deleted", message: `the computer ${ref.name} (${ref.id}) was deleted: ${how}` };
 			// Every call still waiting on the transport settles now, with these words, as later ones do.
 			void connection.close();
 		}

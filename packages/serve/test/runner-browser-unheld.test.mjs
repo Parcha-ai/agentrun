@@ -282,7 +282,7 @@ test("the let-go holds a session its custody still holds by its id, and every se
   const held = await browser.open("held-tag", 60);
   const unheld = await browser.open("other-tag", 60);
   // A create whose answer was lost: its session exists under its tag, and the row has no id.
-  const lost = await provider.create({ image: "chromium", lifetimeMs: 60_000, network: "open", labels: { "agentrun.run": "run-held", "agentrun.epoch": "3", "agentrun.server": whose.server, "agentrun.run.start": String(whose.startedAt), "agentrun.session": "lost-tag" } }, { requestId: "lost" });
+  const lost = await provider.create({ image: "chromium", lifetimeMs: 60_000, network: "open", labels: { "agentrun.run": "run-held", "agentrun.epoch": "3", "agentrun.run.server": whose.server, "agentrun.run.start": String(whose.startedAt), "agentrun.session": "lost-tag" } }, { requestId: "lost" });
   // Another run's, at this epoch, and this run's at a later epoch.
   const another = await browserComputer.planeBrowser(provider, { ...run, runId: "run-other" }).open("held-tag", 60);
   const later = await browserComputer.planeBrowser(provider, { ...run, epoch: 4 }).open("later-tag", 60);
