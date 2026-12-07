@@ -50,6 +50,11 @@ export const CODE_MODE_HOST_SHA256: Readonly<Record<string, string>> = Object.fr
   "aarch64-apple-darwin": "24a9270b23b65f641f97a07ff2c33eee455b9a3be4e5891a716f04414129c3e2",
 });
 
+/** The sha256 of the code-mode host's wrapper (host-jail.ts CODE_MODE_HOST_WRAPPER), a pin of the adapter's own: a file
+ *  where Codex looks for its host first (codex-resources/) runs only if it is the pinned host or this wrapper, byte for
+ *  byte, and the wrapper only with the pinned host beside it in bin/ (verify.ts). */
+export const CODE_MODE_HOST_WRAPPER_SHA256 = "6d1bd652160f831ef11ed82edd88cd172b0267500d19ada7b6b3e92195cec6ac";
+
 /** The pinned Codex's bundled model catalog (`codex debug models --bundled`): each model id, and whether its `tool_mode` is
  *  `code_mode_only`, a model Codex runs its own code mode for (catalog.ts codexRunsCodeMode). test/own-codemode.test.mjs
  *  reads it from the pinned binary, so a pin bump that changes the catalog fails there until this is its copy. */

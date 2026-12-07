@@ -1,0 +1,245 @@
+// The code-mode host's jail (src/host-jail.ts), without the jail itself: the wrapper an install writes where Codex looks
+// for its host first, as a pin of the adapter's own; what it runs under each value the adapter tells it; the check of a
+// package holding it; and the adapter's gate. With the jail required, a code-mode model's session opens only with the
+// wrapper in Codex's package and the jail there, else it is refused in words before Codex starts, while a classic
+// model's still opens; with it off, the host runs as Codex starts it and the adapter says so once.
+// code-mode-host-jailed.test.mjs runs the real host under the real jail.
+//
+// The gate's cases run the pinned binary: without it they skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing or
+// different one fails.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, test } from 'node:test';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { findCodex } from '../dist/binary.js';
+import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, hostWrapperOf, installHostWrapper } from '../dist/host-jail.js';
+import { verifyCodexBinary, verifyCodexBinaryAsync } from '../dist/verify.js';
+import { CODE_MODE_HOST_WRAPPER_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from '../dist/versions.js';
+
+const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-host-jail-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const HOST = 'codex-code-mode-host';
+let n = 0;
+
+test('the wrapper is its pin, byte for byte, and passes the jail the flags its Go tests run the host probe with', () => {
+  assert.equal(sha(CODE_MODE_HOST_WRAPPER), CODE_MODE_HOST_WRAPPER_SHA256);
+  assert.ok(CODE_MODE_HOST_WRAPPER.includes(` exec --parent "$PPID" ${HOST_JAIL_FLAGS.join(' ')} --read "$host" -- "$host" --listen grpc+stdio:// ;;`), CODE_MODE_HOST_WRAPPER);
+  const goTest = readFileSync(fileURLToPath(new URL('../../serve/runas/jail/host_test.go', import.meta.url)), 'utf8');
+  const goFlags = /var hostFlags = \[\]string\{([^}]*)\}/.exec(goTest)?.[1];
+  assert.ok(goFlags, 'host_test.go names hostFlags');
+  assert.deepEqual(JSON.parse(`[${goFlags}]`), [...HOST_JAIL_FLAGS]);
+  // The memory the host needs, as measured on the pinned build: V8's 1.35 TiB reservation under the address space,
+  // its writable 0.51 GiB under RLIMIT_DATA.
+  const flag = (name) => Number(HOST_JAIL_FLAGS[HOST_JAIL_FLAGS.indexOf(name) + 1]);
+  assert.ok(flag('--memory') > 1452344928 * 1024, 'the address space holds the host\'s VmPeak');
+  assert.ok(flag('--data') > 539448 * 1024 * 4, 'RLIMIT_DATA leaves the host\'s VmData room');
+});
+
+test('the setting is serve\'s script jail\'s: off when unset or "off", required with its jail, else misset', () => {
+  assert.deepEqual(codeModeHostJailOf({}), { mode: 'off' });
+  assert.deepEqual(codeModeHostJailOf({ AGENTRUN_SCRIPT_JAIL: ' off ' }), { mode: 'off' });
+  assert.deepEqual(codeModeHostJailOf({ AGENTRUN_SCRIPT_JAIL: 'required' }), { mode: 'required', binary: '/usr/local/bin/agentrun-jail' });
+  assert.deepEqual(codeModeHostJailOf({ AGENTRUN_SCRIPT_JAIL: 'required', AGENTRUN_SCRIPT_JAIL_PATH: '/opt/jail' }), { mode: 'required', binary: '/opt/jail' });
+  assert.deepEqual(codeModeHostJailOf({ AGENTRUN_SCRIPT_JAIL: 'on' }), { mode: 'misset', value: 'on' });
+});
+
+/** A package's layout: codex-package.json, bin/codex (says the pinned version), bin/codex-code-mode-host (`host`, a
+ *  script that says it ran and how; null for none), codex-resources/, and the wrapper written there by installHostWrapper. */
+function fakePackage({ wrapper = true, json = true, host = 'real' } = {}) {
+  const pkg = join(ROOT, `pkg-${++n}`);
+  for (const sub of ['bin', 'codex-resources']) mkdirSync(join(pkg, sub), { recursive: true });
+  const codex = join(pkg, 'bin', 'codex');
+  writeFileSync(codex, `#!/bin/sh\necho "codex-cli ${CODEX_VERSION}"\n`, { mode: 0o755 });
+  if (host !== null) writeFileSync(join(pkg, 'bin', HOST), `#!/bin/sh\necho "${host} host ran: $*; ${HOST_JAIL_ENV}=\${${HOST_JAIL_ENV}-unset}"\n`, { mode: 0o755 });
+  if (json) writeFileSync(join(pkg, 'codex-package.json'), JSON.stringify({ layoutVersion: 1, version: CODEX_VERSION, entrypoint: 'bin/codex', resourcesDir: 'codex-resources', pathDir: 'codex-path' }));
+  if (wrapper && json) installHostWrapper(codex);
+  return { pkg, codex, wrapper: join(pkg, 'codex-resources', HOST), host: join(pkg, 'bin', HOST) };
+}
+
+/** A stand-in jail: says the argv it was given, one argument a line. */
+function fakeJail() {
+  const jail = join(ROOT, `jail-${++n}`);
+  writeFileSync(jail, '#!/bin/sh\necho jail; for a in "$@"; do echo "$a"; done\n', { mode: 0o755 });
+  return jail;
+}
+
+/** The wrapper at `path` run as Codex runs it (or with `args`), told `told` (undefined: nothing). */
+function runWrapper(path, told, args = ['--listen', 'grpc+stdio://']) {
+  const env = { PATH: '/usr/bin:/bin', ...(told !== undefined ? { [HOST_JAIL_ENV]: told } : {}) };
+  const r = spawnSync(path, args, { env, encoding: 'utf8' });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+test('the wrapper runs the real host beside it under the jail it is told, as its pid\'s caller, with the host\'s flags and nothing else', () => {
+  const p = fakePackage();
+  const jail = fakeJail();
+  const r = runWrapper(p.wrapper, jail);
+  assert.equal(r.code, 0, r.err);
+  const argv = r.out.trim().split('\n');
+  assert.equal(argv[0], 'jail');
+  assert.deepEqual(argv.slice(1, 3), ['exec', '--parent']);
+  assert.match(argv[3], /^\d+$/);
+  assert.deepEqual(argv.slice(4), [...HOST_JAIL_FLAGS, '--read', p.host, '--', p.host, '--listen', 'grpc+stdio://']);
+});
+
+test('told "off", the wrapper runs the real host as Codex would; told nothing, anything else, or with other arguments, it runs nothing', () => {
+  const p = fakePackage();
+  const off = runWrapper(p.wrapper, 'off');
+  assert.equal(off.code, 0, off.err);
+  assert.equal(off.out.trim(), `real host ran: --listen grpc+stdio://; ${HOST_JAIL_ENV}=off`);
+  for (const [told, args, says] of [
+    [undefined, undefined, `${HOST_JAIL_ENV} names no jail`],
+    ['', undefined, `${HOST_JAIL_ENV} names no jail`],
+    ['unset', undefined, `${HOST_JAIL_ENV} names no jail`],
+    ['agentrun-jail', undefined, `${HOST_JAIL_ENV} names no jail`],
+    [fakeJail(), ['--listen', 'grpc://127.0.0.1:9'], 'Codex passed arguments this wrapper does not know'],
+    [fakeJail(), [], 'Codex passed arguments this wrapper does not know'],
+    ['off', ['--listen', 'grpc+stdio://', '--codex-ui-plugin-process'], 'Codex passed arguments this wrapper does not know'],
+  ]) {
+    const r = runWrapper(p.wrapper, told, args);
+    assert.equal(r.code, 126, `${told} ${args}: ${JSON.stringify(r)}`);
+    assert.equal(r.out, '', `${told} ${args}: it ran something: ${r.out}`);
+    assert.match(r.err, new RegExp(`${says}; nothing ran`), `${told} ${args}`);
+  }
+  // Started by a relative path, it can't name the host beside it: nothing runs.
+  const r = spawnSync('./codex-code-mode-host', ['--listen', 'grpc+stdio://'], { cwd: dirname(p.wrapper), env: { [HOST_JAIL_ENV]: 'off' }, encoding: 'utf8' });
+  assert.equal(r.status, 126, JSON.stringify(r));
+  assert.match(r.stderr, /it was not started by its absolute path; nothing ran/);
+});
+
+test('the wrapper goes only into a package\'s layout, beside a real host, in place whole', () => {
+  const p = fakePackage({ wrapper: false });
+  assert.equal(installHostWrapper(p.codex), p.wrapper);
+  assert.equal(readFileSync(p.wrapper, 'utf8'), CODE_MODE_HOST_WRAPPER);
+  assert.equal(installHostWrapper(p.codex), p.wrapper, 'a second install leaves it as it is');
+  assert.deepEqual(hostWrapperOf(p.codex), { wrapper: p.wrapper, host: p.host });
+  const loose = fakePackage({ json: false, wrapper: false });
+  assert.equal(hostWrapperOf(loose.codex), undefined);
+  assert.throws(() => installHostWrapper(loose.codex), /in no package's layout/);
+  const hostless = fakePackage({ wrapper: false, host: null });
+  assert.throws(() => installHostWrapper(hostless.codex), /holds no codex-code-mode-host/);
+});
+
+const pinsOf = (p) => ({ version: CODEX_VERSION, sha256: sha(readFileSync(p.codex)), hostSha256: sha(readFileSync(p.host)) });
+for (const [name, verify] of [['verifyCodexBinary', async (...args) => verifyCodexBinary(...args)], ['verifyCodexBinaryAsync', verifyCodexBinaryAsync]]) {
+  test(`${name}: a package with the wrapper where Codex looks first passes, the pinned host in bin/ beside it`, async () => {
+    const p = fakePackage();
+    const result = await verify({ path: p.codex }, pinsOf(p));
+    assert.ok(!(result instanceof Error), String(result));
+  });
+
+  test(`${name}: a wrapper changed by one byte, or the host it runs not the pinned build, or not there, is refused`, async () => {
+    const changed = fakePackage();
+    const pins = pinsOf(changed);
+    writeFileSync(changed.wrapper, CODE_MODE_HOST_WRAPPER.replace('--threads 256', '--threads 257'));
+    let result = await verify({ path: changed.codex }, pins);
+    assert.ok(result instanceof CodexPinMismatch && result.pin === 'code_mode_host_sha256' && result.path === changed.wrapper, String(result));
+    const other = fakePackage();
+    result = await verify({ path: other.codex }, { ...pinsOf(other), hostSha256: sha('the pinned host') });
+    assert.ok(result instanceof CodexPinMismatch && result.path === other.host, String(result));
+    const gone = fakePackage();
+    const gonePins = pinsOf(gone);
+    rmSync(gone.host);
+    result = await verify({ path: gone.codex }, gonePins);
+    assert.ok(result instanceof CodexNotInstalled && result.message.includes(`runs ${gone.host}, which is not there`), String(result));
+  });
+
+  test(`${name}: the wrapper outside a package's layout is no host Codex runs, and is refused`, async () => {
+    const p = fakePackage({ json: false, wrapper: false });
+    copyFileSync(fakePackage().wrapper, p.wrapper);
+    const result = await verify({ path: p.codex }, pinsOf(p));
+    assert.ok(result instanceof CodexPinMismatch && result.path === p.wrapper, String(result));
+  });
+}
+
+// The gate, on the pinned binary in a package's layout of its own.
+const found = findCodex();
+const real = found ? verifyCodexBinary(found) : new Error('no Codex installed for this platform');
+const problem = real instanceof Error ? real.message : undefined;
+const skip = problem && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? problem : false;
+const REAL_DIR = found ? dirname(found.path) : '';
+const place = (from, to) => { try { linkSync(from, to); } catch { copyFileSync(from, to); } };
+
+/** The pinned Codex and real host in a package's layout, with the wrapper when `wrapper`. */
+function realPackage({ wrapper = true } = {}) {
+  const pkg = join(ROOT, `real-${++n}`);
+  for (const sub of ['bin', 'codex-resources', 'codex-path']) mkdirSync(join(pkg, sub), { recursive: true });
+  copyFileSync(join(dirname(REAL_DIR), 'codex-package.json'), join(pkg, 'codex-package.json'));
+  place(found.path, join(pkg, 'bin', 'codex'));
+  place(join(REAL_DIR, HOST), join(pkg, 'bin', HOST));
+  if (wrapper) installHostWrapper(join(pkg, 'bin', 'codex'));
+  return join(pkg, 'bin', 'codex');
+}
+
+/** Opens a session on `model` (and closes it), with the jail `jail`: the refusal's words, or undefined; what was logged;
+ *  and whether the provider was asked anything. */
+async function openWith(codex, jail, model = 'gpt-6-sol') {
+  const logged = [];
+  let asked = 0;
+  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch: async () => { asked += 1; throw new Error('no provider here'); }, binary: { path: codex }, codeModeHostJail: jail, log: (line) => logged.push(line) });
+  const spec = { key: 'step:host-jail', label: 'jail', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  try {
+    const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+    await session.close();
+    return { refused: undefined, logged, asked };
+  } catch (error) {
+    return { refused: String(error?.message ?? error), logged, asked };
+  }
+}
+
+const words = (why) => `agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}), and a code-mode model's scripts run jailed or not at all. Nothing was run.`;
+
+test('required, a code-mode model\'s session opens only with the wrapper in place and the jail there; else it is refused in words, nothing started', { skip, timeout: 120_000 }, async () => {
+  const jail = fakeJail();
+  const wrapped = realPackage();
+  assert.equal((await openWith(wrapped, { mode: 'required', binary: jail })).refused, undefined);
+  for (const [codex, binary, why] of [
+    [wrapped, join(ROOT, 'no-such-jail'), `no jail at ${join(ROOT, 'no-such-jail')}`],
+    [wrapped, 'agentrun-jail', 'AGENTRUN_SCRIPT_JAIL_PATH "agentrun-jail" is not an absolute path'],
+    [realPackage({ wrapper: false }), jail, 'its wrapper is not at '],
+  ]) {
+    const r = await openWith(codex, { mode: 'required', binary });
+    assert.ok(r.refused?.startsWith(`agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}`), `${why}: ${r.refused}`);
+    assert.ok(r.refused.endsWith('and a code-mode model\'s scripts run jailed or not at all. Nothing was run.'), r.refused);
+    assert.equal(r.asked, 0);
+  }
+  const misset = await openWith(wrapped, { mode: 'misset', value: 'on' });
+  assert.equal(misset.refused, words('AGENTRUN_SCRIPT_JAIL is "on", which is neither off nor required'));
+});
+
+test('required, a classic model\'s session opens whatever the wrapper: Codex starts no host for it', { skip, timeout: 120_000 }, async () => {
+  for (const codex of [realPackage(), realPackage({ wrapper: false })]) {
+    const r = await openWith(codex, { mode: 'required', binary: join(ROOT, 'no-such-jail') }, 'gpt-5.5');
+    assert.equal(r.refused, undefined, r.refused);
+  }
+});
+
+test('off, a code-mode model\'s session opens, and the adapter says once that its host runs unjailed', { skip, timeout: 120_000 }, async () => {
+  const codex = realPackage();
+  const r = await openWith(codex, { mode: 'off' });
+  assert.equal(r.refused, undefined, r.refused);
+  assert.deepEqual(r.logged.filter((line) => line.includes('unjailed')), ['codex: the code-mode host runs unjailed: AGENTRUN_SCRIPT_JAIL is off']);
+  const classic = await openWith(codex, { mode: 'off' }, 'gpt-5.5');
+  assert.deepEqual(classic.logged.filter((line) => line.includes('unjailed')), [], 'a classic model runs no host');
+});
+
+test('the adapter reads the setting from its process\'s environment when it is given none', { skip: skip || (process.env.AGENTRUN_SCRIPT_JAIL ? 'this process sets AGENTRUN_SCRIPT_JAIL' : false), timeout: 120_000 }, async () => {
+  const codex = realPackage({ wrapper: false });
+  process.env.AGENTRUN_SCRIPT_JAIL = 'required';
+  process.env.AGENTRUN_SCRIPT_JAIL_PATH = fakeJail();
+  try {
+    const r = await openWith(codex, undefined);
+    assert.ok(r.refused?.includes('its wrapper is not at'), r.refused);
+  } finally {
+    delete process.env.AGENTRUN_SCRIPT_JAIL;
+    delete process.env.AGENTRUN_SCRIPT_JAIL_PATH;
+  }
+});

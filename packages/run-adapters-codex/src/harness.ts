@@ -206,6 +206,8 @@ export interface CodexMachine {
   acquire: AcquireMachine;
   /** `sandbox({ env })`: non-secret variables for app-server and for the model's commands (`shell_environment_policy.set`). */
   env?: Readonly<Record<string, string>>;
+  /** Variables for app-server alone, never its commands: what the code-mode host's wrapper is told (host-jail.ts). */
+  appServerEnv?: Readonly<Record<string, string>>;
   /** `sandbox({ network })`: the gateway handler refuses what would reach past it through the provider. Default `allow-all`. */
   network?: 'allow-all' | 'deny-all' | { readonly allow: readonly string[] };
   /** `sandbox({ commandTimeoutMs })`: a built-in command's longest run, within the time left in the invocation. */
@@ -542,6 +544,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       signal: ctx.signal,
       env: {
         ...(spec.env ?? {}),
+        ...(spec.appServerEnv ?? {}),
         HOME: home,
         CODEX_HOME: dirs['codex-home'],
         TMPDIR: dirs.tmp,

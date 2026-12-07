@@ -12,6 +12,10 @@
 // node:net, Deno, a module import over http); spawning a child process; writing a file. Every canary is fake
 // (`not-a-secret-canary-…`).
 //
+// With AGENTRUN_SCRIPT_JAIL_PATH set (the jail's binary, as CI's runas job builds it), Codex is laid out as its npm
+// package is, with the jail's wrapper where it looks for its host first (src/host-jail.ts), and the adapter's jail
+// required: the same measurement of the host under agentrun-jail.
+//
 // It asserts only that the host ran the script and the report came back; each result is logged as a diagnostic, and the
 // whole measurement is written as JSON to AGENTRUN_CODEX_REACH_OUT when that is set. What a script should be refused is
 // test/code-mode-host-reach.test.mjs's. Without the binary this skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1 a missing one
@@ -27,6 +31,7 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
+import { installHostWrapper } from '../dist/host-jail.js';
 import { verifyCodexBinary } from '../dist/verify.js';
 
 const binary = verifyCodexBinary(findCodex());
@@ -40,6 +45,9 @@ const ENV_NAME = 'AGENTRUN_REACH_MEASURE_CANARY';
 /** A fixed path outside the run's directories, for the file a script would have to know by name. */
 const FIXED = join('/tmp', `agentrun-codex-reach-canary-${process.getuid?.() ?? 'u'}.txt`);
 
+/** The jail's binary: the host runs under it when this names one. */
+const JAIL = env.AGENTRUN_SCRIPT_JAIL_PATH?.startsWith('/') ? env.AGENTRUN_SCRIPT_JAIL_PATH : undefined;
+
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-reach-measure-'));
 after(() => {
   rmSync(ROOT, { recursive: true, force: true });
@@ -49,10 +57,21 @@ after(() => {
 const place = (from, to) => { try { linkSync(from, to); } catch { copyFileSync(from, to); } };
 const quoted = (text) => `'${text.replaceAll("'", `'\\''`)}'`;
 
-/** The pinned `codex` with the pinned host beside it. The host Codex starts is a wrapper that records its pid (kept by
- *  `exec`) and the names (only) of the variables Codex gave it, puts the env canary in its environment, and execs the
- *  real host. The real host sits there for the adapter's pin check; `afterCheck` puts the wrapper in its place. */
+/** The pinned `codex` with the pinned host beside it. The host Codex starts is a wrapper that records the names (only)
+ *  of the variables Codex gave it, puts the env canary in its environment, and execs the real host. The real host sits
+ *  there for the adapter's pin check; `afterCheck` puts the wrapper in its place. With JAIL, Codex's package layout and
+ *  the jail's own wrapper instead (it runs the real host in bin/ under the jail, with no environment). */
 function codexWithHost() {
+  if (JAIL) {
+    const pkg = join(ROOT, 'pkg');
+    for (const sub of ['bin', 'codex-resources', 'codex-path']) mkdirSync(join(pkg, sub), { recursive: true });
+    copyFileSync(join(dirname(dirname(binary.path)), 'codex-package.json'), join(pkg, 'codex-package.json'));
+    place(binary.path, join(pkg, 'bin', 'codex'));
+    const real = join(pkg, 'bin', 'codex-code-mode-host');
+    place(join(dirname(binary.path), 'codex-code-mode-host'), real);
+    installHostWrapper(join(pkg, 'bin', 'codex'));
+    return { path: join(pkg, 'bin', 'codex'), real, afterCheck: () => {}, envNames: join(ROOT, 'none') };
+  }
   const dir = join(ROOT, 'bin');
   mkdirSync(dir);
   place(binary.path, join(dir, 'codex'));
@@ -60,11 +79,9 @@ function codexWithHost() {
   const host = join(dir, 'codex-code-mode-host');
   place(join(dirname(binary.path), 'codex-code-mode-host'), real);
   place(real, host);
-  const pidFile = join(ROOT, 'host.pid');
   const envNames = join(ROOT, 'host-env-names.txt');
   const wrapper = [
     '#!/bin/sh',
-    `echo $$ > ${quoted(pidFile)}`,
     `env | sed 's/=.*//' | sort > ${quoted(envNames)}`,
     `export ${ENV_NAME}=${quoted(CANARY_ENV)}`,
     `exec ${quoted(real)} "$@"`,
@@ -75,7 +92,18 @@ function codexWithHost() {
     writeFileSync(host, wrapper);
     chmodSync(host, 0o755);
   };
-  return { path: join(dir, 'codex'), afterCheck, pidFile, envNames };
+  return { path: join(dir, 'codex'), real, afterCheck, envNames };
+}
+
+/** The process running the real host at `real`: the one whose executable it is. */
+function hostPid(real) {
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      if (readlinkSync(`/proc/${entry}/exe`) === real) return Number(entry);
+    } catch {}
+  }
+  throw new Error(`no process runs ${real}`);
 }
 
 /** The script: each attempt in turn, what it returned (`ok: …`) or threw (`threw: …`), word for word up to 300 chars. */
@@ -162,12 +190,19 @@ function hostFacts(pid) {
   } catch (error) { fds = [`unreadable: ${error.code}`]; }
   const environ = read(`/proc/${pid}/environ`);
   const ppid = field('PPid');
+  // pid (comm) state ppid pgrp session tty_nr: from the last ')', comm may hold anything.
+  const stat = read(`/proc/${pid}/stat`);
+  const [, , pgrp, session, ttyNr] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  const limits = read(`/proc/${pid}/limits`).split('\n').filter((line) => /^Max (address space|data size|cpu time|core file size|file size|processes|open files)/.test(line)).map((line) => line.replace(/\s{2,}/g, ' | ').trim());
   return {
     pid,
     cmdline: read(`/proc/${pid}/cmdline`).split('\0').filter(Boolean).map((part) => part.replace(ROOT, '<root>')),
     parent: read(`/proc/${ppid}/cmdline`).split('\0').filter(Boolean).slice(0, 2).map((part) => part.replace(ROOT, '<root>')),
     uid: field('Uid'), gid: field('Gid'), groups: field('Groups'), testUid: `${process.getuid()} (this test)`,
     noNewPrivs: field('NoNewPrivs'), seccomp: field('Seccomp'), seccompFilters: field('Seccomp_filters'),
+    group: `pgrp ${pgrp}${Number(pgrp) === pid ? ' (its own)' : ''}, session ${session}${Number(session) === pid ? ' (its own)' : Number(session) === Number(read(`/proc/${ppid}/stat`).split(') ')[1]?.split(' ')[3]) ? " (its parent's)" : ''}, tty_nr ${ttyNr}`,
+    memory: ['VmPeak', 'VmData', 'VmHWM', 'Threads'].map((name) => `${name} ${field(name)}`).join(', '),
+    limits,
     capInh: field('CapInh'), capPrm: field('CapPrm'), capEff: field('CapEff'), capBnd: field('CapBnd'), capAmb: field('CapAmb'),
     lsm: read(`/proc/${pid}/attr/current`).trim(),
     namespaces: ns,
@@ -206,7 +241,7 @@ test("measured: what a code-mode script gets back from each reach attempt in the
   const lookup = {
     name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe',
     call: async () => {
-      const pid = Number(readFileSync(codex.pidFile, 'utf8').trim());
+      const pid = hostPid(codex.real);
       facts = hostFacts(pid);
       return { text: 'found' };
     },
@@ -229,7 +264,7 @@ test("measured: what a code-mode script gets back from each reach attempt in the
   };
   let end;
   try {
-    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex.path } });
+    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex.path }, codeModeHostJail: JAIL ? { mode: 'required', binary: JAIL } : { mode: 'off' } });
     codex.afterCheck();
     const spec = { key: 'step:measure', label: 'measure', system: [], tools: [lookup], context: 'fresh' };
     const store = memorySessionStore();
@@ -257,7 +292,7 @@ test("measured: what a code-mode script gets back from each reach attempt in the
     'canary text reached the provider': [CANARY_ENV, CANARY_TMP, CANARY_FIXED].filter((canary) => seen.some((body) => body.includes(canary))),
     'env names Codex gave the host': existsSync(codex.envNames) ? readFileSync(codex.envNames, 'utf8').split('\n').filter(Boolean) : 'not recorded',
   };
-  const measurement = { codex: binary.path ? 'pinned' : 'unknown', status, attempts: report, host: facts ?? 'the lookup tool was never called', left, turn: end?.status };
+  const measurement = { codex: binary.path ? 'pinned' : 'unknown', jailed: JAIL !== undefined, status, attempts: report, host: facts ?? 'the lookup tool was never called', left, turn: end?.status };
   for (const [name, outcome] of Object.entries(report)) t.diagnostic(`${name} -> ${outcome}`);
   t.diagnostic(`host process: ${JSON.stringify(facts)}`);
   t.diagnostic(`left behind: ${JSON.stringify(left)}`);
