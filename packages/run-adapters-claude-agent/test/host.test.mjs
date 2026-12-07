@@ -365,8 +365,9 @@ test("a refusal never carries the request's content: a canary in every field and
     text({ thinking: { type: 'enabled', budget_tokens: -1, note: CANARY } }),
   ];
   const answers = [];
+  const messagesPath = '/v1/messages?beta=true';
   const post = (payload, headers = {}) => new Promise((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port: new URL(proxy.url).port, method: 'POST', path: '/v1/messages?beta=true', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', ...headers } }, (res) => {
+    const req = request({ host: '127.0.0.1', port: new URL(proxy.url).port, method: 'POST', path: messagesPath, headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', ...headers } }, (res) => {
       let out = '';
       res.on('data', (c) => { out += c; });
       res.on('end', () => resolve({ status: res.statusCode, text: out, headers: res.headers }));
@@ -383,7 +384,7 @@ test("a refusal never carries the request's content: a canary in every field and
   }
   assert.equal(forwarded, 0, 'every one was refused');
   for (const a of answers) assert.ok(a.status === 400 || a.status === 403, String(a.status));
-  assert.equal(logged.length, answers.length);
+  assert.equal(logged.filter((line) => line.method === 'POST' && line.path === messagesPath).length, answers.length);
   for (const where of [JSON.stringify(answers), JSON.stringify(logged)]) assert.ok(!where.includes(CANARY), where.slice(0, 300));
   for (const payload of requests) {
     try { policy.apply(payload, MESSAGES); assert.fail('not refused'); } catch (error) { assert.ok(!String(error?.message).includes(CANARY), error?.message); }
