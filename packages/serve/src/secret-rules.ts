@@ -10,7 +10,8 @@
 // named module-level constant (RULE_PATTERNS) and every run it reads is bounded, so each rule reads a text in time linear
 // in its length (secret-scrub.test.mjs walks them).
 import { heldNeedles, MIN_SECRET } from "./learn/secrets.js";
-import { cutSpans, SECRET_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
+import { cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
+import { DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
 import { argWords, commandLimit, lex, lexCount, type Misses, type Word, wordFrom, wordText } from "./shell-lex.js";
 
 export type CutKind =
@@ -370,9 +371,6 @@ export function decodedTimes(text: string, times: number): string {
 
 // ---------- shapes
 
-/** Public prefixes a format's shape may name: each a fixed literal of a published format, never read from the value. */
-const PREFIXES = ["pypi-AgEIcHlwaS5vcmc", "github_pat_", "-----BEGIN", "AGE-SECRET-KEY-", "dop_v1_", "doo_v1_", "dor_v1_", "sk-ant-", "sk-proj-", "glpat-", "whsec_", "ar_key_", "xoxb-", "xoxp-", "xoxa-", "xoxo-", "xoxs-", "xoxr-", "xoxe-", "xapp-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "hf_", "sk-", "SG.", "AKIA", "ASIA", "AIza", "eyJ"];
-
 const NOT_DIGIT = /[^0-9]/;
 const NOT_HEX = /[^0-9a-f]/i;
 const NOT_ALNUM = /[^A-Za-z0-9]/;
@@ -385,7 +383,7 @@ const classOf = (value: string): string =>
 export function shapeOf(of: Pick<ScrubRule, "kind" | "shapeClass">, value: string): string {
   if (of.kind === "dump") return `lines:${lineCount(value)}[${value.length}]`;
   if (of.shapeClass) return `${of.shapeClass}[${value.length}]`;
-  const prefix = PREFIXES.find((each) => value.startsWith(each) && value.length > each.length);
+  const prefix = DISPLAY_PREFIXES.find((each) => value.startsWith(each) && value.length > each.length);
   return prefix ? `${prefix}…[${value.length}]` : `${classOf(value)}[${value.length}]`;
 }
 
@@ -511,7 +509,7 @@ export function isPlaceholder(value: string, slot: Slot = {}): boolean {
   if (ELLIPSIS.test(trimmed)) {
     const rest = trimmed.replace(ELLIPSIS, "");
     if (rest === "" || isPlaceholder(rest, { ...slot, after: "" })) return true;
-    const prefix = PREFIXES.find((each) => rest.startsWith(each)) ?? "";
+    const prefix = DISPLAY_PREFIXES.find((each) => rest.startsWith(each)) ?? "";
     return rest.length - prefix.length < SHOWN_MIN;
   }
   const whole = trimmed.replace(SENTENCE_END, "");
@@ -979,27 +977,6 @@ function flagWords(text: string, commands: Iterable<Word[]>, flag: string, equal
 
 // ---------- format: redact/match.ts SECRET_SHAPES, the PEM block whole, secretlint
 
-const SHAPE_IDS = new Map([
-  ["AWS access key id", "aws-access-key"],
-  ["Google API key", "google-api-key"],
-  ["private key block", "private-key-block"],
-  ["GitHub token", "github-token"],
-  ["sk- key", "sk-key"],
-  ["AgentRun API key", "agentrun-api-key"],
-  ["Slack token", "slack-token"],
-  ["JWT", "jwt"],
-  ["webhook signing secret", "webhook-secret"],
-  ["URL with a password", "url-password"],
-  ["bearer token", "bearer-token"],
-  ["URL parameter named like a credential", "url-credential"],
-]);
-/** The shapes found by what stands beside the value, not by the value itself: a URL's `user:` before its `@`, a
- *  parameter's name, the `Bearer` scheme. Every other shape names its own format (a prefix, a checksum). */
-const SHAPE_LABELS: ReadonlySet<string> = new Set(["url-password", "url-credential", "bearer-token"]);
-const SLUG_OFF = /[^a-z0-9]{1,64}/g;
-const SLUG_ENDS = /^-|-$/g;
-const slug = (name: string) => name.toLowerCase().replace(SLUG_OFF, "-").replace(SLUG_ENDS, "");
-
 /** A PEM block's end, and the characters a block holds between its header and its end (base64, its own headers, line
  *  breaks as written or as a JSON string escapes them). */
 const PEM_END = /-----END[ A-Z0-9]{0,40}PRIVATE KEY[ A-Z0-9]{0,40}-----/g;
@@ -1288,18 +1265,19 @@ function nestedBlanked(text: string, source: string | undefined): string {
   return out;
 }
 
-/** SECRET_SHAPES by kind, in their order: a kind two shapes find (GitHub's classic and fine-grained tokens) is one rule. */
-const SHAPE_KINDS: readonly (readonly [string, readonly Shape[]])[] = [
-  ...SECRET_SHAPES.reduce((kinds, shape) => kinds.set(shape.kind, [...(kinds.get(shape.kind) ?? []), shape]), new Map<string, Shape[]>()),
-];
+/** The scrubber groups variants of a format under its first row's cut rule. */
+const SHAPES_BY_RULE = new Map<string, { kind: "label" | "format"; shapes: Shape[] }>();
+for (const { id, cut, shape } of FORMAT_SHAPES) {
+  const group = SHAPES_BY_RULE.get(id);
+  if (group) group.shapes.push(shape);
+  else SHAPES_BY_RULE.set(id, { kind: cut, shapes: [shape] });
+}
 
 /** Every match of one kind's shapes in `text`, each on its own, in order. */
 const kindSpans = (text: string, shapes: readonly Shape[]): Span[] =>
   shapes.length === 1 ? shapeSpans(text, shapes[0]!) : shapes.flatMap((shape) => shapeSpans(text, shape)).sort((a, b) => a[0] - b[0]);
 
-const SHAPE_RULES: readonly ScrubRule[] = SHAPE_KINDS.map(([name, shapes]) => {
-  const id = SHAPE_IDS.get(name) ?? slug(name);
-  const kind: CutKind = SHAPE_LABELS.has(id) ? "label" : "format";
+const SHAPE_RULES: readonly ScrubRule[] = [...SHAPES_BY_RULE].map(([id, { kind, shapes }]) => {
   if (id === "private-key-block") return rule(id, kind, (text, ctx) => pemBlocks(text, kindSpans(text, shapes), linesOfContext(text, ctx)));
   if (id === "url-password") {
     return rule(id, kind, async (text, ctx) => [
@@ -1319,22 +1297,8 @@ const SHAPE_RULES: readonly ScrubRule[] = SHAPE_KINDS.map(([name, shapes]) => {
   return rule(id, kind, (text) => kindSpans(text, shapes).map(([start, end]) => ({ start, end, ...(quoted ? { quoted } : {}) })));
 });
 
-/** Vendor keys with a public prefix the learning guard's SECRET_SHAPES do not hold (ruling L), the scrubber's alone: each a
- *  format, bounded like X's prefixes (a prefix holding `_`, `-` or `.` sits only inside a base64url run). Hugging
- *  Face `hf_`, DigitalOcean `dop_v1_`/`doo_v1_`/`dor_v1_` (64 hex), PyPI's `pypi-` macaroon (its fixed
- *  `AgEIcHlwaS5vcmc` header: "pypi.org"), SendGrid `SG.<22>.<43>`. */
-const HF_TOKEN = /hf_[A-Za-z0-9]{30,64}/g;
-const DIGITALOCEAN_TOKEN = /do[opr]_v1_[a-f0-9]{64}/g;
-const PYPI_TOKEN = /pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{32,4096}/g;
-const SENDGRID_KEY = /SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g;
-const VENDOR_RULES: readonly ScrubRule[] = (
-  [
-    ["huggingface-token", HF_TOKEN],
-    ["digitalocean-token", DIGITALOCEAN_TOKEN],
-    ["pypi-token", PYPI_TOKEN],
-    ["sendgrid-key", SENDGRID_KEY],
-  ] as const
-).map(([id, pattern]) =>
+/** The share-only formats are read inside the same bounded base64url runs as before. */
+const VENDOR_RULES: readonly ScrubRule[] = SHARE_FORMATS.map(({ id, pattern }) =>
   rule(id, "format", (text, ctx) => {
     const read = nestedBlanked(text, ctx?.source);
     return [...read.matchAll(pattern)].flatMap((m) => (opensKey(read, m.index, URL_SAFE_RUN) ? [{ start: m.index, end: keyEnd(read, m.index, m.index + m[0].length, URL_SAFE_RUN) }] : []));
@@ -3032,8 +2996,8 @@ export const SCRUB_RULES: readonly ScrubRule[] = Object.freeze([
  *  and fails on an unbounded quantifier outside its allowlist, and fails on a module-level pattern missing here. */
 export const RULE_PATTERNS: Readonly<Record<string, RegExp>> = Object.freeze({
   ESCAPE, CONTROLS, DRIVE_PATH, QUOTED_DRIVE_PATH, DOT_PATH, NOT_DIGIT, NOT_HEX, NOT_ALNUM, NOT_BASE64, PLACEHOLDER, ELLIPSIS, TYPE_WORD, GENERIC, PASCAL_TYPE, METAVAR, NAME_PARTS, LEADING_DASHES,
-  CODE_CALL, IDENT_CHAIN, MEMBER_CHAIN, CODE_CASE, CAMEL_OR_SNAKE, CALL_AFTER, LITERAL_START, YAML_NODE, ELIDED_AFTER, REFERENCE, ELIDED, TRAILING_PUNCTUATION, SENTENCE_END, BARE_START, EDGE_BLANK, EDGE_TOKEN_PUNCT, SLUG_OFF, SLUG_ENDS, PEM_END, PEM_BEGIN, PEM_OFF, PEM_TAIL, PEM_BODY_LINE, PEM_LAST_LINE, PEM_END_LINE, LEAD_TOKEN, DIGIT_START, BASE64_CHAR, BACKSLASH_RUN, BARE_STOP, URL_USERINFO, NAME_KEY_OFF, IDENTIFIER, ENDS_ENTRY, ENTRY_END_AFTER, TYPE_SUFFIX, TYPE_AFTER, LOCAL_LEAD, LOCAL_END, NESTED_ESCAPE, COOKIE_SPLIT, LINT_URL, CAMEL_HUMP, NAME_SEPARATORS, DIGITS_ONLY,
-  UPPER_NAME, LEAD_AT_START, LINE_PREFIX, LINE_REST, CODE_KEYWORD, CODE_EXPRESSION, OPENERS, CLOSERS, INI_HEADER, INI_LINE, NPMRC_AUTH, NPM_COMMAND, NPM_SET_SCAN, NPM_SET_AUTH, NPM_AUTH_KEY, ESCAPED_QUOTE_BEFORE, ESCAPED_QUOTE_AFTER, DOTTED_KEY_BEFORE, CODE_END, MEMBER_OBJECT_BEFORE, CODE_ROOT_BEFORE, STATEMENT_END_AFTER, REFERENCE_START, ENV_ASSIGN, HF_TOKEN, DIGITALOCEAN_TOKEN, PYPI_TOKEN, SENDGRID_KEY, ASSIGN, ASSIGN_SPACED, ASSIGN_COLON, SSHPASS, MYSQL_COMMAND, PASSWORD_FLAG, LOGIN_COMMAND,
+  CODE_CALL, IDENT_CHAIN, MEMBER_CHAIN, CODE_CASE, CAMEL_OR_SNAKE, CALL_AFTER, LITERAL_START, YAML_NODE, ELIDED_AFTER, REFERENCE, ELIDED, TRAILING_PUNCTUATION, SENTENCE_END, BARE_START, EDGE_BLANK, EDGE_TOKEN_PUNCT, PEM_END, PEM_BEGIN, PEM_OFF, PEM_TAIL, PEM_BODY_LINE, PEM_LAST_LINE, PEM_END_LINE, LEAD_TOKEN, DIGIT_START, BASE64_CHAR, BACKSLASH_RUN, BARE_STOP, URL_USERINFO, NAME_KEY_OFF, IDENTIFIER, ENDS_ENTRY, ENTRY_END_AFTER, TYPE_SUFFIX, TYPE_AFTER, LOCAL_LEAD, LOCAL_END, NESTED_ESCAPE, COOKIE_SPLIT, LINT_URL, CAMEL_HUMP, NAME_SEPARATORS, DIGITS_ONLY,
+  UPPER_NAME, LEAD_AT_START, LINE_PREFIX, LINE_REST, CODE_KEYWORD, CODE_EXPRESSION, OPENERS, CLOSERS, INI_HEADER, INI_LINE, NPMRC_AUTH, NPM_COMMAND, NPM_SET_SCAN, NPM_SET_AUTH, NPM_AUTH_KEY, ESCAPED_QUOTE_BEFORE, ESCAPED_QUOTE_AFTER, DOTTED_KEY_BEFORE, CODE_END, MEMBER_OBJECT_BEFORE, CODE_ROOT_BEFORE, STATEMENT_END_AFTER, REFERENCE_START, ENV_ASSIGN, ...Object.fromEntries(SHARE_FORMATS.map(({ patternName, pattern }) => [patternName, pattern])), ASSIGN, ASSIGN_SPACED, ASSIGN_COLON, SSHPASS, MYSQL_COMMAND, PASSWORD_FLAG, LOGIN_COMMAND,
   REDIS_COMMAND, LOGIN_SCAN, LOGIN_P, REDIS_SCAN, REDIS_A, MYSQL_SCAN, MYSQL_P, OPENSSL_PASS, NETRC, AUTH_HEADER, TOKEN_RUN, CODE_KEY_BEFORE, URL_SAFE_RUN, BASE64_RUN_BEFORE, BASE64_RUN_AFTER, LETTER_OR_DIGIT, ENV_NAME_RUN, BASE64_CHARS, COOKIE_HEADER, COOKIE_PAIR, CURL_COMMAND, CURL_SCAN, CURL_USER, GLUED_STOP, NUMBERED, JSON_FIELD_OPEN, PROMPT_LINE,
   ENV_LINE, ENV_COMMAND, PRINTENV_NAMES, ECHO_VARIABLE, COMMAND_QUOTES, COMMAND_SPLIT, COMMAND_BLANKS, REDIRECT_WORD, REDIRECT_ALONE, WORD_REDIRECT, ENV_TOKEN_BREAK, DOT_ENV_FILE, MEMBER_BREAK, ENV_WORD, VARIABLE_WORD, XTRACE_FLAG, HERE_INPUT, PRINT_FLAG, PS_ENV_OPTION, HEROKU_CONFIG, PROMPT_HEAD, FLAT_PROMPT, FLAT_WORD, NAME_RUN, READ_COMMAND, READ_TOOL, PATH_SEPARATOR, ENV_FILE_NAME, ENV_TEMPLATE, SSH_FILE,
   CREDENTIAL_FILE, FILE_VARIABLE, ENV_FILE_LINE, KEY_LINE, SSH_CONFIG, COMMENT_LINE, PEM_LINE, BASE64_LINE, PEM_HEADER_LINE, HOME_UNIX, HOME_WINDOWS, SEGMENT_AFTER,
