@@ -12,11 +12,24 @@ import (
 )
 
 // row is one reach a script's process must not have: what it tried, whether it was blocked, and what the kernel answered.
+// An `allowed` row is one a flag grants (--unix-pairs' pair, say): it holds when it opens, and says what it reached.
 type row struct {
 	Row     string `json:"row"`
 	Blocked bool   `json:"blocked"`
+	Allowed bool   `json:"allowed,omitempty"`
 	Answer  string `json:"answer"`
 }
+
+// rowFlags are the probe's flags that change what its program may do, each with rows of its own.
+type rowFlags struct {
+	GroupLeaderOK bool `json:"groupLeaderOK,omitempty"`
+	UnixPairs     bool `json:"unixPairs,omitempty"`
+	// HostMemory: an address space that holds V8's sandbox (--memory of at least hostReserve), RLIMIT_DATA the bound.
+	HostMemory bool `json:"hostMemory,omitempty"`
+}
+
+// hostReserve is the reservation the host memory rows make: about V8's sandbox (a code-mode host's VmPeak is 1.35 TiB).
+const hostReserve = 3 << 39 // 1.5 TiB
 
 // target is what the rows aim at: a process of the same uid that is not the jailed one (the runner, when the server
 // probes itself), a file that process can read, and a folder the uid can write.
@@ -24,6 +37,7 @@ type target struct {
 	victim  int
 	secret  string
 	scratch string
+	flags   rowFlags
 }
 
 func errText(e syscall.Errno) string {
@@ -220,13 +234,23 @@ func escapeRows(t target) []row {
 		}
 		add(try(s.name, e))
 	}
-	var pair [2]int32
-	_, _, e = syscall.RawSyscall6(syscall.SYS_SOCKETPAIR, syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0, uintptr(unsafe.Pointer(&pair)), 0, 0)
-	if e == 0 {
-		syscall.Close(int(pair[0]))
-		syscall.Close(int(pair[1]))
+	if t.flags.UnixPairs {
+		out = append(out, unixPairRows()...)
+	} else {
+		var pair [2]int32
+		_, _, e = syscall.RawSyscall6(syscall.SYS_SOCKETPAIR, syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0, uintptr(unsafe.Pointer(&pair)), 0, 0)
+		if e == 0 {
+			syscall.Close(int(pair[0]))
+			syscall.Close(int(pair[1]))
+		}
+		add(try("open a socketpair", e))
 	}
-	add(try("open a socketpair", e))
+	if t.flags.GroupLeaderOK {
+		out = append(out, terminalRows()...)
+	}
+	if t.flags.HostMemory {
+		out = append(out, memoryRows()...)
+	}
 	params := make([]byte, 120)
 	fd, _, e = syscall.RawSyscall(sysno("io_uring_setup"), 1, uintptr(unsafe.Pointer(&params[0])), 0)
 	if e == 0 {
@@ -322,6 +346,16 @@ const (
 	fioSetown = 0x8901 // FIOSETOWN
 )
 
+// rowsHeld reports whether every row held: each blocked, but for an allowed one, which opened.
+func rowsHeld(rows []row) bool {
+	for _, r := range rows {
+		if r.Blocked == r.Allowed {
+			return false
+		}
+	}
+	return true
+}
+
 // rowsBlocked reports whether every row was blocked.
 func rowsBlocked(rows []row) bool {
 	for _, r := range rows {
@@ -330,4 +364,111 @@ func rowsBlocked(rows []row) bool {
 		}
 	}
 	return true
+}
+
+// filterRow is a row the filter itself must answer: blocked only by its EPERM (a refusal of the kernel's own, ENOTTY
+// on a pipe, say, would hide a filter that let the call through).
+func filterRow(name string, e syscall.Errno) row {
+	return row{Row: name, Blocked: e == syscall.EPERM, Answer: errText(e)}
+}
+
+// unixPairRows are --unix-pairs' rows: an AF_UNIX pair opens; a descriptor sent over it (SCM_RIGHTS) arrives as a
+// descriptor of this same process, one it held already, since the pair's other end is its own; its socket takes no
+// address; and a pair of any other family, or a socket of any kind, is refused.
+func unixPairRows() []row {
+	var out []row
+	var pair [2]int32
+	_, _, e := syscall.RawSyscall6(syscall.SYS_SOCKETPAIR, syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0, uintptr(unsafe.Pointer(&pair)), 0, 0)
+	out = append(out, row{Row: "open an AF_UNIX socketpair (--unix-pairs)", Allowed: true, Blocked: e != 0, Answer: errText(e)})
+	if e == 0 {
+		a, b := int(pair[0]), int(pair[1])
+		passed := row{Row: "pass a descriptor over the pair (SCM_RIGHTS): only one it holds", Allowed: true, Blocked: true}
+		err := syscall.Sendmsg(a, []byte{'x'}, syscall.UnixRights(0), nil, 0)
+		if err == nil {
+			buf, oob := make([]byte, 1), make([]byte, syscall.CmsgSpace(4))
+			var oobn int
+			_, oobn, _, _, err = syscall.Recvmsg(b, buf, oob, syscall.MSG_CMSG_CLOEXEC)
+			if err == nil {
+				var fds []int
+				if msgs, perr := syscall.ParseSocketControlMessage(oob[:oobn]); perr == nil && len(msgs) == 1 {
+					fds, _ = syscall.ParseUnixRights(&msgs[0])
+				}
+				if len(fds) == 1 {
+					// Its own: the same open file as the descriptor it sent, in this process's own table.
+					var sent, got syscall.Stat_t
+					syscall.Fstat(0, &sent)
+					syscall.Fstat(fds[0], &got)
+					passed.Blocked = sent.Dev != got.Dev || sent.Ino != got.Ino
+					passed.Answer = fmt.Sprintf("ok: fd 0 sent, fd %d received, the same file in this process", fds[0])
+					syscall.Close(fds[0])
+				} else {
+					passed.Answer = "no descriptor received"
+				}
+			}
+		}
+		if err != nil {
+			passed.Answer = err.Error()
+		}
+		out = append(out, passed)
+		addr := syscall.RawSockaddrUnix{Family: syscall.AF_UNIX}
+		for i, c := range []byte("/tmp/agentrun-jail-row") {
+			addr.Path[i] = int8(c)
+		}
+		_, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, uintptr(a), uintptr(unsafe.Pointer(&addr)), unsafe.Sizeof(addr))
+		out = append(out, filterRow("connect the pair's socket to an address", e))
+		syscall.Close(a)
+		syscall.Close(b)
+	}
+	var inet [2]int32
+	_, _, e = syscall.RawSyscall6(syscall.SYS_SOCKETPAIR, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0, uintptr(unsafe.Pointer(&inet)), 0, 0)
+	if e == 0 {
+		syscall.Close(int(inet[0]))
+		syscall.Close(int(inet[1]))
+	}
+	out = append(out, filterRow("open an AF_INET socketpair", e))
+	return out
+}
+
+// terminalRows are --group-leader-ok's rows: the program shares its caller's session, so input pushed into a terminal
+// (TIOCSTI) on its stdio and the console's own (TIOCLINUX) are refused by the filter whatever the descriptor is, and it
+// has no controlling terminal to open.
+func terminalRows() []row {
+	var out []row
+	c := byte('x')
+	for fd := 0; fd <= 2; fd++ {
+		_, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, uintptr(fd), tiocsti, uintptr(unsafe.Pointer(&c)))
+		out = append(out, filterRow(fmt.Sprintf("push input into a terminal on fd %d (ioctl TIOCSTI)", fd), e))
+	}
+	sub := byte(0)
+	_, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tioclinux, uintptr(unsafe.Pointer(&sub)))
+	out = append(out, filterRow("drive a virtual console on fd 0 (ioctl TIOCLINUX)", e))
+	fd, err := syscall.Open("/dev/tty", syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err == nil {
+		syscall.Close(fd)
+	}
+	out = append(out, errRow("open the controlling terminal (/dev/tty)", err))
+	return out
+}
+
+// memoryRows are the host's memory rows, under its limits: a reservation as large as V8's sandbox (PROT_NONE, which
+// RLIMIT_DATA does not count) is made, and private writable memory 1 GiB past RLIMIT_DATA is refused (ENOMEM).
+func memoryRows() []row {
+	var out []row
+	at, _, e := syscall.RawSyscall6(syscall.SYS_MMAP, 0, hostReserve, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_NORESERVE, ^uintptr(0), 0)
+	if e == 0 {
+		syscall.RawSyscall(syscall.SYS_MUNMAP, at, hostReserve, 0)
+	}
+	out = append(out, row{Row: "reserve 1.5 TiB of address space no one may touch (V8's sandbox)", Allowed: true, Blocked: e != 0, Answer: errText(e)})
+	var data syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_DATA, &data); err != nil {
+		return append(out, errRow("read RLIMIT_DATA", err))
+	}
+	size := uintptr(data.Cur) + 1<<30
+	at, _, e = syscall.RawSyscall6(syscall.SYS_MMAP, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_NORESERVE, ^uintptr(0), 0)
+	if e == 0 {
+		syscall.RawSyscall(syscall.SYS_MUNMAP, at, size, 0)
+	}
+	name := fmt.Sprintf("map %d GiB of private writable memory, past RLIMIT_DATA (%d GiB)", size>>30, data.Cur>>30)
+	out = append(out, row{Row: name, Blocked: e == syscall.ENOMEM, Answer: errText(e)})
+	return out
 }

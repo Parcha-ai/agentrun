@@ -1081,7 +1081,7 @@ const (
 // That is the pane's one terminal (onlyItsTerminal): a pty master anywhere, or any other terminal among its stdio and
 // kept descriptors, refuses the pane.
 func paneSession(keep []int) (string, error) {
-	said, err := newSession()
+	said, err := newSession(false)
 	if err != nil {
 		return "", err
 	}

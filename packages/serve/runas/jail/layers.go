@@ -24,13 +24,20 @@ type policy struct {
 	data    uint64 // RLIMIT_DATA in bytes
 	files   uint64 // RLIMIT_NOFILE
 	threads uint64 // RLIMIT_NPROC's headroom over the tasks the uid runs when the jail starts
+	// groupLeaderOK (--group-leader-ok): a program its caller started as a process-group leader of its own runs in its
+	// caller's session, with no controlling terminal; its filter refuses typing into a terminal (filterOpts.noTTYInput).
+	groupLeaderOK bool
+	// unixPairs (--unix-pairs): its filter lets socketpair make an AF_UNIX pair (filterOpts.unixPairs).
+	unixPairs bool
 }
 
 // The most each limit may be: a limit far above any script's need is no limit (and RLIMIT_CPU's seconds overflow the
 // kernel's timer arithmetic long before 2^64).
 const (
-	maxCPU     = 86400
-	maxMemory  = 64 << 30
+	maxCPU = 86400
+	// Address space: a code-mode host's V8 reserves about 1.35 TiB it never touches (its sandbox), and RLIMIT_DATA
+	// bounds what it writes. The default stays defaultMemory.
+	maxMemory  = 2 << 40
 	maxData    = 64 << 30
 	maxFiles   = 1 << 16
 	maxThreads = 1 << 16
@@ -66,12 +73,14 @@ func confine(p policy) ([]layer, error) {
 		// First: CAP_SYS_RESOURCE or CAP_SYS_ADMIN would exempt the count below from RLIMIT_NPROC.
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
-		{"session", newSession},
+		{"session", func() (string, error) { return newSession(p.groupLeaderOK) }},
 		{"descriptors", closeAbove2},
 		{"limits", func() (string, error) { return setLimits(p) }},
 		{"no_new_privs", noNewPrivs},
 		{"landlock", func() (string, error) { return landlock(p.reads) }},
-		{"seccomp", func() (string, error) { return seccomp() }},
+		{"seccomp", func() (string, error) {
+			return seccomp(filterOpts{unixPairs: p.unixPairs, noTTYInput: p.groupLeaderOK})
+		}},
 	}
 	for _, s := range steps {
 		if err := step(s.name, s.run); err != nil {
@@ -345,14 +354,49 @@ func prlimit(set, old *rlimit) syscall.Errno {
 }
 
 // newSession makes the child a session and process-group leader, so its caller ends it and anything it left by
-// killing the group. A child its caller already started in a session of its own (detached) is one.
-func newSession() (string, error) {
-	if _, err := syscall.Setsid(); err != nil {
-		if sid, _, e := syscall.RawSyscall(syscall.SYS_GETSID, 0, 0, 0); e != 0 || int(sid) != os.Getpid() {
-			return "", err
-		}
+// killing the group. A child its caller already started in a session of its own (detached) is one. With
+// `groupLeaderOK`, a child its caller started as a process-group leader of its own (where setsid answers EPERM) stays
+// that group's leader in its caller's session, the kill of its group as sure: it runs only with no controlling
+// terminal, which a program in a session with one could reach (and its filter refuses typing into a terminal).
+func newSession(groupLeaderOK bool) (string, error) {
+	pid := os.Getpid()
+	_, err := syscall.Setsid()
+	if err == nil {
+		return "session and group " + strconv.Itoa(pid), nil
 	}
-	return "session and group " + strconv.Itoa(os.Getpid()), nil
+	if sid, _, e := syscall.RawSyscall(syscall.SYS_GETSID, 0, 0, 0); e == 0 && int(sid) == pid {
+		return "session and group " + strconv.Itoa(pid), nil
+	}
+	if pgid, _, e := syscall.RawSyscall(syscall.SYS_GETPGID, 0, 0, 0); !groupLeaderOK || e != 0 || int(pgid) != pid {
+		return "", err
+	}
+	tty, terr := controllingTerminal()
+	if terr != nil {
+		return "", terr
+	}
+	if tty != 0 {
+		return "", fmt.Errorf("it has a controlling terminal (tty_nr %d), and it would share its caller's session", tty)
+	}
+	return "group " + strconv.Itoa(pid) + ": a group leader in its caller's session, with no controlling terminal", nil
+}
+
+// controllingTerminal is this process's controlling terminal's device number (/proc/self/stat's tty_nr), 0 for none.
+func controllingTerminal() (uint64, error) {
+	b, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		return 0, fmt.Errorf("its controlling terminal can't be read: %w", err)
+	}
+	// pid (comm) state ppid pgrp session tty_nr ...: comm may hold spaces and parentheses, so from its last ')'.
+	end := bytes.LastIndexByte(b, ')')
+	fields := strings.Fields(string(b[end+1:]))
+	if end < 0 || len(fields) < 5 {
+		return 0, fmt.Errorf("its controlling terminal can't be read: /proc/self/stat is %q", b)
+	}
+	tty, err := strconv.ParseInt(fields[4], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("its controlling terminal can't be read: tty_nr %q", fields[4])
+	}
+	return uint64(tty), nil
 }
 
 // closeAbove2 marks every descriptor above stdio close-on-exec: the run's keys (fd 3) and channel (fd 4) never reach
@@ -581,9 +625,9 @@ func landlock(reads []string) (string, error) {
 	return fmt.Sprintf("ABI %d, read and execute beneath %d paths", abi, len(reads)), nil
 }
 
-// seccomp loads the filter for this process: its pid is the one the program keeps after the exec.
-func seccomp() (string, error) {
-	ins, err := program(native, uint32(os.Getpid()))
+// seccomp loads the filter for this process, with what `o` changes: its pid is the one the program keeps after the exec.
+func seccomp(o filterOpts) (string, error) {
+	ins, err := programWith(native, uint32(os.Getpid()), o)
 	if err != nil {
 		return "", err
 	}
