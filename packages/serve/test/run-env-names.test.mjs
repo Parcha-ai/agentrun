@@ -18,6 +18,9 @@ const RUN_ENV = await import("../dist/runner/run-env.js");
 const { forRun, PACKAGE_SETTINGS, RUN_ENV_NAMES } = RUN_ENV;
 const { SECRET_NAMES } = await import("../dist/secrets.js");
 const { keyShaped } = await import("../dist/secret-name.js");
+const { TIER_ENV } = await import("../dist/model.js");
+const { HARNESS_MODEL_ENV } = await import("../dist/harness.js");
+const { BROWSER_PRICES, priceEnvOf } = await import("../dist/browser-cost.js");
 
 const PACKAGES = fileURLToPath(new URL("../../", import.meta.url));
 const ENTRIES = ["serve/src/runner/run-child.ts", "serve/src/secrets.ts"];
@@ -129,6 +132,13 @@ function readNames(files) {
   return where;
 }
 const READ = readNames(REACH.files);
+const COMPUTED_READS = [
+  ["serve/src/model.ts", [...Object.values(TIER_ENV), ...Object.values(HARNESS_MODEL_ENV)].flatMap((name) => [name, `${name}_PRICE`])],
+  ["serve/src/browser-cost.ts", Object.keys(BROWSER_PRICES).map(priceEnvOf)],
+];
+for (const [file, names] of COMPUTED_READS) {
+  for (const name of names) READ.set(name, [...(READ.get(name) ?? []), file]);
+}
 
 /** Variables the code a run's process loads reads by name that no run's process is started with, each with why. */
 const NOT_FOR_RUN = {

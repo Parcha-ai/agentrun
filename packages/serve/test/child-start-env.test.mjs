@@ -39,7 +39,6 @@ function sources() {
 const ENV_BUILDERS = {
   helperEnv: [["serve/src/helper-env.ts"], "PATH, the locale and TMPDIR"],
   openerEnv: [["serve/src/helper-env.ts"], "what open and xdg-open, and the browser they start, read"],
-  pickEnv: [["serve/src/helper-env.ts"], "the names its caller lists"],
   npmEnv: [["serve/src/harness-install.ts"], "what npm reads and npm's own settings, less any secret's name"],
   childEnv: [["run-adapters-acp/src/host/child.ts", "run-adapters-claude-agent/src/host/machine.ts", "run-adapters-codex/src/host/machine.ts", "serve/src/harness-opencode/host/server.ts", "computer/src/child-env.ts", "serve/src/runner/run-child-host.ts"], "a harness host's INHERITED_ENV and what its caller names; the computer's, the names it is given; a run's, run-env.ts' list"],
   dockerEnv: [["computer/src/child-env.ts"], "DOCKER_ENV_NAMES"],
@@ -59,18 +58,22 @@ const PACKAGE_DIRS = new Map(readdirSync(PACKAGES).flatMap((dir) => {
 /** Whether `call` calls a builder of ENV_BUILDERS where one of its files defines it: `source` (file `file`) is one, or it
  *  imports the name from one, or from the package one is in. */
 function builds(file, source, call) {
-  const name = calleeName(call.expression);
-  const [files] = ENV_BUILDERS[name] ?? [];
-  if (!files) return false;
+  const target = unwrap(call.expression);
+  if (!ts.isIdentifier(target)) return false;
   for (const statement of source.statements) {
-    if (!ts.isImportDeclaration(statement) || !statement.importClause?.namedBindings || !ts.isNamedImports(statement.importClause.namedBindings)) continue;
-    if (!statement.importClause.namedBindings.elements.some((element) => element.name.text === name)) continue;
+    if (!ts.isImportDeclaration(statement)) continue;
+    const clause = statement.importClause;
+    if (!clause?.namedBindings || clause.isTypeOnly || !ts.isNamedImports(clause.namedBindings)) continue;
+    const binding = clause.namedBindings.elements.find((element) => !element.isTypeOnly && element.name.text === target.text);
+    if (!binding) continue;
+    const [files] = ENV_BUILDERS[(binding.propertyName ?? binding.name).text] ?? [];
+    if (!files) return false;
     const spec = statement.moduleSpecifier.text;
     if (spec.startsWith(".")) return files.some((one) => one.replace(/\.ts$/, "") === join(dirname(file), spec).replace(/\.js$/, ""));
     const pkg = PACKAGE_DIRS.get(/^(@[^/]+\/[^/]+|[^/]+)/.exec(spec)?.[1]);
     return files.some((one) => one.startsWith(`${pkg}/`));
   }
-  return files.includes(file);
+  return ENV_BUILDERS[target.text]?.[0].includes(file) ?? false;
 }
 
 /** The starts whose `env` the lint can't resolve, by file, each with why. Only shrinks. */
@@ -125,7 +128,9 @@ function constsOf(source, name, at) {
     for (const statement of statements) {
       if (!ts.isVariableStatement(statement)) continue;
       for (const declaration of statement.declarationList.declarations) {
-        if (ts.isIdentifier(declaration.name) && declaration.name.text === name) return declaration.initializer ? [declaration.initializer] : undefined;
+        if (ts.isIdentifier(declaration.name) && declaration.name.text === name) {
+          return declaration.initializer && (declaration.parent.flags & ts.NodeFlags.Const) ? [declaration.initializer] : undefined;
+        }
         if (!ts.isIdentifier(declaration.name) && declaration.name.getText(source).split(/[^\w$]+/).includes(name)) return undefined;
       }
     }
@@ -152,18 +157,20 @@ function envProblem(file, source, expr, depth = 0) {
   if (held) {
     if (held === "undefined") return "env: undefined, which inherits";
     const inits = constsOf(source, held, node);
-    if (!inits) return `env ${held}, a parameter or a variable with no value here`;
+    if (!inits) return `env ${held}, no fixed value here`;
     for (const init of inits) { const why = envProblem(file, source, init, depth + 1); if (why) return why; }
     return undefined;
   }
   return `env ${node.getText(source).slice(0, 40)}`;
 }
 
+const namesEnv = (property) => property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === "env";
+
 /** Why a spread in a start's options may carry an `env`: undefined where it is objects written out with none. */
-function spreadProblem(source, expr) {
+function spreadProblem(expr) {
   const node = unwrap(expr);
-  if (node && ts.isConditionalExpression(node)) return spreadProblem(source, node.whenTrue) ?? spreadProblem(source, node.whenFalse);
-  if (node && ts.isObjectLiteralExpression(node) && node.properties.every((property) => !ts.isSpreadAssignment(property) && property.name && !ts.isComputedPropertyName(property.name) && property.name.getText(source) !== "env")) return undefined;
+  if (node && ts.isConditionalExpression(node)) return spreadProblem(node.whenTrue) ?? spreadProblem(node.whenFalse);
+  if (node && ts.isObjectLiteralExpression(node) && node.properties.every((property) => !ts.isSpreadAssignment(property) && property.name && !ts.isComputedPropertyName(property.name) && !namesEnv(property))) return undefined;
   return "a spread in its options that may hold env";
 }
 
@@ -180,9 +187,9 @@ function optionsProblem(file, source, expr, depth = 0) {
   if (!ts.isObjectLiteralExpression(node)) return `options ${node.getText(source).slice(0, 40)}, not written at the call`;
   let env;
   for (const property of node.properties) {
-    if (ts.isSpreadAssignment(property)) { const why = spreadProblem(source, property.expression); if (why) return why; continue; }
+    if (ts.isSpreadAssignment(property)) { const why = spreadProblem(property.expression); if (why) return why; continue; }
     if (property.name && ts.isComputedPropertyName(property.name)) return "a computed name in its options";
-    if (property.name?.getText(source) === "env") env = property;
+    if (namesEnv(property)) env = property;
   }
   if (!env) return "no env, so it inherits";
   return envProblem(file, source, ts.isShorthandPropertyAssignment(env) ? env.name : env.initializer);
@@ -321,6 +328,8 @@ test("the lint's own cases: each way to start a child with its starter's environ
   }
   const passes = {
     "a builder": `import { helperEnv } from "./helper-env.js";\nimport { execFile } from "node:child_process";\nexecFile("x", ["a"], { env: helperEnv() }, () => {});`,
+    "a trusted builder imported under another name": `import { helperEnv as picked } from "./helper-env.js";\nimport { spawn } from "node:child_process";\nspawn("x", [], { env: picked() });`,
+    "a quoted env name written directly": `import { spawn } from "node:child_process";\nspawn("x", [], { "env": { PATH: "/bin" } });`,
     "written names": `import { spawn } from "node:child_process";\nspawn("x", [], { env: { PATH: process.env.PATH, LC_ALL: "C" } });`,
     "a const of written names, shorthand": `import { helperEnv } from "./helper-env.js";\nimport { spawn } from "node:child_process";\nconst env = { PATH: "/usr/bin", ...helperEnv() };\nspawn("x", [], { env });`,
     "a promisified start with a builder": `import { helperEnv } from "./helper-env.js";\nimport { execFile } from "node:child_process";\nimport { promisify } from "node:util";\nconst run = promisify(execFile);\nawait run("x", [], { env: helperEnv() });`,
