@@ -78,6 +78,9 @@ export type PtyHostOptions = {
   /** Where the host listens: loopback unless the runner is reached on its live host (live-reach.ts). */
   readonly bind?: string;
   readonly touch?: PtyTouch;
+  /** Told each terminal's process as soon as it is spawned, before this process takes any connection from it (its pid:
+   *  the program's, or that of the wrapper that runs it). */
+  readonly spawned?: (pid: number) => void;
   readonly log?: (line: string) => void;
   /** For tests: the token (else minted), the spawn (else node-pty's), the bounds. */
   readonly token?: string;
@@ -226,6 +229,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       screen.dispose();
       throw error;
     }
+    opts.spawned?.(proc.pid);
     const id = `t${++made}-${hostId}`;
     const t: Terminal = { id, proc, screen, viewers: new Set(), size, lastUsed: Date.now(), ...(ask.resume ? { resume: ask.resume } : {}) };
     counts.spawned += 1;

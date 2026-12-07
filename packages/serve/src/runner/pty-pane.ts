@@ -12,7 +12,8 @@
 //  - the session's own MCP server of the sandbox's files (pane-mcp.ts, `sandbox`: pi's read, write and edit, and bash
 //    when the CLI's own shell is off), over the same bridge;
 //  - the run's model proxy (the kernel's startModelProxy) under the CLI's policy, which offers the model the CLI's tools
-//    that read nothing here and these servers' alone; the CLI holds its key, never a provider's;
+//    that read nothing here and these servers' alone; the CLI holds its key, never a provider's, and the proxy's peer
+//    check takes the key from each terminal's CLI alone (the jail's child, where the jail runs it);
 //  - the CLI's own setup (its home's files, its environment, the program each terminal runs: `configure`);
 //  - the terminal host, and the session handed over in the store for the server's attach route.
 // A failure at any step stops what started and throws.
@@ -34,7 +35,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
-import { PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 
 /** The session's own MCP server of the sandbox's files, as the CLI's MCP config names it: with an underscore, which no
@@ -152,7 +153,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
   const { log, tag } = opts;
   const redact = opts.redact ?? ((text: string) => text);
   const say = log && ((line: string) => log(`${tag}: ${line}`));
-  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const { peerModeOf, startModelProxy } = await import("@parcha/agentrun-kernel/host");
   const stops: (() => Promise<void>)[] = [];
   const stopAll = async () => {
     for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
@@ -203,6 +204,10 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
         redact,
         // Its run named on each line: a session's input bound lines (model proxy: input bound) are read by run.
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`${tag} run ${opts.runId} model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        // The key from the session's CLIs alone, never from another process that read it (the proxy's peer check): each
+        // terminal's CLI is admitted as it starts. Under tier A the CLI is the jail's uid, whose sockets the key admits.
+        // Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV), as every adapter's proxy.
+        peers: { mode: peerModeOf(process.env), session: opts.runId, ...(isolation.tier !== "none" && isolation.uid !== undefined ? { runUid: isolation.uid } : {}) },
       },
       key,
     );
@@ -212,6 +217,8 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     const reach = ptyReach(opts.jailed, isolation, { write: [opts.dir], connect: [portOf(proxy.url), portOf(bridge.url), portOf(files.url)] });
     const host = await startPtyHost({
       program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach),
+      // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.
+      spawned: (pid) => proxy.admitProcess(isolation.tier === "none" ? pid : jailedProcessOf(pid)),
       ...(opts.live ? { bind: opts.live.bind } : {}),
       touch: clock.attach,
       ...(log ? { log: (line: string) => log(`${tag} ${redact(line)}`) } : {}),
