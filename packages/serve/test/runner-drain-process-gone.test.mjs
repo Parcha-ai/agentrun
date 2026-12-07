@@ -92,3 +92,43 @@ test("a run's process that dies while its runner goes on still ends the run fail
   assert.match(JSON.stringify(row), /the run's process ended with its run/);
   assert.deepEqual(handedBack(events), []);
 });
+
+test("a run's process gone whose loop throws only after the drain's bound has stopped it for the shutdown (its cleanup outlasting the drain) is handed back too", { timeout: 60_000 }, async (t) => {
+  const { RunProcessGone } = await import("../dist/runner/loop-contract.js");
+  const { queue, STEADY_LEASE, stores } = await import("./runner-support.mjs");
+  const { server, runners: [store] } = await stores();
+  await queue(server, RUN);
+  const events = [];
+  const stops = [];
+  let started;
+  const begun = new Promise((resolve) => (started = resolve));
+  let die;
+  const gone = new Promise((resolve) => (die = resolve));
+  // The process host's order: the process dies, its cleanup runs, and only then does start() throw; the close's stop for
+  // the shutdown lands while the cleanup runs.
+  const createLoop = () => ({
+    async start() {
+      started();
+      await gone;
+      throw new RunProcessGone("the run's process ended with its run: it broke its channel: the channel's socket closed");
+    },
+    async command() {
+      return { taken: true };
+    },
+    async stop(reason) {
+      stops.push(reason.kind);
+    },
+  });
+  const runner = startRunner({ store, createLoop, name: "runner-a", live: false, ...STEADY_LEASE, pollMs: 25, commandPollMs: 20, drainMs: 50, onEvent: (event) => events.push(event) });
+  t.after(() => runner.close());
+  await begun;
+  const closing = runner.close();
+  await until(() => stops.includes("shutdown"), "the drain's bound stopped the loop for the shutdown");
+  die();
+  await closing;
+  const row = await server.runs.get(RUN);
+  assert.deepEqual([row.state, row.runner], ["running", null], `handed back still running: ${JSON.stringify({ state: row.state, error: row.error ?? row.summary })}`);
+  assert.deepEqual(handedBack(events), ["drain"]);
+  const attempts = await server.runAttempts.forRun(RUN);
+  assert.deepEqual(attempts.map((one) => one.cut), ["drain"]);
+});

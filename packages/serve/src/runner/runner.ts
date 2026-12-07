@@ -1596,7 +1596,10 @@ export function startRunner(options: RunnerOptions): Runner {
         // A run whose process is gone while this runner closes, or whose close begins within RUN_GONE_CLOSE_WAIT_MS: the
         // machine stopping, which may signal every process in it, the run's beside the runner's. Handed back as a run the
         // close stopped for the shutdown is (cut drain), for the next claim to resume, never failed for the machine's stop.
-        if (error instanceof RunProcessGone && !killed && !held.fence.lost && !held.stopping && (await closingWithin(RUN_GONE_CLOSE_WAIT_MS))) {
+        // The loop throws once the process's cleanup is done, and the close may have stopped it for the shutdown
+        // meanwhile (the drain's bound): that stop counts as one. A person's stop or a lost claim never does.
+        const stoppedOtherwise = held.stopping && held.stoppedFor !== "shutdown";
+        if (error instanceof RunProcessGone && !killed && !held.fence.lost && !stoppedOtherwise && (await closingWithin(RUN_GONE_CLOSE_WAIT_MS))) {
           threw = false;
           held.stopping = true;
           held.stoppedFor ??= "shutdown";
