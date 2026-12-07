@@ -48,15 +48,20 @@ const THREAD = randomUUID();
 
 /** Pane keys over the fake 1Password and a settings row of `grants`. `lease` is the claim's: `next()` starts the next
  *  claim's, as a new claim reads 1Password again. */
-async function paneKeys(t, grants = GRANTS, { slowMs = 0 } = {}) {
+async function paneKeys(t, grants = GRANTS, { readMs = () => 0 } = {}) {
   const fx = onePasswordFixture(scratch(t));
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
   const leaseOf = () => new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
   let lease = leaseOf();
-  // slowMs: each read of the grants takes that long, as a slow store or 1Password would.
-  const get = async (key) => (slowMs && (await new Promise((resolve) => setTimeout(resolve, slowMs))), rows.get(key));
+  // readMs(n): how long the nth read of the grants takes (n from 1), as a slow store would.
+  let reads = 0;
+  const get = async (key) => {
+    const ms = readMs(++reads);
+    if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+    return rows.get(key);
+  };
   const secrets = paneSecrets({ agentId: "triage", settings: { get }, lease: () => lease, carry: (values) => carried.push(...values), audit: (lines) => audit.push(...lines) });
   return { fx, secrets, carried, audit, next: () => void (lease = leaseOf()) };
 }
@@ -285,7 +290,7 @@ test("a command whose grant the pane's keys don't answer in time is refused at t
 
 test("a grant answered only after the relay's deadline is on the timeline as refused, as its command was; a grant in time shows as granted again", async (t) => {
   const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
-  const { secrets, audit, carried } = await paneKeys(t, GRANTS, { slowMs: 300 });
+  const { secrets, audit, carried } = await paneKeys(t, GRANTS, { readMs: () => 300 });
   const asking = JSON.stringify(startFrame(1, "p1", "agentrun-secret exec --keys GH_TOKEN -- true", "/tmp"));
   const late = JSON.parse(await codexRelay(secrets, 50).inbound(asking));
   assert.deepEqual(late.params.argv.slice(0, 2), ["/bin/sh", "-c"], "refused at the deadline");
@@ -296,6 +301,20 @@ test("a grant answered only after the relay's deadline is on the timeline as ref
   const inTime = JSON.parse(await codexRelay(secrets, 5_000).inbound(asking));
   assert.equal(inTime.params.argv[0], "/bin/bash", "granted");
   assert.deepEqual(audit.map((line) => [line.name, line.outcome]), [["GH_TOKEN", "refused"], ["GH_TOKEN", "granted"]]);
+});
+
+test("a command refused at the relay's deadline never has its key on the timeline as granted, though the grant answers at once and only the read after it is slow: the grant is the last thing a command waits on", async (t) => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  // The first read of the grants answers at once and the second takes 300 ms: whichever of the names and the grant comes
+  // second crosses the 50 ms deadline.
+  const { secrets, audit } = await paneKeys(t, GRANTS, { readMs: (n) => (n === 2 ? 300 : 0) });
+  const asking = JSON.stringify(startFrame(1, "p1", "agentrun-secret exec --keys GH_TOKEN -- true", "/tmp"));
+  const sent = JSON.parse(await codexRelay(secrets, 50).inbound(asking));
+  assert.deepEqual(sent.params.argv.slice(0, 2), ["/bin/sh", "-c"], "refused at the deadline");
+  for (const end = Date.now() + 5_000; !audit.length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.deepEqual(audit.map((line) => [line.name, line.outcome, line.reason]), [["GH_TOKEN", "refused", LATE]], "never granted");
+  assert.deepEqual(secrets.shown(), []);
 });
 
 test("a person's own command in a Codex pane (the front's run: a !command, a view's command/exec) gets the same: keys asked for in its environment, a refusal by name with nothing run, and every value cut from what it prints", async (t) => {

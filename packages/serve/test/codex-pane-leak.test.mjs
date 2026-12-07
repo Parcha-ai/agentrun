@@ -119,8 +119,14 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
   // A hosted box's exec-server runs as a user whose shell is sh and says so in its environment info, so Codex runs the
   // model's commands there as `/bin/sh -c`. This one runs as this machine's user: its answer is put as a hosted box's.
+  // Whatever this user's shell is; saidSh counts the answers that now say sh.
+  const SH = '"shell":{"name":"sh","path":"/bin/sh"}';
   let saidSh = 0;
-  const asHosted = (line) => line.replace(/"shell":\{"name":"bash","path":"[^"]*"\}/, () => (saidSh++, '"shell":{"name":"sh","path":"/bin/sh"}'));
+  const asHosted = (line) => {
+    const out = line.replace(/"shell":\{[^{}]*\}/, SH);
+    if (out.includes(`"environmentInfo":{${SH}`)) saidSh++;
+    return out;
+  };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
