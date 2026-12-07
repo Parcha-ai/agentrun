@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { bulletOf, fold, hasVersionSection, loadFragments, movedPython, ownVersionPackages, parseFragment, previousRelease, releaseCommit, sectionDate, stalePython, staleOwnVersions, unreleasedEdits, unreleasedSection } from './changes.mjs';
+import { packageBreaking } from './release-notes.mjs';
 
 const exec = promisify(execFile);
 const script = join(dirname(fileURLToPath(import.meta.url)), 'changes.mjs');
@@ -1001,6 +1002,8 @@ test('--check requires backup advice in the release notes for new runner-breakin
   const migrations = join(root, 'packages/serve/src/store/postgres/migrations');
   await mkdir(migrations, { recursive: true });
   await writeFile(join(root, 'packages/serve/package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
+  const serveLog = join(root, 'packages/serve/CHANGELOG.md');
+  await writeFile(serveLog, '# Changelog\n\n## Unreleased\n');
   await writeFile(join(migrations, '0040_old.sql'), '-- runners: breaking\nSELECT 1;\n');
   const note = join(root, 'changes/pg-backup.md');
   const advice = 'Back up your Postgres store before upgrading: this release applies 0042_breaking.sql.';
@@ -1023,9 +1026,25 @@ test('--check requires backup advice in the release notes for new runner-breakin
   await commitAll(git, 'write the advice outside the breaking notes');
   assert.equal((await checkAt(root, base)).status, 1);
   await writeFile(note, fragment('@parcha/agentrun-serve', 'breaking', `Runner upgrade.\n\n${advice}`));
-  await commitAll(git, 'put the advice in the breaking notes');
+  await commitAll(git, 'put the advice in a later paragraph');
+  const belowFold = await checkAt(root, base);
+  assert.equal(belowFold.status, 1, belowFold.stdout);
+  assert.ok(belowFold.stderr.includes(advice), belowFold.stderr);
+
+  await writeFile(note, fragment('@parcha/agentrun-serve', 'breaking', `Runner upgrade.\n${advice}`));
+  await commitAll(git, 'put the advice in the release note paragraph');
   const ready = await checkAt(root, base);
   assert.equal(ready.status, 0, ready.stderr);
+  const version = '0.1.0-beta.13';
+  await fold(root, version, '2026-10-10', { previous: null });
+  const breaking = packageBreaking({
+    packages: [{ directory: 'serve', name: '@parcha/agentrun-serve', text: await readFile(serveLog, 'utf8') }],
+    root: await readFile(join(root, 'CHANGELOG.md'), 'utf8'),
+    version,
+    tag: `v${version}`,
+    repository: 'example/agentrun',
+  });
+  assert.ok(breaking.includes(advice), breaking);
 }));
 /** The kernel changelog `log` committed (the release that folded it), then the fragment re-added: what `--check` says, with and without a base. */
 const reAdded = async (root, git, log, body = keychainText) => {
