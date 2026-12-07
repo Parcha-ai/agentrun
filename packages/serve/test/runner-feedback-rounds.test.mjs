@@ -189,15 +189,16 @@ test("a 20-run labelled stream: served runs, right or wrong, cost $0 learning an
   assert.ok(wrong.result?.final_answer, `the served run had an answer: ${JSON.stringify(wrong.result)}`);
   assert.deepEqual((await viewOverStore(server, `run-${WRONG}`, VIEW_DEPS)).result, wrong.result, "the grade left the run's result as it was");
 
-  // The cost per run: served runs, right or wrong, at $0 learning; a run by hand's label round asks no turn ($0 too), and
-  // its first round, with no feedback, kept nothing and asked nothing.
+  // The cost per run: served runs, right or wrong, spend nothing on feedback (no compile, follow-up, check or share; the
+  // agent only reads, so a run its audit draws has a shadow, which is the audit's spend, not the grade's); a run by
+  // hand's label round asks no turn ($0 too), and its first round, with no feedback, kept nothing and asked nothing.
   const { runs, summary } = await agentCostOverStore(server, "agent-1");
   assert.equal(runs.length, 20);
   const byId = new Map(runs.map((run) => [run.run_id, run]));
   for (const [id, { n }] of rows) {
     const run = byId.get(id);
     if (n <= 3) continue;
-    assert.deepEqual([run.path, run.learning_usd], ["workflow", 0], `run ${n}: ${JSON.stringify(run)}`);
+    assert.deepEqual([run.path, run.compile_usd, run.followup_usd, run.check_usd, run.share_usd], ["workflow", 0, 0, 0, 0], `run ${n}: ${JSON.stringify(run)}`);
   }
   for (let n = 1; n <= 3; n++) {
     const id = `run-${n}`;
