@@ -436,16 +436,6 @@ export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) 
 
 // A run's messages are its message rows (isMessageRow): a person's, and those the server wrote, the message its turn took.
 export const usersOf = (rows: readonly TimelineEvent[]) => rows.filter(isMessageRow).length;
-// A row's place in the store: its entry's id. The store mints conversation and entry ids from one counter, so entry ids
-// order rows across conversations and the conversation is no part of the order.
-const placeOf = (id: string) => Number(id.slice(id.lastIndexOf(":") + 1));
-/** Whether the turn a stop ended is still where the run stands: no message shown is newer than the stop's. By order,
- *  never by a count or by the stopped message itself, which a compaction can take off the rows. */
-export const stoppedAt = (meta: { stopped_at?: string; stopped_after?: number }, rows: readonly TimelineEvent[]): boolean => {
-  if (meta.stopped_at === undefined) return meta.stopped_after !== undefined && meta.stopped_after === usersOf(rows);
-  const at = placeOf(meta.stopped_at);
-  return !rows.some((r) => isMessageRow(r) && placeOf(r.id) > at);
-};
 export const stopped = (run: Pick<RunView, "meta" | "rows">) => run.meta.stopped_after !== undefined && run.meta.stopped_after === usersOf(run.rows);
 /** A turn a person's stop ended, where the run still stands: statusOf's stop read (input_required and idle, by the stop
  *  mark, stopped). The run read, the run list and the run.needs_input webhook all say `pending` kind stopped by this
@@ -518,7 +508,9 @@ export const suggestedCap = (cap: number, spentUsd: number, needsUsd: number): n
   return up > cap + CAP_TOLERANCE ? up : Math.floor(cap + CAP_TOLERANCE) + 1;
 };
 
-/** The refusal words when the newest turn ended because its remaining cap could not pay for the next request. */
+/** The refusal words when the newest turn ended because its remaining cap could not pay for the next request.
+ *  The run stays open and waits for a raise (`input_required`, with a budget card when the journal has a park).
+ *  A refusal no cap can fix, such as unknown spend or a missing price, still fails the run (`parkOf`). */
 export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean } = {}): string | undefined => {
   // `inFlight: false`: a message counted but not yet shown does not move the run past its refusal (one that may not
   // answer its person reads the pause through it).
