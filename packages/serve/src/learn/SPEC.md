@@ -338,6 +338,29 @@ disagreeing shadows' ones. A second audit hold within `learning.stop_window` (10
 instead (`audit.stopped`, reason "stopped: the workflow disagreed with the known answer twice"): no compile is asked. The graded hold is gone: a grade is one more row. The money rule
 still stops a workflow that costs more than the agent by hand.
 
+The answer's step-down (`learning.answer_step_down: true`, off by default; `learn/step-down.ts`). A compile writes the
+answering step on the agent's model, and the first revision is checked and promoted that way. With the setting on, a
+claim whose laid revision is the champion that serves its run writes that revision again with each answering step
+(`learn/check.ts` answeringSteps) on the fast tier and nothing else changed (stepDownText), as the workflow's newest
+revision: a save of the run that wrote the promoted text (its purge takes both), once per promoted revision ever (its
+merge key, `answer-step-down:<name>@<digest>`). Only where the run may be served one (stepDownBar): the host sets a fast
+model of its own (`AGENT_MODEL_FAST`) that is not the run's model, the agent can call no tool that writes
+(`learn/audit.ts` auditWriterOf), and the run's audit can rebuild it (auditableLaunch); else nothing is written and the
+claim says why (`answer_step_down: ...`). The next claim that lays it checks it as any revision: the same bar
+(`agree_min`, `alone_min`, `agree_on`, a first attempt) on the agent's last `serve_after` runs of its own, never a run a
+workflow answered, nor one the agent answered through any revision of the workflow unless its grade gives the known
+answer. Every record of it carries `step_down: {from}`, a later record of its digest (an audit's, a correction's) keeping
+it. While it is checked the revision it stepped down from serves. Promoted (only while that revision is still the
+champion, read in the same write), it serves the runs that may be served one; any other run, and every run once the
+setting is off, is served the revision it stepped down from. Each of its first 10 served runs is audited (its shadow
+drawn at 1 in 1), and one disagreement among their rows holds it; past them, the agent's own `hold_window` and
+`hold_disagree`. Held, by its check, its audits or a correction, the revision it stepped down from is the champion again
+(`learn/promote.ts` championOf), never the agent; its hold asks no recompile and never stops (`learn/compile.ts`
+heldNamesOf, stopsOf), and the claim that finds it held writes that revision's text back as the folder's (merge key
+`answer-step-back:<name>@<digest>`). It is not tried again for that revision: new evidence is a new revision of the
+workflow promoted (a correction's revise, an audit hold's recompile, a person's edit checked), which steps down once in
+turn. The money rule is unchanged: each digest's served runs are its own, and the step-down's check is learning spend.
+
 ## The caps
 
 Over a cap is refused, never cut, with one exception: a run's correction (a round's line, a feedback or a grade's
@@ -587,7 +610,9 @@ harness, and nothing is stored for it:
 - its record's path, workflow calls and first choice (pathViewOf): served by a workflow that ran first
   (`workflow_served`, the run's `cost.usd` against the money rule's by-hand mean), handed back
   (`workflow_handed_back`), the agent's own call (`workflow_called`, `checked` when the revision it called is its
-  workflow's champion), a workflow still in its check (`workflow_checking`);
+  workflow's champion), a workflow still in its check (`workflow_checking`); with `learning.answer_step_down` on, beside
+  `workflow_served`, where its step-down stood (`answer_step_down`: `served` by the fast-answer revision, `checking`
+  while it is checked, `fell_back` once it is held);
 - why none served when one was there to (first choice `not_promoted` or `held`): a hold from the newest promotion
   record of the laid workflow (`workflow_held`: its audits, its check, a correction, a failed draft, nothing to check it
   on; `recompiling` unless it stopped), or its check at work (`workflow_checking`); or the money rule's stop as the

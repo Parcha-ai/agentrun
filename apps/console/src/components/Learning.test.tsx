@@ -881,6 +881,28 @@ describe("what the next run is given", () => {
     expect(chip.getAttribute("title")).toContain("The previous revision keeps serving meanwhile");
     expect(chip.getAttribute("title")).toContain("the agent takes the runs only when none serves");
   });
+  it("says, only when the agent opted into answer_step_down, whether its fast-answer revision is checked, serves or fell back", async () => {
+    const record = (digest: string, decided: "promote" | "hold" | "replaying", at: string, step?: true) => ({ workflow: "check-refunds", digest, at, decided, reason: decided, ...(step ? { step_down: { from: "a".repeat(16) } } : {}) });
+    const promoted = record("a".repeat(16), "promote", "2026-11-03T10:00:00Z");
+    const cases: [Promotions["promotions"], string | null, string][] = [
+      [[promoted, record("f".repeat(16), "replaying", "2026-11-03T11:00:00Z", true)], "Fast answer: checking", "The revision that answers on the agent's model serves meanwhile"],
+      [[promoted, record("f".repeat(16), "replaying", "2026-11-03T11:00:00Z", true), record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true)], "Fast answer", "each of its first 10 served runs audited"],
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("f".repeat(16), "hold", "2026-11-03T13:00:00Z", true)], "Fast answer held", "serves again"],
+      [[promoted], null, ""],
+    ];
+    for (const [promotions, word, title] of cases) {
+      for (const learning of [{ answer_step_down: true }, { serve_after: 4 }]) {
+        const t = await open(agent(true, { learning } as never), { learning: async () => view({ workflows: [flow()] }), promotions: async () => ({ agent: "refunds", promotions, serving: [] }) as Promotions });
+        const chip = [...t.card("check-refunds")!.querySelectorAll("[title]")].find((one) => one.textContent?.startsWith("Fast answer"));
+        if (word === null || !("answer_step_down" in learning)) expect(chip, `${word} ${JSON.stringify(learning)}`).toBeUndefined();
+        else {
+          expect(chip?.textContent).toBe(word);
+          expect(chip!.getAttribute("title")).toContain(title);
+        }
+        act(() => root?.unmount()); document.body.innerHTML = "";
+      }
+    }
+  });
   it("says the next run gets nothing when learning is off, for the agent or on this server", async () => {
     const t = await open(agent(false));
     expect(t.host.querySelector('section[aria-label="What the next run is given"]')!.textContent).toContain("Learning is off: the next run gets no corrections or workflows.");

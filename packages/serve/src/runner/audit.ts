@@ -21,7 +21,9 @@
 //     hold the workflow (a promotion hold carrying `audit`, with those rows, each text cut of the host's secrets before
 //     it is shortened, learn/secrets.ts excerptShown): the agent's next run asks one recompile with them as data
 //     (runner/learning-end.ts compileAskOf), which S3a's check decides on its inputs plus the disagreeing ones. A second
-//     hold within stop_window served runs of the first stops it: no compile, the stop said on the record.
+//     hold within stop_window served runs of the first stops it: no compile, the stop said on the record. A step-down
+//     (learn/step-down.ts) has each of its first STEP_DOWN_AUDITED served runs drawn, and one disagreement among them
+//     holds it; its hold asks no compile and never stops: the revision it stepped down from serves again.
 //   gradeRow: an owner's grade on a run the workflow answered alone is a row too (source grade): agreed = the grade's
 //     verdict on the served answer, except a wrong one under agree_on with an expected answer, judged on those fields
 //     against it (answerJudged). A graded run is counted by its grade row alone (learn/audit.ts
@@ -42,7 +44,8 @@ import { FINAL_STATES, type RunRow, type Store, StoreConstraint, StoreLaunchMiss
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
 import { isObject, type Json } from "../validate.js";
-import { addAuditLines, type AuditRow, type AuditStarted, auditableLaunch, auditEveryOf, auditDrawn, auditsOffWords, auditWriterOf, holdOf, type LedgerLine, ledgerOf, lineKey, openAudits, rowsOf, shadowRunId } from "../learn/audit.js";
+import { addAuditLines, type AuditRow, type AuditStarted, auditableLaunch, auditEveryOf, auditDrawn, auditsOffWords, auditWriterOf, holdOf, type LedgerLine, ledgerOf, lineKey, openAudits, rowsOf, shadowRunId, windowOf } from "../learn/audit.js";
+import { STEP_DOWN_AUDITED, STEP_DOWN_BACK } from "../learn/step-down.js";
 import { lastRunsOf, sinceReset } from "../learn/compile.js";
 import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, comparedOf, gradesOf, type PromotionRecord, promotionOf, promotionsOf, promotionStartOf, recordPromotion, servingOf } from "../learn/promote.js";
 import { excerptShown } from "../learn/secrets.js";
@@ -220,17 +223,20 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       log(`workflow-first: ${serve.name} at ${serve.digest} serves this run, never audited: ${auditsOffWords(writer)}`);
       return;
     }
-    // Drawn at the rate the run's start asked to learn with, else its revision's (runLearningOf).
+    // Drawn at the rate the run's start asked to learn with, else its revision's (runLearningOf). A step-down's first
+    // STEP_DOWN_AUDITED served runs are each drawn (learn/step-down.ts).
     const loop = auditLoopOf(runLearningOf(launch, revision?.body));
-    const before = (await servedRuns(store, agentId, loop.audit_later_after, serve.name, serve.digest, (row) => row.id !== runId)).length;
-    const k = auditEveryOf(loop, before);
+    const records = await promotionsOf(store.learning, agentId);
+    const down = promotionOf(records, serve.name, serve.digest)?.step_down !== undefined;
+    const before = (await servedRuns(store, agentId, down ? Math.max(loop.audit_later_after, STEP_DOWN_AUDITED) : loop.audit_later_after, serve.name, serve.digest, (row) => row.id !== runId)).length;
+    const k = down && before < STEP_DOWN_AUDITED ? 1 : auditEveryOf(loop, before);
     if (!auditDrawn(runId, k)) return;
     const id = shadowRunId(runId);
     // Once per run: an end after a follow-up finds its shadow made, or its row written (skipped, or settled). A started
     // line with no shadow (a crash between the two) is made now.
     if (await store.runs.get(id)) return;
     if ((await readLedger(deps)).some((line) => line.run === runId && line.source === "shadow")) return;
-    const promoted = promotionStartOf(await promotionsOf(store.learning, agentId), serve.name, serve.digest);
+    const promoted = promotionStartOf(records, serve.name, serve.digest);
     // The answer audited: the run's newest answer now, at the end that drew it, kept by its row's id so a follow-up's
     // answer since is never the one compared.
     const turn = turnOf((await answerRowOf(store, runId, deps.context))?.id);
@@ -416,9 +422,17 @@ async function applyHold(deps: AuditDeps, rows: readonly AuditRow[], loop: Audit
   const records = await promotionsOf(store.learning, agentId);
   const current = promotionOf(records, workflow, digest);
   if (current?.decided !== "promote") return;
-  const hold = holdOf(rows, workflow, digest, promotionStartOf(records, workflow, digest)?.at ?? null, loop);
+  const promotedAt = promotionStartOf(records, workflow, digest)?.at ?? null;
+  // A step-down (learn/step-down.ts): one disagreement among the first STEP_DOWN_AUDITED counted rows of its promotion
+  // holds it; past them, the agent's own bar. Its hold is never a stop, and asks no recompile: the revision it stepped
+  // down from serves again.
+  const down = current.step_down !== undefined;
+  const early = down ? windowOf(rows, workflow, digest, promotedAt, { hold_window: Number.POSITIVE_INFINITY }).slice(0, STEP_DOWN_AUDITED) : [];
+  const heavy = early.some((row) => row.agreed === false) ? { rows: early, disagreed: early.filter((row) => row.agreed === false) } : undefined;
+  const hold = heavy ?? holdOf(rows, workflow, digest, promotedAt, loop);
   if (!hold) return;
-  const first = records.findLast((one) => one.workflow === workflow && one.decided === "hold" && one.audit !== undefined);
+  // The workflow's newest audit hold of a compiled revision: a step-down's says nothing of what compiles.
+  const first = down ? undefined : records.findLast((one) => one.workflow === workflow && one.decided === "hold" && one.audit !== undefined && !one.step_down);
   const since = first ? Date.parse(first.at) : undefined;
   const servedSince = since === undefined ? 0 : (await servedRuns(store, agentId, loop.stop_window, workflow, undefined, (row) => row.startedAt >= since)).length;
   const stopped = first !== undefined && servedSince < loop.stop_window;
@@ -436,11 +450,13 @@ async function applyHold(deps: AuditDeps, rows: readonly AuditRow[], loop: Audit
     const expected = row.source === "grade" ? comparedGrade(grades.find((one) => one.run === row.run))?.expected : undefined;
     disagreements.push({ run: row.shadow_run ?? row.run, served: row.run, input: cut(input), agent: agent === null ? null : cut(agent), draft: draft === null ? null : cut(draft), ...(row.source === "grade" ? { graded: true as const } : {}), ...(expected ? { expected: cut(JSON.stringify(expected)) } : {}) });
   }
-  const said = `it disagreed with the known answer on ${hold.disagreed.length} of its last ${hold.rows.length} audited runs (the bar: ${loop.hold_disagree} of ${loop.hold_window})`;
-  const reason = stopped ? STOPPED_TWICE : `held: ${said}; the agent's next run recompiles it once with them`;
+  const said = heavy
+    ? `it disagreed with the known answer on ${hold.disagreed.length} of its first ${hold.rows.length} audited runs (the bar for a fast-answer revision: 1 of its first ${STEP_DOWN_AUDITED})`
+    : `it disagreed with the known answer on ${hold.disagreed.length} of its last ${hold.rows.length} audited runs (the bar: ${loop.hold_disagree} of ${loop.hold_window})`;
+  const reason = stopped ? STOPPED_TWICE : down ? `held: ${said}; ${STEP_DOWN_BACK}` : `held: ${said}; the agent's next run recompiles it once with them`;
   const record: PromotionRecord = {
     workflow, digest, at: iso((deps.now ?? Date.now)()), decided: "hold", reason,
-    audit: { window: loop.hold_window, disagree: loop.hold_disagree, rows: hold.rows.length, disagreements, ...(stopped ? { stopped: true as const } : {}) },
+    audit: { window: heavy ? STEP_DOWN_AUDITED : loop.hold_window, disagree: heavy ? 1 : loop.hold_disagree, rows: hold.rows.length, disagreements, ...(stopped ? { stopped: true as const } : {}) },
     ...(current.commit ? { commit: current.commit } : {}),
   };
   const kept = await recordPromotion(store.learning, agentId, record, (was) => was?.decided === "promote" && was.at === current.at);

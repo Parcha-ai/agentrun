@@ -6398,6 +6398,14 @@ round on the agent's learning, whatever its harness:
   cut first). Its request is the served run's, under the run's cost cap. The setting is read at each compile: turning
   it on or off changes only the workflows compiled after that, never one already kept. An agent whose workflows run
   through an SDK bridge ignores it.
+- Its answer's step-down, with `learning.answer_step_down: true` (off by default): once a workflow is promoted and
+  serving, the server writes the same workflow with its answering step on the fast tier (`AGENT_MODEL_FAST`) as its
+  newest revision and checks it at the same bar as a promotion, on the agent's own answers alone. It serves only runs
+  its audits can rebuild, each of its first 10 served runs audited and one disagreement holding it. Held, the revision
+  that answers on the agent's model serves again (never the agent), its text goes back to the folder, and the answer
+  is not stepped down again until a new revision is promoted. Nothing happens where the fast tier is the run's own
+  model, where the agent can call a tool that writes, or where a run can't be audited. The run's receipt and the
+  console's Learning tab say when a fast-answer revision served, is being checked, or fell back.
 
 The turn runs under the run's own cap, with no reserve, and within 10 minutes; its rows are labelled `learning`, and the
 run's answer stays the job's. While it runs, the run reads `reflecting` on every harness. A run with no words from its

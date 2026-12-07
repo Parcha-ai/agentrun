@@ -154,11 +154,12 @@ export function promotedOf(records: readonly PromotionRecord[], workflow: string
  *  that revision is held) is held: each one's compile turn is asked for a revision (once per hold). A champion's own
  *  hold counts: with it held there is no champion. Not one a check stopped (its recompile's check held it too): nothing
  *  compiles it again until new evidence restarts it (stopsOf, runner/learning-end.ts compileAskOf). A purged run's records are gone with it (Store.learning purgeRun): no purged run's revision is the
- *  champion or the hold a compile revises. */
+ *  champion or the hold a compile revises. A step-down's records (PromotionRecord.step_down) are none of these: its hold
+ *  hands back to the revision it stepped down from and asks no compile (learn/step-down.ts). */
 export function heldNamesOf(records: readonly PromotionRecord[]): Set<string> {
   return new Set([...new Set(records.map(({ workflow }) => workflow))].filter((name) => {
     const champion = championOf(records, name)?.digest;
-    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion);
+    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion && !one.step_down);
     return newest?.decided === "hold" && !newest.check?.stopped && !newest.audit?.stopped;
   }));
 }
@@ -175,12 +176,12 @@ export const STOP_RESTARTS = "nothing compiles again until a correction or compi
 export const stoppedRecord = (record: PromotionRecord | undefined): boolean => record?.decided === "hold" && (record.check?.stopped === true || record.audit?.stopped === true);
 
 /** Each workflow whose newest revision other than its champion stopped (stoppedRecord), with that stop: a restart reads
- *  what came after it (runner/learning-end.ts compileAskOf). */
+ *  what came after it (runner/learning-end.ts compileAskOf). A step-down's records are not read (heldNamesOf). */
 export function stopsOf(records: readonly PromotionRecord[]): Map<string, PromotionRecord> {
   const stops = new Map<string, PromotionRecord>();
   for (const name of new Set(records.map(({ workflow }) => workflow))) {
     const champion = championOf(records, name)?.digest;
-    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion);
+    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion && !one.step_down);
     if (newest && stoppedRecord(newest)) stops.set(name, newest);
   }
   return stops;

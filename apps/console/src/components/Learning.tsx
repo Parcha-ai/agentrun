@@ -15,7 +15,7 @@ import { agreementOf, glanceOf, revisionsOf } from "@/lib/learningGlance";
 import { WorkflowReplay } from "@/components/WorkflowReplay";
 import { LoopFeed } from "@/components/LoopFeed";
 import { LoopStory } from "@/components/LoopStory";
-import { compileAfterOf, serveAfterOf, storyOf } from "@/lib/learningLoop";
+import { compileAfterOf, serveAfterOf, type StepDown, stepDownOf, storyOf } from "@/lib/learningLoop";
 import { LearningSwitch } from "@/components/LearningSwitch";
 import { GraphLegend, WorkflowGraph } from "@/workflow-ui/components/WorkflowGraph";
 import { Banner } from "@/components/ui/banner";
@@ -218,7 +218,7 @@ function LearningView({ agent, v2, server, onAgent, onChanged }: LearningProps) 
               </div>
               {inUse.length > 0 && (
                 <ul className="space-y-3">
-                  {inUse.map((x) => <li key={x.file}><LearnedCard item={x} v2={v2} agentId={agent.agent_id} readOnly={readOnly || !!cli} runs={byRun} approves={approves} onChanged={changed} refreshHolds={refreshHolds} /></li>)}
+                  {inUse.map((x) => <li key={x.file}><LearnedCard item={x} v2={v2} agentId={agent.agent_id} readOnly={readOnly || !!cli} runs={byRun} approves={approves} onChanged={changed} refreshHolds={refreshHolds} stepDown={stepDownOf(agent.definition.learning, promotions, x.name)} /></li>)}
                 </ul>
               )}
               {gone.length > 0 && <EarlierLearned items={gone} v2={v2} agentId={agent.agent_id} runs={byRun} readOnly={readOnly || !!cli} onChanged={changed} refreshHolds={refreshHolds} />}
@@ -488,7 +488,14 @@ const STANDS: Partial<Record<LearnedItem["status"], { word: string; tone: "succe
   stopped: { word: "Stopped", tone: "muted", title: "It does not run first: its checks stopped it, it cost as much as the agent by hand, or no run by hand has a known cost to hold it to. The agent takes its runs." },
 };
 
-function LearnedCard({ item, v2, agentId, readOnly, runs, approves, onChanged, refreshHolds }: { item: LearnedItem; v2: Client; agentId: string; readOnly: boolean; runs: Map<string, Run>; approves?: Approval; onChanged: () => void | Promise<void>; refreshHolds: RefreshHolds }) {
+/** Where a workflow's step-down stands (learning.answer_step_down: stepDownOf), said beside its own word. */
+const STEPS_DOWN: Record<StepDown, { word: string; tone: "success" | "active" | "warning"; title: string }> = {
+  checking: { word: "Fast answer: checking", tone: "active", title: "A revision whose answer runs on the fast model is being checked against the agent's own answers. The revision that answers on the agent's model serves meanwhile." },
+  serving: { word: "Fast answer", tone: "success", title: "Its answer runs on the fast model on the runs its audits can rebuild: a step-down its check passed, each of its first 10 served runs audited. Any other run gets the revision that answers on the agent's model." },
+  fell_back: { word: "Fast answer held", tone: "warning", title: "The fast-answer revision is held (its check, its audits, or a correction): the revision that answers on the agent's model serves again, and the answer is not stepped down again until a new revision is promoted." },
+};
+
+function LearnedCard({ item, v2, agentId, readOnly, runs, approves, onChanged, refreshHolds, stepDown }: { item: LearnedItem; v2: Client; agentId: string; readOnly: boolean; runs: Map<string, Run>; approves?: Approval; onChanged: () => void | Promise<void>; refreshHolds: RefreshHolds; stepDown?: StepDown | undefined }) {
   const [open, setOpen] = useRefreshState(refreshHolds);
   const [text, setText] = useState<string | null>(null);
   const [readError, setReadError] = useState<unknown>(null);
@@ -534,6 +541,7 @@ function LearnedCard({ item, v2, agentId, readOnly, runs, approves, onChanged, r
             <h3 className="min-w-0 break-words font-mono text-lead font-semibold leading-snug">{item.name}</h3>
             {waits && <Chip tone="warning"><Hourglass className="size-3" aria-hidden />Waits for your OK</Chip>}
             {STANDS[item.status] && <Chip tone={STANDS[item.status]!.tone} title={STANDS[item.status]!.title}>{STANDS[item.status]!.word}</Chip>}
+            {stepDown && <Chip tone={STEPS_DOWN[stepDown].tone} title={STEPS_DOWN[stepDown].title}>{STEPS_DOWN[stepDown].word}</Chip>}
           </div>
           {item.description && <p className="mt-1 text-body text-muted-foreground">{item.description}</p>}
           {waits && approves === "password" && <p className="mt-2 font-mono text-label text-muted-foreground">{APPROVE_SIGN_IN}</p>}
