@@ -1958,33 +1958,96 @@ test("a run's process on its owner's sign-in (a plan-billed recipe, no key saved
   assert.equal(origin.messages().length, heard, "no turn of it reached the vendor");
 });
 
-test("a run's process on its owner's sign-in, its run stopped while queued: a trigger's message that reopens it is written refused in the sign-in's words, claimed once for it and never again on each poll", { skip: linux, timeout: 240_000 }, async (t) => {
+test("reopening a queued stop on the owner's sign-in never sends the stopped launch as a turn of its own", { skip: linux, timeout: 240_000 }, async (t) => {
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
   const { RECIPE_TURN_PERSON_ONLY } = await import("../dist/harness-keys.js");
   const { sendCommand } = await import("../dist/runner/commands.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
   const { data, file, origin } = await installed(t, (o) => signingIn(o));
   assert.equal((await signIn(file, data)).status, 0);
   await noteChecked(data, file);
   const lines = [];
   const childRuns = { log: (line) => void lines.push(line) };
-  // No runner yet: the person's stop is in before any claim, so the run ends stopped from its queue.
   const server = await serve(t, { data, harnessRecipes: [file], harnessSignIn: true, runner: false });
-  const person = await startRun(server.api, "stopped-first", "Reply with the word ready.", { harness: "model-agent", model: "model-agent/default" });
-  await sendCommand(server.store, person.run_id, { kind: "stop", body: {} });
+  const { store } = server;
+  const launch = "Reply with the word ready.";
+  const ownerText = "Continue with the word finished.";
+  const prepare = async (name) => (await startRun(server.api, name, launch, { harness: "model-agent", model: "model-agent/default" })).run_id;
+  const fresh = { trigger: await prepare("fresh-trigger"), owner: await prepare("fresh-owner") };
+  const old = { trigger: await prepare("old-trigger"), owner: await prepare("old-owner") };
+  const existing = await prepare("existing-root");
+  const completed = await prepare("old-completed");
+  const stopped = { state: "stopped", outcome: "stopped", summary: "stopped by a person" };
+
+  // The old stop recorded a single end on a minted, ownerless conversation rather than on the durable root.
+  for (const runId of [...Object.values(old), completed]) {
+    const claim = await store.claim(runId, "fixture", { leaseMs: 60_000 });
+    const journal = store.journal(claim);
+    const conversationId = await journal.mintId();
+    assert.notEqual(conversationId, ROOT_CONVERSATION_ID);
+    const stopId = await journal.mintId();
+    const writes = [{ type: "conversation", value: { id: conversationId } }, { type: "entry", value: { id: stopId, conversationId, kind: "agentrun.end", data: stopped } }];
+    if (runId === completed) {
+      const endId = await journal.mintId();
+      const ended = { state: "ended", summary: "finished" };
+      writes.push({ type: "entry", value: { id: endId, conversationId, kind: "agentrun.end", data: ended } });
+      journal.stage({ run: ended, effect: endId });
+    } else journal.stage({ run: stopped, effect: stopId });
+    await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  }
+  // The runner's stop may find a root already there. It appends the end on that same conversation.
+  const existingClaim = await store.claim(existing, "fixture", { leaseMs: 60_000 });
+  const existingJournal = store.journal(existingClaim);
+  const phase = await existingJournal.mintId();
+  await commitWrites(existingJournal, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }, { type: "entry", value: { id: phase, conversationId: ROOT_CONVERSATION_ID, kind: "agentrun.phase", data: { summary: "Preparing" } } }], BACKGROUND_CONTEXT);
+  await store.release(existingClaim, { state: "queued" });
+
+  const releases = new Map([...Object.values(fresh), existing].map((runId) => [runId, Promise.withResolvers()]));
+  for (const runId of releases.keys()) await sendCommand(store, runId, { kind: "stop", body: {} });
   // Closed here, before serve()'s own teardown (its after-hook runs first).
-  const runner = await startInProcessRunner(server.data, { data: server.data, faux: FAUX, mcpOwn: server.own, harnessRecipes: [file], harnessSignIn: true, childRuns, runnerTiming: FAST_BEATS });
-  try {
-    for (let row = await server.store.runs.get(person.run_id); !(row.state === "stopped" && row.runner === null); row = await server.store.runs.get(person.run_id)) await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal((await server.store.runs.get(person.run_id)).outcome, "stopped");
-    assert.equal(origin.messages().length, 0, "the queued stop sent no request before the reopen");
-    const before = (await server.store.runAttempts.forRun(person.run_id)).length;
-    const message = await server.store.runs.reopen(person.run_id, { kind: "steer", body: TRIGGER_MESSAGE });
-    const { claims, row, run } = await claimsAfterRow(server.store, person.run_id, message.id, before, runner.beats);
-    assert.equal(claims, 1, `claimed once for the message, never again: ${claims} claims; the row ${JSON.stringify(row)}; ${lines.join("\n")}`);
-    assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
+  const runner = await startInProcessRunner(server.data, { data: server.data, faux: FAUX, mcpOwn: server.own, harnessRecipes: [file], harnessSignIn: true, childRuns, runnerTiming: FAST_BEATS, onEvent: (event) => {
+    if (event.type === "released" && event.end === "stopped") releases.get(event.runId)?.resolve();
+  } });
+  const commandAndRequests = async (runId, body) => {
+    const heard = origin.messages().length;
+    const before = (await store.runAttempts.forRun(runId)).length;
+    const command = await store.runs.reopen(runId, { kind: "steer", body });
+    const { claims, row, run } = await claimsAfterRow(store, runId, command.id, before, runner.beats);
+    assert.equal(claims, 1, `claimed once for the message: ${claims} claims; ${JSON.stringify(row)}; ${lines.join("\n")}`);
     assert.equal(run.runner, null, JSON.stringify(run));
-    assert.notEqual(run.state, "running", JSON.stringify(run));
-    assert.deepEqual(origin.messages().map(({ body }) => body.messages), [], "the refused reopen sent no request to the vendor");
-    assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"], JSON.stringify(run));
+    return { row, run, messages: origin.messages().slice(heard).map(({ body }) => body.messages) };
+  };
+  try {
+    await Promise.all([...releases.values()].map(({ promise }) => promise));
+    assert.equal(origin.messages().length, 0, "the queued stop sent no request before the reopen");
+    for (const runId of [...Object.values(fresh), existing]) assert.equal((await store.runs.get(runId)).outcome, "stopped");
+    await t.test("queued stops use the canonical root, including one already present", async () => {
+      const roots = async (runId) => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).map(({ kind, conversationId }) => [kind, conversationId]);
+      assert.deepEqual(await roots(existing), [["agentrun.phase", ROOT_CONVERSATION_ID], ["agentrun.end", ROOT_CONVERSATION_ID]]);
+      assert.deepEqual(await roots(fresh.trigger), [["agentrun.end", ROOT_CONVERSATION_ID]]);
+    });
+    for (const [layout, runs] of Object.entries({ fresh, old })) {
+      await t.test(`${layout} layout, a refused trigger sends no request and restores the stop`, async () => {
+        const { row, run, messages } = await commandAndRequests(runs.trigger, TRIGGER_MESSAGE);
+        assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
+        assert.deepEqual(messages, [], "the refused reopen sent no request to the vendor");
+        assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"]);
+      });
+      await t.test(`${layout} layout, an owner follow-up starts one combined turn`, async () => {
+        const { row, run, messages } = await commandAndRequests(runs.owner, { text: ownerText, answers: true });
+        assert.equal(row?.refused, null, JSON.stringify(row));
+        assert.equal(messages.length, 1, JSON.stringify(messages));
+        assert.ok(messages[0].some(({ role, content }) => role === "user" && typeof content === "string" && content.endsWith(`${launch}\n\n${ownerText}`)));
+        assert.equal(run.state, "ended");
+      });
+    }
+    await t.test("an ownerless conversation with a later completed end does not restore its earlier stop", async () => {
+      const { row, run } = await commandAndRequests(completed, TRIGGER_MESSAGE);
+      assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
+      assert.deepEqual([run.state, run.outcome], ["ended", null]);
+    });
   } finally {
     await runner();
   }
