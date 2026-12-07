@@ -39,6 +39,7 @@ import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
+import { proxyLogLine } from "./proxy-log.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
 export const BOX_CWD = "/workspace";
@@ -566,7 +567,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         ...(opts.model.fetch ? { fetch: opts.model.fetch } : {}),
         ...(opts.model.headers ? { headers: opts.model.headers } : {}),
         ...(opts.redact ? { redact: opts.redact } : {}),
-        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`codex-attach model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine("codex-attach model: ", message, detail)) } : {}),
       },
       proxyKey,
     );
