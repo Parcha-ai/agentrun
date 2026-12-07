@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { allowed, container, fakeDocker, idOf, proxyReport } from "../../computer/test/fake-docker.mjs";
 import { ofStore, startRunnerProcess } from "../dist/runner/main.js";
 import { ownerLabels, releaseOlder, runHash } from "@parcha/agentrun-computer";
+import { KernelProvider } from "@parcha/agentrun-computer/kernel";
 import { openSqliteStore } from "../dist/store/index.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
@@ -57,7 +58,7 @@ const labels = (run, epoch) => ({ "agentrun.run": run, "agentrun.epoch": String(
  *  runner left parked under its name at epoch 2, its claim run out. `held` is what the store says of each claim now, by
  *  its own clock (runs.heldAt); the rows' claimedUntil, read on this process's clock, would say otherwise. */
 const RUNS = {
-  "run-mine": { id: "run-mine", state: "ended", epoch: 1, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null },
+  "run-mine": { id: "run-mine", state: "ended", epoch: 1, endedAt: NOW, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null },
   "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3, purgedAt: null, importedFrom: null },
   "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined, purgedAt: null, importedFrom: null },
 };
@@ -301,9 +302,140 @@ test("vendor recovery leaves all computers when the store identity is unreadable
   assert.deepEqual(account.released, []);
 });
 
-test("the vendor sweep recovers a terminal run's computer after its end could not release it", async () => {
+test("scoped recovery visits two terminal runs per pass and releases one matching session", async () => {
+  const { account, configured, here } = sharedAccount("kernel", 1, { lifetime: "vendor", listing: "scoped" });
+  const rows = [
+    { ...await here.runs.get("run-mine"), startedAt: 30 },
+    { ...RUNS["run-mine"], id: "run-next", state: "stopped", startedAt: 20 },
+    { ...RUNS["run-mine"], id: "run-later", state: "failed", startedAt: 10 },
+  ];
+  const runs = {
+    ...here.runs,
+    get: async (id) => rows.find((run) => run.id === id),
+    list: async ({ state, before, limit }) => {
+      assert.equal(limit, 8);
+      return rows.filter((run) => run.state === state && (!before || run.startedAt < before.startedAt)).slice(0, limit);
+    },
+  };
+  const get = account.made.list;
+  const visits = [];
+  account.made.list = async () => assert.fail("scoped recovery never uses the generic list");
+  account.made.listForRecovery = async (runId) => {
+    visits.push(runId);
+    // A vendor that returns another run's rows cannot turn them into candidates.
+    return get();
+  };
+  account.computers.unshift(
+    { name: "wrong-run", labels: stamped("run-later", 1, HERE) },
+    { name: "newer", labels: stamped("run-mine", 2, HERE) },
+    { name: "owner", labels: { ...stamped("run-mine", 1, HERE), ...ownerLabels({ agent: "agent-1" }) } },
+  );
+  account.computers.push({ name: "next", labels: stamped("run-next", 1, HERE) });
+  const release = account.made.release;
+  account.made.release = async (ref, how, context) => {
+    assert.equal(context.oneAttempt, true);
+    return release(ref, how);
+  };
+  const deps = { store: { ...here, runs }, computers: configured, now: () => NOW };
+  const cursor = { state: 0, before: {} };
+  await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(visits, ["run-mine", "run-next"]);
+  assert.deepEqual(account.released, [["local", "delete"]]);
+  assert.deepEqual(account.computers.map(({ name }) => name), ["wrong-run", "newer", "owner", "foreign", "legacy", "next"]);
+  visits.length = 0;
+  await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(visits, ["run-next", "run-later"]);
+  assert.deepEqual(account.released, [["local", "delete"], ["next", "delete"]]);
+});
+
+test("scoped recovery wraps past the lifetime window and visits a newly ended run", async () => {
+  const account = provider("kernel", [], { lifetime: "vendor", listing: "scoped" });
+  const cutoff = NOW - account.made.capabilities().maxLifetimeMs;
+  const row = (id, startedAt, endedAt) => ({ ...RUNS["run-mine"], id, startedAt, endedAt });
+  const older = Array.from({ length: 120 }, (_, i) => row(`old-${i}`, cutoff - i - 1, cutoff - i - 1));
+  const boundary = row("on-boundary", cutoff, cutoff);
+  const rows = [row("recent", NOW - 1, NOW - 1), boundary, ...older];
+  const db = store();
+  db.runs.get = async (id) => rows.find((run) => run.id === id);
+  db.runs.list = async ({ state, before, limit }) => rows.filter((run) => run.state === state && (!before || run.startedAt < before.startedAt)).slice(0, limit);
+  const visits = [];
+  const list = account.made.list;
+  account.made.listForRecovery = async (runId) => {
+    visits.push(runId);
+    return list();
+  };
+  const deps = { store: { ...db, settings: settingsFor(HERE) }, computers: computers([account], { KERNEL_KEY: "fake" }), now: () => NOW };
+  const cursor = { state: 0, before: {} };
+  await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(visits, ["recent", "on-boundary"]);
+  rows.unshift(row("fresh", NOW, NOW));
+  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE) });
+  for (let pass = 0; pass < 3 && account.released.length === 0; pass++) await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(account.released, [["fresh-session", "delete"]], "the fresh session is found within three passes");
+  assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
+});
+
+test("a rate-limited scoped list ends the provider's pass without a release", async () => {
+  const { account, configured, here } = sharedAccount("kernel", 1, { lifetime: "vendor", listing: "scoped" });
+  const first = { ...await here.runs.get("run-mine"), startedAt: 2 };
+  const second = { ...first, id: "run-second", startedAt: 1 };
+  const calls = [];
+  account.made.listForRecovery = async (run) => {
+    calls.push(run);
+    return { ok: false, error: { code: "limit", message: "too many requests" } };
+  };
+  const runs = { ...here.runs, list: async ({ state }) => state === "ended" ? [first, second] : [] };
+  const [result] = await sweepServerComputers({ store: { ...here, runs }, computers: configured });
+  assert.deepEqual(calls, ["run-mine"]);
+  assert.equal(result.swept.error.code, "limit");
+  assert.deepEqual(account.released, []);
+});
+
+test("a Kernel sweep uses at most four list pages, one release and seven confirmation reads", async () => {
+  const calls = [];
+  let active = 0;
+  let peak = 0;
+  let confirms = 0;
+  const made = new KernelProvider({
+    apiKey: "fake", sleep: async () => {},
+    fetch: async (input, { method }) => {
+      const url = new URL(input);
+      peak = Math.max(peak, ++active);
+      try {
+        await Promise.resolve();
+        if (url.pathname === "/browsers") {
+          const run = url.searchParams.get("tags[agentrun.run]");
+          const offset = url.searchParams.get("offset");
+          assert.equal(url.searchParams.get("status"), "active");
+          calls.push([method, run, offset]);
+          const rows = offset === "0" ? [] : [{ session_id: run, tags: stamped(run, 1, HERE) }];
+          return Response.json(rows, { headers: offset === "0" ? { "x-has-more": "true", "x-next-offset": "100" } : {} });
+        }
+        calls.push([method, url.pathname]);
+        if (method === "DELETE") return new Response(null, { status: 204 });
+        return ++confirms < 7 ? Response.json({ session_id: "run-mine" }) : new Response(null, { status: 404 });
+      } finally {
+        active--;
+      }
+    },
+  });
+  const first = { ...RUNS["run-mine"], startedAt: 2 };
+  const second = { ...first, id: "run-second", startedAt: 1 };
+  const db = store({ [first.id]: first, [second.id]: second });
+  db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { KERNEL_KEY: "fake" }) });
+  assert.deepEqual(calls, [
+    ["GET", first.id, "0"], ["GET", first.id, "100"], ["GET", second.id, "0"], ["GET", second.id, "100"],
+    ["DELETE", "/browsers/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/browsers/run-mine"]),
+  ]);
+  assert.equal(peak, 1);
+  assert.deepEqual(result.swept.value.deleted, ["run-mine"]);
+});
+
+for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep recovers a terminal run's computer after its end could not release it`, async () => {
   const stamp = (run, epoch) => stamped(run, epoch, HERE);
-  const daytona = provider("daytona", [{ name: "ended", labels: stamp("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing: "bulk" });
+  const daytona = provider("daytona", [{ name: "ended", labels: stamp("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing });
+  if (listing === "scoped") daytona.made.listForRecovery = daytona.made.list;
   const release = daytona.made.release;
   let attempts = 0;
   daytona.made.release = async () => ({ ok: false, error: { code: ++attempts < 3 ? "unreachable" : "refused", message: "the vendor did not release the computer" } });
@@ -315,6 +447,8 @@ test("the vendor sweep recovers a terminal run's computer after its end could no
     "run-imported": { ...RUNS["run-mine"], id: "run-imported", importedFrom: { source: "codex", session: "session" } },
     "run-held": { ...RUNS["run-mine"], id: "run-held", held: 1 },
   });
+  const list = testStore.runs.list;
+  testStore.runs.list = async ({ state } = {}) => (await list()).filter((run) => !state || state === run.state);
   const deps = {
     store: { ...testStore, settings: settingsFor(HERE) },
     computers: computers([daytona], { DAYTONA_KEY: "k" }),

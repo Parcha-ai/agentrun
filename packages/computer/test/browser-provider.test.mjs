@@ -121,6 +121,42 @@ const value = (result, what) => {
 	return result.value;
 };
 
+test("Kernel recovery lists only active browsers of a run, with no unfiltered fallback", async () => {
+	const vendor = VENDORS.kernel;
+	const calls = [];
+	const provider = await vendor.make({ fetch: async (input) => {
+		const query = new URL(input).searchParams;
+		calls.push(Object.fromEntries(query));
+		const offset = query.get("offset");
+		const rows = query.get("status") === "active" ? [
+			{ session_id: `owned-${offset}`, created_at: "2026-01-01T00:00:00Z", tags: { "agentrun.run": "run-1" } },
+			{ session_id: `foreign-${offset}`, tags: { "agentrun.run": "run-2" } },
+		] : [];
+		return Response.json(rows, { headers: offset === "0" ? { "x-has-more": "true", "x-next-offset": "100" } : {} });
+	} });
+	const listed = value(await provider.listForRecovery("run-1"), "recovery list");
+	assert.deepEqual(listed.map(({ ref }) => ref.id), ["owned-0", "owned-100"]);
+	assert.deepEqual(calls, [0, 100].map((offset) => ({ status: "active", "tags[agentrun.run]": "run-1", limit: "100", offset: String(offset) })));
+	assert.equal((await provider.listForRecovery("run with spaces")).ok, false);
+	assert.equal(calls.length, 2, "no request when the run filter cannot be sent");
+});
+
+test("Kernel recovery won't delete from an incomplete list or retry a refused mutation", async () => {
+	const calls = [];
+	const provider = await VENDORS.kernel.make({ fetch: async (input, { method }) => {
+		const url = new URL(input);
+		calls.push(method);
+		if (method === "DELETE") return Response.json({}, { status: 429 });
+		return Response.json([], { headers: { "x-has-more": "true", "x-next-offset": String(Number(url.searchParams.get("offset")) + 100) } });
+	} });
+	const released = await provider.release({ id: "fixture", name: "fixture" }, "delete", { oneAttempt: true });
+	assert.equal(released.error.code, "limit");
+	assert.deepEqual(calls.splice(0), ["DELETE"]);
+	const listed = await provider.listForRecovery("run-1");
+	assert.equal(listed.ok, false);
+	assert.deepEqual(calls, ["GET", "GET"]);
+});
+
 test("a browser is a kind: linux, daemon none, Core cdp; its groups are the protocol's", () => {
 	assert.deepEqual(KIND_SHAPES.browser, { os: ["linux"], daemon: ["none"] });
 	assert.deepEqual(kindRefusals({ kind: "browser", os: "linux", daemon: "none" }), []);
