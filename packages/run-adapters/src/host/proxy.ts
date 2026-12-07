@@ -723,7 +723,8 @@ export interface ModelProxyHooks {
   noteReturned?(note: string): void;
   /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
    *  measures nothing of the request (no input bound, no provider or local token count, no comparison with the session's
-   *  last billed request, no wrap-up note) and keeps no earlier body; `beforeRequest` is asked with no `inputTokensMax`.
+   *  last billed request; a host's note still goes, unmeasured) and keeps no earlier body; `beforeRequest` is asked with no
+   *  `inputTokensMax`.
    *  A run without a cap holds nothing, so those figures would only cost the runner CPU that grows with the transcript.
    *  Absent: measured, as before. */
   measures?(): boolean;
@@ -2010,7 +2011,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let plain: Record<string, unknown> | undefined;
     let plainSent: string | undefined;
     let inputTokensMaxWithoutNote: number | undefined;
-    if (measuring && !route.free && asked === model && host === undefined && answering && policy.addNote && hooks.note) {
+    if (!route.free && asked === model && host === undefined && answering && policy.addNote && hooks.note) {
       const note = hooks.note(asked, { ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }) });
       if (note) {
         // Taken: given back (serve) unless this request brings it to its admission, below.
@@ -2018,11 +2019,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         try {
           const withNote = policy.addNote(body, note);
           const withNoteSent = JSON.stringify(withNote);
-          const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
-          if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
-          if (inputTokensMax !== undefined) {
-            inputTokensMaxWithoutNote = inputTokensMax;
-            inputTokensMax += grown - byteBound;
+          // Measured only for a host with a cap (`measuring`): without one the note goes as it is, unmeasured.
+          if (measuring) {
+            const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
+            if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
+            if (inputTokensMax !== undefined) {
+              inputTokensMaxWithoutNote = inputTokensMax;
+              inputTokensMax += grown - byteBound;
+            }
           }
           plain = body;
           plainSent = sent;

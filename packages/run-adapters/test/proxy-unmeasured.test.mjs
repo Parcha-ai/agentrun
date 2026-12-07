@@ -1,6 +1,7 @@
 // A run with no spend cap holds nothing, so its model proxy measures none of its requests (ModelProxyHooks.measures):
 // no input bound, no local count, no comparison with the session's last billed request (which re-serializes the whole
-// transcript), no expected cache, no wrap-up note. With measures absent, or true, every request is measured as before.
+// transcript), no expected cache. A host's note (a sandbox's words, say) still goes, unmeasured. With measures absent,
+// or true, every request is measured as before.
 // No network: the provider is a scripted fetch.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -14,9 +15,10 @@ const first = { model: 'claude-main', max_tokens: 4_096, stream: true, messages:
 const second = { ...first, messages: [ask, call, result] };
 
 /** A proxy whose policy counts every call to each measuring hook, and whose host answers `measures` with `measures`. */
-async function proxied(t, measures) {
+async function proxied(t, measures, noteText) {
   const calls = { overhead: 0, local: 0, inputAfter: 0, cachedAfter: 0, note: 0 };
   const asked = [];
+  const sentBodies = [];
   const policy = {
     id: 'messages',
     routes: [{ method: 'POST', path: '/v1/messages' }],
@@ -34,13 +36,13 @@ async function proxied(t, measures) {
   const hooks = {
     beforeRequest: async (r) => void asked.push(r),
     afterRequest: async () => {},
-    note: () => { calls.note += 1; return undefined; },
+    note: () => { calls.note += 1; return calls.note === 1 ? noteText : undefined; },
     ...(measures === undefined ? {} : { measures: () => measures }),
   };
-  const p = await startModelProxy({ policy, model: 'claude-main', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }) }, KEY);
+  const p = await startModelProxy({ policy, model: 'claude-main', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch: async (_url, init) => { sentBodies.push(JSON.parse(String(init.body))); return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }); } }, KEY);
   t.after(() => p.close());
   const send = async (body) => (await fetch(new URL('/v1/messages', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify(body) })).text();
-  return { calls, asked, send };
+  return { calls, asked, send, sentBodies };
 }
 
 test('a host with no cap: the proxy measures nothing, and the host is asked with no input bound', async (t) => {
@@ -48,7 +50,7 @@ test('a host with no cap: the proxy measures nothing, and the host is asked with
   await send(first);
   await send(second);
   assert.equal(asked.length, 2, 'each request is still admitted and booked');
-  assert.deepEqual(calls, { overhead: 0, local: 0, inputAfter: 0, cachedAfter: 0, note: 0 });
+  assert.deepEqual(calls, { overhead: 0, local: 0, inputAfter: 0, cachedAfter: 0, note: 2 });
   assert.equal(asked[0].inputTokensMax, undefined);
   assert.equal(asked[1].inputTokensMax, undefined);
   assert.equal(asked[1].inputTokensCached, undefined);
@@ -67,4 +69,15 @@ test('a host with a cap, or one that does not say: every request is measured as 
     assert.equal(asked[1].inputTokensMax, 5);
     assert.equal(asked[1].inputTokensCached, 3);
   }
+});
+
+test("a host with no cap: its note still reaches the model once, unmeasured", async (t) => {
+  const { calls, asked, send, sentBodies } = await proxied(t, false, 'The sandbox was replaced.');
+  await send(first);
+  await send(second);
+  assert.equal(calls.overhead, 0, 'the body with the note is not measured either');
+  const carried = sentBodies.map((b) => JSON.stringify(b).includes('The sandbox was replaced.'));
+  assert.deepEqual(carried, [true, false], 'the first request carries the note, no later one');
+  assert.equal(asked[0].noted, true);
+  assert.equal(asked[0].inputTokensMax, undefined);
 });
