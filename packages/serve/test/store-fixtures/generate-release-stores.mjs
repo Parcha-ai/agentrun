@@ -1,4 +1,4 @@
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -40,8 +40,7 @@ await mkdir(output, { recursive: true });
 for (const { version, seed } of selectedFixtures("sqlite", process.argv.slice(3))) {
   await withSeededRelease(version, undefined, (dataDir) => {
     const file = join(dataDir, "store.sqlite");
-    if (seed === "legacy") return copyFile(file, join(output, `store-v${version}.sqlite`));
-    const suffix = seed === "release" ? "" : `-${seed}`;
+    const suffix = seed === "release" || seed === "legacy" ? "" : `-${seed}`;
     return writeFile(join(output, `store-v${version}${suffix}.sql`), dump(file));
   }, seed);
 }

@@ -2,7 +2,7 @@
 // found, with two choices: keep the directory with the earlier version, or start in a new, empty directory. Nothing is read, moved or changed there. An empty directory (or one
 // not made yet, or one holding this version's store) opens.
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +45,7 @@ after(() => {
 });
 
 const SHAPES = [
-  ["an earlier version's store.sqlite (no schema_version row)", (dir) => copyFileSync(new URL("./store-fixtures/store-v0.1.0-beta.29.sqlite", import.meta.url), join(dir, "store.sqlite")), "store.sqlite"],
+  ["an earlier version's store.sqlite (no schema_version row)", (dir) => loadSqliteFixture(join(dir, "store.sqlite"), "store-v0.1.0-beta.29.sql"), "store.sqlite"],
   // These cases isolate one marker or symlink at a time, which opening a released server cannot produce.
   ["an agent home's agent.sqlite", (dir) => sqlite(join(dir, "agent-1", "agent.sqlite")), join("agent-1", "agent.sqlite")],
   ["an agents/ home's agent.sqlite", (dir) => sqlite(join(dir, "agents", "agent-1", "agent.sqlite")), join("agents", "agent-1", "agent.sqlite")],
@@ -80,7 +80,7 @@ test("this version's own files beside its store open: .token, .server.json, a le
 for (const [what, make, named] of SHAPES) {
   test(`the server refuses a data directory holding ${what}, by name, and changes nothing there`, async (t) => {
     const dir = dataDir(t);
-    make(dir);
+    await make(dir);
     const before = readdirSync(dir, { recursive: true }).sort();
     await assert.rejects(openSqliteStore({ dataDir: dir, role: "server" }), (error) => {
       assert.equal(error.name, "StoreFromEarlierVersion");
