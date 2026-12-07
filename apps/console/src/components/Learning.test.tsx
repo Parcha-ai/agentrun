@@ -901,6 +901,14 @@ describe("the loop on the Learning tab", () => {
     const byDefault = await open(agent(true), { runs, loop });
     expect(byDefault.host.querySelector('[data-testid="stage-compiled"]')!.textContent).toContain("1 of 20 completed runs: a workflow compiles at 20");
   });
+  it("early: counts to serve_after, and to an opt-in draft_after with when its draft is checked", async () => {
+    const runs = [runOf("run-ok", "kith.com", null)];
+    const loop = async () => ({ agent: "refunds", completed_runs: 1, compiles: [] }) as LearningLoop;
+    const serve = await open(agent(true, { learning: { serve_after: 5 } }), { runs, loop });
+    expect(serve.host.querySelector('[data-testid="stage-compiled"]')!.textContent).toContain("1 of 5 completed runs: a workflow compiles at 5");
+    const early = await open(agent(true, { learning: { draft_after: 3, serve_after: 6 } }), { runs, loop });
+    expect(early.host.querySelector('[data-testid="stage-compiled"]')!.textContent).toContain("1 of 3 completed runs: a draft compiles at 3 and is offered to the agent as a tool; it is checked once the agent has 6 runs of its own");
+  });
   it("the compile count is the server's, never the runs on the tab's one page: 150 of 200 with 50 runs read", async () => {
     const runs = Array.from({ length: 50 }, (_, i) => runOf(`run-${i}`, `in-${i}`, null));
     const loop = async () => ({ agent: "refunds", completed_runs: 150, compiles: [] }) as LearningLoop;
