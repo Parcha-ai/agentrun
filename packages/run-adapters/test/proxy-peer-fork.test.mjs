@@ -78,12 +78,15 @@ async function checked(t, scenario) {
   }
   intercept(fsp, 'readFile', async (path) => contents(path));
   intercept(fs, 'readFileSync', contents);
+  // The walk lists /proc off the event loop (fs/promises); either listing starts a scan.
+  function listed() {
+    scans++;
+    const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
+    return pids.map(String);
+  }
+  intercept(fsp, 'readdir', async (path) => (path === '/proc' ? listed() : missing()));
   intercept(fs, 'readdirSync', (path) => {
-    if (path === '/proc') {
-      scans++;
-      const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
-      return pids.map(String);
-    }
+    if (path === '/proc') return listed();
     if (path.endsWith('/fd')) return owns(Number(path.split('/')[2])) ? ['8'] : [];
     return missing();
   });
