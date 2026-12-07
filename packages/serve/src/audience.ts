@@ -33,6 +33,9 @@ const CUSTOMER = [
   "setCurrent", "setSourceSync", "setTriggerSecret", "startRun", "startSdkRun", "stopRun", "takeOverRunComputer",
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
   "verifyNative", "writeHomeFile", "writeWorkspaceDiskFile",
+  // The held computers (computers-held.ts): a computer for an API user's code or coding agent.
+  "callHeldComputer", "execHeldComputer", "getHeldComputer", "listComputerProviders", "listHeldComputers",
+  "releaseHeldComputer", "startHeldComputer",
 ];
 
 const OWNER = [

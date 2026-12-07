@@ -87,8 +87,8 @@ import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
-import { isWorkflowRevision } from "./workflow-loop.js";
+import { isWorkflowRevision, refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
@@ -643,6 +643,8 @@ export async function storeCall(store: object, method: string, args: unknown[], 
   }
   if (method === "readJournal") return journalRead(store as Store, args, cap);
   if (method === "settings.remove") return removeOwnRow((store as Store).settings, args[0] as string, bound, log);
+  // The claim's own flush: its journal's lazy commits proven held (Store.flush's claim).
+  if (method === "flush") return void (await (store as Store).flush(bound.claim));
   const path = method.split(".");
   let target: unknown = store;
   for (const part of path.slice(0, -1)) target = (target as Record<string, unknown>)[part];
@@ -961,12 +963,24 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let mountedFolder: Workspace | undefined;
   /** Mode 2's Archil claim, made once for the claim on the runner, its folder the run's. */
   let archil: Promise<Awaited<ReturnType<typeof archilClaim>> | undefined> | undefined;
-  const archilOf = () =>
-    (archil ??= (async () => {
+  /** The claim's run is a computer held with no agent (hold.agent false), as this runner reads its launch, whatever its
+   *  process asks: no Archil claim (its Workspace the local one, Mode 1), no inputs laid, and its computer mounting no run's
+   *  folder (noFolder), as its spec asks (adapter-run-spec.ts, cli-run-spec.ts). */
+  const agentless = launch.hold?.agent === false;
+  /** The server's Archil settings, read once for the claim. A computer held with no agent claims no disk, yet takes the
+   *  region from them: an Archil sandbox needs it, as any other provider setting (withArchilRegion, below). */
+  let archilSettings: ReturnType<typeof loadArchilSettings> | undefined;
+  const archilSettingsOf = () =>
+    (archilSettings ??= (async () => {
       const at = stepNow();
       const settings = await loadArchilSettings(store, deps.env);
       stepMarks(claim.runId, log)("claim.archil.settings", at);
-      if (settings === undefined) return undefined;
+      return settings;
+    })());
+  const archilOf = () =>
+    (archil ??= (async () => {
+      const settings = await archilSettingsOf();
+      if (settings === undefined || agentless) return undefined;
       const minted = stepNow();
       const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
       // The disk's check (made where the run has none) and the claim's mount credential minted.
@@ -989,7 +1003,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const began = stepNow();
         const ws = await (made === undefined
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log }));
+          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         return ws;
@@ -1049,7 +1063,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           checkpoint = runProjectCheckpoint({ store, agentId: run.agentId, claim, launch, computer: projectComputer, ioHeld: true,
             tools: { get workspace() { if (!tools) throw new ClaimRefused("Project settlement has not opened its workspace."); return tools.workspace; },
               settleProject: async (options) => {
-                tools = await runTools(projectWorkspace!, projectComputer!.computer, { mode: projectMode, noExec: projectNoExec, context: BACKGROUND_CONTEXT });
+                tools = await runTools(projectWorkspace!, projectComputer!.computer, { mode: projectMode, noExec: projectNoExec, context: BACKGROUND_CONTEXT, ...(agentless ? { agentless: true } : {}) });
                 return tools.settleProject(options);
               } },
             // The settle's sweep asks projectOwns once the project's processes are ended, as the end's does (below).
@@ -1306,7 +1320,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined)), workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1322,6 +1336,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
           ...(typeof ask.onMade === "function" ? { onMade: async (kind: string) => void (await ask.onMade!(String(kind))) } : {}),
           ...(ask.startNow === true ? { startNow: true as const } : {}),
+          // Read off the launch here, never the process's ask.
+          ...(agentless ? { noFolder: true as const } : {}),
         } as never,
       );
       // The run's computer had by this runner (none included), its parts the computer.* marks inside it.
@@ -1443,7 +1459,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
-      await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      // A computer held with no agent has none: nothing is written in its Workspace.
+      if (!agentless) await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
@@ -1525,8 +1542,11 @@ const runScoreOf = (options: ChildLoopsOptions): number | undefined => {
   return own === undefined ? undefined : runOomScore(own);
 };
 
-/** The node and module a run's process starts with. */
-export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
+/** A run's process's young generation cap: memory-claim.ts, which weighs the process by it. */
+export { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib };
+
+/** The node and module a run's process starts with, its young generation capped (runSemiSpaceMib). */
+export const childArgv = (env: NodeJS.ProcessEnv = process.env): string[] => [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,

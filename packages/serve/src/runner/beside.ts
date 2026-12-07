@@ -128,7 +128,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : dispatchRunner(deps);
   // It claims by the host's memory as well as by --max-runs (memory-claim.ts): a heavy harness's run waits queued for room,
   // each run's own process weighed with it.
-  const { runnerMemory, RUN_PROCESS_MIB } = await import("./memory-claim.js");
+  const { runnerMemory, runProcessMib } = await import("./memory-claim.js");
   // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts).
   const { sweepEndedScratch } = await import("./scratch-sweep.js");
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
@@ -175,7 +175,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // back the weight of each run still starting against what the container holds (claimReserve), as the runner's do.
   const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: { ...runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), ...claimReserve({ read: memoryOf }) }, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) }, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");

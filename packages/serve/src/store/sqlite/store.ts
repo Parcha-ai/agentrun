@@ -7,14 +7,15 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync, watch, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as wait } from "node:timers/promises";
 import { backfillNativeCommandOwners, nativeCommandOwner, validConnectorId } from '../native-command-owner.js';
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { JOURNAL_FIRST_ID, RunStorage } from "../journal/storage.js";
+import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { AGENT_ATTACHES, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, Fenced, FiringMoved, PaneLive, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, Fenced, FiringMoved, PaneLive, PaneStopping, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type Claim, type Command, type FiringHooked, type FiringRow, type FiringStatus, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
@@ -24,6 +25,7 @@ import {
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
+  type RenewResult,
 } from "../store.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
@@ -170,6 +172,9 @@ const REVISION_COLUMNS = "id, agent_id, parent_id, kind, body, skills, note, pac
 const COMMAND_COLUMNS = "id, run_id, kind, body, created_at, taken_at, refused, tries";
 const TRIGGER_COLUMNS = "id, agent_id, name, enabled, source, target, next_at, last_run_id, catchup_window_s, failures_in_a_row, disabled, max_active_runs, created_at, updated_at, template_id";
 const FINAL = FINAL_STATES.map((state) => `'${state}'`).join(", ");
+/** Whether the pane `p.run_id` names has a stop or a cancel asked of it (one the store did not refuse): it is ending, a
+ *  pane no start joins (Runs.create `pane`, Runs.livePane). A pane's stop ends it for good (pane-loop.ts paneEnd). */
+const PANE_STOPPING = `EXISTS (SELECT 1 FROM commands c WHERE c.run_id = p.run_id AND c.kind IN ('stop', 'cancel') AND c.refused IS NULL)`;
 /** Firing `f` (the alias) is one its launch hook's host took with no run yet, inside its start window: its startBy, kept in
  *  retry_at, not passed at the `?` it binds (the triggers' clock). It holds its trigger's room as a run in progress
  *  (roomTaken, waiting's free, held) and stays in the history (prune). */
@@ -1021,6 +1026,10 @@ class SqliteStore implements Store {
   readonly leaseClock?: () => number;
   /** Each claim's one journal, until it is closed. */
   readonly #journals = new Map<string, RunStorage>();
+  /** Each claim's JournalLanding, shared by its journals: kept past a close while it still says something (a loss, or lazy
+   *  commits not yet proven held), so a journal reopened under the claim, and the claim's flush, are fenced by a loss the
+   *  closed one found. Dropped when the claim is released; at most RELEASED_KEPT of closed journals, the oldest first. */
+  readonly #landings = new Map<string, JournalLanding>();
   /** Each run's claim this store released last (its epoch): journal() refuses that claim, or an older one, rather than
    *  hand out a journal that is Fenced at its first write. A newer claim of the run by this store drops it; at most
    *  RELEASED_KEPT are kept, the oldest dropped first. Past that cap journal() no longer refuses an old released claim,
@@ -1776,11 +1785,14 @@ class SqliteStore implements Store {
           }
           // An agent's one live pane (schema.ts AGENT_PANES): read and taken under the agent's pane lock (SQLite's one
           // writer already serializes it), so of two starts at once one makes the pane and the other finds it. A row whose
-          // run has ended is stale: this pane takes its place.
+          // run has ended is stale: this pane takes its place. One with a stop or a cancel asked of it is ending, never
+          // joined: still running (its claim holds the agent's workspace) it refuses a second beside it; holding nothing
+          // (queued or parked: its next claim ends it before it mounts anything) it is stale as an ended one.
           if (pane) {
             await d.lockKey(tx, `pane:${agentId}`);
-            const live = await tx.get<{ run_id: string }>(`SELECT p.run_id FROM agent_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND r.state NOT IN (${FINAL})`, agentId);
-            if (live) throw new PaneLive(agentId, live.run_id);
+            const live = await tx.get<{ run_id: string; state: string; stopping: unknown }>(`SELECT p.run_id, r.state, ${PANE_STOPPING} AS stopping FROM agent_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND r.state NOT IN (${FINAL})`, agentId);
+            if (live && !live.stopping) throw new PaneLive(agentId, live.run_id);
+            if (live && live.state === "running") throw new PaneStopping(agentId, live.run_id);
           }
           const row = await tx.get<RunRecord>(insert, id, agentId, revisionId, labelled, launchDiskOf(launch), startedAt ?? at);
           if (pane) {
@@ -1851,7 +1863,7 @@ class SqliteStore implements Store {
         return row.fetch_group !== null ? { name: row.fetch_group, by: "group" as const } : null;
       },
       launch: (runId) => readLaunch(db, runId),
-      livePane: async (agentId) => (await db.get<{ run_id: string }>(`SELECT p.run_id FROM agent_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND r.state NOT IN (${FINAL})`, agentId))?.run_id,
+      livePane: async (agentId) => (await db.get<{ run_id: string }>(`SELECT p.run_id FROM agent_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND r.state NOT IN (${FINAL}) AND NOT ${PANE_STOPPING}`, agentId))?.run_id,
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
       learningDeadlines: async (runIds) => {
@@ -1928,22 +1940,35 @@ class SqliteStore implements Store {
         if (startedBefore !== undefined) (where.push("runs.started_at < ?"), params.push(startedBefore));
         if (model !== undefined) (where.push(runUsedModel(d)), params.push(model));
         where.push(`COALESCE(runs.archived_at, agents.archived_at) IS ${archived ? "NOT NULL" : "NULL"}`, "runs.purged_at IS NULL");
-        if (status !== undefined) (where.push("runs.list_status = ?"), params.push(status));
-        // A run still going (no settled status on its row) whose listing is behind: its list_status may say what it was.
-        if (going) (where.push(`(${SETTLED_LIST_STATUS}) IS NULL`, behind.sql), params.push(...behind.params(n.params)));
         if (after) (where.push("(runs.started_at < ? OR (runs.started_at = ? AND runs.id < ?))"), params.push(after.startedAt, after.startedAt, after.id));
-        const rows = await db.all<RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number }>(
-          `SELECT ${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
+        const scope = `FROM runs JOIN agents ON agents.id = runs.agent_id WHERE ${where.join(" AND ")}`;
+        const stale = `(${SETTLED_LIST_STATUS}) IS NULL AND ${behind.sql}`;
+        const page = `SELECT ${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
                   ${behind.sql} AS behind
-             FROM runs JOIN agents ON agents.id = runs.agent_id WHERE ${where.join(" AND ")} ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`,
-          ...behind.params(n.params), ...params, limit + 1, offset,
+             ${scope}${going ? ` AND ${stale}` : ""}${status === undefined ? "" : " AND runs.list_status = ?"}
+             ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`;
+        const pageParams = [...behind.params(n.params), ...params, ...(going ? behind.params(n.params) : []), ...(status === undefined ? [] : [status]), limit + 1, offset];
+        // The status page and the check for stale nonterminal listings share a snapshot. Keep the marker even if
+        // the status or offset leaves the page empty. Check the three partial indexes before applying the stale
+        // predicate, so a settled store does not pay for a second scan of its runs.
+        const staleCandidates = ["runs.listing_mark < runs.list_mark", "runs.listing_live = 1", "runs.listing_until IS NOT NULL"];
+        const probe = staleCandidates.map((candidate) => `SELECT 1 ${scope} AND ${candidate} AND ${stale}`).join(" UNION ALL ");
+        const sql = status === undefined ? page
+          : `SELECT page.*, freshness.stale
+               FROM (SELECT CASE WHEN EXISTS (${probe}) THEN 1 ELSE 0 END AS stale) AS freshness
+               LEFT JOIN (${page}) AS page ON TRUE ORDER BY page.started_at DESC, page.id DESC`;
+        type PageRow = RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number; stale?: number };
+        const result = await db.all<PageRow | { id: null; stale: number }>(
+          sql, ...(status === undefined ? [] : staleCandidates.flatMap(() => [...params, ...behind.params(n.params)])), ...pageParams,
         );
+        const rows = result.filter((row) => row.id !== null);
         return {
           rows: rows.slice(0, limit).map((row) => ({
             row: runOf(row), agentArchivedAt: row.agent_archived_at, listStatus: row.list_status, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
             listing: row.listing === null ? null : (JSON.parse(row.listing) as KeptListing),
           })),
           more: rows.length > limit,
+          stale: result[0]?.stale === 1,
         };
       },
       // The same columns `listed` reads beside a row, for the runs named: one read, whatever their journals. A purged run
@@ -3394,19 +3419,38 @@ class SqliteStore implements Store {
     return { ...claim, until };
   }
 
-  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS, revive = false }: { leaseMs?: number; revive?: boolean } = {}): Promise<(Claim | Fenced)[]> {
+  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS, revive = false, deadlineMs }: { leaseMs?: number; revive?: boolean; deadlineMs?: number } = {}): Promise<RenewResult[]> {
     if (claims.length === 0) return [];
+    const retryBy = performance.now() + Math.min(deadlineMs ?? 1_000, 1_000);
+    const results = await this.#renewAvailable(claims, leaseMs, revive, deadlineMs);
+    // A late revival owns its own retry window. Normal ticks retry only skipped rows after their peers commit.
+    if (revive) return results;
+    for (const delay of [15, 50, 150]) {
+      const busy = results.flatMap((result, i) => result.kind === "busy" ? [i] : []);
+      if (busy.length === 0 || performance.now() + delay >= retryBy) break;
+      await wait(delay);
+      const remaining = Math.floor(retryBy - performance.now());
+      if (remaining <= 0) break;
+      // A retry failure leaves the first pass's outcomes intact, including the renewals already committed.
+      const retried = await this.#renewAvailable(busy.map((i) => claims[i]!), leaseMs, false, remaining).catch(() => undefined);
+      if (!retried) break;
+      retried.forEach((result, i) => { results[busy[i]!] = result; });
+    }
+    return results;
+  }
+
+  async #renewAvailable(claims: readonly Claim[], leaseMs: number, revive: boolean, deadlineMs?: number): Promise<RenewResult[]> {
     // One transaction for every claim, in a few statements whatever their count: the rows held in one, then one update
     // for each RENEW_CHUNK claims, each claim under its own fence. A runner's 300 claims are never 300 round trips with
     // their rows held, which on a database a few ms away outlast the lease's margin and lose every claim at once. A claim
     // another runner took changes no row and is answered Fenced, never rolling the others back.
     return this.#db.transaction(async (tx) => {
-      // Every row held first, in one order (the dialect's, by run id), so two renews of overlapping runs never wait on
-      // each other in a cycle, and the clock below is read once the rows are held.
-      await this.#db.dialect.lockRows(tx, "runs", "id", [...new Set(claims.map((claim) => claim.runId))]);
+      // Only update rows we hold. A skipped row would otherwise block the UPDATE on the same lock.
+      const locks = await this.#db.dialect.lockRows(tx, "runs", "id", [...new Set(claims.map((claim) => claim.runId))]);
+      const available = locks === undefined ? claims : claims.filter((claim) => locks.get(claim.runId) === true);
       const renewed = new Map<string, number>();
-      for (let at = 0; at < claims.length; at += RENEW_CHUNK) {
-        const chunk = claims.slice(at, at + RENEW_CHUNK);
+      for (let at = 0; at < available.length; at += RENEW_CHUNK) {
+        const chunk = available.slice(at, at + RENEW_CHUNK);
         // The deadlines' clock (the database's on Postgres) judges each lease and stamps the next one.
         const now = this.#clock();
         // `revive`: a lease that ran out is renewed too, while the claim's epoch and runner still hold the run (fence.ts).
@@ -3417,12 +3461,13 @@ class SqliteStore implements Store {
         );
         for (const row of rows) renewed.set(renewKey(row.id, Number(row.epoch), row.runner), Number(row.claimed_until));
       }
-      return claims.map((claim) => {
+      return claims.map((claim): RenewResult => {
+        if (locks?.get(claim.runId) === false) return { kind: "busy", runId: claim.runId, epoch: claim.epoch };
         const until = renewed.get(renewKey(claim.runId, claim.epoch, claim.runner));
-        return until === undefined ? new Fenced(claim.runId, claim.epoch) : { ...claim, until };
+        return until === undefined ? new Fenced(claim.runId, claim.epoch) : { ...claim, kind: "renewed", until };
       });
       // On the lease connection (TransactionOptions.lease): a runner whose loops hold every pool client still renews.
-    }, { lease: true });
+    }, { lease: true, deadlineMs });
   }
 
   async release(claim: Claim, { state, wakeAt = null, backoffUntil = null, cut }: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry" } = {}): Promise<void> {
@@ -3461,6 +3506,7 @@ class SqliteStore implements Store {
     }, { full: true });
     // The released claim's journal is dead (its epoch moved on): the store keeps it no longer, and refuses it from now.
     this.#journals.delete(journalKey(claim));
+    this.#landings.delete(journalKey(claim));
     this.#released.delete(claim.runId);
     this.#released.set(claim.runId, claim.epoch);
     if (this.#released.size > RELEASED_KEPT) this.#released.delete(this.#released.keys().next().value!);
@@ -3475,11 +3521,28 @@ class SqliteStore implements Store {
     const key = journalKey(claim);
     const open = this.#journals.get(key);
     if (open && !open.closed) return open;
+    // A journal reopened under the claim carries what the closed one was told it stored (and a loss it found).
+    const landing = this.#landings.get(key) ?? newLanding();
+    this.#landings.delete(key);
+    this.#landings.set(key, landing);
     const journal: RunStorage = new RunStorage(this.#db, claim, this.#now, () => {
       if (this.#journals.get(key) === journal) this.#journals.delete(key);
-    }, this.where);
+      this.#keepLanding(key);
+    }, this.where, landing);
     this.#journals.set(key, journal);
     return journal;
+  }
+
+  /** Keeps a claim's landing past its journal's close only while it still says something (a loss, lazy commits not proven
+   *  held): a clean one fences nothing a fresh one would not. At most RELEASED_KEPT of closed journals, the oldest first. */
+  #keepLanding(key: string): void {
+    const landing = this.#landings.get(key);
+    if (landing === undefined || this.#journals.has(key)) return;
+    if (!landing.lost && !landing.unproven) this.#landings.delete(key);
+    for (const kept of this.#landings.keys()) {
+      if (this.#landings.size - this.#journals.size <= RELEASED_KEPT) break;
+      if (!this.#journals.has(kept)) this.#landings.delete(kept);
+    }
   }
 
   /** A run's journal opened for reading only (no claim): a fresh RunStorage on the store's connection, its reads alone. A
@@ -3499,8 +3562,17 @@ class SqliteStore implements Store {
     return this.#journals.size;
   }
 
-  async flush(): Promise<void> {
-    await this.#db.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true });
+  async flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void> {
+    const write = async () => void (await this.#db.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true }));
+    // A run's loop's flush: its journal's lazy commits proven held (RunStorage.landed), a closed journal's too.
+    if (claim === undefined) return write();
+    const key = journalKey(claim);
+    const journal = this.#journals.get(key);
+    if (journal !== undefined && !journal.closed) return journal.landed(write);
+    const landing = this.#landings.get(key);
+    if (landing === undefined) return write();
+    await new RunStorage(this.#db, claim, this.#now, undefined, this.where, landing).landed(write);
+    this.#keepLanding(key);
   }
 
   async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after }: CommandWrite = {}): Promise<Command> {

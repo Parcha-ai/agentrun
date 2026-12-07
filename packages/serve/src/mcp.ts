@@ -9,17 +9,15 @@
 // server's own (the transport's rule against DNS rebinding; on loopback the Host check comes first, in server.ts).
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { Readable, Writable } from "node:stream";
-import { answerOf, logged } from "./agents.js";
-import { captureFault, routeTag } from "./sentry.js";
 import { ApiError, invalid } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESSES } from "./harness.js";
+import { inProcess, type Route } from "./in-process.js";
 import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
-import { createdRunTask, declaresTasks, TASKS_EXTENSION } from "./mcp-tasks.js";
-import { COMPUTER_INSTRUCTIONS, type ComputerToolsDeps, computerTools } from "./mcp-computers.js";
-import { type Answered, ArgumentError, type Call, type Context, id, json, MAX_ANSWER, MAX_TEXT, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, without, WRITE } from "./mcp-tool.js";
+import { createdRunTask, declaresTasks, tasksExtension } from "./mcp-tasks.js";
+import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS } from "./mcp-computers.js";
+import { ArgumentError, type Context, id, json, MAX_TEXT, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, without, WRITE } from "./mcp-tool.js";
 
 export { MAX_TEXT };
 export const MCP_PATH = "/v2/mcp";
@@ -52,14 +50,12 @@ export type Extension = {
   methods: Record<string, { named?: string }>;
   answer: (method: string, params: Json, context: Context, client: Json) => Promise<{ result: Json } | Failure>;
 };
-const EXTENSIONS: readonly Extension[] = [TASKS_EXTENSION];
+/** The Tasks extension over the runs and the computer tools' commands in the background. */
+const EXTENSIONS: readonly Extension[] = [tasksExtension(new Map([["exec", EXEC_TASKS]]))];
 const extensionOf = (method: string): Extension | undefined => EXTENSIONS.find((extension) => Object.hasOwn(extension.methods, method));
 const MAX_BODY = 1 << 20;
 /** `runs_events`' page when the caller names no limit: small enough for a client's tool output. */
 const EVENTS_LIMIT = 100;
-
-/** A route of this server: server.ts's `route`, which throws ApiError for a refusal. */
-export type Route = (req: IncomingMessage, res: ServerResponse, url: URL, path: string) => Promise<void>;
 
 const AGENT_ID = { type: "string", description: "The agent's id." };
 const DEFINITION = {
@@ -248,44 +244,6 @@ export const TOOLS: Tool[] = [
 const INSTRUCTIONS =
   "Tools over this AgentRun server's agents and runs. Call whoami first. To run an agent: agents_list (or agents_create, after asking the person), then runs_start, then runs_get every few seconds until its status is completed, failed or cancelled. input_required means it asked a question (runs_get's pending, kind question): answer it with runs_respond, or leave it for the person in the console (console_url). With pending kind budget the run is paused at its spend cap and waits for its cap to be raised: do not answer it (runs_respond is refused 409 budget_reached); tell the person, with its console_url. Read its steps with runs_events and what it wrote with runs_files.";
 
-/** A route's answer, captured: its status, headers and bytes up to `limit`. A route that writes past it is cut off
- *  there (`tooBig`): a file stream stops. */
-class Answer extends Writable {
-  status = 200;
-  headers: Record<string, string> = {};
-  headersSent = false;
-  private tooBig = false;
-  private size = 0;
-  private readonly chunks: Buffer[] = [];
-  readonly settled: Promise<void>;
-  constructor(private readonly limit: number) {
-    super();
-    this.settled = new Promise((done) => (this.once("finish", done), this.once("close", done)));
-    // The cut-off is this stream's own error: whoever pipes into it sees it, and nothing else is told.
-    this.on("error", () => undefined);
-  }
-  writeHead(status: number, headers: Record<string, string | number> = {}): this {
-    this.status = status;
-    this.headers = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
-    this.headersSent = true;
-    return this;
-  }
-  override _write(chunk: Buffer, _encoding: BufferEncoding, next: (error?: Error | null) => void): void {
-    const room = this.limit - this.size;
-    this.size += chunk.length;
-    if (chunk.length > room) {
-      this.chunks.push(chunk.subarray(0, Math.max(0, room)));
-      this.tooBig = true;
-      return next(new Error("over the answer limit"));
-    }
-    this.chunks.push(chunk);
-    next();
-  }
-  answered(): Answered {
-    return { status: this.status, headers: this.headers, bytes: Buffer.concat(this.chunks), tooBig: this.tooBig };
-  }
-}
-
 const rpcError = (id: unknown, code: number, message: string, data?: unknown) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data === undefined ? {} : { data }) } });
 /** A request refused before it is handled: the HTTP status, and the JSON-RPC error it carries. */
 type Refusal = { status: number; code: number; message: string; data?: unknown };
@@ -350,11 +308,10 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
 }
 
 /** The endpoint: `route` serves each tool, `authorized` checks an Authorization header against the server's tokens (and keeps which one opened `req`).
- *  `computers`: the computer tools' deps (mcp-computers.ts). The computer tools are always listed (tools/list is the
- *  same for every caller and clients keep it): with no provider ready, computers_providers says why for each, and
- *  computers_start is refused computer_unavailable. */
-export function mcpEndpoint({ route, authorized, authFailed, version, computers }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; computers: ComputerToolsDeps }) {
-  const tools = [...TOOLS, ...computerTools(computers)];
+ *  The computer tools (mcp-computers.ts) are always listed (tools/list is the same for every caller and clients keep
+ *  it): they call the held computers' routes (computers-held.ts), which, with no provider ready, say why for each. */
+export function mcpEndpoint({ route, authorized, authFailed, version }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string }) {
+  const tools = [...TOOLS, ...computerTools()];
   const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}`;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
     res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
@@ -362,40 +319,12 @@ export function mcpEndpoint({ route, authorized, authFailed, version, computers 
   }
   const refuse = (res: ServerResponse, id: unknown, { status, code, message, data }: Refusal) => reply(res, status, rpcError(id, code, message, data));
 
-  /** A route's answer to `call`, made with the caller's own Authorization, and its Host and scheme (so a link in the
-   *  answer is at the address the caller reached): a synthetic request into `route`, and a response that captures what
-   *  it writes. A refusal is the route's error envelope, as it would have gone out. */
-  async function dispatch(call: Call, caller: IncomingMessage, requestId: string, limit = MAX_ANSWER): Promise<Answered> {
-    const search = new URLSearchParams(Object.entries(call.query ?? {}).map(([k, v]) => [k, String(v)]));
-    const target = `/v2${call.path}${search.size ? `?${search}` : ""}`;
-    const body = call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
-    const from = Object.fromEntries((["authorization", "host", "x-forwarded-proto"] as const).flatMap((name) => (caller.headers[name] === undefined ? [] : [[name, String(caller.headers[name])]])));
-    const headers = { ...from, accept: "application/json", ...(call.body === undefined ? {} : { "content-type": "application/json" }), ...call.headers };
-    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers }) as unknown as IncomingMessage;
-    const res = new Answer(limit);
-    try {
-      await route(req, res as unknown as ServerResponse, new URL(target, "http://serve"), call.path);
-      if (!res.writableEnded && !res.destroyed) throw new Error(`${call.method} ${target} gave no answer`);
-      await res.settled;
-    } catch (error) {
-      // The same answer the HTTP route gives (answerOf): a store busy or past a write's deadline is home_busy, never 500.
-      const known = answerOf(error);
-      if (logged(error)) {
-        process.stderr.write(`agentrun-serve: mcp: ${(error as Error)?.stack ?? String(error)}\n`);
-        // A Sentry issue too, with SENTRY_DSN set (sentry.ts), when its answer is a 5xx, as the HTTP route's.
-        if (known.status >= 500) void captureFault(error, { where: "mcp", tags: { method: call.method, route: routeTag(target), request_id: requestId } });
-      }
-      return { status: known.status, headers: { "content-type": "application/json" }, bytes: Buffer.from(JSON.stringify(known.body(requestId))), tooBig: false };
-    }
-    return res.answered();
-  }
-
   const serverInfo = { name: "agentrun-serve", title: "AgentRun Server", version };
 
   /** What a tool or an extension's method answering `req` works with. */
   function contextOf(req: IncomingMessage, requestId: string, client: Json): Context {
     const context: Context = {
-      call: (call, limit) => dispatch(call, req, requestId, limit),
+      call: inProcess(route, req, requestId, "mcp"),
       tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
       client, origin: ownOrigin(req), version, requestId,
     };

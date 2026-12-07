@@ -4,6 +4,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AGY, agyHello, agyPane } from "../lib/agy.mjs";
+import { claudePane } from "../lib/claude.mjs";
+import { piPane } from "../lib/pi.mjs";
 import { LOCAL } from "../lib/local.mjs";
 import { checkout, paneOf, projectServer } from "./pane-support.mjs";
 import { cli, scratch } from "./support.mjs";
@@ -63,6 +65,19 @@ test("agentrun agy's pane: in a GitHub checkout the repo's one agent, else one m
   assert.equal((await of(plain.base, [], env)).code, 0);
   assert.equal((await of(plain.base, [], { ...env, AGENTRUN_AGY_AGENT: "mine" })).code, 0);
   assert.deepEqual(plain.seen.runs.map((run) => run.agent), ["agy", "mine"]);
+});
+
+test("a refused pane start is said as the command's own line, as its other lines are: agentrun agy (claude, pi): the run was not started: the server's words", { timeout: 60_000 }, async (t) => {
+  const { env } = scratch("pane-refused-say");
+  const message = "This agent's pane (run run-6) is still stopping: start again once it has ended (agentrun runs get run-6 shows it).";
+  const server = await projectServer(t, TOKEN, { refuse: { status: 409, code: "agent_not_runnable", message } });
+  for (const [name, choose] of [["agy", agyPane], ["claude", claudePane], ["pi", piPane]]) {
+    const out = await paneOf(choose, TOKEN, server.base, ["--agent", "dog"], env).catch((error) => ({ error }));
+    const said = String(out.said ?? "") + String(out.error?.message ?? "");
+    assert.ok(said.includes(`agentrun ${name}: the run was not started: agent_not_runnable: ${message}`), `${name}: ${said}`);
+    assert.equal(out.pane, undefined, `${name}: no pane`);
+  }
+  assert.equal(server.seen.runs.length, 3, "one start each, refused");
 });
 
 test("coming back: the plain command that joins the agent's live pane, or --run, shows the conversation left (its last terminal); --new opens one beside it; a pane the command starts opens a new one", { timeout: 60_000 }, async (t) => {

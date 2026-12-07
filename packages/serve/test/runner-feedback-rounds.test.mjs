@@ -362,7 +362,7 @@ test("the job's turns: a grade's words' row (FEEDBACK_SUFFIX) is no message of t
   const { withoutFeedbackRounds } = await import("../dist/store-reads/journal.js");
   const { runPathOf, onlyLearnedWorkflows, traceFrom } = await import("../dist/runner/learning-end.js");
   const { isMessageRow, isFeedbackRow, FEEDBACK_SUFFIX } = await import("../dist/timeline/index.js");
-  const { usersOf, stoppedAt } = await import("../dist/run-view.js");
+  const { stopped, usersOf } = await import("../dist/run-view.js");
   const row = (id, kind, extra = {}) => ({ id, kind, agent_label: null, parent_tool_use_id: null, text: null, ...extra });
   const job = [row("0:1", "user_message", { text: "Question 1" }), row("0:2", "tool_use", { tool_name: "learned_workflow", tool_use_id: "c1" }), row("0:3", "tool_result", { tool_name: "learned_workflow", tool_use_id: "c1", tool_status: "success" }), row("0:4", "final_answer", { text: "42" })];
   const words = row(`0:7${FEEDBACK_SUFFIX}`, "user_message", { text: "Review: wrong." });
@@ -383,12 +383,12 @@ test("the job's turns: a grade's words' row (FEEDBACK_SUFFIX) is no message of t
   // The path, and nothing new to look back on.
   assert.deepEqual([runPathOf(graded), onlyLearnedWorkflows(graded)], ["workflow", true], "the round is learning, never the agent going on");
   assert.deepEqual([runPathOf([...graded, person, row("0:18", "final_answer", { text: "41" })]), onlyLearnedWorkflows([...graded, person])], ["handed_back", false], "a person's follow-up after the round is the job's");
-  // The messages a stop stands after (run-view.ts usersOf, stoppedAt): a grade is no newer message.
+  // The messages a stop stands after: a grade leaves the count where it was.
   assert.equal(usersOf(graded), usersOf(job) + 1, "the job's message and the end-of-run turn's ask; never the grade's words");
+  const meta = { stopped_after: usersOf(job) };
   const heard = [...job, words];
-  assert.equal(stoppedAt({ stopped_at: "0:4" }, heard), true, "a stop still stands after a grade's words");
-  assert.equal(stoppedAt({ stopped_after: usersOf(job) }, heard), true, "counted, the grade's words are no message");
-  assert.equal(stoppedAt({ stopped_at: "0:4" }, [...heard, person]), false, "a person's message after it moves on");
+  assert.equal(stopped({ meta, rows: heard }), true, "a stop still stands after a grade's words");
+  assert.equal(stopped({ meta, rows: [...heard, person] }), false, "a person's message after it moves on");
   // A run's trace for a later compile: the person's messages after the first, never a grade's.
   assert.deepEqual(traceFrom(graded, []).feedback, [], "a grade is not the person's feedback");
   assert.deepEqual(traceFrom([...graded, person], []).feedback, ["Why 42?"]);

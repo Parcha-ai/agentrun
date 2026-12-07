@@ -142,11 +142,25 @@ test("the weights and the budget a runner claims by (memory-claim.ts): each run 
   assert.deepEqual(Object.fromEntries(weights), { "run-claude": 288, "run-codex": 256, "run-opencode": 704, "run-pi": 128, "run-default": 128, "run-learning": 128, "run-no-launch": 128 });
   assert.equal(claimMibOf("claude-agent"), 288);
   // A runner whose runs are each a process of their own weighs that process too (a learning run, which stays in the
-  // runner's, aside): 96 MiB, a run's process at its first turn (224 MiB resident on the faux model) less pi's own 128.
+  // runner's, aside): 8 MiB, so that each built-in's weight is at least 1.25 times what a run of it held under load with
+  // its process's young generation capped (memory-claim.ts says how it was measured).
   const { RUN_PROCESS_MIB } = await import("../dist/runner/memory-claim.js");
-  assert.equal(RUN_PROCESS_MIB, 96);
-  const own = await runnerMemory(server, 2048 * MiB, {}, RUN_PROCESS_MIB).weigh(["run-claude", "run-pi", "run-learning", "run-no-launch"]);
-  assert.deepEqual(Object.fromEntries(own), { "run-claude": 288 + 96, "run-pi": 128 + 96, "run-learning": 128, "run-no-launch": 128 + 96 });
+  assert.equal(RUN_PROCESS_MIB, 8);
+  const own = await runnerMemory(server, 2048 * MiB, {}, RUN_PROCESS_MIB).weigh(["run-claude", "run-codex", "run-pi", "run-learning", "run-no-launch"]);
+  assert.deepEqual(Object.fromEntries(own), { "run-claude": 288 + 8, "run-codex": 256 + 8, "run-pi": 128 + 8, "run-learning": 128, "run-no-launch": 128 + 8 });
+  // On a 2 GB host: 14 pi runs, 7 codex and 6 claude-agent at once, each at or below the most that completed when only
+  // the host's 2 GB held them (16, 10 and 8), and each weight at least 1.25 x what a run held (108, 175 and 224 MiB).
+  for (const [run, mib] of Object.entries({ "run-pi": 108, "run-codex": 175, "run-claude": 224 })) assert.ok(own.get(run) >= 1.25 * mib, `${run} weighs ${own.get(run)} MiB, under 1.25 x ${mib}`);
+  assert.deepEqual([own.get("run-pi"), own.get("run-codex"), own.get("run-claude")].map((mib) => Math.floor(memory.budgetMib / mib)), [14, 7, 6]);
+  // That is at the 4 MiB semi-space a run's process starts with. A runner that names a larger one
+  // (AGENTRUN_RUN_SEMI_SPACE_MIB) weighs each process two semi-spaces more per MiB over 4; a smaller one, or one it does
+  // not read, weighs the same.
+  const { runProcessMib } = await import("../dist/runner/memory-claim.js");
+  assert.equal(runProcessMib({}), 8);
+  assert.equal(runProcessMib({ AGENTRUN_RUN_SEMI_SPACE_MIB: "32" }), 8 + 2 * 28);
+  assert.equal(runProcessMib({ AGENTRUN_RUN_SEMI_SPACE_MIB: "64" }), 8 + 2 * 60);
+  for (const given of ["1", "4", "x", "65"]) assert.equal(runProcessMib({ AGENTRUN_RUN_SEMI_SPACE_MIB: given }), 8, given);
+  assert.equal(Math.floor(memory.budgetMib / (128 + runProcessMib({ AGENTRUN_RUN_SEMI_SPACE_MIB: "32" }))), 10, "pi at V8's own 32 MiB: 10 runs, the most that completed in 2 GB before the cap");
   // The bug this fixes, in numbers: the default count on a 2 GB host is 15 (pi's), and 15 claude-agent runs weigh 4320 MiB;
   // by weight the budget holds 6.
   assert.equal(Math.floor(memory.budgetMib / 128), 15);

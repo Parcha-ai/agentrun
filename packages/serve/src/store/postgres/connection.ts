@@ -1,6 +1,6 @@
 // The store's connection on Postgres (sqlite/connection.ts StoreConnection): a pool of node-postgres clients, every one in
-// the store's schema (search_path), its lock waits bounded (lock_timeout) and its commits durable (synchronous_commit on).
-// Statements are the shared code's, with `?` parameters, numbered here. Postgres has many writers, so unlike SQLite's one
+// the store's schema (search_path), its lock waits bounded (lock_timeout) and its commits durable (synchronous_commit on),
+// but a journal's lazy commit (TransactionOptions.lazy: synchronous_commit off, durable at the next flush). Statements are the shared code's, with `?` parameters, numbered here. Postgres has many writers, so unlike SQLite's one
 // queue, calls run side by side; what must not interleave locks (postgres/dialect.ts), and a fenced statement that changes
 // no row rolls its transaction back with the typed error, as SQLite's worker does. A server's connection also holds the
 // store's owner lock (one server per schema): a session advisory lock on a client of its own, held until close. Beside its
@@ -785,9 +785,11 @@ export class PgConnection implements StoreConnection {
   /** A transaction on one client of the pool: READ COMMITTED for a write (its locks are explicit, dialect.ts); REPEATABLE
    *  READ READ ONLY for a read, one snapshot. Its statements are bounded by its deadline (statement_timeout), and a callback
    *  still running at the deadline is answered StoreDeadline while the rollback follows its statement in flight. Every
-   *  commit is durable (synchronous_commit on), so `full` asks nothing more. */
+   *  commit is durable (synchronous_commit on), so `full` asks nothing more; but a `lazy` one (TransactionOptions.lazy)
+   *  sets synchronous_commit off for itself alone, in the BEGIN's own round trip, and its COMMIT waits for no fsync. */
   transaction<T>(callback: (transaction: Tx) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
     const { read = false, lease = false } = options;
+    const lazy = options.lazy === true && !read && options.full !== true;
     // fromCall: the deadline runs from the call, so the wait for a client counts against it (the client got past it is
     // let go unused, nothing begun); else from the begin. A lease's renew runs on the store's own lease connection, never
     // behind the pool's other work, and all of it within LEASE_DEADLINE_MS of its call (TransactionOptions.lease).
@@ -904,7 +906,7 @@ export class PgConnection implements StoreConnection {
         // statement_timeout: a statement still running at the deadline (a lock wait) is cancelled by the database itself;
         // idle_in_transaction_session_timeout: a transaction whose client vanished between statements is ended, its locks
         // let go (IDLE_IN_TRANSACTION_SLACK_MS).
-        await Promise.race([client.query(`${read ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN"}; SET LOCAL statement_timeout = ${ms}; SET LOCAL idle_in_transaction_session_timeout = ${ms + IDLE_IN_TRANSACTION_SLACK_MS}`), deadline]);
+        await Promise.race([client.query(`${read ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN"}; SET LOCAL statement_timeout = ${ms}; SET LOCAL idle_in_transaction_session_timeout = ${ms + IDLE_IN_TRANSACTION_SLACK_MS}${lazy ? "; SET LOCAL synchronous_commit = off" : ""}`), deadline]);
       } catch (error) {
         abandon(error as Error);
         throw error instanceof StoreDeadline ? error : typed(error, deadlineMs);

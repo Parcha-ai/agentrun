@@ -66,7 +66,7 @@ import { rateOfLimits } from "../run-limits.js";
 import { cutStrings } from "../key-refusal.js";
 import { CLOSE_MS } from "./loop.js";
 import { type CapRefusal, PAUSED_WORDS, type WorkflowCapRule, type WorkflowHostHooks, type WorkflowRunSpec, type WorkflowSpecRun } from "./workflow-loop.js";
-import { holdClaimed, mustHold, requestCut } from "./redact.js";
+import { holdClaimed, mustHold, requestCut, type HeldRedact } from "./redact.js";
 import { holdStored } from "./store-secrets.js";
 import { type DecisionDriver, type NodeToolBinding, type PauseDriver, type PollDriver, type WorkflowCap, workflowHost, type WorkflowHostDeps } from "./workflow-host.js";
 import type { Journal, Store } from "../store/store.js";
@@ -444,7 +444,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
 
     // The run's work folder, opened (and its inputs placed) only now, for a claim that goes on: what refuses the claim
     // above (a node tool not bound, its keys, its models) opens nothing, and on Archil takes no Archil step.
-    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, holds, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
+    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, holds, redact, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
 
     // The run's decision providers, when its workflow has a decision node: the scripted resolver a test gives, else built
     // on the run's own keys (decisionProvidersIn). The decisions book on the run's ONE cap (runCap), created with the model
@@ -1582,8 +1582,8 @@ type ClaimFolder = Pick<Claimed, ClaimFolderKeys>;
 
 /** The run's work folder for this claim: its folder on the run's Archil disk (diskFolderOf), else the one workFolderOf
  *  gives on this machine, as a Workspace of that folder. */
-async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
-  const disk = await diskFolderOf(deps, claim, read, holds, signal, log);
+async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
+  const disk = await diskFolderOf(deps, claim, read, holds, redact, signal, log);
   if (disk !== undefined) return disk;
   const { workRoot, markOwnFolder, tempFolder } = await workFolderOf(deps, read.agentId, claim.runId, read.launch, read.documents);
   return { workRoot, work: localWorkspace(workRoot), markOwnFolder, ...(tempFolder !== undefined ? { tempFolder } : {}) };
@@ -1606,7 +1606,7 @@ async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read:
  * the disk (in the documents folder or under the machine's temporary folder, as runs on Archil did before). It keeps that
  * folder (workFolderOf).
  */
-async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
+async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
   if (deps.data === undefined || deps.buildBefore) return undefined;
   const settings = await loadArchilSettings(deps.store, deps.env);
   if (settings === undefined) return undefined;
@@ -1624,7 +1624,7 @@ async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: 
   });
   // Each held the moment it exists: a throw after it lets it go (workflowSpecOf), as the spec's release does.
   holds.hold({ archil, keys: archil });
-  const ws = await openRunWorkspace({ mode: 2, agentId, runId, archil, log });
+  const ws = await openRunWorkspace({ mode: 2, agentId, runId, archil, redact, log });
   holds.hold({ ws });
   const workspace = mountRefused(ws.workspace);
   if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "", ws.rootMade === true);
