@@ -440,7 +440,7 @@ test("a renew whose lease connection goes silent (open, no answer, no reset) fai
 
 test("a transaction whose connection goes silent mid-way is let go at its deadline, one silent at its commit within the commit's bound (Unanswered), never waiting on a rollback", ONLY, async (t) => {
   const schema = await schemaFor(t);
-  const silentAt = async (freezeWhere, { read = false } = {}) => {
+  const silentAt = async (freezeWhere, { read = false, later = false } = {}) => {
     const host = await silentHost(t, { on: true });
     const through = new URL(PG_URL);
     through.host = `127.0.0.1:${host.port}`;
@@ -449,6 +449,8 @@ test("a transaction whose connection goes silent mid-way is let go at its deadli
       if (freezeWhere === "mid-way") host.freeze();
       const { one } = await tx.get("SELECT 1 AS one");
       if (freezeWhere === "at its commit") host.freeze();
+      // A statement sent later (Tx.later), which rides with the COMMIT and is never answered either.
+      if (later) tx.later({ sql: "SELECT 2 AS two" });
       return one;
     }, { deadlineMs: 1_000, read });
     return { connection, outcome };
@@ -468,6 +470,13 @@ test("a transaction whose connection goes silent mid-way is let go at its deadli
   assert.notEqual(lateOutcome, "hung", "the commit waited on a silent connection past its deadline");
   assert.ok(lateOutcome.error instanceof Unanswered, `the commit unanswered: ${lateOutcome.error ?? lateOutcome.value}`);
   assert.notEqual(await within(late.connection.close(), 3_000), "hung", "the connection's close hung");
+  // The same with a statement sent later ahead of the COMMIT: its answer never comes, and the commit's bound still ends
+  // the wait (Unanswered), never a wait on that statement past it.
+  const behind = await silentAt("at its commit", { later: true });
+  const behindOutcome = await within(behind.outcome, 4_000);
+  assert.notEqual(behindOutcome, "hung", "the commit waited on a statement sent later past its bound");
+  assert.ok(behindOutcome.error instanceof Unanswered, `the commit unanswered: ${behindOutcome.error ?? behindOutcome.value}`);
+  assert.notEqual(await within(behind.connection.close(), 3_000), "hung", "the connection's close hung");
   // A read silent at its commit: its snapshot has nothing to land, so what it read stands.
   const read = await silentAt("at its commit", { read: true });
   const readOutcome = await within(read.outcome, 4_000);

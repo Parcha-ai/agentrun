@@ -1001,7 +1001,14 @@ export class PgConnection implements StoreConnection {
         // transaction block a statement that failed aborts it, and the COMMIT behind it answers ROLLBACK: nothing landed,
         // and the transaction rejects with that statement's own error.
         const commit = answered(client.query("COMMIT"), Math.max(COMMIT_FLOOR_MS, deadlineAt + (timer?.held() ?? 0) - performance.now()), "its commit");
-        if (laters.size > 0) await Promise.allSettled([...laters]);
+        commit.catch(() => undefined);
+        // Answered in order, so the statements ahead of the COMMIT have their answers once it has (their settling may lag
+        // by a few ticks, so it is still waited for). A COMMIT that fails first (unanswered within its bound, a connection
+        // silent since BEGIN) ends the wait: those statements are never answered, and it goes on to its cleanup below.
+        if (laters.size > 0) {
+          const settled = Promise.allSettled([...laters]);
+          await Promise.race([settled, commit.then(() => settled, () => undefined)]);
+        }
         const committed = await commit;
         if (broken) throw broken;
         if ((committed as { command?: string }).command === "ROLLBACK") throw new Error("the store's Postgres rolled the transaction back at its commit");

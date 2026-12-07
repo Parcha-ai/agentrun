@@ -256,7 +256,9 @@ export class RunStorage implements Journal {
   readonly #minted = new Set<number>();
   /** The run's conversations this journal has read, as stored (their record's JSON text). A conversation is written once
    *  (pi's id check refuses a second write of its id) and never changed, so a read of one is never stale: each step's
-   *  head-marker and entry reads, which walk a conversation's fork chain, read the row once per journal, not each time. */
+   *  head-marker and entry reads, which walk a conversation's fork chain, read the row once per journal, not each time.
+   *  Kept by a claimed journal only (the runner's): a run is purged only once it is final, never under its claim. A reader
+   *  (readJournal, epoch 0) holds no claim, so its run can be purged while it is open: it reads the row each time. */
   readonly #conversations = new Map<number, string>();
   #closed = false;
   #closing: Promise<void> | undefined;
@@ -963,7 +965,7 @@ export class RunStorage implements Journal {
       const row = await this.#read.get<Row>(`SELECT record FROM ${T.conversations} WHERE run_id = ? AND id = ?`, this.#runId, key);
       if (row === undefined) return undefined;
       text = String(row.record);
-      this.#conversations.set(key, text);
+      if (this.#epoch > 0) this.#conversations.set(key, text);
     }
     // A fresh value at each read, as a read of the row gives: a caller that changes it changes no one else's.
     return parseJson<ConversationRecord>(text);
