@@ -71,13 +71,15 @@ export async function openImport({ tag, dir, token, appSlug, fetchImpl = fetch, 
    * Once `pull`, this release's import, is open: reads the open pull requests again and closes every import of the bot older
    * than the newest one open. Reading them again, not reusing the list read before opening, is what covers two release runs
    * that overlap: whichever opens second sees the other's import, and closes it or its own. An import holding a commit from
-   * anyone else is left open and named. Returns a line for each; a failure is a warning, never a throw: the import is open.
+   * anyone else is left open and named. `own` is whether `pull` is the bot's: a person's pull request is never closed, even one
+   * for this release's branch. Returns a line for each; a failure is a warning, never a throw: the import is open.
    */
-  const supersede = async pull => {
+  const supersede = async (pull, own) => {
     let open;
     try { open = botImports(await listOpen()); } catch (error) { return [`::warning::the superseded imports were not closed: ${error instanceof Error ? error.message : String(error)}`]; }
-    if (!open.some(item => item.pull.number === pull.number)) open.push({ pull, tag });
-    const newest = open.reduce((a, b) => (byTag(b, a) > 0 ? b : a));
+    const self = { pull, tag };
+    if (own && !open.some(item => item.pull.number === pull.number)) open.push(self);
+    const newest = [...open, self].reduce((a, b) => (byTag(b, a) > 0 ? b : a));
     const lines = [];
     for (const item of open.filter(item => byTag(item, newest) < 0).sort(byTag)) {
       const { number, html_url: url } = item.pull;
@@ -103,7 +105,7 @@ export async function openImport({ tag, dir, token, appSlug, fetchImpl = fetch, 
   if (newer) return `::notice::website import skipped: ${newer.pull.html_url} imports the newer ${newer.tag}`;
   // A re-run finds the pull request its first run opened, and closes what that run left open.
   const existing = pulls.find(pull => pull.head?.ref === branch && pull.head.repo?.full_name === WEBSITE);
-  if (existing) return [`::notice::website import skipped: ${existing.html_url} is open for it already`, ...await supersede(existing)].join('\n');
+  if (existing) return [`::notice::website import skipped: ${existing.html_url} is open for it already`, ...await supersede(existing, existing.user?.login === bot)].join('\n');
   if ((await git('ls-remote', '--heads', 'origin', `refs/heads/${branch}`)).trim()) return `::notice::website import skipped: the branch ${branch} exists already; with no pull request open for it, delete the branch and re-run this job to import again`;
   // The App's bot commits as GitHub shows it: <slug>[bot], with the bot user's id in its noreply address.
   const { id } = await read(`users/${encodeURIComponent(bot)}`);
@@ -121,7 +123,7 @@ export async function openImport({ tag, dir, token, appSlug, fetchImpl = fetch, 
     base: 'main',
     body: `The docs and runnable examples of [AgentRun ${tag}](https://github.com/Parcha-ai/agentrun/releases/tag/${tag}), imported by the release workflow with \`${command}\`.\n`,
   }, 'the pull request');
-  return [`Opened ${answer.html_url}: ${title}`, ...await supersede(answer)].join('\n');
+  return [`Opened ${answer.html_url}: ${title}`, ...await supersede(answer, true)].join('\n');
 }
 
 if (isMain(import.meta)) {

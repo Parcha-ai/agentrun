@@ -276,3 +276,18 @@ test('a list that cannot be read again once the import is open is a warning, not
     '::warning::the superseded imports were not closed: GitHub answered 500 for repos/Parcha-ai/agentrun-website/pulls?state=open&base=main&per_page=100&page=1',
   ].join('\n'));
 });
+
+test('a person\'s pull request for this release\'s branch is never closed, even when a newer import appears', async (t) => {
+  const { work } = await changed(t, undefined, { pushed: true });
+  const fake = github(routes({
+    [`GET ${open}`]: [[200, [pull(69, tag, { user: 'someone' }), pull(60, 'v0.1.0-beta.42')]], [200, [pull(69, tag, { user: 'someone' }), pull(60, 'v0.1.0-beta.42'), pull(75, 'v0.1.0-beta.45')]]],
+    'GET /repos/Parcha-ai/agentrun-website/pulls/60/commits?per_page=100': [200, [commit(bot)]],
+    'POST /repos/Parcha-ai/agentrun-website/issues/60/comments': [201, {}],
+    'PATCH /repos/Parcha-ai/agentrun-website/pulls/60': [200, { state: 'closed' }],
+  }));
+  assert.equal(await run(work, fake.fetchImpl), [
+    '::notice::website import skipped: https://github.com/Parcha-ai/agentrun-website/pull/69 is open for it already',
+    'Closed https://github.com/Parcha-ai/agentrun-website/pull/60 (v0.1.0-beta.42): superseded by #75',
+  ].join('\n'));
+  assert.ok(!fake.calls.some(call => call.path.includes('/69')), 'nothing read or sent for #69');
+});
