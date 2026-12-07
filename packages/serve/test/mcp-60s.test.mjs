@@ -19,7 +19,7 @@ const { computerTools, EXEC_MS } = await import("../dist/mcp-computers.js");
 const { WAIT_MS } = await import("../dist/computer-exec.js");
 const { TOOLS } = await import("../dist/mcp.js");
 const { lateResult } = await import("../dist/mcp-tool.js");
-const { WALK_MS } = await import("../dist/computers-held.js");
+const { heldComputersRoute, WALK_MS } = await import("../dist/computers-held.js");
 
 const MINTED = /^mcp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -335,6 +335,35 @@ test("computers_list leaves out a start past its deadline (WALK_MS from its firs
     { id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null },
     { id: "w-fresh", provider: "docker", state: "starting" },
   ], "only the start within its deadline");
+});
+
+test("computers_list counts a run once when GET /runs's offset pages list it twice (a start made between two pages pushes the last row of one onto the next): a failed first attempt with a provider left stays starting, on that provider", async () => {
+  const row = walk("w-between", 0, "failed", ago(59_000));
+  const list = scripted((request) => {
+    if (request.method === "GET" && request.path === "/computers/held") return { computers: [] };
+    if (request.method === "GET" && request.path === "/runs") return request.query?.cursor === "p2" ? { runs: [row], next_cursor: null } : { runs: [walk("w-new", 0, "queued", ago(1_000)), row], next_cursor: "p2" };
+    return assert.fail(`no step: ${request.method} ${request.path}`);
+  }, "computers_list");
+  const answer = await list.run({});
+  assert.deepEqual(list.sent.map((one) => `${one.method} ${one.path}${one.query?.cursor ? ` ${one.query.cursor}` : ""}`), ["GET /computers/held", "GET /runs", "GET /runs p2"]);
+  assert.deepEqual(answer.structuredContent.computers, [
+    { id: "w-new", provider: "daytona", state: "starting" },
+    { id: "w-between", provider: "docker", state: "starting" },
+  ]);
+});
+
+test("GET /computers/held lists a computer once when GET /runs's offset pages list its run twice", async () => {
+  const held = { run_id: "w-up.1", status: "queued", created_at: ago(5_000), labels: { "agentrun.mcp": "computer", "agentrun.computer.walk": "w-up" }, computer: { provider: "docker", kind: "sandbox", held: { state: "waiting", agent: false, until: null } } };
+  const fresh = { ...held, run_id: "w-new", labels: { "agentrun.mcp": "computer", "agentrun.computer.walk": "w-new" } };
+  const reply = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const runs = async ({ method, path, query }) => {
+    if (method === "GET" && path === "/runs") return reply(query?.cursor === "p2" ? { runs: [held], next_cursor: null } : { runs: [fresh, held], next_cursor: "p2" });
+    if (method === "GET" && path === `/runs/${held.run_id}`) return reply(held);
+    if (method === "GET" && path === `/runs/${fresh.run_id}`) return reply(fresh);
+    return assert.fail(`no step: ${method} ${path}`);
+  };
+  const got = await heldComputersRoute("listHeldComputers", runs, {}, { query: new URLSearchParams() });
+  assert.deepEqual(got.body.computers.map((one) => one.id), ["w-new", "w-up.1"]);
 });
 
 test("computers_list only reads: a start on its way is listed starting from its stored runs, on the provider it is on, with no step made (no GET /computers/held/{id}, nothing created); one whose attempt is up is listed as held; its read-only hint holds", async () => {
