@@ -231,6 +231,26 @@ test("the pinned process, with the session's key, is admitted: over several conn
   assert.deepEqual(peerLines(), [], 'nothing to log');
 });
 
+test("a process the host names by a promise (the harness a wrapper it started forks) is admitted once the promise settles: a check waits for it, and a promise of no process admits no one", { skip: skipPy }, async (t) => {
+  const { p, port, sent } = await proxyFor(t);
+  const harness = proc(t);
+  let tell;
+  p.admitProcess(new Promise((resolve) => (tell = resolve)));
+  await harness.run(`connect ${port}`);
+  const asked = status(harness);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(sent.length, 0, 'nothing is sent while the pid is unknown');
+  tell(harness.pid);
+  assert.equal(await asked, '200');
+  assert.equal(sent.length, 1);
+
+  const none = await proxyFor(t);
+  none.p.admitProcess(Promise.resolve(undefined));
+  const outsider = await connected(t, none.port);
+  assert.equal(await status(outsider), '403');
+  assert.equal(none.sent.length, 0);
+});
+
 test("another process of the same user, with the session's key, is refused, nothing is sent, and one line says why without the key", { skip: skipPy }, async (t) => {
   const { p, port, sent, logs, peerLines } = await proxyFor(t);
   const harness = await connected(t, port);

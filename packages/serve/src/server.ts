@@ -30,6 +30,7 @@ import { RemoteConnectors, verifyRemote, REMOTE_COMPLETION_BODY_BYTES } from './
 import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
 import { discoverNative } from "./native/discovery.js";
+import { nativeEnvironment } from "./native/environment.js";
 import { isNativeRuntime, NATIVE_RUNTIME_FACTS } from "./native/runtimes.js";
 import { connectNative, launchNative, updateNative, verifyConnection } from "./native/connection.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
@@ -100,6 +101,8 @@ import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
+import { type ComputersDeps, heldComputersRoute, heldRunOf } from "./computers-held.js";
+import { inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -455,7 +458,7 @@ export type ServeOptions = {
   /** The no-cost-words setting (AGENTRUN_NO_COST_WORDS=1): a served Timeline row's words say no cost, for a host that
    *  prices runs its own way; each row's `usage` still carries it (TimelineOptions.costWords). */
   noCostWords?: boolean;
-  /** A test's seam: the table the computer tools rank providers by (default the computer package's ROUTE_TABLE). No
+  /** A test's seam: the table the held computers' routes rank providers by (default the computer package's ROUTE_TABLE). No
    *  environment variable, flag or setting maps onto it. */
   mcpRouteTable?: readonly RouteRow[];
   /** Another Archil control plane than the key's region's, and its fetch, and another maker of a disk's file API: a
@@ -895,6 +898,14 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/runs\/([^/]+)\/start$/, name: "startRun" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/call$/, name: "callRunComputer" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/release$/, name: "releaseRunComputer" },
+  // The held computers (computers-held.ts): a computer from the best provider here, held for its caller. Before
+  // Settings' /computers/{provider}/... routes, so a held computer's id is never taken for a provider's.
+  { method: "GET", pattern: /^\/computers\/providers$/, name: "listComputerProviders" },
+  { method: "POST", pattern: /^\/computers\/held$/, name: "startHeldComputer" },
+  { method: "GET", pattern: /^\/computers\/held$/, name: "listHeldComputers" },
+  { method: "GET", pattern: /^\/computers\/held\/([^/]+)$/, name: "getHeldComputer" },
+  { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -2729,6 +2740,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  which makes the uploads disk when there is none. */
   const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
   const uploadRetention = uploadRetentionMs(options.uploadRetention ?? process.env[UPLOAD_RETENTION_ENV]);
+  let stopUploadRetention: (() => Promise<void>) | undefined;
   if (uploadRetention !== undefined) {
     // An uploaded file no run names, older than the retention, is deleted from the uploads disk (Mode 2 only): once an
     // hour, each sweep after the last one ends.
@@ -2741,10 +2753,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
     const uploadsTimer = setInterval(sweepUploads, UPLOAD_SWEEP_EVERY_MS);
     uploadsTimer.unref();
-    stops.unshift(async () => {
+    stopUploadRetention = async () => {
       clearInterval(uploadsTimer);
       await sweeping;
-    });
+    };
+    stops.unshift(stopUploadRetention);
   }
   const documents = options.documents ?? process.env[DOCUMENTS_ENV];
   if (documents !== undefined && !(await stat(documents).then((info) => info.isDirectory(), () => false))) throw new Error(`the documents directory ${documents} is not a directory`);
@@ -5723,18 +5736,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // journals. An audit's shadow run is no row of the list (learn/audit.ts): it is read by id, and its cost is its served
     // run's. A run's archive is its own or its agent's.
     const where = { ...(filter.agent !== undefined ? { agentId: filter.agent } : {}), ...(filter.revision !== undefined ? { revisionId: filter.revision } : {}), ...(labels ? { labels } : {}), ...only, archived, ...scopeOf() };
-    // A listing is built by the server's lister (run-listing.ts) once per change, so a list finds it current. One that is
-    // behind (a write landed since, or the lister has not reached it since the store was upgraded) is built here, written
-    // back, and shown as built: for a status filter, first every run still going whose listing is behind (its row's
-    // list_status may say what it was, or nothing; a settled run's says what it is, from the write that settled it), all
-    // of them read before any is built, UNLISTED_AT_ONCE to a read, so the page's offset counts the rows as they now stand;
-    // then any row of the page. With nothing running, none is behind: two reads, whatever the runs. The runs still going
-    // are all a filter builds beside its page, and the lister builds them too, so only a list soon after an upgrade
-    // builds many.
-    // A write that lands while a listing is built moves the run's mark, so the listing is not written (Runs.putListing),
-    // and a run still going is left with no status on its row: the build is made again from the mark that write left, up
-    // to LIST_TRIES builds, so a filter never leaves off a run because a write met its build. Each is the lister's build
-    // (Lister.build), so a held listing built here has its agent's learning read by the lister's passes after it.
     const listNow = async (runId: string, read: number) => {
       for (let mark: number | undefined = read, tries = 1; ; tries++) {
         const { listing, written } = await lister.build(runId, mark, vd);
@@ -5742,22 +5743,44 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if ((mark = await store.runs.listMark(runId)) === undefined) return listing;
       }
     };
-    if (status !== null) {
-      const going: { id: string; mark: number }[] = [];
-      // Each read starts after the last row read (ListedFilter.after), never at an offset: the lister may build a row read
-      // before the next read, which would shift an offset past a row not read yet.
+    // Use the last row as the cursor. Building a listing removes it from the stale set and would shift an offset.
+    async function* candidates(going: boolean) {
       for (let after: { startedAt: number; id: string } | undefined; ; ) {
-        const read = await store.runs.listed({ ...where, going: true, limit: UNLISTED_AT_ONCE, ...(after ? { after } : {}) });
-        going.push(...read.rows.map(({ row, listMark }) => ({ id: row.id, mark: listMark })));
+        const read = await store.runs.listed({ ...where, going, limit: UNLISTED_AT_ONCE, ...(after ? { after } : {}) });
+        yield* read.rows;
         const last = read.rows.at(-1)?.row;
-        if (!read.more || !last) break;
+        if (!read.more || !last) return;
         after = { startedAt: last.startedAt, id: last.id };
       }
-      for (const { id, mark } of going) await listNow(id, mark);
     }
-    const page = await store.runs.listed({ ...where, ...(status !== null ? { status } : {}), limit, offset });
+    const readPage = () => store.runs.listed({ ...where, ...(status !== null ? { status } : {}), limit, offset });
+    const refreshStale = async () => {
+      for await (const { row, listMark } of candidates(true)) await lister.build(row.id, listMark, vd);
+    };
+    if (status !== null) await refreshStale();
+    let page = await readPage();
+    // The page's snapshot says whether a stale listing could have been missed by the status filter. Repair those
+    // listings and read again. A write that beats a build moves its mark, so the next page can still see it as stale.
+    for (let attempt = 1; page.stale && attempt < LIST_TRIES; attempt++) {
+      await refreshStale();
+      page = await readPage();
+    }
     const secrets = serverSecrets();
     const runs: Record<string, unknown>[] = [];
+    if (page.stale) {
+      log?.(logLine("run_listing_status_fallback", { status: status ?? "", attempts: LIST_TRIES }));
+      const { listingOverStore } = await import("./store-view.js");
+      // Keep the same scope and order. Count the statuses from fresh views before applying the offset and page size.
+      let skipped = 0;
+      for await (const { row, agentArchivedAt } of candidates(false)) {
+        const listing = await listingOverStore(store, row.id, vd);
+        if (!listing || listing.status !== status) continue;
+        if (skipped < offset) { skipped++; continue; }
+        if (runs.length === limit) return { runs, next_cursor: nextCursor(offset + limit, Infinity) };
+        runs.push(listedItem(listing, origin, row.archivedAt ?? agentArchivedAt, secrets));
+      }
+      return { runs, next_cursor: null };
+    }
     for (const { row, agentArchivedAt, listing, listMark, behind } of page.rows) {
       // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
       // its listing back, so the next list finds it current.
@@ -6604,7 +6627,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "discoverNative": {
         const body=await bodyOf(req);
         if(typeof body.project!=="string" || (body.runtime!==undefined && !isNativeRuntime(body.runtime))) throw new ApiError("input_invalid","Choose the project directory on this source machine and a supported CLI runtime.");
-        return send(res,200,await discoverNative({project:body.project,...(body.runtime?{runtime:body.runtime}:{})}));
+        return send(res,200,await discoverNative({project:body.project,...(body.runtime?{runtime:body.runtime}:{}),env:nativeEnvironment()}));
       }
       case "connectNative": {
         const { source_sync, ...body } = await bodyOf(req);
@@ -7149,6 +7172,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
         if (found.name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
         return send(res, 200, await heldRoute(found.name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+      }
+      case "listComputerProviders":
+      case "startHeldComputer":
+      case "listHeldComputers":
+      case "getHeldComputer":
+      case "releaseHeldComputer":
+      case "callHeldComputer": {
+        // The held computers (computers-held.ts): each the routes above, called in process as this caller.
+        const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
+        if (found.name === "callHeldComputer") {
+          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler.
+          const run = await heldRunOf(call, id);
+          return send(res, 200, await heldRoute("callRunComputer", run.run_id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        }
+        const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
+        const key = req.headers["idempotency-key"];
+        const answer = await heldComputersRoute(found.name, call, heldComputers, { id, query: url.searchParams, ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
+        return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
       }
       case "createPairing":
         return send(res, 201, await attach.createPairing(), { "cache-control": "no-store" });
@@ -8277,13 +8318,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     throw new ApiError("not_found", `no route ${path}`);
   }
 
-  // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts). Its computer tools
-  // (mcp-computers.ts) are always there, ranking the providers Settings → Computers lists (--faux's under --faux) on the
-  // measured table, a conformance pass's age judged against the table's newest row (this server's clock only shows each
-  // pick's age_days); with no provider ready, they say why for each. Each provider as a run's start reads it
-  // (registryHere, by the runner's keys): an image its operator names here is one the tools offer and route by.
-  const mcpComputers = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date() };
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, computers: mcpComputers });
+  // The held computers' routes (computers-held.ts) rank the providers Settings → Computers lists (--faux's under --faux)
+  // on the measured table, a conformance pass's age judged against the table's newest row (this server's clock only shows
+  // each pick's age_days); with no provider ready, they say why for each. Each provider as a run's start reads it
+  // (registryHere, by the runner's keys): an image its operator names here is one they offer and route by.
+  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings };
+  // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
+  // are the held computers' routes.
+  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION });
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
     const text = JSON.stringify(body);
@@ -8608,7 +8650,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   stops.unshift(async () => gauge?.stop());
   // Its heap watch (heap-watch.ts): a line naming the work under way while the heap climbs toward its limit, every second.
   const heapWatch = log && !quiet ? startHeapWatch({ write: log }) : undefined;
-  stops.unshift(async () => heapWatch?.stop());
+  const stopHeapWatch = async () => heapWatch?.stop();
+  stops.unshift(stopHeapWatch);
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);
@@ -8891,6 +8934,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     clearInterval(localSourceTimer);
     loopWatch.stop();
     gauge?.stop();
+    const uploadRetentionStopped = stopUploadRetention?.();
+    await stopHeapWatch();
     // Cancel a pending ChatGPT callback without signing out or changing the saved credential. One past its code's
     // exchange is waited for a short while (planClosed), so its row lands before the store closes.
     const planStopped = planClosed(plan, options.planCloseMs ?? PLAN_CLOSE_MS);
@@ -8959,6 +9004,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await stopRerecord();
     // A ChatGPT renewal OpenAI is answering saves its new pair first (renewalsStopped, above): none started since.
     await renewalsStopped;
+    await uploadRetentionStopped;
     // The store's EXCLUSIVE lock is the one-server lock: closing it releases it for the next server.
     await store.close();
     dataLock.release();

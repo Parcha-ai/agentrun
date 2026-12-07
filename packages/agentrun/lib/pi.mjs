@@ -39,7 +39,7 @@ export async function piPane({ values, args, env, io, cli, target }) {
   const body = { input: { content: values.task ?? "pi session" }, pane: "pi", ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo ? noAgentHint("pi", "AGENTRUN_PI_AGENT") : undefined;
-  const { runId, existing } = await startPane({ cli, target, io, agent, body, missing });
+  const { runId, existing } = await startPane({ cli, target, io, say: "agentrun pi", agent, body, missing });
   // The agent's pane already live (one pane per agent): this TUI joins its pi in the session it is in, which every TUI
   // attached shows; a new one would leave the others drawing the session their prompts no longer go to.
   io.stderr.write(existing ? `agentrun pi: joining run ${runId}, the agent's live pi\n` : `agentrun pi: run ${runId}\n`);

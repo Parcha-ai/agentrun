@@ -49,6 +49,15 @@ const problem = (() => {
 })();
 const skip = problem && !required ? problem : false;
 
+/** The proxy's peer check enforced for test `t`, where it can be (Linux's /proc): whether it is. */
+function enforcePeers(t) {
+  if (process.platform !== "linux") return false;
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  return true;
+}
+
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -297,6 +306,9 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   const handed = [];
   const booked = [];
   const lines = [];
+  // The proxy refuses the key from any process but the terminals' CLIs (pty-pane-peer.test.mjs): every request the
+  // pinned agy makes, its title's and its tool rater's among them, is still answered.
+  const enforced = enforcePeers(t);
   const session = await startAgyAttach({
     runId: "run-agy-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -422,6 +434,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   await shownClean(back, "the conversation shown after the redeploy");
   assert.equal((await wake).left, "escape");
   assert.deepEqual(argsOf(woken.host.terminals()[0].pid).slice(-2), ["--conversation", id]);
+  if (enforced) assert.deepEqual(lines.filter((line) => /model_proxy\.peer/.test(line)), [], "the proxy refused none of agy's own requests");
 });
 
 /** Waits for a resumed conversation's answer (ALL-DONE) and the input box agy draws under it, leaves (Ctrl-]), then checks
