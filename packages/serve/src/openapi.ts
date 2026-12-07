@@ -1,5 +1,7 @@
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_TOOL } from "./fal-gateway-models.js";
+import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
+const FAL_CATALOG_CACHE_MIN = FAL_CATALOG_CACHE_MS / 60_000;
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
 import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
@@ -3517,6 +3519,19 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "listToolKeys", tags: ["local"], summary: "The tool keys a person may save, and which are set: names only, never a value",
       responses: { "200": json(TOOL_KEYS_VIEW, "Each tool key, its fields and what it unlocks."), ...errors(401, 429, 500) },
       "x-agentrun-serve": "toolkeys/1",
+    },
+  },
+  "/settings/fal/models": {
+    get: {
+      operationId: "listFalModels", tags: ["local"], summary: "The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing",
+      description: `One page of fal's public model catalog (api.fal.ai/v1/models), read with no key: this server sends none. Only image, video and audio models (the categories under \`category\`), never a training endpoint, each by the id the fal tool and an agent's \`tool_settings.fal.models\` take. The first page of a listing with no \`q\` leads with a short featured order (of its \`category\`, where one is named), each marked \`featured\`. A pick is an id alone: the price of one job of each model stays the agent's owner's to write in \`tool_settings.fal.models\`, and this listing reads and suggests no price. Each answer of fal's is kept ${FAL_CATALOG_CACHE_MIN} minutes by its query. 424 \`upstream_failed\` when fal's catalog does not answer or fails; fal limits listings without a key, and its wait is the error's \`retry_after_ms\`. 422 \`input_invalid\` for a query other than these three, a \`q\` over ${FAL_QUERY_MAX} characters, another category, or a cursor no answer gave.`,
+      parameters: [
+        { name: "q", in: "query", required: false, description: "Search text, as fal's catalog searches it (a name, a vendor, a family).", schema: { type: "string", maxLength: FAL_QUERY_MAX } },
+        { name: "category", in: "query", required: false, description: "One category of fal's catalog.", schema: { type: "string", enum: [...FAL_MEDIA_CATEGORIES] } },
+        { name: "cursor", in: "query", required: false, description: "A later page: an answer's `next_cursor`.", schema: { type: "string", pattern: "^[A-Za-z0-9_=-]{1,200}$" } },
+      ],
+      responses: { "200": json(closedWith({ models: { type: "array", items: closedWith({ id: { type: "string", maxLength: FAL_MODEL_MAX_CHARS, description: "The fal model id, as the fal tool and tool_settings.fal.models take it." }, name: { type: "string", description: "Its name in fal's catalog." }, category: { type: "string", enum: [...FAL_MEDIA_CATEGORIES] } }, { featured: { type: "boolean", enum: [true], description: "One of the featured order, which leads the first page." }, retires_at: { type: "string", format: "date-time", description: "When fal retires it, where fal names a date." }, replacement: { type: "string", description: "The model fal names in its place." } }) } }, { next_cursor: { type: "string", description: "The next page's cursor, while fal's catalog has more." } }), "One page of fal's image, video and audio models."), ...errors(401, 422, 429, 500), "424": { description: "`upstream_failed`: fal's catalog did not answer within 15 s, answered an error, or limited listings without a key (its wait in `retry_after_ms`). Nothing was listed.", content: MCP_FAILED["424"].content } },
+      "x-agentrun-serve": "falgateway/1",
     },
   },
   "/settings/tool-keys/{key_id}": {

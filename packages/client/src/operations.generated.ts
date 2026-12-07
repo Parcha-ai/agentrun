@@ -4508,6 +4508,24 @@ export type ListComputersResponse = {
   }>;
 };
 
+/** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+export interface ListFalModelsParams {
+  q?: string;
+  category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+  cursor?: string;
+}
+export type ListFalModelsResponse = {
+  models: Array<{
+    id: string;
+    name: string;
+    category: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+    featured?: true;
+    retires_at?: string;
+    replacement?: string;
+  }>;
+  next_cursor?: string;
+};
+
 /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
 export type ListGitHubRepositoriesResponse = {
   repositories: Array<{
@@ -8792,6 +8810,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listComposioTriggers: {"method":"GET","path":"/settings/mcp-servers/{name}/composio/triggers","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerChoices: {"method":"GET","path":"/computers/{provider}/choices","pathParams":["provider"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputers: {"method":"GET","path":"/computers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listFalModels: {"method":"GET","path":"/settings/fal/models","pathParams":[],"multiSegment":[],"query":["q","category","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listGitHubRepositories: {"method":"GET","path":"/integrations/github/repositories","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMarketplaceTemplates: {"method":"GET","path":"/marketplace/templates","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServerNames: {"method":"GET","path":"/settings/mcp-server-names","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9175,6 +9194,8 @@ export function resources(call: Call) {
       listComputerChoices: (provider: string, options?: RequestOptions): Promise<ListComputerChoicesResponse> => call("listComputerChoices", [provider], undefined, undefined, options),
       /** Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers). */
       listComputers: (options?: RequestOptions): Promise<ListComputersResponse> => call("listComputers", [], undefined, undefined, options),
+      /** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+      listFalModels: (params?: ListFalModelsParams, options?: RequestOptions): Promise<ListFalModelsResponse> => call("listFalModels", [], undefined, params, options),
       /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
       listGitHubRepositories: (options?: RequestOptions): Promise<ListGitHubRepositoriesResponse> => call("listGitHubRepositories", [], undefined, undefined, options),
       /** The marketplace's templates: every package on marketplace.agentrun.ai, each with the package here that it is (GET /marketplace/templates). */

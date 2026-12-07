@@ -1,0 +1,147 @@
+// The fal models an agent can pick from (GET /settings/fal/models): a short featured order first, then fal's own model
+// catalog (api.fal.ai/v1/models), searched by name or by category. The catalog is public and is read with no key: this
+// server sends none, so no fal key is ever read for a listing. Only image, video and audio models are offered (the fal
+// tool saves those), never a training endpoint. A pick is an id: the agent's price for each model stays the owner's to
+// write (tool_settings.fal.models, fal-gateway-models.ts), and nothing here reads or suggests a price.
+//
+// fal limits unkeyed reads (a 429 names a Retry-After of about a minute), so each answer is kept CACHE_MS by its query,
+// and a 429 is answered as fal's catalog being busy, with the wait it named, never as an empty list.
+import { ApiError, invalid } from "./errors.js";
+import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
+import { falModelIdIssue } from "./fal-gateway-models.js";
+
+/** fal's public model catalog. */
+export const FAL_CATALOG = "https://api.fal.ai/v1/models";
+/** fal's catalog categories of the image, video and audio models the fal tool makes and saves. */
+export const FAL_MEDIA_CATEGORIES = ["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"] as const;
+const MEDIA: ReadonlySet<string> = new Set(FAL_MEDIA_CATEGORIES);
+/** How long one answer of fal's is kept, by its query. */
+export const CACHE_MS = 10 * 60_000;
+/** The most queries kept. */
+const CACHE_MAX = 200;
+/** How many models one page of fal's catalog is asked for. */
+export const PAGE = 40;
+/** One read of fal's catalog. */
+export const READ_MS = 15_000;
+/** The longest search text. */
+export const QUERY_MAX_CHARS = 100;
+/** The most of one answer of fal's read. */
+const ANSWER_MAX_BYTES = 2 * 1024 * 1024;
+const CURSOR = /^[A-Za-z0-9_=-]{1,200}$/;
+const DATE = /^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$/;
+
+/** One model offered: its id (as the fal tool and tool_settings.fal.models take it), its name and category as fal's
+ *  catalog gives them, `featured` for one of FAL_FEATURED, and fal's retirement date and replacement where it names them. */
+export type FalCatalogModel = { id: string; name: string; category: string; featured?: true; retires_at?: string; replacement?: string };
+export type FalCatalogPage = { models: FalCatalogModel[]; next_cursor?: string };
+
+/** The featured order, led by the picker: one or two of each kind, every one fal lists and serve prices (its rate is
+ *  decided in fal-price.ts, or fal states it in a unit a job's input counts). A choice of what to show first, nothing
+ *  more: any model fal's catalog offers can be picked. */
+export const FAL_FEATURED: readonly Omit<FalCatalogModel, "featured">[] = [
+  { id: "fal-ai/flux/schnell", name: "FLUX.1 [schnell]", category: "text-to-image" },
+  { id: "fal-ai/nano-banana-2", name: "Nano Banana 2", category: "text-to-image" },
+  { id: "blackforestlabs/flux-3.1/text-to-image", name: "Flux 3.1 Image", category: "text-to-image" },
+  { id: "fal-ai/nano-banana-2/edit", name: "Nano Banana 2", category: "image-to-image" },
+  { id: "fal-ai/veo3.1/fast", name: "Veo 3.1 Fast", category: "text-to-video" },
+  { id: "fal-ai/kling-video/v3/standard/text-to-video", name: "Kling Video v3 Text to Video [Standard]", category: "text-to-video" },
+  { id: "fal-ai/kling-video/v3/standard/image-to-video", name: "Kling Video v3 Image to Video [Standard]", category: "image-to-video" },
+  { id: "fal-ai/stable-audio-25/text-to-audio", name: "Stable Audio 2.5", category: "text-to-audio" },
+  { id: "fal-ai/elevenlabs/music", name: "Elevenlabs Music", category: "text-to-audio" },
+  { id: "fal-ai/elevenlabs/tts/eleven-v3", name: "Elevenlabs Tts Eleven V3", category: "text-to-audio" },
+];
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const text = (value: unknown, max: number): string | undefined => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : undefined);
+
+/** One entry of fal's catalog as offered, or none: an entry with no id the fal tool takes (falModelIdIssue), not an image,
+ *  video or audio model, or a training endpoint. */
+export function offeredOf(entry: unknown): FalCatalogModel | undefined {
+  if (!isObject(entry) || typeof entry.endpoint_id !== "string" || falModelIdIssue(entry.endpoint_id)) return undefined;
+  const meta = isObject(entry.metadata) ? entry.metadata : {};
+  const category = typeof meta.category === "string" ? meta.category : "";
+  if (!MEDIA.has(category) || meta.kind === "training") return undefined;
+  const retires = typeof entry.retires_at === "string" && DATE.test(entry.retires_at) ? entry.retires_at : undefined;
+  const replacement = typeof entry.replacement === "string" && !falModelIdIssue(entry.replacement) ? entry.replacement : undefined;
+  return { id: entry.endpoint_id, name: text(meta.display_name, 200) ?? entry.endpoint_id, category, ...(retires ? { retires_at: retires } : {}), ...(replacement ? { replacement } : {}) };
+}
+
+/** A listing's query, checked: `q` (search text), `category` (one of FAL_MEDIA_CATEGORIES), `cursor` (a later page, as an
+ *  answer's next_cursor gave it). 422 for one that is none of those. */
+export function falCatalogQuery(params: URLSearchParams): { q?: string; category?: string; cursor?: string } {
+  const issues = [];
+  const q = params.get("q")?.trim() || undefined;
+  const category = params.get("category") || undefined;
+  const cursor = params.get("cursor") || undefined;
+  if (q && q.length > QUERY_MAX_CHARS) issues.push({ field: "q", reason: "too_long", message: `q is at most ${QUERY_MAX_CHARS} characters` });
+  if (category && !MEDIA.has(category)) issues.push({ field: "category", reason: "not_an_option", message: `category is one of ${FAL_MEDIA_CATEGORIES.join(", ")}` });
+  if (cursor && !CURSOR.test(cursor)) issues.push({ field: "cursor", reason: "invalid", message: "cursor is a next_cursor an earlier answer gave" });
+  for (const name of params.keys()) if (!["q", "category", "cursor"].includes(name)) issues.push({ field: name, reason: "not_allowed", message: `${name} is not a query of this listing: q, category and cursor are` });
+  if (issues.length) throw invalid(issues);
+  return { ...(q ? { q } : {}), ...(category ? { category } : {}), ...(cursor ? { cursor } : {}) };
+}
+
+/** What a listing reads fal's catalog with (tests: a fetch, a clock). */
+export type FalCatalogDeps = { fetch?: typeof fetch; now?: () => number; signal?: AbortSignal };
+type Kept = { at: number; page: FalCatalogPage };
+const kept = new Map<string, Kept>();
+
+/** Forgets every kept answer (tests). */
+export const forgetFalCatalog = (): void => kept.clear();
+
+/** One page of fal's catalog for `query`, kept CACHE_MS. A 429 is 424 `upstream_failed` with fal's wait
+ *  (`retry_after_ms`); any other failure is 424 too, in words; never an empty list. */
+async function catalogPage(query: { q?: string; category?: string; cursor?: string }, deps: FalCatalogDeps): Promise<FalCatalogPage> {
+  const now = deps.now ?? Date.now;
+  const params = new URLSearchParams({ limit: String(PAGE) });
+  if (query.q) params.set("q", query.q);
+  if (query.category) params.set("category", query.category);
+  if (query.cursor) params.set("cursor", query.cursor);
+  const url = `${FAL_CATALOG}?${params}`;
+  const hit = kept.get(url);
+  if (hit && now() - hit.at < CACHE_MS) return hit.page;
+  const within = AbortSignal.timeout(READ_MS);
+  let response: Response;
+  try {
+    response = await (deps.fetch ?? fetch)(url, { headers: { "user-agent": FETCH_USER_AGENT, accept: "application/json" }, redirect: "error", signal: deps.signal ? AbortSignal.any([deps.signal, within]) : within });
+  } catch (error) {
+    throw new ApiError("upstream_failed", `fal's model catalog did not answer: ${error instanceof Error ? error.message.slice(0, 200) : "the request failed"}. Nothing was listed.`);
+  }
+  if (response.status === 429) {
+    const seconds = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
+    const wait = Number.isFinite(seconds) && seconds >= 0 ? seconds : 60;
+    throw new ApiError("upstream_failed", `fal's model catalog is busy (it limits listings without a key): try again in ${wait} s. Nothing was listed.`, { retry_after_ms: wait * 1000 });
+  }
+  if (!response.ok) throw new ApiError("upstream_failed", `fal's model catalog answered ${response.status}. Nothing was listed.`);
+  const raw = await response.text();
+  if (raw.length > ANSWER_MAX_BYTES) throw new ApiError("upstream_failed", "fal's model catalog answered more than this server reads. Nothing was listed.");
+  let body: unknown;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new ApiError("upstream_failed", "fal's model catalog answered no JSON. Nothing was listed.");
+  }
+  if (!isObject(body) || !Array.isArray(body.models)) throw new ApiError("upstream_failed", "fal's model catalog answered no list of models. Nothing was listed.");
+  const next = body.has_more === true && typeof body.next_cursor === "string" && CURSOR.test(body.next_cursor) ? body.next_cursor : undefined;
+  const page: FalCatalogPage = { models: body.models.map(offeredOf).filter((model): model is FalCatalogModel => model !== undefined), ...(next ? { next_cursor: next } : {}) };
+  if (kept.size >= CACHE_MAX) kept.delete(kept.keys().next().value!);
+  kept.set(url, { at: now(), page });
+  return page;
+}
+
+/** GET /settings/fal/models: one page of fal's image, video and audio models. The first page of a listing with no search
+ *  text leads with FAL_FEATURED (of its category, where it names one), each marked `featured`, and leaves them out of the
+ *  catalog's models after it; fal's own entry for a featured model gives its name, category and retirement where it lists
+ *  one on that page. */
+export async function falCatalogModels(params: URLSearchParams, deps: FalCatalogDeps = {}): Promise<FalCatalogPage> {
+  const query = falCatalogQuery(params);
+  const page = await catalogPage(query, deps);
+  if (query.q || query.cursor) return page;
+  const featured = FAL_FEATURED.filter((model) => !query.category || model.category === query.category);
+  const ids = new Set(featured.map((model) => model.id));
+  const listed = new Map(page.models.map((model) => [model.id, model]));
+  return {
+    models: [...featured.map((model): FalCatalogModel => ({ ...model, ...listed.get(model.id), featured: true })), ...page.models.filter((model) => !ids.has(model.id))],
+    ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}),
+  };
+}

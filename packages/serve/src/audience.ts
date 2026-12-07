@@ -47,7 +47,7 @@ const OWNER = [
   "getMcpPrivateHosts", "getMcpServer", "getSecretGrants", "putSecretGrants", "getModelGateway", "getPrices", "getRunBrowser", "getRunComputer", "getSlack",
   "getToolSettings", "getWebhook", "getWorkspaceArchil", "handBackRunBrowser", "listApiKeys", "listCliLearning",
   "listComposioEvents", "listComposioToolkits", "listComposioTools", "listComposioTriggers", "listComputerChoices",
-  "listComputers", "listGitHubRepositories", "listHarnessKeys", "listMcpServerNames", "listMcpServers",
+  "listComputers", "listFalModels", "listGitHubRepositories", "listHarnessKeys", "listMcpServerNames", "listMcpServers",
   "listRemoteConnectors", "listRunningComputers", "listSlackDeliveries", "listToolKeys", "listWebhookDeliveries",
   "mcpOAuthClient", "previewMcpServer", "pullLocalModel", "putMcpPrivateHosts", "putToolSettings",
   "putWorkspaceArchil", "redeliverSlack", "redeliverWebhook", "refreshMcpServer", "restoreLearningFile",

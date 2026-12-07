@@ -2698,7 +2698,9 @@ is used in its place.
 - **The agent's models.** An agent lists the models it may use and the price of one job of each in its own tool settings,
   `definition.tool_settings.fal.models` (`{"fal-ai/flux/schnell": 0.003}`), set to what the gateway charges for each
   route. The gateway's owner sends that list with the agent, so a price change is a new revision. A model not listed is
-  refused unsent. Each id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a
+  refused unsent. `GET /v2/settings/fal/models` (`agentrun local list-fal-models`) lists the ids to pick from: a short
+  featured order, then fal's own catalog of image, video and audio models, searched with `q` or narrowed by `category`,
+  read with no key. It suggests no price: each model's price is still the one written in the list. Each id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a
   query or a trailing slash is refused.
 - **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
   (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.
