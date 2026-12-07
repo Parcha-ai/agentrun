@@ -12,8 +12,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { allowed, container, fakeDocker, idOf, proxyReport } from "../../computer/test/fake-docker.mjs";
 import { ofStore, startRunnerProcess } from "../dist/runner/main.js";
-import { runHash } from "@parcha/agentrun-computer";
+import { releaseOlder, runHash } from "@parcha/agentrun-computer";
 import { openSqliteStore } from "../dist/store/index.js";
+import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
@@ -76,6 +77,115 @@ function computers(providers, keys, unreadable = []) {
     keyTable: { keys: Object.fromEntries(PROVIDERS.map((entry) => [entry.id, entry.keys])), labels: {} },
   };
 }
+
+const HERE = "0123456789ab";
+const THERE = "fedcba987654";
+const stamped = (run, epoch, server) => ({ ...labels(run, epoch), "agentrun.run.server": server });
+
+function sharedAccount(id, foreignEpoch = 1, options) {
+  const run = "run-mine";
+  const ownStore = (server, row) => {
+    const base = store({ [run]: row });
+    return {
+      ...base,
+      settings: { get: async () => undefined, putIfAbsent: async () => ({ v: 1, id: server }) },
+      runs: { ...base.runs, launch: async () => ({ body: {} }) },
+      agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: id } } }) },
+    };
+  };
+  const here = ownStore(HERE, { ...RUNS[run], revisionId: "rev" });
+  const there = ownStore(THERE, { ...RUNS["run-live"], id: run, epoch: foreignEpoch, held: foreignEpoch });
+  const account = provider(id, [
+    { name: "local", labels: stamped(run, 1, HERE), deadline: PAST },
+    { name: "foreign", labels: stamped(run, foreignEpoch, THERE), deadline: PAST },
+    { name: "legacy", labels: labels(run, 1), deadline: PAST },
+  ], options);
+  return { run, here, there, account, configured: computers([account], { [`${id.toUpperCase()}_KEY`]: "k" }) };
+}
+
+for (const foreignEpoch of [1, 3]) {
+  test(`server-scoped releaseOlder leaves the other server's computer at epoch ${foreignEpoch}`, async () => {
+    const { account, run } = sharedAccount("daytona", foreignEpoch);
+    const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(account.released, [["local", "delete"], ["legacy", "delete"]]);
+    assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
+  });
+}
+
+test("server-scoped releaseOlder leaves the other server's leftover parts", async () => {
+  const { account, run } = sharedAccount("docker");
+  const parts = account.computers.map(({ name, labels: held }) => ({ name, held }));
+  account.made.sweepLeftovers = async ({ mine }) => {
+    const removed = [];
+    for (const { name, held } of parts) if (!mine || await mine(held)) removed.push(name);
+    return { ok: true, value: removed };
+  };
+  const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
+  assert.deepEqual(result.value?.leftovers, ["local", "legacy"]);
+});
+
+test("server-scoped run end leaves the other store's live computer on a shared account", async () => {
+  const { account, configured, run, here, there } = sharedAccount("daytona", 1, { lifetime: "vendor" });
+  assert.equal((await there.runs.get(run)).state, "running");
+  const log = [];
+  await runEndComputers({ store: here, computers: configured, log: (line) => log.push(line), timeoutMs: 500, retryMs: 5 })({ runId: run, epoch: 1 });
+  assert.deepEqual(account.released, [["local", "delete"], ["legacy", "delete"]], log.join("\n"));
+  assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
+});
+
+test("server-scoped janitor leaves the other store's expired computer on a shared account", async () => {
+  const { account, configured, here } = sharedAccount("orgo");
+  await sweepServerComputers({ store: here, computers: configured, now: () => NOW });
+  assert.deepEqual(account.released, [["local", "delete"], ["legacy", "delete"]]);
+  assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
+});
+
+test("a sweep of unmarked computers needs no server identity without an agents store", async (t) => {
+  const server = await sweptStore(t);
+  const account = provider("orgo", [{ name: "legacy", labels: labels("run-mine", 1), deadline: PAST }]);
+  await sweepServerComputers({ store: over(server, { agents: undefined, runs: store().runs }), computers: computers([account], { ORGO_KEY: "k" }), now: () => NOW });
+  assert.deepEqual(account.released, [["legacy", "delete"]]);
+  assert.equal(await server.settings.get(SERVER_ID_KEY), undefined);
+});
+
+for (const hasAgents of [false, true]) {
+  test(`server-scoped janitor's agent cleanup ${hasAgents ? "uses the agents store" : "requires an agents store"}`, async (t) => {
+    const server = await sweptStore(t);
+    await server.settings.put("server_id", { v: 1, id: HERE });
+    const owner = { "agentrun.owner": "agent:agent-1", "agentrun.owner-server": HERE, "agentrun.idle-ttl-ms": "1000" };
+    const account = provider("orgo", [{ name: "owned", labels: owner, deadline: PAST }]);
+    const capabilities = account.made.capabilities;
+    account.made.capabilities = () => ({ ...capabilities(), persistence: { keepsState: true, resume: false } });
+    const list = account.made.list;
+    account.made.list = async () => {
+      const found = await list();
+      // The case without agents has passed its idle TTL. With agents the ownerGone check alone makes it due.
+      return { ok: true, value: found.value.map((one) => hasAgents ? one : { ...one, detachedAt: PAST }) };
+    };
+    account.made.sweepLeftovers = async ({ mine }) => ({ ok: true, value: (await mine(owner)) ? ["owner-part"] : [] });
+    const [result] = await sweepServerComputers({
+      store: hasAgents ? server : over(server, { agents: undefined }),
+      computers: computers([account], { ORGO_KEY: "k" }),
+      now: () => NOW,
+    });
+    assert.equal(result.swept.ok, true, JSON.stringify(result));
+    assert.deepEqual(account.released, hasAgents ? [["owned", "delete"]] : []);
+    assert.deepEqual(result.swept.value.leftovers, hasAgents ? ["owner-part"] : []);
+  });
+}
+
+test("server-scoped janitor leaves the other store's leftover parts", async () => {
+  const { account, configured, here } = sharedAccount("orgo");
+  const parts = account.computers.splice(0);
+  account.made.sweepLeftovers = async ({ mine }) => {
+    const removed = [];
+    for (const { name, labels: held } of parts) if (await mine(held)) removed.push(name);
+    return { ok: true, value: removed };
+  };
+  const [swept] = await sweepServerComputers({ store: here, computers: configured, now: () => NOW });
+  assert.deepEqual(swept.swept.value?.leftovers, ["local", "legacy"]);
+});
 
 const theThree = () => [
   { name: "mine-late", labels: labels("run-mine", 1), deadline: PAST },

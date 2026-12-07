@@ -20,7 +20,7 @@ import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
-import { releaseOlder } from "../janitor.js";
+import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, serverRequestId } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
@@ -1703,7 +1703,7 @@ export class HostedProvider implements ComputerProvider {
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL] }, signal);
 		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
@@ -2059,25 +2059,38 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch }: { mount: ArchilMount; run: string; epoch: number }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
+		// A computer of the same folder holds it with or without the view at /ws.
+		const folderHolders = async (): Promise<Result<ComputerInfo[]>> => {
+			const { view: _view, ...bare } = mount;
+			const infos = new Map<string, ComputerInfo>();
+			for (const one of [bare, { ...bare, view: true }]) {
+				const listed = await this.list({ [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! }, signal ? { signal } : {});
+				if (!listed.ok) return listed;
+				for (const info of listed.value) infos.set(info.ref.id, info);
+			}
+			return ok([...infos.values()]);
+		};
 		return archilMount({
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
-			// Every computer this provider lists recording a mount of the same folder, with or without the view at /ws (a
-			// box of that folder made before the view, or without it, holds it just the same): the takeover's boxGone.
 			holders: async () => {
-				const { view: _view, ...bare } = mount;
-				const refs: ComputerRef[] = [];
-				for (const one of [bare, { ...bare, view: true }]) {
-					const listed = await this.list({ [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! }, signal ? { signal } : {});
-					if (!listed.ok) return listed;
-					for (const { ref } of listed.value) if (!refs.some((seen) => seen.id === ref.id)) refs.push(ref);
-				}
-				return ok(refs);
+				const listed = await folderHolders();
+				return listed.ok ? ok(listed.value.map(({ ref }) => ref)) : listed;
+			},
+			otherServerHoldsFolder: async () => {
+				const listed = await folderHolders();
+				if (!listed.ok) return listed;
+				return ok(listed.value.some(({ ref, labels }) => {
+					if (ref.id === computer.id || runServerMatches(labels, serverId)) return false;
+					// A run folder's mount label omits the run; the decoded folder includes it.
+					const held = recordedMount(labels);
+					return held?.kind === "archil" && held.folder === mount.folder;
+				}));
 			},
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),

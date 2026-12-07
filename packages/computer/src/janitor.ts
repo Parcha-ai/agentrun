@@ -1,6 +1,6 @@
 // The janitor: ends computers whose deadline has passed, for a provider whose vendor does not end them itself; and, on a
 // takeover, the run's computers of an older claim.
-import { epochOf, epochProblem, ownerOf, RUN_LABEL, runProblem } from "./labels.js";
+import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
 import type { CallContext, ComputerCapabilities, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef } from "./provider.js";
 import { type ComputerError, fail, failAs, ok, type Result } from "./result.js";
 
@@ -152,17 +152,23 @@ export interface ReleasedOlder {
 	leftovers: string[];
 }
 
+/** A computer with no server label is legacy. A labelled one can only be released by the named server. */
+export function runServerMatches(labels: Record<string, string> | undefined, serverId: string | undefined): boolean {
+	const marked = labels?.[RUN_SERVER_LABEL];
+	return marked === undefined || marked === serverId;
+}
+
 /**
  * A takeover's first step, for a new claim of run at epoch: deletes every computer of the run labelled with a lower
  * epoch, and every one of the run whose epoch label is missing or unreadable, since it cannot prove it is current. The
  * run's computers of this epoch are kept. A computer of the run with a higher epoch means a later claim holds the run:
  * the call is refused as fenced before it releases anything. It lists by the run's label, and still holds each listed
- * computer to it: a computer of another run is never touched, whatever list gives.
+ * computer to it. Computers marked for another server are left before comparing their epochs.
  *
  * A provider with sweepLeftovers then removes, after the releases, what the run's claims below the epoch left with no
  * computer (Docker: the egress proxy and volume of a create cut off before its computer ran), whatever their age: those
- * claims are over, so none of their creates is under way (claimsBelow). It sweeps by the run's label alone, so another
- * run's parts are never read, and a part whose computer is there is kept.
+ * claims are over, so none of their creates is under way (claimsBelow). The sweep lists by the run label and checks
+ * the server marker on each part. A part whose computer is still there is kept.
  *
  * Every release, and that sweep, is attempted. When any fails, the result is an error naming each computer left and why,
  * and what was released: a partial cleanup is never a success, so a caller revokes nothing and mounts nothing after it. An aborted
@@ -172,7 +178,7 @@ export interface ReleasedOlder {
  * An agent's computer (an owner label, readable or not, or an info marked owned, of a provider that declares
  * persistence) of a lower epoch is detached, never deleted: its state is the agent's, and the new claim attaches it.
  */
-export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal }: CallContext = {}): Promise<Result<ReleasedOlder>> {
+export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId }: CallContext & { serverId?: string | undefined } = {}): Promise<Result<ReleasedOlder>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	const what = `the release of run ${JSON.stringify(run)}'s computers below epoch ${epoch}`;
@@ -187,7 +193,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	const newer: string[] = [];
 	for (const info of listed.value) {
 		const { ref, labels } = info;
-		if (labels?.[RUN_LABEL] !== run) continue;
+		if (labels?.[RUN_LABEL] !== run || !runServerMatches(labels, serverId)) continue;
 		const read = epochOf(labels);
 		const owned = tenureOf(info, persistence).agent;
 		if (!read.ok) {
@@ -224,7 +230,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	// Then what the run's ended claims left with no computer, after their computers, which take their own parts with them.
 	if (provider.sweepLeftovers) {
 		if (signal?.aborted) return fail("aborted", `${what} was aborted: ${done()}; it did not start the sweep of what its claims left behind`);
-		const left = await provider.sweepLeftovers({ labels: { [RUN_LABEL]: run }, now: new Date(), claimsBelow: epoch, ...(signal ? { signal } : {}) });
+		const left = await provider.sweepLeftovers({ labels: { [RUN_LABEL]: run }, now: new Date(), claimsBelow: epoch, mine: (labels) => runServerMatches(labels, serverId), ...(signal ? { signal } : {}) });
 		if (left.ok) leftovers = left.value;
 		else {
 			firstError ??= left.error;
