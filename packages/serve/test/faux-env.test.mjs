@@ -25,6 +25,8 @@ import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 const MARKER_MODULE = new URL("./fixtures/faux-marker.mjs", import.meta.url).pathname;
 const RUNNER_CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The gateway's key in the runner's environment: 8 characters or more, a fake. */
+const GATEWAY_KEY = "fake-test-key";
 /** The runner's name as runner.ts mints it, `<hostname>:<pid>:<uuid>`: its pid, the process running the run. */
 const pidOf = (runner) => Number(/:(\d+):[^:]+$/.exec(runner ?? "")?.[1]);
 
@@ -62,7 +64,9 @@ test("a faux name in the server's own environment, with no faux option, enables 
   const endpoint = await heldEndpoint(t);
   // The operator's environment holds a faux name (AGENTRUN_SERVE_FAUX, AGENTRUN_HARNESS_TABLE); the gateway is the run's model.
   const fauxEnv = { AGENTRUN_SERVE_FAUX: MARKER_MODULE, AGENTRUN_HARNESS_TABLE: MARKER_MODULE, AGENTRUN_TEST_FAUX_MARKER: marker };
-  const gatewayEnv = { AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "none" };
+  // A key of 8 characters or more: a runner in a process of its own refuses a shorter one, a key-less gateway's
+  // placeholder ("none") included (runner/main.ts runnerServesOthers).
+  const gatewayEnv = { AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: GATEWAY_KEY };
   withEnv(t, { ...fauxEnv, ...gatewayEnv }, ["AGENTRUN_SERVE_FAUX", "AGENTRUN_HARNESS_TABLE", "AGENTRUN_TEST_FAUX_MARKER", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE"]);
   // The server alone (no in-process runner): a separate agentrun-serve runner process claims and runs the run.
   const { api, data } = await serve(t, { faux: undefined, runner: false });
@@ -103,4 +107,19 @@ test("a faux name in the server's own environment, with no faux option, enables 
     await Promise.race([exited, sleep(5_000).then(() => runner.kill("SIGKILL"))]);
     await exited;
   }
+});
+
+test("the runner beside its server, on one owner's own server, runs a run to a key-less gateway on its placeholder (none): only a runner in a process of its own refuses a secret that short", { timeout: 90_000 }, async (t) => {
+  const endpoint = await heldEndpoint(t);
+  endpoint.release();
+  withEnv(t, { AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "none" }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE"]);
+  // The server and the runner beside it, in its process (the CLI start's server-and-runner), on loopback with no API key.
+  const { api } = await serve(t, { faux: undefined });
+  assert.equal((await api("POST", "/agents", agent("plain"))).status, 201);
+  const started = await api("POST", "/agents/plain/runs", { input: { content: "What is six times seven?" } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  await follow(api, started.body.run_id, ["completed", "failed"]);
+  const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  assert.deepEqual([run.status, run.result?.final_answer], ["completed", "42"], `the gateway answered the runner beside its server: ${JSON.stringify(run)}`);
+  assert.equal(endpoint.asked(), 1);
 });

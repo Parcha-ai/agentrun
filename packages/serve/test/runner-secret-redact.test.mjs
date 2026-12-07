@@ -64,12 +64,15 @@ test("a runner given no redactor, as the runner process starts one, cuts the key
 });
 
 test("the default redactor cuts only what the environment names a secret: PATH, NODE_ENV and a short flag survive in an error's text beside a planted key", async (t) => {
-  // runnerSecrets reads the launcher's secret names and any *_KEY/_TOKEN/_SECRET/_PASSWORD name, values of 8 or more
-  // characters: never every env value, so an ordinary one stays readable in an error.
-  const saved = { AGENT_MODEL_API_KEY: process.env.AGENT_MODEL_API_KEY, NODE_ENV: process.env.NODE_ENV, AGENTRUN_FLAG: process.env.AGENTRUN_FLAG };
+  // runnerSecrets reads the launcher's secret names, any *_KEY/_TOKEN/_SECRET/_PASSWORD name and the credentials any
+  // variable's URL writes into itself, values of 8 or more characters: never every env value, so an ordinary one stays
+  // readable in an error. PATH is set to a plain one, so a word of a test store's URL in the checkout's path is no
+  // part of it.
+  const saved = { AGENT_MODEL_API_KEY: process.env.AGENT_MODEL_API_KEY, NODE_ENV: process.env.NODE_ENV, AGENTRUN_FLAG: process.env.AGENTRUN_FLAG, PATH: process.env.PATH };
   process.env.AGENT_MODEL_API_KEY = PLANTED;
   process.env.NODE_ENV = "production";
   process.env.AGENTRUN_FLAG = "true";
+  process.env.PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
   t.after(() => {
     for (const [name, value] of Object.entries(saved)) value === undefined ? delete process.env[name] : (process.env[name] = value);
   });

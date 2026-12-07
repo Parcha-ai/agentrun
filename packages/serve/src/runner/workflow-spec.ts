@@ -1616,6 +1616,8 @@ async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: 
   if (begun && !onDisk) return undefined;
   const archil = await archilWhereHeld({
     settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: signal ?? new AbortController().signal, env: deps.env,
+    // The account key and each mount credential join the run's redactor as they are opened and minted.
+    hold: (values: string[]) => redact.hold(values),
     // As an agentic claim's: its mount credential would be minted when a computer's mount first asked, which never comes.
     ...(claim.epoch !== undefined ? { mount: { runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS } } : {}),
     ...(deps.mountControl ? { control: deps.mountControl } : {}),

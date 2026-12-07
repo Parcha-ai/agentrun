@@ -20,7 +20,7 @@ const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: 
 
 const host = await import("../dist/runner/run-child-host.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
-const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
+const { heldRedactor, keepText, secretRedactor } = await import("../dist/runner/redact.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { runKey } = await import("../dist/workspace/paths.js");
@@ -69,7 +69,7 @@ const netOf = (answers) => ({
  * computer over the local folder `scratch`, its /workspace), with the mount check under EPOCH, then the computer's mount
  * takes the disk's write delegation for the run's folder, as a FUSE mount's does.
  */
-async function heldRun(t, redact = heldRedactor((text) => text)) {
+async function heldRun(t, redact = heldRedactor(keepText)) {
   const { store } = await storeOn(t);
   await saveArchilSettings(store, DISK);
   await storeAgentDisk(store, AGENT, { diskId: DISK.diskId });
@@ -84,6 +84,7 @@ async function heldRun(t, redact = heldRedactor((text) => text)) {
   let pieced = 0;
   const gate = { get size() { return slots.size; }, get busy() { return slots.busy; }, get waiting() { return slots.waiting; }, take: (signal) => { pieced += 1; return slots.take(signal); } };
   const bigs = runBigWrites({ gate, piece: PIECE });
+  // The runner's redactor knows its values, as a runner's always does: the claim holds the Archil keys it opens and mints.
   const side = host.heldFor(deps, reads, redact, () => {}, bigs);
   const [runnerEnd, childEnd] = duplexPair();
   const runner = host.runChannel(runnerEnd, () => {}, saveSlots(4), { bigs, maxFrame: FRAME });

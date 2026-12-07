@@ -185,7 +185,7 @@ import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, 
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
-import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
+import { addressSaid, hostSecrets, SECRET_NAMES, secret, shortSecretNames, shortSecretRefusal, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, PlanSignInRefused, RENEWAL_DRAIN_MS, SIGN_OUT_UNCONFIRMED, stopRenewals, withPlan } from "./chatgpt-plan.js";
 import { modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
@@ -1471,7 +1471,7 @@ export function whyNotOwnersServer(options: Pick<ServeOptions, "host" | "publicU
   const tokens = (options.token === undefined ? 0 : 1) + (options.tokens?.length ?? 0);
   return [
     ...(loopback(host) ? [] : [`listens on ${host}, past loopback`]),
-    ...(options.publicUrl ? [`has a public address (${options.publicUrl})`] : []),
+    ...(options.publicUrl ? [`has a public address (${addressSaid(options.publicUrl)})`] : []),
     ...(options.apiOnly ? ["has no owner (the API-only profile), so anyone with its token starts runs"] : []),
     ...(tokens > 1 ? [`takes ${tokens} API tokens (AGENTRUN_TOKEN and AGENTRUN_TOKENS together), so more than one person starts runs`] : []),
     ...(keys > 0 ? [`has ${keys === 1 ? "an API key" : `${keys} API keys`} made for apps (Settings → AgentRun API keys), so more than one caller reaches it`] : []),
@@ -1486,6 +1486,9 @@ export function harnessSignInRefusal(options: Pick<ServeOptions, "host" | "publi
   const why = whyNotOwnMachine(options, data, ownUser);
   return why.length ? `${HARNESS_SIGN_IN_NOT_LOCAL}: --harness-sign-in runs a recipe on its owner's own sign-in on one owner's own machine alone, and this server ${why.join("; ")}. Start it without --harness-sign-in: its plan-billed recipes run on keys.` : undefined;
 }
+
+/** Why a key made for an app is refused while a launcher secret is short (shortSecretRefusal), in the reasons' words. */
+export const API_KEY_MAKES_A_CALLER = "would make an API key for an app, so more than one caller would reach it";
 
 // A data directory an earlier version wrote (old agent homes, an old runs/ layout, or an earlier store version) is refused
 // by the store itself when it opens (StoreFromEarlierVersion), in words, to start fresh: no pre-open scan, no migration.
@@ -1536,6 +1539,9 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // The Ollama this server asks, and its runner beside it: OLLAMA_HOST, else the default address on one owner's own machine
   // alone (ollamaHostOf). Read once, at the start: a refused one is said once, here, in the base rule's words.
   const notOwn = whyNotOwnMachine(options, data, ownUser);
+  // A server more than one caller reaches holds no secret its redactor cuts from nothing (shortSecretRefusal).
+  const shortRefused = shortSecretRefusal(shortSecretNames(), whyNotOwnersServer(options, data));
+  if (shortRefused) throw new Error(shortRefused);
   const ollamaHost = ollamaHostOf(process.env, notOwn.length === 0);
   const tokenRefused = options.token === undefined ? undefined : tokenProblem(options.token);
   if (tokenRefused) throw new Error(tokenRefused);
@@ -1998,6 +2004,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   stops.push(() => apiKeys.close());
   await apiKeys.load();
+  // Each live key is one more caller (whyNotOwnersServer's `keys`): one owner's server on loopback with a key made for an
+  // app holds no secret its redactor cuts from nothing either (shortSecretRefusal, checked first above without keys).
+  const keysShortRefused = shortSecretRefusal(shortSecretNames(), whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count));
+  if (keysShortRefused) throw new Error(keysShortRefused);
   // A key is one more caller that starts runs, as a second token is: counted each time the login's refusal is asked,
   // since keys are made and revoked while the server runs, and the login's turn-on takes the keys' turn (oneOwnerDeps).
   const oneOwner = oneOwnerDeps({ apiOnly: options.apiOnly === true, tokens: tokens.length, keysDormant: options.harnessSignIn === true }, apiKeys);
@@ -2006,7 +2016,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  login kept while its folders are refused (the view's `refused`) counts as on: a mended folder brings it back with
    *  no turn-on, so a key made meanwhile would open the person's plan to an app. Its turn-off removes it, and a key then. */
   const apiKeysRefused = async (): Promise<string | undefined> =>
-    options.harnessSignIn ? HARNESS_SIGN_IN_REFUSES_API_KEYS : (await claudeLoginSetting(store.settings)) ? LOGIN_REFUSES_API_KEYS : undefined;
+    options.harnessSignIn ? HARNESS_SIGN_IN_REFUSES_API_KEYS : (await claudeLoginSetting(store.settings)) ? LOGIN_REFUSES_API_KEYS : shortSecretRefusal(shortSecretNames(), [API_KEY_MAKES_A_CALLER]);
   // Making a key, revoking one and turning the login on each take a turn (ApiKeys.inTurn; the login's is taken in
   // turnOnClaudeLogin, through oneOwnerDeps' `turn`), one at a time: each decides by what the others left once their writes
   // landed or were undone, never by a key taken out for a removal that then fails.

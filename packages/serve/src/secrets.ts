@@ -107,8 +107,10 @@ function readExactly(fd: number, length: number): Buffer {
  *  pipe, as it gets the rest. */
 export type StoredKeys = (name: string) => string | undefined;
 
-/** A name an environment gives a secret: a key, a token, a secret or a password. */
-const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)$/i;
+/** A name an environment gives a secret: a key, a token, a secret, a pass or a password, after a `_` or alone
+ *  (FOO_KEY, GITHUB_TOKEN); an API key or a password with nothing before it too (FOO_APIKEY, PGPASSWORD, DBPASSWD); and a
+ *  password written PWD after a `_` (MYSQL_PWD). Never PWD alone or OLDPWD: the shell's working directories. */
+export const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASS)$|_PWD$|(?:APIKEY|PASSWORD|PASSWD)$/i;
 
 /** This host's secrets, for a scan of what a run wrote: each one the launcher lists, as this process holds it (never in
  *  the environment once handed over, so a scan of process.env alone sees none of them), and beside it the key a person
@@ -119,14 +121,142 @@ const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)$/i;
 export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] => keptSecrets(secretsRead(env, stored), env);
 
 /** Every value hostSecrets reads, before the MIN_SECRET floor: each launcher name's as this process holds it (and the key
- *  `stored` reads under it), each MCP credential, seal key and held token, and every key-, token-, secret- or
- *  password-named value of `env`. Empty ones included; the OTLP ones are keptSecrets'. */
+ *  `stored` reads under it), each MCP credential, seal key and held token, every key-, token-, secret- or
+ *  password-named value of `env`, and the credentials a URL in any of them or in any other variable of `env` writes into
+ *  itself (urlSeeds). Empty ones included; the OTLP ones are keptSecrets'. */
 function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   // AGENTRUN_TOKENS's each secret too, not only the list whole (api-token.ts secretValues).
   const held = [...SECRET_NAMES.flatMap((name) => [...secretValues(name, secret(name) ?? ""), stored?.(name) ?? ""]), ...mcpSecretValues(mcpCredentials()), ...sealKeys.keys(), ...heldTokens];
   const named = Object.entries(env).filter(([name]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name)).map(([, value]) => value ?? "");
-  return [...held, ...named];
+  // The credentials each URL among them, and in every other variable of `env`, writes into itself (urlSeeds).
+  const values = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.values(env).map((value) => value ?? "")];
+  const inUrls = urlSeeds(values);
+  // The credential-named pairs written into them (pairSeeds: every prefix and piece a pair's value might end at), the
+  // exact password a libpq conninfo or a JDBC URL writes, as its driver reads it (writtenPasswords), and a proxy's password written with no scheme (`user:pw@proxy:3128`). The OTLP exporter's header lists are read in
+  // their own format, split at their commas first (otlpValues), never as one pair-written value.
+  const paired = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.entries(env).filter(([name]) => !OTLP_HEADER_LISTS.has(name)).map(([, value]) => value ?? "")];
+  return [...held, ...named, ...inUrls, ...pairSeeds(paired), ...paired.flatMap(writtenPasswords), ...values.flatMap(schemelessPassword)];
 }
+
+/** The variables that hold the OTLP exporter's `key=value,key=value` header lists (otlpHeaderValues reads them). */
+const OTLP_HEADER_LISTS = new Set(["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"]);
+
+/** A proxy written with no scheme, the whole value (`user:pw@proxy.example:3128`, which curl and others take). */
+const SCHEMELESS = /^[^\s:@/]+:([^\s@/]+)@[A-Za-z0-9.-]+(?::\d+)?\/?$/;
+
+/** The password of a proxy written with no scheme (SCHEMELESS), as written and decoded; none for any other value. */
+const schemelessPassword = (value: string): string[] => {
+  const found = SCHEMELESS.exec(value.trim())?.[1];
+  return found === undefined ? [] : [found, decoded(found) ?? found];
+};
+
+/** The keywords a libpq conninfo writes a password under. */
+const CONNINFO_PASSWORDS = new Set(["password", "sslpassword"]);
+
+/** libpq's whitespace (isspace in the C locale). */
+const isSpace = (c: string): boolean => c === " " || (c >= "\t" && c <= "\r");
+
+/** Each password a libpq conninfo writes (`host=db user=app password='a b\'c'`), read as libpq reads one: the whole
+ *  value is `keyword = value` pairs apart by whitespace, spaces around the `=` allowed; a value in single quotes runs to
+ *  its closing quote, one without them to the first whitespace, and a backslash in either takes the next character as
+ *  it is. At any length (the short check counts a short one). None when the value is no conninfo whole: a keyword with
+ *  no `=`, a quote never closed, an empty keyword. */
+const conninfoPasswords = (value: string): string[] => {
+  if (!value.includes("=")) return [];
+  const found: string[] = [];
+  let at = 0;
+  const skip = (): void => {
+    while (at < value.length && isSpace(value[at])) at++;
+  };
+  for (skip(); at < value.length; skip()) {
+    const start = at;
+    while (at < value.length && value[at] !== "=" && !isSpace(value[at])) at++;
+    const keyword = value.slice(start, at);
+    skip();
+    if (keyword === "" || value[at] !== "=") return [];
+    at++;
+    skip();
+    const quoted = value[at] === "'";
+    if (quoted) at++;
+    let word = "";
+    for (;;) {
+      if (at >= value.length) {
+        if (quoted) return [];
+        break;
+      }
+      const c = value[at++];
+      if (c === "\\") {
+        if (at < value.length) word += value[at++];
+      } else if (quoted ? c === "'" : isSpace(c)) break;
+      else word += c;
+    }
+    if (CONNINFO_PASSWORDS.has(keyword)) found.push(word);
+  }
+  return found;
+};
+
+/** Each password a JDBC URL writes among the properties after its first `;`
+ *  (`jdbc:sqlserver://db:1433;user=app;password=<pw>;encrypt=true`), read as the drivers that take them read one: a
+ *  property runs to the next `;`, a value in braces to its closing brace (a doubled `}}` inside is one `}`), and its
+ *  name is `password` in any case, spaces around it aside. At any length, as written and without spaces at its ends.
+ *  None for a value that is not a JDBC URL. */
+const jdbcPasswords = (value: string): string[] => {
+  const text = value.trim();
+  if (!/^jdbc:/i.test(text)) return [];
+  const found: string[] = [];
+  for (let at = text.indexOf(";"); at >= 0 && at < text.length; ) {
+    at++;
+    const equals = text.indexOf("=", at);
+    const semicolon = text.indexOf(";", at);
+    if (equals < 0) break;
+    if (semicolon >= 0 && semicolon < equals) {
+      at = semicolon;
+      continue;
+    }
+    const name = text.slice(at, equals).trim().toLowerCase();
+    let word = "";
+    let next: number;
+    if (text.slice(equals + 1).trimStart().startsWith("{")) {
+      let cursor = text.indexOf("{", equals + 1) + 1;
+      for (;;) {
+        if (cursor >= text.length) break;
+        if (text[cursor] === "}") {
+          if (text[cursor + 1] === "}") {
+            word += "}";
+            cursor += 2;
+            continue;
+          }
+          cursor++;
+          break;
+        }
+        word += text[cursor++];
+      }
+      const after = text.indexOf(";", cursor);
+      next = after < 0 ? text.length : after;
+    } else {
+      next = semicolon < 0 ? text.length : semicolon;
+      word = text.slice(equals + 1, next);
+    }
+    if (name === "password") found.push(...new Set([word, word.trim()]));
+    at = next;
+  }
+  return found;
+};
+
+/** The exact password a connection string written into `value` carries, each as its driver reads it: a libpq
+ *  conninfo's (conninfoPasswords) and a JDBC URL's `;password=` (jdbcPasswords). At any length: the held lists floor
+ *  them, and the short check counts a short one (shortSecretNames). */
+const writtenPasswords = (value: string): string[] => [...conninfoPasswords(value), ...jdbcPasswords(value)];
+
+/** The value of each credential-named `name=value` pair written into `values` (credentialPrefixes: after a space, a `;`,
+ *  a `&` or the start, as a libpq conninfo or a cookie writes it; pieceValues: one after a `;`, `?`, `#` or `/` too, as a
+ *  JDBC URL writes it), each MIN_SECRET long or more, whitespace aside. A URL's user is never read here (urlSeeds reads
+ *  a URL's userinfo for its keys alone). */
+const pairSeeds = (values: readonly string[]): string[] =>
+  values
+    .filter((value) => value.includes("="))
+    .flatMap((value) => [...credentialPrefixes(value), ...pieceValues(value)])
+    .filter((value) => value.replace(/\s+/g, "").length >= MIN_SECRET);
 
 /** Every secret value hostSecrets reads of `env` with `extra`, and each OTLP header value and endpoint credential, at any
  *  length (whitespace alone is none): what the runner's redactor is offered (runner/redact.ts offeredSecrets), the ones
@@ -134,6 +264,68 @@ function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
  *  (runner/redact.ts mustSeed). */
 export const offeredHostSecrets = (env: NodeJS.ProcessEnv, extra: readonly string[] = []): string[] =>
   [...new Set([...secretsRead(env), ...extra, ...otlpValues(env, true)])].filter((value) => value.trim() !== "");
+
+/** Whether `value` is a secret the redactor cuts from nothing: shorter than MIN_SECRET, whitespace aside, and not empty. */
+const tooShort = (value: string): boolean => {
+  const bare = value.replace(/\s+/g, "");
+  return bare !== "" && bare.length < MIN_SECRET;
+};
+
+/** The variables whose secret this process holds is shorter than MIN_SECRET, whitespace aside (an empty one is none): a
+ *  secret the redactor cuts from nothing, as it would match too much text by chance. Each launcher name (SECRET_NAMES) as
+ *  this process holds it, every other variable of `env` named like a secret (SECRET_NAME), and every variable of `env`
+ *  or launcher name that writes a short credential into itself in a form the redactor reads one in (secretsRead): a
+ *  URL's password or credential parameter (urlCredentials; a user with no password beside it is a name, not a key; a
+ *  password with a raw `#` or `?` in it, read as libpq reads it), its slashes JSON-escaped too, a scheme-less proxy's
+ *  password, or a libpq conninfo's or a JDBC URL's password (writtenPasswords). Names alone, never a value. A server that more than one caller reaches
+ *  does not start with one (server.ts startServe), nor does a runner apart from its server that counts it as serving
+ *  others (runner/main.ts runnerServesOthers). */
+export const shortSecretNames = (env: NodeJS.ProcessEnv = process.env): string[] => {
+  const urlShort = (value: string): boolean =>
+    URL_START.test(value) && urlSpans(value).some(({ start, end }) => urlCredentials(value, start, end, { spans: new Set(), left: QUERY_BUDGET }, "keys", false).some(tooShort));
+  // A credential written into a value as one reading gives it whole: a URL's (its slashes JSON-escaped too, as urlSeeds
+  // reads it), a scheme-less proxy's password (schemelessPassword), and a libpq conninfo's or a JDBC URL's password as
+  // its driver reads it (writtenPasswords). Any other credential-named pair's readings (pairSeeds) are every prefix and
+  // piece its value might end at, so the redactor finds the key whatever ends it; none of them is known to be the key,
+  // so a short one among them says nothing of the key's length, and they are not counted here. The OTLP header lists
+  // are read in their own format (otlpValues), never as a connection string.
+  const writesShort = (value: string, name = ""): boolean =>
+    urlShort(value) ||
+    (value.includes("\\/") && urlShort(value.replace(/\\\//g, "/"))) ||
+    schemelessPassword(value).some(tooShort) ||
+    (!OTLP_HEADER_LISTS.has(name) && writtenPasswords(value).some(tooShort));
+  const launcher = SECRET_NAMES.filter((name) => tooShort(own(name) ?? "") || writesShort(own(name) ?? ""));
+  const others = Object.entries(env)
+    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && tooShort(value ?? "")) || writesShort(value ?? "", name)))
+    .map(([name]) => name);
+  return [...new Set([...launcher, ...others])];
+};
+
+/** Why a server that more than one caller reaches (`reaches`: server.ts whyNotOwnersServer's reasons), or a runner that
+ *  counts its server as serving others (runner/main.ts runnerServesOthers), does not start while it holds a secret
+ *  shorter than 8 characters (`short`: shortSecretNames), in words naming each variable and never its value; undefined
+ *  when it starts. Its redactor cuts no value that short (it would match too much text by chance), so such a secret would
+ *  go uncut from its runs' model requests, files and records. One owner's own server on their own machine, and the
+ *  runner beside it, start as before; that runner refuses a claim only when its redactor was handed a secret 8
+ *  characters or more and does not hold it (runner/redact.ts mustSeed). `who`: "this server", or "this runner". */
+export function shortSecretRefusal(short: readonly string[], reaches: readonly string[], who = "this server"): string | undefined {
+  if (short.length === 0 || reaches.length === 0) return undefined;
+  const one = short.length === 1;
+  return `${short.join(", ")} ${one ? "is" : "are"} shorter than 8 characters, and ${who} ${reaches.join("; ")}: its redactor cuts no secret that short from what its runs send and write. Give ${one ? "it" : "each"} in full, or unset ${one ? "it" : "them"}.`;
+}
+
+/** `url` as a refusal may say it: without a user or password written into it. A value no parser reads is said as set. */
+export function addressSaid(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.username === "" && parsed.password === "") return url;
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.href;
+  } catch {
+    return "set, but not a URL";
+  }
+}
 
 /** The seal keys this process's open stores were booted with (seal-key.ts bootSealKey), by how many hold each: several
  *  data directories in one process each keep their own. Never read as a secret by name (each holder passes its own key
@@ -291,8 +483,8 @@ const KNOWN_SCHEME = /^(?:bearer|basic|api-?key|api-?token|token|sentry|splunk|g
  *  `writekey`, `hmackey`), or starts with one of CREDENTIAL_STARTS and is more than its plural (`tokenvalue`,
  *  `passwordhash`; never `tokens`). `auth`, `key`, `sig` and `session` start no compound, so a word that only starts like
  *  one says nothing (`authority`, `keyspace`, `sessions`). */
-const CREDENTIAL_WORDS = new Set(["authorization", "auth", "key", "apikey", "token", "secret", "password", "passwd", "pwd", "sig", "signature", "credential", "credentials", "jwt", "session"]);
-const CREDENTIAL_ENDINGS = ["key", "token", "secret", "password", "passwd", "pwd", "auth", "authorization", "sig", "signature", "credential", "credentials", "jwt", "sessionid"];
+const CREDENTIAL_WORDS = new Set(["authorization", "auth", "key", "apikey", "token", "secret", "password", "passwd", "pwd", "pass", "pw", "passphrase", "sig", "signature", "credential", "credentials", "jwt", "session"]);
+const CREDENTIAL_ENDINGS = ["key", "token", "secret", "password", "passwd", "pwd", "passphrase", "auth", "authorization", "sig", "signature", "credential", "credentials", "jwt", "sessionid"];
 const CREDENTIAL_STARTS = ["token", "secret", "password", "passwd", "jwt"];
 const credentialWord = (word: string): boolean => {
   const bare = word.replace(/\d+$/, "");
@@ -333,7 +525,7 @@ type QueriesRead = { spans: Set<string>; left: number };
  *  safe where missing one leaks); and where its query is, from the first `?` to a `#`. Read in place, never copied to
  *  `end`: a value of thousands of URLs one inside the next costs each only its authority. Undefined when no URL starts
  *  at `start`. */
-const urlParts = (text: string, start: number, end: number): { readings: string[]; query: readonly [number, number] } | undefined => {
+const urlParts = (text: string, start: number, end: number): { readings: string[]; wide: string | undefined; query: readonly [number, number]; fragment: readonly [number, number] } | undefined => {
   URL_HEAD.lastIndex = start;
   if (!URL_HEAD.test(text)) return undefined;
   const from = URL_HEAD.lastIndex;
@@ -347,11 +539,25 @@ const urlParts = (text: string, start: number, end: number): { readings: string[
     budget -= ats[next];
     kept.push(ats[next]);
   }
+  // libpq's reading: the userinfo runs to the last `@` before the first `/`, past a `?` or `#` (a password with a raw `#`
+  // or `?` in it, which libpq and others take). Taken beside the RFC's only when it reaches past it.
+  let slash = stop;
+  while (slash < end && text[slash] !== "/") slash++;
+  const wideAt = text.slice(from, slash).lastIndexOf("@");
+  const wide = wideAt >= authority.length ? text.slice(from, from + wideAt) : undefined;
+  const readings = kept.map((at) => authority.slice(0, at));
   const mark = text.indexOf("?", stop);
   const hash = text.indexOf("#", stop);
   const query = mark >= 0 && mark < end && (hash < 0 || hash > mark) ? [mark + 1, hash >= 0 && hash < end ? hash : end] as const : [0, 0] as const;
-  return { readings: kept.map((at) => authority.slice(0, at)), query };
+  // A fragment's pairs, read as a query's: an OAuth implicit grant's callback carries `#access_token=` there.
+  const fragment = hash >= 0 && hash < end ? [hash + 1, end] as const : [0, 0] as const;
+  return { readings, wide, query, fragment };
 };
+
+/** How long a URL's user must be to be held when no password stands beside it (a DSN's `https://<key>@host/1`): a key's
+ *  length, past an ordinary account's name (`postgres://postgres@localhost`), which cutting would cut a word. Its query's
+ *  credentials are held at any length past MIN_SECRET, the same value as its user or not (urlCredentials `keys`). */
+const KEY_AS_USER = 16;
 
 /** A user or password as a URL parser writes it back (a client's error may quote the URL it parsed): `;`, `=`, `@`, `:`
  *  and the like percent-encoded. */
@@ -367,20 +573,40 @@ const asParsed = (part: string): string => {
  *  `pa@ss...`, cuts no ordinary word), and the value of each query parameter whose name says it is one
  *  (credentialNamed), the query split at `&` alone and again at `&` and `;`, as written and decoded; none when no URL
  *  starts at `start`. A query already in `queriesRead` (several URLs nested in one share it) is not read again, and
- *  after the first one read, one is read only while QUERY_BUDGET has room for all of it. */
-const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }): string[] => {
+ *  after the first one read, one is read only while QUERY_BUDGET has room for all of it. `users`: `keys` reads the
+ *  userinfo for its keys alone (urlSeeds): a user beside a password is an account's name and is left out (its password
+ *  is read whatever it is, the user's own name included), and a user with no password beside it is read only in its
+ *  forms KEY_AS_USER long or more. Its query is read the same either way. */
+const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }, users: "all" | "keys" = "all", wideFloor = true): string[] => {
   const url = urlParts(text, start, end);
   if (!url) return [];
+  const forms = (part: string) => [part, decoded(part) ?? part, asParsed(part)];
   const userinfo = url.readings.flatMap((reading, at) => {
     const colon = reading.indexOf(":");
-    const parts = (colon < 0 ? [reading] : [reading.slice(0, colon), reading.slice(colon + 1)]).flatMap((part) => [part, decoded(part) ?? part, asParsed(part)]);
+    const parts = colon < 0
+      ? forms(reading).filter((form) => users === "all" || form.length >= KEY_AS_USER)
+      : [...(users === "all" ? forms(reading.slice(0, colon)) : []), ...forms(reading.slice(colon + 1))];
     return at === 0 ? parts : parts.filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET);
   });
-  const [from, to] = url.query;
+  // libpq's wider reading (urlParts `wide`): its password alone, at MIN_SECRET or more, since a `?` or `#` before an `@`
+  // may as well be a query's or fragment's. `wideFloor` false (shortSecretNames): at any length, since where the RFC's
+  // reading finds no `@` it is the only reading of the password there is.
+  // Its user and password split at a `:` before any `?` or `#`: one after them is the query's or fragment's own text (a
+  // `mailto:ops@host` contact), never a password.
+  const colon = url.wide?.indexOf(":") ?? -1;
+  const mark = url.wide?.search(/[?#]/) ?? -1;
+  if (url.wide !== undefined && colon >= 0 && (mark < 0 || colon < mark)) userinfo.push(...forms(url.wide.slice(colon + 1)).filter((part) => !wideFloor || part.replace(/\s+/g, "").length >= MIN_SECRET));
+  return [...userinfo, ...[url.query, url.fragment].flatMap(([from, to]) => pairsRead(text, from, to, queriesRead))];
+};
+
+/** The value of each credential-named pair (credentialNamed) of a URL's query or fragment, `text` from `from` to `to`,
+ *  as written and decoded; none when the span is empty, already in `queriesRead`, or, after the first one read, past
+ *  what QUERY_BUDGET has left. */
+const pairsRead = (text: string, from: number, to: number, queriesRead: QueriesRead): string[] => {
   const span = `${from} ${to}`;
-  if (from === to || queriesRead.spans.has(span)) return userinfo;
+  if (from === to || queriesRead.spans.has(span)) return [];
   if (queriesRead.spans.size > 0) {
-    if (to - from > queriesRead.left) return userinfo;
+    if (to - from > queriesRead.left) return [];
     queriesRead.left -= to - from;
   }
   queriesRead.spans.add(span);
@@ -388,13 +614,12 @@ const urlCredentials = (text: string, start = 0, end = text.length, queriesRead:
   // at it too (a path parameter's or a cookie's reading): both, so a key with a `;` in it is held whole and a pair after
   // a `;` alone. A query writes a space as `+`; a user and password do not.
   const pieces = text.slice(from, to).split("&");
-  const query = [...pieces, ...pieces.filter((piece) => piece.includes(";")).flatMap((piece) => piece.split(";"))].flatMap((pair) => {
+  return [...pieces, ...pieces.filter((piece) => piece.includes(";")).flatMap((piece) => piece.split(";"))].flatMap((pair) => {
     const at = pair.indexOf("=");
     const name = pair.slice(0, Math.max(at, 0)).replace(/\+/g, " ");
     const value = pair.slice(at + 1);
     return at > 0 && credentialNamed(decoded(name) ?? name) ? [value, decoded(value.replace(/\+/g, " ")) ?? value] : [];
   });
-  return [...userinfo, ...query];
 };
 
 /** Each URL inside a header value (a DSN, a relay's address) as the spans of text it takes, one starting at every
@@ -654,6 +879,25 @@ export const otlpHeaderValues = (env: NodeJS.ProcessEnv, held: boolean): string[
  *  whose name says it is one, each as written and decoded. An exporter's error may quote the URL it posted to. */
 export const otlpEndpointValues = (env: NodeJS.ProcessEnv): string[] =>
   [env.OTEL_EXPORTER_OTLP_ENDPOINT, env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, env.SENTRY_DSN].flatMap((text) => urlCredentials((text ?? "").trim())).filter((value) => value.trim() !== "");
+
+/** The credentials every URL inside `values` writes into itself (urlSpans, urlCredentials): the password of its
+ *  userinfo, a user with no password beside it (a key, KEY_AS_USER long or more), and the value of each query parameter
+ *  whose name says it is one, each as written, decoded and as a parser writes it back; each MIN_SECRET long or more,
+ *  whitespace aside, so a short one is neither held nor counted as a secret the redactor leaves out (runner/redact.ts
+ *  mustSeed). What a store's, a model upstream's, a base URL's or an endpoint's variable carries in its URL is cut wherever
+ *  a client quotes it apart from the URL (a driver's error, a parsed URL's password, a header made of it). */
+export const urlSeeds = (values: readonly string[]): string[] =>
+  values.flatMap((value) => {
+    const read = (text: string): string[] => {
+      if (!text || !URL_START.test(text)) return [];
+      const queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET };
+      return urlSpans(text).flatMap(({ start, end }) => urlCredentials(text, start, end, queriesRead, "keys"));
+    };
+    // A value that escapes its slashes (JSON's `https:\/\/`) is read again with them plain, and what that finds is held
+    // both ways, as innerCredentials reads a header value.
+    if (!value.includes("\\/")) return read(value);
+    return [...read(value), ...read(value.replace(/\\\//g, "/")).flatMap((found) => [found, found.replace(/\//g, "\\/")])];
+  }).filter((value) => value.replace(/\s+/g, "").length >= MIN_SECRET);
 
 /** Every OTLP credential `env` names: its header values (otlpHeaderValues, a cut-only header's only when not `held`) and
  *  its endpoints' (otlpEndpointValues). */
