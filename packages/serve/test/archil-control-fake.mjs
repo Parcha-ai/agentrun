@@ -25,7 +25,7 @@ import { createServer } from "node:http";
 export const agentDiskStore = (agentId, diskId) => ({ settings: { get: async (key) => (key === `archil.agent.${agentId}` ? { diskId } : undefined) } });
 
 /** The fake's state and its answer to one request: { status, json }. */
-function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, existing = [], lagging = false, region = "aws-us-east-1", disks: seeded = [], limit, limitWords, strict = false } = {}) {
+function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, existing = [], lagging = false, region = "aws-us-east-1", disks: seeded = [], limit, limitWords, strict = false, ignoreReadOnly = false, loseReply } = {}) {
   const requests = [];
   /** Every token user by identifier, each with its `disk` (none: every disk's): `existing` ones first. */
   const users = new Map(existing.map((user) => [user.identifier, { ...user }]));
@@ -88,9 +88,11 @@ function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, exist
     }
     if (method === "POST" && /^\/api\/disks\/([^/]+)\/users$/.test(url.pathname)) {
       minted += 1;
-      const user = { token: tokenOf(minted), identifier: `tok-${minted}`, nickname: body?.nickname, ttl: body?.ttl, disk: diskId };
+      const user = { token: tokenOf(minted), identifier: `tok-${minted}`, nickname: body?.nickname, ttl: body?.ttl, ...(body?.readOnly === true && !ignoreReadOnly ? { readOnly: true } : {}), disk: diskId };
       users.set(user.identifier, user);
       if (lag > 0) unlisted.set(user.identifier, lag);
+      // A mint whose reply is lost on the way back: Archil made the user, the caller never hears of it.
+      if (loseReply?.(body)) return { status: 502, json: { error: "the reply was lost" } };
       const { disk: _disk, ...shown } = user;
       return { status: 201, json: { success: true, data: shown } };
     }
@@ -103,13 +105,20 @@ function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, exist
     }
     return { status: 404, json: { error: "not a fake route" } };
   };
-  return { requests, users, disks, handle, seen, accepts };
+  /** A checkout of a folder of `disk` by a client mounted with `token`, as Archil's server decides it (probe-ro, live, on
+   *  archil 0.10.1): a read-only user's client is refused a write delegation, and the folder's holder keeps it; any other
+   *  user's takes it from the holder. "refused", "taken", or "unknown" for a token no user of the disk holds. */
+  const checkout = (disk, token) => {
+    const user = [...users.values()].find((one) => one.token === token && onDisk(one, disk));
+    return user === undefined ? "unknown" : user.readOnly === true ? "refused" : "taken";
+  };
+  return { requests, users, disks, handle, seen, accepts, checkout };
 }
 
 /** The fake on this machine's loopback: its `baseUrl`, the requests it saw, its users and disks, `seen`, `accepts` and
  *  `close`. */
 export async function archilControlFake(options = {}) {
-  const { requests, users, disks, handle, seen, accepts } = controlState(options);
+  const { requests, users, disks, handle, seen, accepts, checkout } = controlState(options);
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => { raw += chunk; });
@@ -121,18 +130,18 @@ export async function archilControlFake(options = {}) {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return { baseUrl, requests, users, disks, seen, accepts, close: () => new Promise((resolve) => server.close(resolve)) };
+  return { baseUrl, requests, users, disks, seen, accepts, checkout, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
 /** The fake as a fetch function, no port: `fetch` answers every request whatever its host (give `baseUrl` as the
  *  claim's control plane), and `requests` records each one, so a count of zero means none was made. */
 export function archilControlFetch(options = {}) {
-  const { requests, users, disks, handle, seen, accepts } = controlState(options);
+  const { requests, users, disks, handle, seen, accepts, checkout } = controlState(options);
   const fetch = async (input, init = {}) => {
     const request = new Request(input, init);
     const raw = await request.text();
     const { status, json } = handle({ method: request.method, url: new URL(request.url), authorization: request.headers.get("authorization") ?? undefined, body: raw === "" ? undefined : JSON.parse(raw) });
     return new Response(JSON.stringify(json), { status, headers: { "content-type": "application/json" } });
   };
-  return { baseUrl: "https://control.test", fetch, requests, users, disks, seen, accepts };
+  return { baseUrl: "https://control.test", fetch, requests, users, disks, seen, accepts, checkout };
 }

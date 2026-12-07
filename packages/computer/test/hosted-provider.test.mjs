@@ -1404,6 +1404,14 @@ test("create tries the bridge again while init is not yet listening", async () =
 	assert.ok(fake.bridges >= 3);
 });
 
+test("a hello that never answers after bridges tried again is said in the whole wait's words, never the last try's remainder", async () => {
+	const { provider } = setup({ timeouts: { ...TIMEOUTS, helloMs: 600 } }, { notListening: 2, onStep: (step) => (step === "hello" ? new Promise(() => {}) : undefined) });
+	const failed = await create(provider);
+	assert.equal(failed.ok, false);
+	assert.equal(failed.error.code, "timeout", failed.error.message);
+	assert.match(failed.error.message, /did not answer hello within 0\.6 s \(3 bridges tried\)/);
+});
+
 // --- the deadline ---
 
 test("a lifetime past the cap is refused before any host call; extend asks the host's extend for the new end, reads the deadline back, then moves init's, never earlier, never past the cap", async () => {

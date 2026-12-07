@@ -93,6 +93,13 @@ export type FolderTakeover = { readonly outcome: "free" } | { readonly outcome: 
 /** A takeover refused: the folder's holder is live, or its box is not confirmed gone. Nothing was revoked. */
 export class FolderHeld extends Error {
   override name = "FolderHeld";
+  /** Archil lists a delegation on the folder that is not orphaned (its client is live, or died seconds ago); false when
+   *  every one is orphaned and the box is not confirmed gone. */
+  readonly live: boolean;
+  constructor(message: string, live: boolean) {
+    super(message);
+    this.live = live;
+  }
 }
 
 export interface FolderTakeoverOptions {
@@ -116,8 +123,8 @@ export async function takeOverFolder(options: FolderTakeoverOptions): Promise<Fo
   const held = (await listDelegations(control, diskId, context)).filter((one) => one.path === folder || one.path.startsWith(`${folder}/`));
   if (held.length === 0) return { outcome: "free" };
   const live = held.filter((one) => !one.isOrphaned);
-  if (live.length > 0) throw new FolderHeld(`The folder ${folder} is checked out by a live client (${live.length} delegation${live.length === 1 ? "" : "s"} not orphaned): its pane is still running, so it is not taken.`);
-  if (!(await options.boxGone())) throw new FolderHeld(`The folder ${folder}'s holder is orphaned at Archil, and its box is not confirmed gone: a paused box keeps its folder, so it is not taken.`);
+  if (live.length > 0) throw new FolderHeld(`The folder ${folder} is checked out by a live client (${live.length} delegation${live.length === 1 ? "" : "s"} not orphaned): its pane is still running, so it is not taken.`, true);
+  if (!(await options.boxGone())) throw new FolderHeld(`The folder ${folder}'s holder is orphaned at Archil, and its box is not confirmed gone: a paused box keeps its folder, so it is not taken.`, false);
   for (const one of held) await revokeDelegation(control, diskId, one, context);
   return { outcome: "taken", revoked: held.length };
 }

@@ -8,7 +8,7 @@
 // routes call (its Dispatch): GET /computers, POST /runs (honoring run_id and the key), GET /runs/{id}, cancel and release.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PROVIDERS } from "@parcha/agentrun-computer";
+import { PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
 import { claimSeam, DAY_MS, heldServer, letGoSeen, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
@@ -234,7 +234,7 @@ const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.s
  *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
  *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
  *  too), else none; one that throws is a server gone mid-step. */
-function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), fail } = {}) {
+function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
@@ -282,7 +282,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, table, now: () => new Date(), timing, walks });
+  const deps = (timing) => ({ providers, table, now, timing, walks });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route };
 }
@@ -663,10 +663,29 @@ test("a walk past its deadline is over: the attempt on is let go, nothing more i
   assert.deepEqual(walkRows(routes), [], "swept");
 });
 
-test("a conformance pass older than 14 days drops its provider", async (t) => {
+test("a conformance pass more than 14 days before the table's newest row drops its provider; a row with no pass is offered last, demoted saying why", async (t) => {
   const old = new Date(Date.now() - 20 * DAY_MS).toISOString();
   const { server } = await heldServer(t, { table: tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: old } : row)) });
   const desktop = (await server.api("GET", "/computers/providers?kind=desktop")).body;
   assert.deepEqual(desktop.picks.map((one) => one.provider), ["faux-desktop"]);
-  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*more than 14/);
+  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*days before the table's newest measurement .*more than 14/);
+  assert.equal(desktop.picks[0].demoted, null);
+
+  const unpassed = tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: undefined } : row));
+  const demoted = (await (await heldServer(t, { table: unpassed })).server.api("GET", "/computers/providers?kind=desktop")).body;
+  assert.deepEqual(demoted.picks.map((one) => [one.provider, one.demoted]), [["faux-desktop", null], ["faux-dial", "its desktop has no conformance pass on record"]], JSON.stringify(demoted));
+  assert.deepEqual(demoted.skipped.filter((one) => one.provider === "faux-dial"), []);
+});
+
+test("GET /computers/providers on a server whose clock is past the shipped table's date: modal and daytona still lead, and each pick shows its age_days", async () => {
+  const sandbox = async (now) => (await fakeRoutes({ kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: ROUTE_TABLE, now }).route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) })).body;
+  const later = await sandbox(() => new Date("2027-06-01T00:00:00Z"));
+  assert.deepEqual(later.picks.map((one) => [one.provider, one.unmeasured, one.age_days]), [["modal", false, 177], ["daytona", false, 177], ["e2b", true, null]], JSON.stringify(later));
+  assert.deepEqual(later.skipped.filter((one) => /conformance/.test(one.reason)), [], "no provider is skipped for its pass's age");
+  const modal = ROUTE_TABLE.find((row) => row.provider === "modal");
+  assert.deepEqual([later.picks[0].measured_at, later.picks[0].conformance_passed_at, later.picks[0].demoted], [modal.measuredAt, modal.conformancePassedAt, null]);
+  // The same answer at the table's own date, but for age_days.
+  const then = await sandbox(() => new Date("2026-12-06T00:00:00Z"));
+  assert.deepEqual(then.picks.map((one) => [one.provider, one.age_days]), [["modal", 0], ["daytona", 0], ["e2b", null]]);
+  assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), later.picks.map(({ age_days, ...rest }) => rest));
 });

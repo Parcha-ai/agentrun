@@ -35,6 +35,7 @@ import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { BAKED_ROOT_FILE, bakedRoot, type SealedExecOnly, sealedExecOnly } from "@parcha/agentrun-kernel/host";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
+import { pickEnv } from "./helper-env.js";
 import { withoutSecrets } from "./secrets.js";
 import { serveFile } from "./serve-file.js";
 
@@ -315,6 +316,25 @@ function npmCommand(env: NodeJS.ProcessEnv): { command: string; args: string[] }
     if (existsSync(beside)) return { command: process.execPath, args: [beside] };
   }
   return { command: "npm", args: [] };
+}
+
+/** What npm reads beside its own settings: where programs, its home and the temp folder are, the locale, the CA bundle
+ *  and the proxy, with Node's switches that make its fetch use them (the system CA store, the proxy variables). */
+export const NPM_ENV_NAMES: readonly string[] = [
+  "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+];
+
+/** npm's own settings, which it reads from npm_config_<name> in either case (a registry, a cache, an omit). */
+const NPM_CONFIG = /^npm_config_/i;
+
+/** npm's environment: NPM_ENV_NAMES and npm's own settings from `env`, then no name a secret's (withoutSecrets). Never
+ *  the server's whole environment: the platform's variables and an operator's others are not npm's. */
+export function npmEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const kept = pickEnv(env, NPM_ENV_NAMES);
+  for (const name of Object.keys(env)) if (NPM_CONFIG.test(name) && env[name] !== undefined) kept[name] = env[name];
+  return withoutSecrets(kept);
 }
 
 /** Where an image keeps the harness installs it was built with (the Dockerfile's AGENTRUN_BAKE_HARNESSES): one folder
@@ -976,7 +996,7 @@ function runNpm(args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, signa
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("the server stopped before npm started"));
     let said = "";
-    const child = spawn(npm.command, [...npm.args, ...args], { env: withoutSecrets(env), stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(npm.command, [...npm.args, ...args], { env: npmEnv(env), stdio: ["ignore", "pipe", "pipe"] });
     const hear = (chunk: Buffer) => void (said = (said + chunk.toString("utf8")).slice(-4_000));
     child.stdout.on("data", hear);
     child.stderr.on("data", hear);

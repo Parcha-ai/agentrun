@@ -66,7 +66,8 @@ registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends i
 
 /** What the held computers' routes read beyond the routes: the server's providers (its kind registry's, --faux's under
  *  --faux), each as this server has it now (registryHere: the image its operator names here, namedImage, as a run's
- *  start reads it), the measured table they are ranked by, and the clock a conformance pass's age is read on. */
+ *  start reads it), the measured table they are ranked by, and the clock each pick's age_days is read on (shown only:
+ *  the rank and the skips are the table's own, judged against its newest measurement). */
 export interface ComputersDeps {
   readonly providers: () => Promise<readonly ProviderEntry[]>;
   readonly table: readonly RouteRow[];
@@ -82,8 +83,10 @@ export interface ComputersDeps {
 /** A route's answer: its status and JSON body, and any headers of its own. */
 export type HeldAnswer = { status: number; body: Json; headers?: Record<string, string> };
 
-/** A conformance pass older than this many days does not count: its provider is not offered. */
+/** A conformance pass more than this many days before the table's newest measurement does not count: its provider is
+ *  not offered. The clock never enters it. */
 export const MAX_AGE_DAYS = 14;
+const DAY_MS = 86_400_000;
 /** How long one attempt has to bring its computer up, and how many providers a start tries. */
 export const START_MS = 90_000;
 export const MAX_TRIES = 3;
@@ -230,12 +233,15 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
   };
 }
 
-/** A pick as these routes answer it: its numbers, where and when they were measured, and its last conformance pass
- *  (nulls for a provider the table has no row of); and what it offers (offersOf). */
-function pickOf(pick: RoutePick, offers: Json): Json {
-  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: null, measured_from: null, measured_at: null, conformance_passed_at: null, ...offers };
+/** A pick as these routes answer it: its numbers, where and when they were measured, how many whole days before `now` that
+ *  was (age_days, shown only: it never reorders or removes a pick), its last conformance pass, and why it is demoted when
+ *  the sweep measured it with no pass (nulls for a provider the table has no row of); and what it offers (offersOf). */
+function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
+  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: null, measured_from: null, measured_at: null, age_days: null, conformance_passed_at: null, demoted: null, ...offers };
   const row = pick.why;
-  return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, conformance_passed_at: row.conformancePassedAt ?? null, ...offers };
+  const measured = Date.parse(row.measuredAt);
+  const ageDays = Number.isFinite(measured) ? Math.max(0, Math.floor((now.getTime() - measured) / DAY_MS)) : null;
+  return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, age_days: ageDays, conformance_passed_at: row.conformancePassedAt ?? null, demoted: pick.demoted ?? null, ...offers };
 }
 
 type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason: string }[] };
@@ -249,6 +255,7 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
   if (answer.status >= 400) throw passed(answer);
   const view = bodyOf(answer) as { kinds?: { kind: string; providers?: { id: string; ready?: boolean; why?: string; runs_refused?: string | null }[] }[] };
   const here = await deps.providers();
+  const now = deps.now();
   return kinds.map((kind) => {
     const listed = new Map((view.kinds?.find((one) => one.kind === kind)?.providers ?? []).map((one) => [one.id, one]));
     const ready = (provider: string): string | undefined => {
@@ -258,9 +265,9 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
       return one.ready === true ? undefined : (one.why ?? "it is not ready on this server");
     };
     const providers = here.filter((one) => one.kinds.includes(kind as ComputerSettingKind));
-    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { now: deps.now(), maxAgeDays: MAX_AGE_DAYS });
+    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick) => offersOf(providers.find((one) => one.id === pick.provider), kind as ComputerSettingKind, needs);
-    return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick))), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
+    return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
   });
 }
 
