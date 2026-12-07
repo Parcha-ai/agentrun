@@ -128,10 +128,13 @@ out.uidMap = readFileSync("/proc/self/uid_map", "utf8").trim();
 console.log(JSON.stringify(out));
 `;
 
+/** A runner that says nothing of the uid it started the run's process as (runnerLook's `slot`). */
+const NO_FLAG = Symbol("no walled flag");
+
 /** The runner's look for `claim`, taken as the runner's user (it sees the owners); `slot`: the uid the runner says it
- *  started the run's process as (its channel's walled flag), none where it says nothing. */
+ *  started the run's process as (its channel's walled flag), RUNNER by default, none for NO_FLAG. */
 function runnerLook(fx, { slot = RUNNER, claim = CLAIM } = {}) {
-  const run = spawnSync(process.execPath, ["--input-type=module", "-e", RUNNER_LOOK, MODULE, LOOK_MODULE, fx.shape, fx.lock ?? "", JSON.stringify(claim), slot === undefined ? "none" : String(slot)], { cwd: SERVE, uid: RUNNER, gid: RUNNER, env: { PATH: process.env.PATH }, encoding: "utf8" });
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", RUNNER_LOOK, MODULE, LOOK_MODULE, fx.shape, fx.lock ?? "", JSON.stringify(claim), slot === NO_FLAG ? "none" : String(slot)], { cwd: SERVE, uid: RUNNER, gid: RUNNER, env: { PATH: process.env.PATH }, encoding: "utf8" });
   assert.equal(run.status, 0, `the runner's look failed: ${run.stderr}`);
   return JSON.parse(run.stdout.trim().split("\n").at(-1));
 }
@@ -203,9 +206,15 @@ for (const [name, fixture] of SHAPES) {
     const none = runProcess(fx, undefined);
     assert.match(refusal(none) ?? "", /no look/, "no look: refused");
     assert.equal(none.sealed, null);
-    const unflagged = runProcess(fx, runnerLook(fx, { slot: undefined }));
+    const bare = runnerLook(fx, { slot: NO_FLAG });
+    assert.equal(Object.hasOwn(bare, "slotUid"), false, "the look carries no walled flag");
+    assert.equal(bare.baked?.rootAlone, true, "though the runner saw the install root's alone");
+    const unflagged = runProcess(fx, bare);
     assert.equal(refusal(unflagged), ROOT_REFUSED, "no walled flag: the full check, which can't see root's owners");
     assert.equal(unflagged.sealed, null);
+    // The same look with the flag put in (a guard that took the uid from anywhere but the runner's channel would see
+    // this): taken. So the row above is refused by the flag's absence alone.
+    assert.ok(took(fx, runProcess(fx, { ...bare, slotUid: RUNNER })), "the same look, flagged, is taken");
     const other = runProcess(fx, runnerLook(fx, { slot: RUNNER + 1 }));
     assert.equal(refusal(other), ROOT_REFUSED, "a flag naming another uid: the full check");
   });
