@@ -298,9 +298,32 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       throw error;
     }
     log(`workflow-first: ${serve.name} at ${serve.digest} serves this run; drawn for its audit (1 in ${k}): its shadow run ${id} runs the agent on the same input`);
+    settleWhenShadowEnded(deps, runId, id);
   } catch (error) {
     log(`workflow-first: the audit of this run did not start (${(error as Error)?.message ?? error})`);
   }
+}
+
+/** How long a shadow's watcher waits between reads of its two runs: soon at first, then less often. */
+const SHADOW_WAITS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
+
+/** Writes the audit row of served run `runId` as soon as it and its shadow run `shadow` ended (settleAudits), never
+ *  waiting for the agent's next claim: the served run's learning_work reads the shadow's verdict once it is known. Runs
+ *  beside the claim in the runner's process until both ended or the shadow's deadline passed (LEARNING_CHILD_MS, its
+ *  runner cancels it there); a read that fails ends it, and the next claim writes the row as before. Its reads take no
+ *  claim's context (the claim ended). */
+function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string): void {
+  const ports: AuditDeps = { ...deps, context: BACKGROUND_CONTEXT };
+  const now = deps.now ?? Date.now;
+  const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)!;
+  void (async () => {
+    for (let i = 0; now() <= until; i++) {
+      await new Promise((resolve) => setTimeout(resolve, SHADOW_WAITS_MS[Math.min(i, SHADOW_WAITS_MS.length - 1)]).unref());
+      const [served, audit] = await Promise.all([ports.store.runs.get(runId), ports.store.runs.get(shadow)]);
+      if (!served || !audit) return;
+      if (ended(served) && ended(audit)) return settleAudits(ports);
+    }
+  })().catch((error: unknown) => deps.log(`workflow-first: the audit of this run is written at a later claim (${(error as Error)?.message ?? error})`));
 }
 
 /** The per_run MCP credentials run `from` was handed, and its own model key when `keyed`, sealed for shadow run `id`

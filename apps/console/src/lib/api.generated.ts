@@ -1213,6 +1213,12 @@ export interface components {
         at: string;
         detail: string;
       }[];
+      shadow?: {
+        run_id: string;
+        state: "running" | "completed" | "failed" | "cancelled" | "lost";
+        agreed: boolean | null;
+        cost_usd: number | null;
+      };
     };
     learning_receipt?: {
       text: string;
@@ -1230,6 +1236,7 @@ export interface components {
         workflow: string | null;
         kept: boolean;
         draft?: true;
+        check?: "started";
       } | {
         kind: "workflow_served";
         workflow: string;
@@ -1238,6 +1245,10 @@ export interface components {
       } | {
         kind: "workflow_handed_back";
         workflow: string;
+      } | {
+        kind: "workflow_audited";
+        workflow: string;
+        agreed: boolean | null;
       } | {
         kind: "workflow_called";
         workflow: string;
@@ -3106,6 +3117,7 @@ export interface operations {
           by: "person" | "run";
           at: string;
         };
+        needs_runs?: number;
       }[];
       log: {
         items: {

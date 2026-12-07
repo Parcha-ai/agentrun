@@ -1,0 +1,7 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-client
+kind: feature
+---
+A learned workflow's check now starts at the end of the run that compiled it, as that run's learning work, instead of at the agent's next claim. It replays the compiling run's input and the agent's runs before it (the same trusted-grade, agent-answered inputs as before), and the check is decided as soon as its replays end, so a check that passes promotes the workflow before any other run and the very next run is served. Before, an agent with `compile_after: 3` compiled on run 3, its check started on run 4 and the first served run was run 5; an agent that took no further runs stayed `checking` with nothing at work. An audit's row is likewise written as soon as its shadow run ends, not at the agent's next claim.
+
+The reads say so. The compiling run's receipt reads "Wrote my workflow `x` and started its check; it serves once the check passes." (`workflow_compiled` with `check: "started"`). A served run's `learning_work.shadow` lists its audit's shadow run from its start (`run_id`, `state`, `agreed`, `cost_usd`), and its receipt says the audit ("An audit is rerunning this job to check the answer.", then whether it agreed: `workflow_audited`). `GET /agents/{id}/learning` gives a workflow whose check waits for more of the agent's runs (`draft_after` under `serve_after`) `needs_runs`, the count still needed, instead of a bare `checking`. Settings and the money rule are unchanged.
