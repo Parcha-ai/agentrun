@@ -612,7 +612,7 @@ harness, and nothing is stored for it:
 - the run's learning rounds (`store-reads/learning.ts` roundsOf): the corrections its rounds kept, every round counted
   (`corrections_added`, a count), and its compile turn's draft (`workflow_compiled`: kept only when its round merged,
   so a draft whose save failed or was refused is said through the round's `dropped` reason alone; or failed), and what
-  became of the compile its end could ask (`compile`, below: a round's `kept` first, else the newest round's);
+  became of the compile its end could ask (`compile`, below: the newest round's `kept`, else the newest round's);
 - its record's path, workflow calls and first choice (pathViewOf): served by a workflow that ran first
   (`workflow_served`, the run's `cost.usd` against the money rule's by-hand mean), handed back
   (`workflow_handed_back`), the agent's own call (`workflow_called`, `checked` when the revision it called is its

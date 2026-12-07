@@ -269,12 +269,13 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   let saved: ReceiptItem | undefined;
   let failed: ReceiptItem | undefined;
   let drafted = false;
-  // What became of its compile asks: one a round kept, else its newest round's.
+  // What became of its compile asks: the newest a round kept (the revision `workflow_compiled` names), else its newest
+  // round's.
   let asked: LearningCompile | undefined;
   for (const round of rounds) {
     const kept = (round.proposal ?? {}) as { state?: unknown; corrections?: unknown; compiled?: unknown; draft_errors?: unknown; compile?: unknown };
     const compile = compileKept(kept.compile);
-    if (compile && asked?.outcome !== "kept") asked = compile;
+    if (compile && (compile.outcome === "kept" || asked?.outcome !== "kept")) asked = compile;
     if (kept.state === "merged" && typeof kept.corrections === "number" && Number.isInteger(kept.corrections) && kept.corrections > 0) corrections += kept.corrections;
     const record = kept.compiled as { workflow?: unknown; digest?: unknown } | undefined;
     if (record && typeof record === "object" && typeof record.workflow === "string") {

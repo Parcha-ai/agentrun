@@ -314,6 +314,11 @@ test("what became of the compile: each outcome is a receipt item, said only wher
   // A run kept before the server recorded it reads null.
   await end("old-1");
   assert.equal((await api("GET", "/runs/old-1/learning")).body.compile, null);
+  // A follow-up's round kept a newer revision: the item names it, as workflow_compiled does; a later round that asked
+  // nothing leaves it.
+  const keptRound = (digest) => ({ ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled: { workflow: "answer", attempts: [{ ok: true, errors: [] }], digest }, compile: { outcome: "kept", workflow: "answer", digest } });
+  await end("rounds-1", { kept: [keptRound(DIGEST), keptRound(DRAFT), { ...dropped, compile: { outcome: "not_due", reason: "has_workflow" } }] });
+  assert.deepEqual((await receipt("rounds-1")).items.find((item) => item.kind === "compile"), { kind: "compile", outcome: "kept", workflow: "answer", digest: DRAFT });
 });
 
 test("what became of the compile changes no bill, ledger or money-rule figure: the agent's cost read and each run's cost read as they do without it", async (t) => {

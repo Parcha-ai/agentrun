@@ -837,6 +837,8 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   const learning = learningOf(deps.store, input.agentId);
   // `main`: the save the read is at, which `current` was read from.
   let read: { workflows: number; current?: string; description?: string; held?: PromotionRecord; main?: string };
+  // Whether the held workflow a revise would be asked of was withheld by a claim's host (`withheld`).
+  let withheldAtClaim = false;
   try {
     const readFrom = async ({ view, text: textAt }: LearningRead) => {
       const workflows = (view?.workflows ?? []).filter(({ status }) => status === "active" || status === "pending");
@@ -857,7 +859,10 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
         for (const one of workflows) if (one.status === "active" && heldNames.has(one.name)) { const text = await textOf(one.name); if (text !== undefined) active.push({ name: one.name, workflow: text }); }
         const fitting = revisedFor(active, input, dsl.resolveSchemaForWorkflow as never);
         const record = fitting ? promotionOf(records, fitting.name, fitting.digest) : undefined;
-        if (fitting && !withheld.has(fitting.name) && record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting.name, record))) [held, current, description] = [record, fitting.workflow, workflows.find((one) => one.name === fitting.name)?.description ?? ""];
+        const revisable = fitting !== undefined && record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting.name, record));
+        if (revisable && !withheld.has(fitting.name)) [held, current, description] = [record, fitting.workflow, workflows.find((one) => one.name === fitting.name)?.description ?? ""];
+        // One a claim's host withheld would have been revised: its compile is refused, said so.
+        else if (revisable) withheldAtClaim = true;
       }
       return { workflows: workflows.length, ...(current !== undefined ? { current, description } : {}), ...(held ? { held } : {}), ...(view?.main ? { main: view.main } : {}) };
     };
@@ -916,7 +921,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     }
   }
   // A revise the host did not keep asks nothing else: refused, said so.
-  if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
+  if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld || withheldAtClaim ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
   const traces = (await Promise.all(done.slice(0, COMPILE_TRACES).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
