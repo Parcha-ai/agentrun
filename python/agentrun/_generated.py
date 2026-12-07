@@ -809,6 +809,8 @@ __all__ = [
     "ListComputersResponsePairedItemDevice",
     "ListComputersResponsePairedItemFeaturesValue",
     "ListComputersResponsePairedItemScreen",
+    "ListFalModelsResponse",
+    "ListFalModelsResponseModelsItem",
     "ListFilesResponse",
     "ListGitHubRepositoriesResponse",
     "ListGitHubRepositoriesResponseRepositoriesItem",
@@ -6567,6 +6569,26 @@ class ListComputersResponseKindsItemProvidersItemGpuPerGpu(TypedDict):
 
 class ListComputersResponseKindsItemProvidersItemPersistent(TypedDict, total=False):
     images: list[str]
+
+
+class _ListFalModelsResponseRequired(TypedDict):
+    models: list[ListFalModelsResponseModelsItem]
+
+
+class ListFalModelsResponse(_ListFalModelsResponseRequired, total=False):
+    next_cursor: str
+
+
+class _ListFalModelsResponseModelsItemRequired(TypedDict):
+    id: str
+    name: str
+    category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
+
+
+class ListFalModelsResponseModelsItem(_ListFalModelsResponseModelsItemRequired, total=False):
+    featured: Literal[True]
+    retires_at: str
+    replacement: str
 
 
 class ListGitHubRepositoriesResponse(TypedDict):
@@ -13863,6 +13885,7 @@ OPERATIONS: dict[str, Operation] = {
     "listComposioTriggers": Operation(method="GET", path="/settings/mcp-servers/{name}/composio/triggers", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerChoices": Operation(method="GET", path="/computers/{provider}/choices", path_params=("provider",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputers": Operation(method="GET", path="/computers", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listFalModels": Operation(method="GET", path="/settings/fal/models", path_params=(), multi_segment=(), query=("q", "category", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listGitHubRepositories": Operation(method="GET", path="/integrations/github/repositories", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMarketplaceTemplates": Operation(method="GET", path="/marketplace/templates", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMcpServerNames": Operation(method="GET", path="/settings/mcp-server-names", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14498,6 +14521,10 @@ class LocalResource(Group):
     def list_computers(self, *, timeout: float | None = None) -> ListComputersResponse:
         """Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers)."""
         return self._call("listComputers", (), None, None, timeout=timeout)
+
+    def list_fal_models(self, *, q: str | None = None, category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"] | None = None, cursor: str | None = None, timeout: float | None = None) -> ListFalModelsResponse:
+        """The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models)."""
+        return self._call("listFalModels", (), None, {"q": q, "category": category, "cursor": cursor}, timeout=timeout)
 
     def list_git_hub_repositories(self, *, timeout: float | None = None) -> ListGitHubRepositoriesResponse:
         """The repositories this server's GitHub App is installed on (GET /integrations/github/repositories)."""
