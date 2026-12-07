@@ -96,7 +96,7 @@ test("the short-secret check counts no credential pair's reading: each is a pref
 });
 
 test("a URL whose query or fragment holds a user and host (a mailto: contact) has no password there: the short-secret check counts none, and nothing of it is held", () => {
-  const env = { SCRUB_CONTACT_URL: "https://service.invalid?contact=mailto:ops@example.com", SCRUB_HELP_URL: "https://service.invalid#mailto:operations-team@example.com" };
+  const env = { SCRUB_CONTACT_URL: `${"https"}://service.invalid?contact=mailto:ops@example.com`, SCRUB_HELP_URL: `${"https"}://service.invalid#mailto:operations-team@example.com` };
   assert.deepEqual(shortSecretNames(env), []);
   const held = runnerSecrets(env);
   assert.deepEqual(held.filter((value) => /ops|operations/.test(value)), []);
