@@ -200,10 +200,10 @@ function memorySettings() {
   };
 }
 
-/** `runs` completed agent runs the workflow fits, graded but those in `ungraded`, each with `calls` (its metrics'
- *  workflow_calls) and its `paths` (metrics.path, `agent` when not given) when given; the revision's definition says
- *  `learning`. */
-async function checkStoreOf({ runs, learning: setting, calls = {}, paths = {}, ungraded = [] }) {
+/** `runs` completed agent runs the workflow fits, graded but those in `ungraded` (each graded right with its expected
+ *  answer, or as `grades` says), each with `calls` (its metrics' workflow_calls) and its `paths` (metrics.path, `agent`
+ *  when not given) when given; the revision's definition says `learning`. */
+async function checkStoreOf({ runs, learning: setting, calls = {}, paths = {}, ungraded = [], grades = {} }) {
   const learning = learningRowsOf();
   const rows = new Map();
   const launches = new Map();
@@ -211,7 +211,7 @@ async function checkStoreOf({ runs, learning: setting, calls = {}, paths = {}, u
     const id = `own-${i}`;
     rows.set(id, { id, state: "ended", metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null });
     launches.set(id, { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
-    if (!ungraded.includes(id)) await putGrade(learning, "a", { run: id, correct: true, expected: { question: `Question ${i}` }, source: "eval", at: `t${i}`, path: "agent" });
+    if (!ungraded.includes(id)) await putGrade(learning, "a", { run: id, correct: true, expected: { question: `Question ${i}` }, source: "eval", at: `t${i}`, path: "agent", ...(grades[id] ?? {}) });
   }
   const created = [];
   const store = {
@@ -272,6 +272,33 @@ test("a run whose agent answered through the revision checked is no input of its
   // another revision: the agent's own answers, kept.
   assert.deepEqual([...record.inputs].sort(), ["own-0", "own-2", "own-3", "own-4", "own-5"]);
   assert.ok(store.logs.some((line) => line.includes("1 answered through this revision")), store.logs.join("\n"));
+});
+
+// Review on #5182: a run its draft answered is an input only on a grade that gives the owner's known answer for what the
+// check compares. Under agree_on a grade that only said the answer was wrong names no field, so the draft's own (wrong)
+// answer would be the label it agrees with.
+test("a run answered through the revision checked is an input only on a grade that gives the known answer for what the check compares", async () => {
+  const text = flowOf();
+  const flow = { name: "answer", workflow: text };
+  const digest = workflowDigest(flow);
+  const answered = [{ workflow: "answer", digest, caller: "agent", outcome: "answered", usd: 0.001 }];
+  const through = { "own-1": answered, "own-2": answered, "own-3": answered, "own-4": answered };
+  const grades = {
+    "own-1": { correct: false, expected: {} }, // wrong, no known answer: out
+    "own-2": { correct: false, expected: { other: "x" } }, // a known answer, but not at agree_on's path: out
+    "own-3": { correct: false, expected: { question: "Right 3" } }, // the known answer at agree_on's path: in
+    "own-4": { correct: true }, // the draft's answer marked right: in
+  };
+  const store = await checkStoreOf({ runs: 6, learning: { serve_after: 6, agree_on: ["question"] }, calls: through, grades });
+  await store.gate(flow, digest);
+  const [record] = await promotionsOf(store.learning, "a");
+  assert.equal(record?.decided, "replaying", store.logs.join("\n"));
+  assert.deepEqual([...record.inputs].sort(), ["own-0", "own-3", "own-4", "own-5"]);
+  // With no agree_on, the whole answer: a wrong grade with any expected answer gives it, one with none does not.
+  const whole = await checkStoreOf({ runs: 6, learning: { serve_after: 6 }, calls: through, grades });
+  await whole.gate(flow, digest);
+  const [wholeRecord] = await promotionsOf(whole.learning, "a");
+  assert.deepEqual([...wholeRecord.inputs].sort(), ["own-0", "own-2", "own-3", "own-4", "own-5"]);
 });
 
 // A draft the agent relies on must reach its check: a run where the agent called its unchecked draft and the draft's
