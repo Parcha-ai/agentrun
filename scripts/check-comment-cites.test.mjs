@@ -189,6 +189,36 @@ test('checks wrapped file paths and the tracked <k> filename family as whole tok
   reportsMissing(repo, file, [[2, './missing.ts'], [5, './miss-ing.ts'], [6, 'missing-<k>.test.mjs'], [6, 'work-<n>.test.mjs']]);
 });
 
+test('checks citations outside one same-line example span', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, {
+    [file]: [
+      '// e.g. `./run.sh`, see `./missing.ts`.',
+      '// `./unmarked.ts`, see `./also-missing.ts`.',
+      '// e.g., `./comma.ts`.',
+      '// e.g. ``./double.ts``.',
+      '// e.g.',
+      '// `./next-line.ts`.',
+      '// e.g. `./example.ts PR #123 Ruling LVI` and `./unmarked-after.ts`.',
+    ].join('\n'),
+  });
+  const result = repo.run('--base', repo.base);
+  assert.equal(result.status, 1, result.stderr);
+  const path = (line, target) =>
+    `${file}:${line} A comment cites "${target}", which has no tracked target. Fix the cite or state the current guarantee.`;
+  assert.deepEqual(result.stderr.trim().split('\n'), [
+    path(1, './missing.ts'),
+    path(2, './unmarked.ts'),
+    path(2, './also-missing.ts'),
+    path(3, './comma.ts'),
+    path(4, './double.ts'),
+    path(6, './next-line.ts'),
+    `${file}:7 A comment cites "#123", which names a pull request rather than the current guarantee. Fix the cite or state the current guarantee.`,
+    `${file}:7 A comment cites "LVI", which names a ruling rather than the current guarantee. Fix the cite or state the current guarantee.`,
+    path(7, './unmarked-after.ts'),
+  ]);
+});
+
 test('a baseline survives line moves, and an edited citation points to the exact row to delete', (t) => {
   const file = 'packages/example/src/tool.ts';
   const original = '// See ./old.ts for the original contract.\n';
