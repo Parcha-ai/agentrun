@@ -158,11 +158,6 @@ packages/serve/src/learn/compile.ts	file	reflect.ts	860aa1ed695dee503c3685a72b73
 packages/serve/src/learn/legacy/folder.ts	file	workspace/learning-workspace.ts	27f266de7ad1ecd8a1c15b857539f6bf6b56a4aa480238e69ed1cf2803f2a4dd
 packages/serve/src/learn/legacy/scrub.ts	file	legacy/folder.ts	4831b5d2a2037a26d61b09b70388f29ab2f8c3a0e70a84bf0e612bcb26079d61
 packages/serve/src/learn/workflow-draft.ts	file	recovery/execution-path.ts	d2c217d3184aa0c2215451b91266165a75e205b0f7121ab0af60227acbb65cb2
-packages/serve/src/learned-workflow.ts	file	app.ts	80af2fd6b0f6304b5742fa885ae7f921cd5d1a46e97fb1d0653abfdec09e35e6
-packages/serve/src/learned-workflow.ts	file	app.ts	9908641885485dfb7353a0f22d10a987c51ed41087e5ab0a9c72b220aa7a02ba
-packages/serve/src/learned-workflow.ts	file	app.ts	e25001fe9c8e517c08e907f9f2453d9eaa50c8ab4ac7df4984a3086278283405
-packages/serve/src/learned-workflow.ts	file	app.ts	fae4eab998807809b85ef488ecfdf2eeddcfc07713b2e17fe78612031fe4e6bb
-packages/serve/src/learned-workflow.ts	file	harness-app.ts	0d3dc46bc43d28dede28f9c408c7fe9199abaea95bd73a9a2e82ccd846a003cb
 packages/serve/src/local-models.ts	file	kernel/cap/free.ts	66339f7a7a08b5618d0282382c097a22cf7e6ad05e5c61c579c8329ea4a8a772
 packages/serve/src/mcp-gateway.ts	file	mcp-servers.ts	9ac093bfd906ead5af0aec6639feee57b20b27270f86ab374ad0bb7729eca3e2
 packages/serve/src/mcp-meta.ts	file	ts/packages/cli/src/utils/meta-tool-slugs.ts	e81dae70cfb41d89ab1251c1f4dfb6882457c7dee493ce69828ab8b16e8e2e54
@@ -178,16 +173,10 @@ packages/serve/src/run-export.ts	ruling	C	155d06b001bb869c5ce586228a2d1b5eab4f63
 packages/serve/src/run-export.ts	ruling	C	b4c224eea3ccacb03b07ce75c856c3c2d8805c657c8c72bc3e3c704a715da39c
 packages/serve/src/run-export.ts	ruling	LVI	55190bf078d54e97dbaf8e847e7ae24980067a769ac3871542b969efc141194f
 packages/serve/src/run-export.ts	ruling	LVI	f08d857a9792f23a8173271fdc5a1724703e3c7eb7854809676d8bd73d2dafc7
-packages/serve/src/run-launch.ts	file	app.ts	70747859a70fd35ecfccdddfa883bfa89ad595f423c5e7725876298f37acabcc
-packages/serve/src/runnable.ts	file	app.ts	0a77de744ea8bd12811d6e386c4c98d935ab505e57067ee28a970fff2f376643
-packages/serve/src/runnable.ts	file	app.ts	1d46ae120ea0f4f49ad5d9b20c2c083d366fa5bbfe30d18f662ad1eec74d1f86
 packages/serve/src/runner/adapter-loop.ts	file	app.ts	1ee59fa4a7aebdf5c67a7d41ef5ef706b4e7ec4d6920def77b4b2109c2362493
 packages/serve/src/runner/adapter-loop.ts	file	harness-app.ts	5cb96c836430b1132c44ceb1af77c0e947e521ea1f054d1a3c4c7f38d6dab082
 packages/serve/src/runner/adapter-loop.ts	file	process/tools.ts	9cf72535735f4b9072e6196e94ae0fa2dc5fb0bbaa3b9bdeffa34bc5c2a45599
 packages/serve/src/runner/adapter-loop.ts	file	run-adapters/src/kernel/cap/park.ts	77e24f3113148b96288164a30fb255400dc2d757f16ba290cefa2e27655f4853
-packages/serve/src/runner/adapter-run-spec.ts	file	app.ts	0c94e06340d07208d438b7b55b06654555e231b3514397350db7668243eebd56
-packages/serve/src/runner/adapter-run-spec.ts	file	app.ts	43ec88b0dcf6e66b324a5508a895b3bd24baa8487864d0d1ecbe2b82bd502bf3
-packages/serve/src/runner/adapter-run-spec.ts	file	app.ts	68db6fa53144155c53c690837128bfbcbac9136bf13cd51498995d655c914680
 packages/serve/src/runner/adapter-run-spec.ts	file	learning-dispatch.ts	8deea05925cfd20783ed00fa6a46b74e668bba90af5a4ea9482d8769e204957b
 packages/serve/src/runner/adapters/pi.ts	file	adapters/index.ts	c375667226b57ac8d4c38c4d864ea69f56a228d7249da86a701addde7868f497
 packages/serve/src/runner/agy-attach.ts	file	.agents/agents/pane.md	f2e50e870aad05f38886a734bf30f104d0537c24a5522ff1adfa7ec7053b8428
@@ -212,7 +201,6 @@ packages/serve/src/runner/workflow-host.ts	file	recovery/driver.ts	79f1e2b749ad7
 packages/serve/src/runner/workflow-spec.ts	file	recovery/driver.ts	0d06af5ea612a3b8f3e0f0cb3663fd4205002923205a6e243631527c3b42c554
 packages/serve/src/runner/workflow-spec.ts	file	recovery/driver.ts	1bb94e4b933ce1b05049c2ff4b265eb3d88f7b58018b5be07729a0dd3fde992a
 packages/serve/src/runner/workflow-spec.ts	file	recovery/driver.ts	c10f369d6c29e526e391c6b2c895dfaa1bb313b9c45cbe9f39227b576ad9a420
-packages/serve/src/runs-over-store.ts	file	app.ts	e225c34f94b96c3b40493240f8bed99af62cd75542f2d7d5f58bc81dcb89766a
 packages/serve/src/secret-cut.ts	ruling	A	ba208632e5bcd985058cb07b960682f4ed20ac0767432daa285282e790041df9
 packages/serve/src/secret-cut.ts	ruling	B	86be77c75bd4c3dd4aedef66d5a05021fbbffde326ae9c97b0c9c165d3eb6507
 packages/serve/src/secret-cut.ts	ruling	C	8f0b7bab87a51c5241341fe867df3855da18088051fcf4f3ba365513d48fd4bf
