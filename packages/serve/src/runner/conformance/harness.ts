@@ -409,7 +409,7 @@ interface Case {
 }
 
 /** One event of the runner process (child.ts): a claim, a lost claim, a commit's outcome by epoch, and when. */
-export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; claim?: { epoch: number } };
+export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; claim?: { epoch: number }; end?: string };
 
 /** What the process wrote after it said it stops at the point, in its file's order (each line is appended synchronously),
  *  or everything when it never said so. One millisecond of the clock can hold the loop's last write before the stop and
@@ -420,33 +420,38 @@ export function afterStop<T extends { type?: string }>(events: readonly T[]): re
 }
 
 /**
- * The claim's fence, as the stalled process's own events show it: once it went on (`continuedAt`, its lease run out and no
- * one holding the run yet), its old loop's writes under the claim it was held under are each refused by the fence, by name (ClaimLost
- * or Fenced), or, with none tried, the runner said its claim was lost once it went on (its loop stopped before any write).
- * A landed one names how long after its claim was lost it landed.
+ * Check the stalled process's writes in event order. A successful revival lets the same epoch write again until it is
+ * lost or superseded. Otherwise the old loop's writes must be refused, or it must stop on claim loss before writing.
+ * Returns the held epoch if a write landed after revival.
  */
-export function fenceHeld(events: readonly Seen[], continuedAt: number): void {
+export function fenceHeld(events: readonly Seen[], continuedAt: number): number | undefined {
   const history = JSON.stringify(events);
-  // The claim the held loop ran under: the process's last claim before it stopped at the point. A starved box can lose the
-  // process's first claim before the point and take the run again, so the held loop's epoch need not be its first.
-  const heldFrom = events.find((event) => event.type === "stopping")?.at ?? continuedAt;
-  const first = events.filter((event) => event.type === "claimed" && (event.at ?? 0) <= heldFrom).at(-1)?.claim?.epoch;
-  const after = afterStop(events);
-  const old = after.filter((event) => (event.at ?? 0) >= continuedAt && event.epoch === first && (event.type === "commit-landed" || event.type === "commit-refused"));
-  const lost = events.find((event) => event.type === "claim-lost" && event.epoch === first);
-  const lostOnceOn = after.find((event) => event.type === "claim-lost" && event.epoch === first && (event.at ?? 0) >= continuedAt);
-  for (const landed of old.filter((event) => event.type === "commit-landed")) {
-    const when = lost?.at !== undefined ? `${landed.at! - lost.at} ms after its claim was lost` : `${landed.at! - continuedAt} ms after it went on, its lease run out`;
+  // A starved process may have taken the run again before the hook. Use the last claim before the stop in file order.
+  const stop = events.findIndex((event) => event.type === "stopping");
+  const before = stop < 0 ? events.filter((event) => (event.at ?? 0) <= continuedAt) : events.slice(0, stop);
+  const first = before.findLast((event) => event.type === "claimed")?.claim?.epoch;
+  assert.ok(first !== undefined, `the stalled process had no claim: ${history}`);
+  const after = afterStop(events).filter((event) => (event.at ?? 0) >= continuedAt);
+  const old = after.filter((event) => event.epoch === first && (event.type === "commit-landed" || event.type === "commit-refused"));
+  let revived = false;
+  let superseded = false;
+  let lost: Seen | undefined;
+  for (const event of after) {
+    if (event.type === "claimed" && event.claim !== undefined && event.claim.epoch > first) superseded = true;
+    if (event.epoch !== first) continue;
+    if (event.type === "claim-lost") lost ??= event;
+    if (event.type === "claim-revived") revived = true;
+    if (event.type !== "commit-landed") continue;
+    if (revived && !lost && !superseded) continue;
+    const when = lost?.at !== undefined ? `${event.at! - lost.at} ms after its claim was lost` : `${event.at! - continuedAt} ms after it went on, its lease run out`;
     assert.fail(`an epoch-${first} commit landed ${when}: ${history}`);
   }
-  // Which way the fence is kept is the box's timing, and both keep it: the runner sees its claim lost and stops the loop
-  // before any write (a loaded box), or the loop's write is tried and refused. The store's refusal of a write past the
-  // lease is held on its own, deterministically (store-claim-lease).
   if (old.length === 0) {
-    assert.ok(lostOnceOn !== undefined, `the old loop neither tried a write nor was stopped by its claim lost once it went on: ${history}`);
-    return;
+    assert.ok(lost !== undefined, `the old loop neither tried a write nor was stopped by its claim lost once it went on: ${history}`);
+    return undefined;
   }
-  assert.ok(old.every((event) => event.name === "ClaimLost" || event.name === "Fenced"), `each was refused by the claim's fence, by name: ${history}`);
+  assert.ok(old.every((event) => event.type === "commit-landed" || event.name === "ClaimLost" || event.name === "Fenced"), `each refusal was by the claim's fence, by name: ${history}`);
+  return old.some((event) => event.type === "commit-landed") ? first : undefined;
 }
 
 /**
@@ -586,9 +591,8 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   });
   // `stall`: the process stops itself at `point` (child.ts stopOnce) and is let go once its lease has run out (the stores'
-  // clock moved past its until, the process's own store reading the same skew), before anyone has taken the run again:
-  // the window where only the store can refuse what its old loop writes next. The clock jump stands in for the time a
-  // box paused it, so no real lease has to run out.
+  // clock moved past its until, the process's own store reading the same skew), before anyone has taken the run again.
+  // Its old loop can write only after a successful revival. The clock jump stands in for the time a box paused it.
   let continuedAt = 0;
   if (stall) {
     await until(() => (w.runOutUnknown(childEvents(eventsFile)), childEvents(eventsFile).some((event) => (event as { type?: string }).type === "stopping")), `the runner process stops at ${point}`, EVENT_WAIT_MS);
@@ -598,12 +602,22 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     w.runOut();
     continuedAt = Date.now();
     child.kill("SIGCONT");
-    // The fence first, before anything waits on the process's death: its old loop's first write once it went on (landed or
-    // refused), or the process's end, bounded. The old loop's epoch is the claim it was held under.
-    // A write after the stop (afterStop): one that landed before it, in the millisecond the case went on, is not one.
+    // A write before the stop can share the millisecond in which the case went on. Only consider events after the stop.
     const outcome = (event: Seen) => (event.at ?? 0) >= continuedAt && (event.type === "commit-landed" || event.type === "commit-refused");
     await until(() => child.exitCode !== null || child.signalCode !== null || afterStop(childEvents(eventsFile) as Seen[]).some(outcome), "the old loop writes once it goes on, or the process ends", 15_000);
-    fenceHeld(childEvents(eventsFile) as Seen[], continuedAt);
+    const revivedEpoch = fenceHeld(childEvents(eventsFile) as Seen[], continuedAt);
+    if (revivedEpoch !== undefined) {
+      const finished = await until(async () => {
+        const events = childEvents(eventsFile) as Seen[];
+        const released = afterStop(events).filter((event) => event.type === "released");
+        if (released.length === 0) return false;
+        const row = await w.run();
+        return row.state === "ended" && row.runner === null && { events, released, row };
+      }, "the revived runner ends and releases the run", 15_000);
+      assert.deepEqual(finished.released.map(({ epoch, end }) => [epoch, end]), [[revivedEpoch, "ended"]], "the revived epoch released exactly once, ended");
+      assert.equal(finished.row.epoch, revivedEpoch + 1, "the end commit alone advanced the revived epoch");
+      return { ...(await w.read()), ran, events: finished.events, continuedAt };
+    }
   }
   // The process's unanswered first claim (its events file) is run out while the case waits for its death.
   let waiting = true;
@@ -668,14 +682,14 @@ const CASES: readonly Case[] = [
   },
   {
     id: "stalled-past-lease-process",
-    title: "a runner process paused past its lease before a tool's intent: its old loop's write is refused, a fresh loop retakes the run, and the tool runs once",
+    title: "a runner process paused past its lease before a tool's intent: a revived claim or a fresh loop runs the tool once",
     async body(subject, t) {
       const { calls, ran, events, continuedAt } = await processCrashThenResume(subject, t, "effect", "beforeIntent", { stall: true });
-      const history = JSON.stringify(events);
-      // The fence was checked first, as soon as the old loop wrote (processCrashThenResume): here, the whole run's again.
-      fenceHeld(events, continuedAt);
-      const claims = events.filter((event) => event.type === "claimed").map((event) => event.claim!.epoch);
-      assert.ok(claims.length >= 2 && claims[1]! > claims[0]!, `the process lost its claim and took the run back at a new epoch, with a fresh loop: ${history}`);
+      // Check the whole history now, after the first outcome checked in the process helper.
+      if (fenceHeld(events, continuedAt) === undefined) {
+        const claims = events.filter((event) => event.type === "claimed").map((event) => event.claim!.epoch);
+        assert.ok(claims.length >= 2 && claims[1]! > claims[0]!, `the process lost its claim and took the run back at a new epoch, with a fresh loop: ${JSON.stringify(events)}`);
+      }
       assert.equal(ran.effect, 1, "the effect ran once");
       assert.deepEqual(calls.map((call) => [call.tool, call.status]), [["effect", "done"]]);
     },
