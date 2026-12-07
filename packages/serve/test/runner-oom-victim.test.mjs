@@ -112,11 +112,7 @@ test("a run's process and every process it starts score above the runner for the
 /** Whether this host runs a command in a transient user scope with a memory limit of its own (systemd-run --user). */
 const scopes = LINUX && spawnSync("systemd-run", ["--user", "--scope", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "true"], { stdio: "ignore", timeout: 10_000 }).status === 0;
 
-// Skipped while it flakes: on main's CI (run 47864806010) all four runs ended as OOM kills, where its sizes leave room
-// for exactly one to go on. A fix that finds why, and takes this skip back out, follows.
-const OOM_VICTIM_FLAKE = "flaky on CI (main run 47864806010: all four runs ended as OOM kills against a design of three); skipped until the fix that follows";
-
-test("in a container out of memory, the kernel's OOM kill takes a run's process, never the runner's: the run ends in the machine's words, the runner and the other runs go on", { skip: OOM_VICTIM_FLAKE || (!scopes && "needs systemd-run --user scopes with a memory limit"), timeout: 90_000 }, async (t) => {
+test("in a container out of memory, the kernel's OOM kill takes a run's process, never the runner's: the run ends in the machine's words, the runner and the other runs go on", { skip: !scopes && "needs systemd-run --user scopes with a memory limit", timeout: 90_000 }, async (t) => {
   if (scoreOf("self") > 500) return t.skip("this process scores over 500: a run's process can't be raised the whole 500 above it, which the sizes below count on");
   const undo = undoing(t);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-runner-"));
@@ -126,14 +122,20 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   // limit left room for one run here and for none on a CI host, where the kernel took all four):
   // - each run grows to 70% of the runner's RSS, so at its full size it is still smaller than the runner, and on sizes
   //   alone the runner is the one taken;
-  // - the limit is what is held plus one run and a half's growth: one run fits with half a run to spare and two are half
-  //   a run past it, so the kill takes three runs and one goes on, by a margin of half a run either way;
+  // - the limit is what is held plus three runs and a half's growth: three runs fit with half a run to spare and four are
+  //   half a run past it, so the kill takes one run and three go on, by a margin of half a run either way;
+  // - the runs grow one at a time (the fixture tells the next once the one before has its whole size or is gone), so the
+  //   kill takes a run that holds its whole size and holds still, never the last one, still growing;
+  // - one kill, three runs left: the kernel's OOM kill can take one more process than the memory asked for (while a
+  //   victim exits on a busy host, its memory not yet freed, the next allocation finds none and kills again; CI's hosts
+  //   and a CPU quota here did, about 1 in 20), and three runs leave room for two such kills. A limit that left room for
+  //   one run needed three kills and no extra one: one extra took the last run too;
   // - a run's score is the runner's raised by 500, which the kernel counts as half the limit (oom_score_adj is in
   //   thousandths of it): over the runner's whole RSS, so a run's process outscores the runner at any size.
   // The scope starts with room for all of it, and stays up through an OOM kill (OOMPolicy=continue: a pod has no systemd
   // to stop it), and is stopped at the end with whatever a runner the kill took left in it.
   const unit = `agentrun-oom-victim-${process.pid}-${Date.now()}`;
-  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "220", "3000"], { stdio: ["pipe", "pipe", "pipe"] });
+  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "220", "500"], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve({ code, signal })));
   undo.push(async () => {
     if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");
@@ -150,7 +152,7 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
     lines.push(said);
     if (!said.up) return;
     const growMib = 16 * Math.floor((said.runner.rssMib * 0.7) / 16);
-    const limitMib = said.heldMib + Math.round(growMib * 1.5);
+    const limitMib = said.heldMib + Math.round(growMib * 3.5);
     const set = spawnSync("systemctl", ["--user", "set-property", "--runtime", `${unit}.scope`, `MemoryMax=${limitMib}M`], { encoding: "utf8", timeout: 20_000 });
     sized = { runnerMib: said.runner.rssMib, heldMib: said.heldMib, growMib, limitMib, set: set.status === 0 || `${set.status} ${set.stderr}` };
     runner.stdin.end(`${set.status === 0 ? growMib : 0}\n`);
@@ -168,6 +170,7 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   const killed = ends.filter((line) => /OOM kill/.test(line.error ?? ""));
   assert.ok(killed.length >= 1, `the OOM kill took a run's process, and its run ended in the machine's words: ${told}`);
   assert.ok(killed.every((line) => /^PlatformEnded: ended by the platform: this run's machine ran out of memory/.test(line.error)), `in the platform's words, for good: ${told}`);
+  assert.ok(killed.length <= lines.find((line) => line.alive).oomKills, `each run said OOM-killed is one the kernel's count has (memory.events oom_kill): ${told}`);
   const rest = ends.filter((line) => !killed.includes(line));
   assert.ok(rest.length >= 1, `a run the kill did not take went on: ${told}`);
   assert.ok(rest.every((line) => line.error === "PlatformEnded: the test is over"), `the runs it did not take ran until the runner ended them: ${told}`);
