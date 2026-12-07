@@ -23,13 +23,18 @@ function fixture(t, files) {
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture');
     return git('rev-parse', 'HEAD');
   };
-  const run = (...args) => spawnSync(process.execPath, [checker, ...args], {
-    cwd, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_PATH: '' },
+  const runWithEvent = (eventPath, ...args) => spawnSync(process.execPath, [checker, ...args], {
+    cwd, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_PATH: eventPath },
   });
+  const run = (...args) => runWithEvent('', ...args);
+  const runCI = (event) => {
+    write('.git/event.json', JSON.stringify(event));
+    return runWithEvent(join(cwd, '.git/event.json'));
+  };
   git('init', '-q');
   for (const [file, text] of Object.entries(files)) write(file, text);
   const base = commit();
-  return { base, commit, run, write };
+  return { base, commit, run, runCI, write, remove: (file) => git('rm', '--', file) };
 }
 
 test('finds citations in comments and resolves exact paths, including real TSX comment trivia', (t) => {
@@ -39,7 +44,7 @@ test('finds citations in comments and resolves exact paths, including real TSX c
       '// See ../store-reads/runs.ts and packages/example/src/runs.ts.',
       '// See ../../docs/FIXES-scrubber.md and app.ts.',
       '// runs.ts is ambiguous here. This run writes message.md and inputs/run.sh.',
-      '// PR #1234 and ruling LVI. QA #1000 and an issue #1001.',
+      '// PR #1234. Ruling LVI. QA #1000 and an issue #1001.',
       'const quoted = "// invented.ts";',
       'const template = `/* generated.mjs */`;',
       'const expression = /\\/\\/ignored\\.ts/;',
@@ -86,6 +91,11 @@ test('a baseline survives line moves, and an edited citation points to the exact
   assert.match(repo.run('--base', base).stderr, /Delete stale baseline row/);
   repo.write(baseline, '');
   assert.equal(repo.run('--base', base).status, 0);
+  const emptyBase = repo.commit();
+  repo.remove(baseline);
+  const removed = repo.run('--base', emptyBase);
+  assert.equal(removed.status, 1);
+  assert.equal(removed.stderr.trim(), `Keep ${baseline} tracked even when the baseline is empty.`);
 });
 
 test('the first baseline cannot grandfather a citation added with the guard', (t) => {
@@ -97,4 +107,21 @@ test('the first baseline cannot grandfather a citation added with the guard', (t
   const result = repo.run('--base', repo.base);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /The first comment citation baseline requires an unchanged source tree/);
+});
+
+test('CI compares against the event base for a pull request, merge group, or push', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, { [file]: '// See ./old.ts.\n' });
+  repo.write(baseline, repo.run('--print-baseline').stdout);
+  const base = repo.commit();
+
+  repo.write(file, '// See ./replaced.ts.\n');
+  repo.write(baseline, repo.run('--print-baseline').stdout);
+  repo.commit();
+
+  for (const event of [{ pull_request: { base: { sha: base } } }, { merge_group: { base_sha: base } }, { before: base }]) {
+    const result = repo.runCI(event);
+    assert.equal(result.status, 1, JSON.stringify(event));
+    assert.match(result.stderr, /Baseline row .* was added/);
+  }
 });
