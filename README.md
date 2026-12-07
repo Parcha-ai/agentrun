@@ -253,6 +253,9 @@ flowchart LR
   agent has 20 completed runs (`learning: { "compile_after": 20 }` is the default), one run's end compiles the job into
   a workflow draft. Code checks the draft and dry-runs it (no model is asked and no tool runs), then it is replayed
   once on those runs' inputs and serves only when it answers enough of them alone and agrees with the agent's answers.
+  `serve_after` is `compile_after`'s new name. To draft earlier, opt in with `draft_after` under it
+  (`{ "draft_after": 3, "serve_after": 20 }`): the draft compiles after 3 runs, and until its check the agent may call
+  it as a tool, told it is unchecked. Nothing runs it first before the check passes.
 
 The agent's **Learning** tab shows its corrections, its workflows and the log of changes. Edit the corrections there,
 or with `PUT /v2/agents/{id}/learning/corrections`. Git keeps the history. `DELETE /v2/agents/{id}/learning` resets

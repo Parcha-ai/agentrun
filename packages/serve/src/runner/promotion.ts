@@ -51,7 +51,7 @@ import type { AuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { LearnedWorkflow } from "../learning.js";
 import { LEARNING_LABEL } from "../learning.js";
-import { loopOf, runLearningOf } from "../learning-setting.js";
+import { draftsEarly, loopOf, runLearningOf } from "../learning-setting.js";
 import { learningOfAgentNow } from "../agent-run-learning.js";
 import { LEARNED_WORKFLOW_TOOL } from "../learned-workflow.js";
 import { launchBody, readLaunchBody, type RunLaunch } from "../run-launch.js";
@@ -178,13 +178,14 @@ export function replayLaid(launch: RunLaunch, laid: readonly LearnedWorkflow[]):
  *  revision its promotion has not promoted. The one its first choice served (laidFor: its champion in place of the laid
  *  revision) as chosen; any other the records name, its champion (championOf: the laid text when that is the champion,
  *  else its text at its record's commit), and none while nothing of it serves (none promoted yet, or the champion
- *  held): a revision replaying, held or never decided is never handed to the agent to run in its place. With no champion
- *  at all, one the records never named (its check waits for serve_after runs) or whose check replays is an unchecked
- *  draft: offered marked `draft` (its description says so: learned-workflow.ts), unless a correction merged after it
- *  (draftOffered); a held one is not. A replay run's as laid (replayLaid). The records unread: only
+ *  held): a revision replaying, held or never decided is never handed to the agent to run in its place. Only for an agent
+ *  that drafts early (learning-setting.ts draftsEarly: draft_after set under serve_after), with no champion at all, one
+ *  the records never named (its check waits for serve_after runs) or whose check replays is an unchecked draft: offered
+ *  marked `draft` (its description says so: learned-workflow.ts), unless a correction merged after it (draftOffered); a
+ *  held one is not. A replay run's as laid (replayLaid). The records unread: only
  *  the one served first, as the gate leaves a run to its agent. The money rule over what this hands the tool, the one
  *  its first choice stopped included, is runner/learned-first.ts's (workflow-first.ts toolStopsOf). */
-export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId" | "champion" | "log">, launch: RunLaunch, laid: readonly LearnedWorkflow[], choice: FirstChoice): Promise<LearnedWorkflow[]> {
+export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId" | "champion" | "log"> & Partial<Pick<PromotionDeps, "revisionId">>, launch: RunLaunch, laid: readonly LearnedWorkflow[], choice: FirstChoice): Promise<LearnedWorkflow[]> {
   const chosen = laidFor(laid, choice);
   if (launch.replay || !chosen.length) return chosen;
   const name = choice.serve?.name;
@@ -195,6 +196,10 @@ export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId"
     deps.log(`workflow-first: the promotions could not be read (${(error as Error)?.message ?? error}); the learned_workflow tool runs only the workflow chosen first`);
     return chosen.filter((one) => one.name === name);
   }
+  // Whether the run's `learning` drafts early (its start's settings, else its revision's), read once and only for a
+  // workflow nothing of serves; a read that fails offers no draft.
+  let drafts: Promise<boolean> | undefined;
+  const early = () => (drafts ??= learningOfRevision(deps, launch).then(draftsEarly, () => false));
   const out: LearnedWorkflow[] = [];
   for (const one of chosen) {
     if (one.name === name) {
@@ -207,7 +212,7 @@ export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId"
     else if (text) {
       deps.log(`workflow-first: the learned_workflow tool runs ${one.name}'s champion at ${champion!.digest}, not ${digest}, which is not promoted`);
       out.push(text);
-    } else if (!champion && (await draftOffered(deps, records, one, digest))) {
+    } else if (!champion && (await early()) && (await draftOffered(deps, records, one, digest))) {
       deps.log(`workflow-first: the learned_workflow tool offers ${one.name} at ${digest} as an unchecked draft: nothing serves it first until its check promotes it`);
       out.push({ ...one, draft: true });
     } else deps.log(`workflow-first: the learned_workflow tool leaves out ${one.name}: ${digest} is not promoted, and ${champion ? `its champion at ${champion.digest} could not be read from its learning commit` : "no revision of it serves"}`);
@@ -457,9 +462,14 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
  *  that fails throws: no check is saved on defaults (a bar with no agree_on would compare the whole answer for the
  *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). */
 async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>) {
-  if (deps.launch?.learning?.settings) return loopOf(runLearningOf(deps.launch, undefined));
-  const revision = await deps.store.agents.revision(deps.revisionId);
-  return loopOf(runLearningOf(deps.launch, revision?.body));
+  return loopOf(await learningOfRevision(deps, deps.launch));
+}
+
+/** The `learning` run `launch` reads (runLearningOf): its start's settings, else its revision's definition's. */
+async function learningOfRevision(deps: Pick<PromotionDeps, "store"> & Partial<Pick<PromotionDeps, "revisionId">>, launch: RunLaunch | undefined): Promise<unknown> {
+  if (launch?.learning?.settings) return runLearningOf(launch, undefined);
+  const revision = deps.revisionId === undefined ? undefined : await deps.store.agents.revision(deps.revisionId);
+  return runLearningOf(launch, revision?.body);
 }
 
 /** Which check of a compile a new revision's is: 2 when the workflow's newest record of another revision is a first
@@ -551,11 +561,13 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
     log(`workflow-first: ${PROJECT_REPLAY_REFUSED}`);
     return;
   }
-  // A draft is checked once the agent has serve_after completed runs of its own (the claimed run's caller's, as its
-  // inputs are; learning-setting.ts serveAfterOf, the bar's compile_after): until then it is an unchecked draft the agent
-  // may call (toolFlowsFor), nothing recorded or reserved for it.
-  const loop = await loopOfRevision(deps);
-  if (deps.launch.caller !== undefined) {
+  // An early draft (learning-setting.ts draftsEarly) is checked once the agent has serve_after completed runs of its own
+  // (the claimed run's caller's, as its inputs are; serveAfterOf, the bar's compile_after): until then it is an unchecked
+  // draft the agent may call (toolFlowsFor), nothing recorded or reserved for it. Any other draft compiled at serve_after
+  // and is checked now, as before draft_after.
+  const setting = await learningOfRevision(deps, deps.launch);
+  const loop = loopOf(setting);
+  if (draftsEarly(setting) && deps.launch.caller !== undefined) {
     const has = (await lastOwnRuns(store, agentId, loop.compile_after, deps.runId, deps.launch.caller)).length;
     if (has < loop.compile_after) return void log(`workflow-first: ${workflow.name} at ${digest} is a draft: its check waits for ${plural(loop.compile_after, "completed run")} of the agent's own (serve_after; ${has} of ${loop.compile_after} so far); it does not serve this run, and the agent may call it`);
   }

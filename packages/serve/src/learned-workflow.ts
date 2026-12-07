@@ -379,8 +379,9 @@ export function learnedWorkflowTool(run: LearnedWorkflowRun): ToolRegistration {
       // pathMetrics). The entry is the call's record whatever ran (runner/workflow-calls.ts workflowCallsOf): its
       // workflow's digest, who called it (the platform's call before the agent's first turn, WORKFLOW_FIRST_CALL, or the
       // agent's own), so a refusal before any node is one call too (`refused`: it ran nothing, and the money rule counts
-      // it on no side), and a call stopped part way one with no `ended`.
-      const record = { call: ledger.call, workflow: flow.name, digest: workflowDigest(flow), caller: ledger.call === WORKFLOW_FIRST_CALL ? "platform" : "agent" };
+      // it on no side), and a call stopped part way one with no `ended`. An unchecked draft's call says so (`draft`): a run
+      // it answered alone still counts as the agent's own (learn/compile.ts agentRun).
+      const record = { call: ledger.call, workflow: flow.name, digest: workflowDigest(flow), caller: ledger.call === WORKFLOW_FIRST_CALL ? "platform" : "agent", ...(flow.draft ? { draft: true } : {}) };
       const keep = (signal: Context, ended?: LearnedEnded, refused?: true) => {
         const skipped = run.replay?.skipped;
         return api.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: LEARNED_NODES, data: { ...record, nodes: trace, ...(loops.length ? { loops } : {}), ...(skipped ? { replay_skipped: skipped } : {}), ...(ended ? { ended } : {}), ...(refused ? { refused } : {}) } as never })), signal).catch(() => undefined);

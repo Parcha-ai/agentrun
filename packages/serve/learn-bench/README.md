@@ -3,7 +3,7 @@
 Repeated jobs, run with learning off and on, measured. It runs on demand (`node scripts/learn-bench.mjs ...`), never
 on a PR, and it calls real models and spends. It measures the loop `src/learn/SPEC.md` describes: an
 owner's correction becomes a line of `corrections.md` that every later run reads under `# Learned`, and after
-`learning.draft_after` completed runs one compile turn writes the job as a first draft the agent may call, which after
+`learning.draft_after` completed runs (opt-in; the bench sets it) one compile turn writes the job as a first draft the agent may call, which after
 `learning.serve_after` runs is checked by replay against the agent's own answers and served first once promoted, and audited 1 in `learning.audit_every`.
 
 - **Runner:** `scripts/learn-bench.mjs`.
@@ -24,7 +24,9 @@ A job is a folder here, `learn-bench/<job>/`:
 
 The on arm's loop settings are the template's own (inbound-lead's `agree_on`), then the bench's defaults
 (`draft_after: 3`, `serve_after: 6`, `audit_every: 2`: a series is about ten steps, and the server's default
-`serve_after` of 20 would never check a draft in one), then the job's. A teach step's input never says the rule: the rule is the correction, so step 2 on measures
+`serve_after` of 20 would never check a draft in one), then the job's. The bench's `draft_after: 3` opts the on arm in
+to an early draft the agent may call; the server's default leaves `draft_after` out (it is `serve_after`), so an agent
+outside the bench drafts at its check and is offered no unchecked draft. A teach step's input never says the rule: the rule is the correction, so step 2 on measures
 what learning carried over with no hint.
 
 Two grader names carry meaning:

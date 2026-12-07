@@ -597,6 +597,7 @@ export type RunSummary = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
@@ -992,6 +993,7 @@ export type Run = {
       kind: "workflow_compiled";
       workflow: string | null;
       kept: boolean;
+      draft?: true;
     } | {
       kind: "workflow_served";
       workflow: string;
@@ -1019,7 +1021,7 @@ export type Run = {
       by_hand_usd?: number;
     } | {
       kind: "runs_until";
-      what: "compile" | "check";
+      what: "compile" | "draft" | "check";
       n: number;
     } | {
       kind: "learning_cost_usd";
@@ -1038,6 +1040,7 @@ export type Run = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };

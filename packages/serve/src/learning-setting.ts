@@ -1,9 +1,12 @@
 // An agent definition's `learning`: true, false, or an object, which is on (as true) with the loop's numbers set
 // on it. Every number of the loop lives here, on the agent, each with a default: none is an engine constant.
-//   draft_after (D): the agent's job compiles into a first draft once it has this many completed agent runs; the agent
-//     may call that unchecked draft through its learned_workflow tool from its next run, and nothing serves it first;
 //   serve_after (N; compile_after its old name, still read): the draft's promotion check starts once the agent has this
 //     many completed agent runs, and replays the last N of them; only a promoted revision serves first;
+//   draft_after (D, opt-in; left out, it is serve_after): the agent's job compiles into its first draft once it has this
+//     many completed agent runs. Set under serve_after (draftsEarly), the agent may call that unchecked draft through its
+//     learned_workflow tool from its next run until its check, and nothing serves it first; a run its call answered
+//     alone counts as one of the agent's own (learn/compile.ts agentRun). Left out, the draft compiles at serve_after
+//     and its check starts on the next claim, as before draft_after: no agent sees an unchecked draft;
 //   agree_min (A): the check promotes a draft only when, of the inputs it answered alone, at least this share say what
 //     the agent's own recorded answer said;
 //   alone_min (S): ...and when it answered at least this share of them alone (no escalate, no failed step).
@@ -58,9 +61,6 @@ export type LearningSetting = boolean | LearningLoop;
 export const SERVE_AFTER_DEFAULT = 20;
 /** The same number by its old name. */
 export const COMPILE_AFTER_DEFAULT = SERVE_AFTER_DEFAULT;
-/** draft_after's default, and its most when the definition sets serve_after (or compile_after) under it: the first draft
- *  comes after this many completed runs, never after its check. */
-export const DRAFT_AFTER_DEFAULT = 3;
 export const AGREE_MIN_DEFAULT = 0.8;
 export const ALONE_MIN_DEFAULT = 0.7;
 /** The most completed runs a draft or a check may wait for (draft_after, serve_after, compile_after): the newest this
@@ -139,20 +139,28 @@ export function serveAfterOf(learning: unknown): number {
   return set.serve_after ?? set.compile_after ?? SERVE_AFTER_DEFAULT;
 }
 
-/** The completed runs after which a revision's `learning` compiles its first draft: its draft_after, else
- *  DRAFT_AFTER_DEFAULT, or its serve_after when that is less (a definition that sets only compile_after, the old name,
- *  drafts at min(3, compile_after)). */
+/** The completed runs after which a revision's `learning` compiles its first draft: its draft_after, else its
+ *  serve_after (serveAfterOf): left out, the first draft compiles when its check is due, as before draft_after. */
 export function draftAfterOf(learning: unknown): number {
   const set = isLoop(learning) ? learning : {};
-  return set.draft_after ?? Math.min(DRAFT_AFTER_DEFAULT, serveAfterOf(learning));
+  return set.draft_after ?? serveAfterOf(learning);
 }
 
+/** Whether a revision's `learning` drafts before its check (its draft_after under its serve_after): only then does the
+ *  agent's learned_workflow tool offer an unchecked draft (runner/promotion.ts toolFlowsFor), its check wait for
+ *  serve_after runs of the agent's own (startCheck), and its receipt count two steps (thresholdOf). */
+export const draftsEarly = (learning: unknown): boolean => draftAfterOf(learning) < serveAfterOf(learning);
+
 /** The count of completed runs the loop waits for next, the one place a run's receipt reads it (learning-receipt.ts,
- *  "N more runs until ..."). `compile`: with no draft yet, the agent's job is written as its first draft once it has
- *  `after` completed runs of its own (draft_after). `check`: with a draft whose check has not started, the check that
- *  lets it run first starts once the agent has `after` completed runs of its own (serve_after). */
-export type Threshold = { readonly what: "compile" | "check"; readonly after: number };
-export const thresholdOf = (learning: unknown, drafted = false): Threshold => (drafted ? { what: "check", after: serveAfterOf(learning) } : { what: "compile", after: draftAfterOf(learning) });
+ *  "N more runs until ..."). `compile`: with no workflow yet, the agent's job is written as its workflow once it has
+ *  `after` completed runs of its own (serve_after: draft_after left out, or set to it). With draft_after under serve_after
+ *  (draftsEarly), two steps: `draft`, with no draft yet, its first draft at draft_after; `check`, with a draft whose check
+ *  has not started (`drafted`), the check that lets it run first, at serve_after. Without, a drafted run counts toward
+ *  nothing (undefined), as before draft_after. */
+export type Threshold = { readonly what: "compile" | "draft" | "check"; readonly after: number };
+export const thresholdOf = (learning: unknown, drafted = false): Threshold | undefined =>
+  !draftsEarly(learning) ? (drafted ? undefined : { what: "compile", after: serveAfterOf(learning) })
+  : drafted ? { what: "check", after: serveAfterOf(learning) } : { what: "draft", after: draftAfterOf(learning) };
 
 /** The audit's numbers for a revision's `learning`: its object's, each one it leaves out at its default (AUDIT_DEFAULTS). */
 export function auditLoopOf(learning: unknown): AuditLoop {
