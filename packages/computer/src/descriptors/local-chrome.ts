@@ -14,7 +14,7 @@ export const LOCAL = defineProvider({
 	// Through its egress proxy: public addresses ("open"), or only the hosts of a list ("allow"), public ones still. It
 	// cannot have none: a browser with no network has nothing to do.
 	network: ["open", "allow"],
-	capabilities: [{ kind: "browser", groups: ["cdp"] }],
+	capabilities: [{ kind: "browser", groups: ["cdp"], isolation: "host" }],
 	defaultImage: { browser: BROWSER_IMAGE },
 	// Where it finds this machine's Chrome (chrome.ts CHROME_ENV, then PATH), and what Chrome reads (env-names.ts
 	// CHROME_ENV_NAMES): the server's own values of these, and no other. The finder's two are written out, so reading the

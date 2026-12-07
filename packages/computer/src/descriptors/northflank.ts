@@ -24,7 +24,7 @@ export const NORTHFLANK = defineProvider({
 	mounts: [],
 	// All three are init's, through root in the microVM (unverified until the live run: root makes a network namespace).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	// No default image: every computer starts from the box image its prepareImage() answers, unless its spec names one.
 	prepareImage: true,
 	load: () => import("../northflank.js"),

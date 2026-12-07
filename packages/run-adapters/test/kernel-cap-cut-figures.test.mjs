@@ -11,13 +11,14 @@ const SOL = Object.freeze({ id: "gpt-6.1-sol", api: "openai-responses", price: {
 const judge = (capUsd, request, keepBackUsd) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () => SOL, ...(keepBackUsd === undefined ? {} : { keepBackUsd: () => keepBackUsd }) })({ model: SOL.id, key: "s", label: "s", turn: 6, maxTurns: null, inFlight: [], ...request });
 const worst = (input, output) => pricingOf(SOL.price)(input, output);
 
-test("a request sent with less output than it asks carries the cap and the least cap that sends it whole", async () => {
+test("a request sent with less output than it asks carries the cap and the least cap that sends it whole once its cut answer is billed", async () => {
   // The walk's sixth request: $0.169 spent of $0.50, 60,000 tokens in, 128,000 out asked, 2,224 needed.
   const asked = { inputTokensMax: 60_000, outputTokensAsked: 128_000, outputTokensLeast: 2_224, spentUsd: 0.169 };
   const verdict = await judge(0.5, asked);
   assert.ok("holdUsd" in verdict, JSON.stringify(verdict));
   assert.ok(verdict.outputTokensMax < 128_000, `limited: ${verdict.outputTokensMax}`);
-  assert.deepEqual(verdict.capCut, { capUsd: 0.5, raiseToUsd: raiseFigure(0.5, 0.169 + worst(60_000, 128_000)) }, "the cap a cut would be said against, and the cap that sends it whole");
+  // The cut answer is billed before the request is asked again, at most its hold: the cap that sends it whole holds that too.
+  assert.deepEqual(verdict.capCut, { capUsd: 0.5, raiseToUsd: raiseFigure(0.5, 0.169 + verdict.holdUsd + worst(60_000, 128_000)) }, "the cap a cut would be said against, and the cap that sends it whole after the cut's bill");
 });
 
 test("a request sent with all it asks carries no cut figures: no cut of its answer is the cap's", async () => {
@@ -42,16 +43,20 @@ test("with a keep-back (serve's wrap-up reserve), the cap a cut names sends the 
   const keepUsd = 0.05;
   const cut = await judge(0.5, asked, keepUsd);
   assert.ok(cut.outputTokensMax < 128_000 && cut.capCut, JSON.stringify(cut));
-  const raised = await judge(cut.capCut.raiseToUsd, asked, keepUsd);
+  // Asked again after the cut answer is billed at its hold.
+  const spentUsd = 0.169 + cut.holdUsd;
+  const raised = await judge(cut.capCut.raiseToUsd, { ...asked, spentUsd }, keepUsd);
   assert.equal(raised.outputTokensMax, 128_000, `at the named $${cut.capCut.raiseToUsd}, sent whole: ${raised.outputTokensMax}`);
   assert.equal(raised.capCut, undefined, "no cut of its answer is the cap's at the named cap");
-  assert.ok(0.169 + raised.holdUsd + keepUsd <= cut.capCut.raiseToUsd, `the reserve still free: ${0.169 + raised.holdUsd + keepUsd}`);
+  assert.ok(spentUsd + raised.holdUsd + keepUsd <= cut.capCut.raiseToUsd, `the reserve still free: ${spentUsd + raised.holdUsd + keepUsd}`);
 });
 
-test("without a keep-back, the cap a cut names sends the same request whole", async () => {
+test("without a keep-back, the cap a cut names sends the same request whole once the cut answer is billed, and a cent less does not", async () => {
   const asked = { inputTokensMax: 60_000, outputTokensAsked: 128_000, outputTokensLeast: 2_224, spentUsd: 0.169 };
   const cut = await judge(0.5, asked);
-  const raised = await judge(cut.capCut.raiseToUsd, asked);
+  const again = { ...asked, spentUsd: 0.169 + cut.holdUsd };
+  const raised = await judge(cut.capCut.raiseToUsd, again);
   assert.equal(raised.outputTokensMax, 128_000);
   assert.equal(raised.capCut, undefined);
+  assert.ok((await judge(cut.capCut.raiseToUsd - 0.01, again)).outputTokensMax < 128_000, "a cent less cuts it again");
 });

@@ -318,41 +318,82 @@ const HOLD_NOTHING = {
   flock: "the runner's lock on a run's slot (run-child-host.ts), started with PATH alone: it holds the lock's descriptor",
   cat: "the same lock's holder, which flock's sh execs (sh adds PWD): it holds the lock's descriptor and its pipe from the runner",
 };
+function readProc(pid, entry) {
+  const path = `/proc/${pid}/${entry}`;
+  if (entry === "fd") return readdirSync(path);
+  if (entry === "mem") return closeSync(openSync(path, "r"));
+  return readFileSync(path);
+}
+
+function inspectProcess(pid, uid, read) {
+  const gone = (error) => error.code === "ENOENT" || error.code === "ESRCH";
+  const startTime = () => {
+    const stat = read(pid, "stat").toString();
+    // The command name can contain spaces or parentheses. Field 3 starts after its closing parenthesis.
+    const start = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/)[19];
+    if (!/^\d+$/.test(start ?? "")) throw new Error("invalid stat");
+    return start;
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const start = startTime();
+      let status, command, metadataError, environ, emptyMaps;
+      const given = [], errors = [];
+      try {
+        status = read(pid, "status").toString();
+        if (Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) !== uid) return;
+        command = read(pid, "cmdline").toString().replaceAll("\0", " ").trim().slice(0, 80);
+      } catch (error) {
+        metadataError = error;
+      }
+      if (!metadataError) {
+        for (const entry of ["environ", "fd", "maps", "mem"]) {
+          try {
+            const value = read(pid, entry);
+            if (entry === "environ") environ = value;
+            if (entry === "maps" && value.length === 0) emptyMaps = true;
+            else given.push(entry);
+          } catch (error) {
+            if (error.code !== "EACCES" && !gone(error)) errors.push([entry, error.code]);
+          }
+        }
+      }
+      if (startTime() !== start) {
+        console.log(`image custody: pid ${pid} changed during the scan`);
+        continue;
+      }
+      if (metadataError) {
+        fail(`pid ${pid} could not be inspected: ${metadataError.code ?? metadataError.message}`);
+        return;
+      }
+      const what = `${pid} (${command})`;
+      for (const [entry, code] of errors) fail(`pid ${what}'s ${entry}: ${code}, not EACCES`);
+      const comm = /^Name:\s+(\S+)/m.exec(status)?.[1] ?? "";
+      if (emptyMaps) {
+        const state = /^State:\s+(\S+)/m.exec(status)?.[1] ?? "?";
+        console.log(`image custody: pid ${pid} (State ${state}, ${comm}) has empty maps`);
+      }
+      if (given.length === 0) return emptyMaps ? undefined : { what, refused: true };
+      const names = environ ? environ.toString().split("\0").filter(Boolean).map((pair) => pair.split("=")[0]) : [];
+      if (comm in HOLD_NOTHING && names.includes("PATH") && names.every((name) => name === "PATH" || name === "PWD")) {
+        return { what, refused: false };
+      }
+      fail(`the server's user reads pid ${what}'s ${given.join(", ")}${comm in HOLD_NOTHING ? ` (its environment holds ${names.join(", ")}, not PATH and PWD alone)` : ""}`);
+    } catch (error) {
+      if (gone(error)) console.log(`image custody: pid ${pid} exited during the scan`);
+      else fail(`pid ${pid} could not be inspected: ${error.code ?? error.message}`);
+    }
+    return;
+  }
+  fail(`pid ${pid} changed twice during the scan`);
+}
+
 const ownUid = process.getuid();
 const refusing = [];
 const holdingNothing = [];
 for (const pid of readdirSync("/proc").filter((p) => /^\d+$/.test(p) && Number(p) !== process.pid)) {
-  let status;
-  try {
-    status = readFileSync(`/proc/${pid}/status`, "utf8");
-  } catch {
-    continue;
-  }
-  if (Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) !== ownUid) continue;
-  const what = `${pid} (${readFileSync(`/proc/${pid}/cmdline`).toString().replaceAll("\0", " ").trim().slice(0, 80)})`;
-  const given = [];
-  let environ;
-  for (const [entry, act] of [
-    ["environ", () => (environ = readFileSync(`/proc/${pid}/environ`))],
-    ["fd", () => readdirSync(`/proc/${pid}/fd`)],
-    ["maps", () => readFileSync(`/proc/${pid}/maps`)],
-    ["mem", () => closeSync(openSync(`/proc/${pid}/mem`, "r"))],
-  ]) {
-    try {
-      act();
-      given.push(entry);
-    } catch (error) {
-      if (error.code !== "EACCES" && error.code !== "ENOENT" && error.code !== "ESRCH") fail(`pid ${what}'s ${entry}: ${error.code}, not EACCES`);
-    }
-  }
-  if (given.length === 0) {
-    refusing.push(what);
-    continue;
-  }
-  const comm = /^Name:\s+(\S+)/m.exec(status)?.[1] ?? "";
-  const names = environ ? environ.toString().split("\0").filter(Boolean).map((pair) => pair.split("=")[0]) : [];
-  if (comm in HOLD_NOTHING && names.includes("PATH") && names.every((name) => name === "PATH" || name === "PWD")) holdingNothing.push(what);
-  else fail(`the server's user reads pid ${what}'s ${given.join(", ")}${comm in HOLD_NOTHING ? ` (its environment holds ${names.join(", ")}, not PATH and PWD alone)` : ""}`);
+  const result = inspectProcess(pid, ownUid, readProc);
+  if (result) (result.refused ? refusing : holdingNothing).push(result.what);
 }
 if (!refusing.some((what) => what.startsWith("1 "))) fail("PID 1 (tini) did not refuse the server's user: it was not read, or it gave its entries");
 if (!refusing.some((what) => what.includes("dist/cli.js"))) fail("no server or runner process (dist/cli.js) refused the server's user: it was not read, or it gave its entries");

@@ -1,0 +1,161 @@
+// A Codex pane's keys (pane-secrets.ts) where its commands run. Codex runs every command in the sandbox: the model's
+// through `codex exec-server` there, whose stdio the runner relays line by line (runner/codex-attach.ts
+// bridgeConnection), and a person's own (a `!command`, a view's `command/exec`) through the session's front
+// (runner/codex-front.ts `run`). Each gets what the pane's tool bridge gives the other CLIs' commands (pane-bridge.ts
+// /exec): `agentrun-secret` found in the command (secret-command.ts secretExec), the keys it asks for in that one
+// process's environment and the shell function before its script, a refusal printed in one line with nothing it asked
+// run, and every value granted to the agent cut from what the command prints (screen-mask.ts byteMask), as `*`s of its
+// length, before Codex, its model, its rollout or a person's TUI gets it.
+//
+// Codex's own file operations through exec-server (`fs/readFile`: an @-mentioned file, a patch's read) are not cut: a
+// patch writes back what it read, and a cut there would write `*`s over the key.
+import type { FrontRun } from "../runner/codex-front.js";
+import type { PaneSecrets } from "./pane-secrets.js";
+import { byteMask } from "./screen-mask.js";
+import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
+
+/** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
+ *  answers them as sent. An older chunk read again is answered as `*`s. */
+const KEPT = 4096;
+
+/** How long a process's cut chunks are kept after it closes: Codex may still read them. */
+const KEPT_MS = 60_000;
+
+type Json = Record<string, unknown>;
+const objectOf = (value: unknown): Json | undefined => (value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined);
+const parse = (frame: string): Json | undefined => {
+  try {
+    return objectOf(JSON.parse(frame));
+  } catch {
+    return undefined;
+  }
+};
+
+/** How long the relay waits for the pane's keys to answer a command's grant: every frame after it waits as long. */
+export const GRANT_MS = 30_000;
+
+/** Where a bash command's script is in `argv` (`bash -lc <script>`, as Codex runs every command; after `env -u NAME …`,
+ *  as the front runs a view's command that unsets variables), else undefined. */
+function bashScript(argv: readonly string[]): number | undefined {
+  let at = 0;
+  if (argv[0] === "env") for (at = 1; argv[at] === "-u" && at + 1 < argv.length; at += 2);
+  return argv.length === at + 3 && /(^|\/)bash$/.test(argv[at]!) && /^-[a-z]*c[a-z]*$/.test(argv[at + 1]!) ? at + 2 : undefined;
+}
+
+/** `argv` as it runs when it uses `agentrun-secret`: the shell function before its script, and the keys it asks for; or
+ *  the one line it is refused with. Undefined: it does not use `agentrun-secret`. */
+async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
+  if (!secretAsk(argv.join(" "))) return undefined;
+  const at = bashScript(argv);
+  if (at === undefined) return { refused: `${SECRET_PROGRAM}: it runs in a bash command (bash -c), not as ${argv[0]}'s argument` };
+  const asked = await secretExec(argv[at]!, secrets);
+  if (!asked || "refused" in asked) return asked;
+  return { argv: argv.map((arg, i) => (i === at ? asked.prelude + arg : arg)), ...(asked.env ? { env: asked.env } : {}) };
+}
+
+/** The relay's two directions between Codex and its exec-server (runner/codex-attach.ts bridgeConnection). */
+export type CodexRelay = {
+  /** A frame from Codex, as it goes on to exec-server: a `process/start` whose command uses `agentrun-secret` is granted
+   *  (the keys in its `env`, the shell function before its script) or refused (the process prints the refusal and ends
+   *  2; nothing it asked runs). The caller sends frames on in the order they came, each after the one before. */
+  inbound(frame: string): Promise<string>;
+  /** A frame from exec-server, as it goes on to Codex: each chunk of a process's output, in a `process/output` or a
+   *  `process/read` answer, cut of every value granted to the agent. */
+  outbound(frame: string): string;
+};
+
+export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS): CodexRelay {
+  const values = () => secrets?.shown() ?? [];
+  // A read's request id, to its process: its answer names none.
+  const reads = new Map<string, string>();
+  // Each process's stream: its mask (a value split across chunks is caught in order) and its chunks as they were cut, by
+  // seq, since exec-server sends each chunk twice (a notification, and in a read's answer).
+  const streams = new Map<string, { mask: (chunk: Buffer) => Buffer; last: number; cut: Map<number, string> }>();
+  const cut = (processId: string, stream: unknown, seq: unknown, chunk: string): string => {
+    const key = `${processId}\0${String(stream)}`;
+    let held = streams.get(key);
+    if (!held) streams.set(key, (held = { mask: byteMask(values), last: -Infinity, cut: new Map() }));
+    const bytes = Buffer.from(chunk, "base64");
+    // No seq (not exec-server's frame): cut in the order it came, with nothing to answer again.
+    if (typeof seq !== "number") return held.mask(bytes).toString("base64");
+    const kept = held.cut.get(seq);
+    if (kept !== undefined) return kept;
+    // A chunk older than one already cut, its cut form no longer kept: all `*`s, since a value split across it and the
+    // chunk before can't be found without that chunk.
+    if (seq <= held.last) return Buffer.alloc(bytes.length, "*").toString("base64");
+    held.last = seq;
+    const out = held.mask(bytes).toString("base64");
+    held.cut.set(seq, out);
+    if (held.cut.size > KEPT) held.cut.delete(held.cut.keys().next().value!);
+    return out;
+  };
+  const closed = (processId: string) => {
+    setTimeout(() => {
+      for (const key of streams.keys()) if (key.startsWith(`${processId}\0`)) streams.delete(key);
+    }, KEPT_MS).unref();
+  };
+  return {
+    async inbound(frame) {
+      if (!frame.includes(SECRET_PROGRAM) && !(secrets && frame.includes('"process/read"'))) return frame;
+      const message = parse(frame);
+      const params = objectOf(message?.params);
+      if (!message || !params) return frame;
+      if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") reads.set(JSON.stringify(message.id), params.processId);
+      const argv = params.argv;
+      if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return frame;
+      // Never throws, and answers by the deadline: the relay sends each frame on after the one before, so a failure or a
+      // grant still unanswered is this command's refusal (an answer after that is not used).
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<{ refused: string }>((resolve) => {
+        timer = setTimeout(() => resolve({ refused: `${SECRET_PROGRAM}: this pane's keys did not answer in ${grantMs < 1000 ? `${grantMs} ms` : `${grantMs / 1000} s`}; run the command again` }), grantMs);
+      });
+      const asked = secretArgv(argv, secrets).catch((error: unknown) => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read (${String((error as Error)?.message ?? error).replace(/\s+/g, " ")})` }));
+      const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
+      if (!got) return frame;
+      const started = "refused" in got
+        ? { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(got.refused)}; exit 2`] }
+        : { ...params, argv: got.argv, env: { ...objectOf(params.env), ...got.env } };
+      return JSON.stringify({ ...message, params: started });
+    },
+    outbound(frame) {
+      if (!secrets) return frame;
+      const message = parse(frame);
+      if (!message) return frame;
+      const params = objectOf(message.params);
+      if (message.method === "process/closed" && typeof params?.processId === "string") closed(params.processId);
+      if (message.method === "process/output" && params && typeof params.processId === "string" && typeof params.chunk === "string") {
+        if (!values().length) return frame;
+        const chunk = cut(params.processId, params.stream, params.seq, params.chunk);
+        return chunk === params.chunk ? frame : JSON.stringify({ ...message, params: { ...params, chunk } });
+      }
+      if (message.method !== undefined || message.id === undefined) return frame;
+      const read = JSON.stringify(message.id);
+      const processId = reads.get(read);
+      reads.delete(read);
+      const result = objectOf(message.result);
+      if (processId === undefined || !result || !Array.isArray(result.chunks) || !values().length) return frame;
+      let changed = false;
+      const chunks = result.chunks.map((item) => {
+        const one = objectOf(item);
+        if (!one || typeof one.chunk !== "string") return item;
+        const chunk = cut(processId, one.stream, one.seq, one.chunk);
+        if (chunk !== one.chunk) changed = true;
+        return { ...one, chunk };
+      });
+      return changed ? JSON.stringify({ ...message, result: { ...result, chunks } }) : frame;
+    },
+  };
+}
+
+/** The front's `run` (a person's `!command`, a view's `command/exec`), with `agentrun-secret` granted or refused as the
+ *  relay does it, and every value granted to the agent cut from both of its streams. A refused command is not run. */
+export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined): FrontRun {
+  return async (command) => {
+    const got = await secretArgv(command.argv, secrets);
+    if (got && "refused" in got) return { exitCode: 2, stdout: `${got.refused}\n`, stderr: "", timedOut: false };
+    const ran = await run(got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command);
+    if (!secrets?.shown().length) return ran;
+    const shown = (text: string) => byteMask(() => secrets.shown())(Buffer.from(text, "utf8")).toString("utf8");
+    return { ...ran, stdout: shown(ran.stdout), stderr: shown(ran.stderr) };
+  };
+}

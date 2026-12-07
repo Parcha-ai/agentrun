@@ -156,6 +156,40 @@ test("a run whose runner names Azure OpenAI's resource, Bedrock's region and Nod
   assert.throws(() => resolveAzureBaseUrl({ baseUrl: "" }, { env: without }), /Azure OpenAI base URL is required/, "a check of this test: with none of them, the endpoint is not resolved");
 });
 
+test("a run in its own process keeps the runner's browser prices", { timeout: 60_000 }, async (t) => {
+  const { browserPrice } = await import("../dist/browser-cost.js");
+  const env = envOf(await startedWith(t, {
+    ...KEPT,
+    AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE: "0.24",
+    AGENTRUN_BROWSER_USD_PER_HOUR_KERNEL: "0.48",
+    AGENTRUN_BROWSER_USD_PER_HOUR_CDP: "0.12",
+  }));
+  assert.deepEqual(["browserbase", "kernel", "cdp"].map((provider) => browserPrice(provider, env).usdPerHour), [0.24, 0.48, 0.12]);
+});
+
+test("a pi run in its own process uses AGENT_MODEL_PI and books it at AGENT_MODEL_PI_PRICE", { timeout: 90_000 }, async (t) => {
+  const { agent, follow, responsesEndpoint, serve, withEnv } = await import("./support.mjs");
+  const tokens = 1_000;
+  const endpoint = await responsesEndpoint(t, "42", tokens);
+  withEnv(t, {
+    AGENT_MODEL_BASE_URL: endpoint.url,
+    AGENT_MODEL_API_KEY: "fake-test-key",
+    AGENT_MODEL: "gpt-fixture-default",
+    AGENT_MODEL_PRICE: "1,2",
+    AGENT_MODEL_PI: "gpt-fixture-pi",
+    AGENT_MODEL_PI_PRICE: "3,4",
+  });
+  const { api } = await serve(t, { faux: undefined, childRuns: {} });
+  assert.equal((await api("POST", "/agents", agent("pi-priced", { harness: "pi" }))).status, 201);
+  const started = await api("POST", "/agents/pi-priced/runs", { input: { content: "What is six times seven?" } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(endpoint.models, ["gpt-fixture-pi"]);
+  assert.equal(view.cost.usd, tokens * (3 + 4) / 1e6, "booked at AGENT_MODEL_PI_PRICE");
+});
+
 test("the list's rule: the named settings pass; a platform's variable, a pointer, a name no run reads and a service's link address never do", () => {
   for (const name of ["AGENTRUN_MAX_RUNS", "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "LC_ALL", "LC_CTYPE", "PATH", "HOME", "TMPDIR", "NODE_OPTIONS", "PI_OFFLINE"]) assert.equal(forRun(name, "x"), true, `${name} passes`);
   for (const vars of [PLATFORM, POINTERS, UNREAD]) for (const [name, value] of Object.entries(vars)) assert.equal(forRun(name, value), false, `${name} does not pass`);

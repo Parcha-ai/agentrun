@@ -24,7 +24,7 @@ export const FREESTYLE = defineProvider({
 	// server and dials it.
 	network: ["none", "open", "allow"],
 	// A linux computer alone: no desktop yet.
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "vm" }],
 	// No default image: Freestyle's base snapshots have no agentrun-dial, so every computer starts from the box image's
 	// snapshot in the account, agentrun-box-<recipe hash>, which its prepareImage() finds or builds once.
 	prepareImage: true,

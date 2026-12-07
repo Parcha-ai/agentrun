@@ -34,6 +34,8 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
+import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
@@ -81,6 +83,10 @@ export type CodexAttachOptions = {
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
   /** The session's activity clock, shared with the caller's own uses (its model requests). Default: a clock of its own. */
   readonly clock?: ActivityClock;
+  /** The keys the owner granted the pane's agent (onepassword/pane-secrets.ts): a command Codex or a person runs that asks
+   *  for them with `agentrun-secret` gets them, and every value is cut from what commands print (codex-secrets.ts). None:
+   *  every such command is refused, saying why. */
+  readonly secrets?: PaneSecrets;
   /** How long a sandbox stays with nothing worked on the clock. Default BOX_IDLE_MS. */
   readonly boxIdleMs?: number;
   /** The PATH Codex runs with. */
@@ -275,9 +281,14 @@ function rpc(frame: string): { method?: unknown; id?: unknown; params?: unknown 
  *  WebSocket frames (both sides speak newline-delimited JSON-RPC). The sandbox is busy while a request of Codex's waits
  *  for its answer. The process is killed when the connection ends, and the connection closed when the sandbox goes.
  *  A connection that opens by resuming an exec-server session (Codex's reconnect right after the sandbox went) is closed
- *  at once, no sandbox made: that session went with the sandbox, and Codex connects anew when it next runs a command. */
-export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => Promise<void>>, opts: { readonly log?: (line: string) => void; readonly clock: ActivityClock }): void {
+ *  at once, no sandbox made: that session went with the sandbox, and Codex connects anew when it next runs a command.
+ *  A command that uses `agentrun-secret` is granted or refused on its way, and what each command prints is cut of the
+ *  pane's keys on its way back (codex-secrets.ts codexRelay). */
+export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => Promise<void>>, opts: { readonly log?: (line: string) => void; readonly clock: ActivityClock; readonly secrets?: PaneSecrets }): void {
   const { log } = opts;
+  const relay = codexRelay(opts.secrets);
+  // Codex's frames go on in the order they came, each after the one before: a command's keys are read on its way.
+  let inbound = Promise.resolve();
   let client: ComputerClient | undefined;
   let id: string | undefined;
   let closed = false;
@@ -353,7 +364,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
             pending = pending.slice(at + 1);
             if (!line.trim()) continue;
             answered(line);
-            if (ws.readyState === ws.OPEN) ws.send(line);
+            if (ws.readyState === ws.OPEN) ws.send(relay.outbound(line));
           }
         }
         if (r.exited) return void (await end("exec-server exited"));
@@ -371,8 +382,10 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       void begin();
     }
     asked(frame);
-    queued.push(frame);
-    void flush();
+    inbound = inbound.then(async () => {
+      queued.push(await relay.inbound(frame));
+      void flush();
+    });
   });
   ws.on("close", () => void end("connection closed"));
 }
@@ -537,7 +550,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       await new Promise<void>((resolve) => bridge.close(() => resolve()));
     });
     const bridgePort = (bridge.address() as AddressInfo).port;
-    bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { ...(log ? { log } : {}), clock }));
+    bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { ...(log ? { log } : {}), clock, ...(opts.secrets ? { secrets: opts.secrets } : {}) }));
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
@@ -656,11 +669,12 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       home,
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.
       // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
-      run: async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
+      // A command that uses `agentrun-secret` is granted or refused, and both streams are cut of the pane's keys.
+      run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
         const { client } = await box.get(() => undefined);
         const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) }, signal ? { signal } : undefined);
         return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
-      },
+      }, opts.secrets),
       clock,
       ...(log ? { log } : {}),
     });

@@ -18,6 +18,9 @@ const RUN_ENV = await import("../dist/runner/run-env.js");
 const { forRun, PACKAGE_SETTINGS, RUN_ENV_NAMES } = RUN_ENV;
 const { SECRET_NAMES } = await import("../dist/secrets.js");
 const { keyShaped } = await import("../dist/secret-name.js");
+const { TIER_ENV } = await import("../dist/model.js");
+const { HARNESS_MODEL_ENV } = await import("../dist/harness.js");
+const { BROWSER_PRICES, priceEnvOf } = await import("../dist/browser-cost.js");
 
 const PACKAGES = fileURLToPath(new URL("../../", import.meta.url));
 const ENTRIES = ["serve/src/runner/run-child.ts", "serve/src/secrets.ts"];
@@ -129,6 +132,13 @@ function readNames(files) {
   return where;
 }
 const READ = readNames(REACH.files);
+const COMPUTED_READS = [
+  ["serve/src/model.ts", [...Object.values(TIER_ENV), ...Object.values(HARNESS_MODEL_ENV)].flatMap((name) => [name, `${name}_PRICE`])],
+  ["serve/src/browser-cost.ts", Object.keys(BROWSER_PRICES).map(priceEnvOf)],
+];
+for (const [file, names] of COMPUTED_READS) {
+  for (const name of names) READ.set(name, [...(READ.get(name) ?? []), file]);
+}
 
 /** Variables the code a run's process loads reads by name that no run's process is started with, each with why. */
 const NOT_FOR_RUN = {
@@ -158,7 +168,6 @@ const NOT_FOR_RUN = {
   AGENTRUN_VIEWER_FD: "the live viewer's descriptor: childEnv sets it for the run (browser-live.ts VIEWER_FD_ENV), never from the runner's",
   AGENTRUN_PANE_BRIDGE: "a pane's tool bridge: its driver sets it for the pane's own process (pane-bridge.ts), never from the runner's",
   AGENTRUN_PANE_RUNNER_CWD: "a pane's working folder: its driver sets it for the pane's own process (claude-attach.ts, agy-attach.ts), never from the runner's",
-  AGENTRUN_MCP_COMPUTERS: "the server's MCP endpoint's computer tools (cli.ts, mcp-computers.ts): env-switch.ts, which a run's code loads, only names it",
   AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
   AGENTRUN_STORE_POOL_SIZE: "the store's own: run-env.ts runEnv keeps every AGENTRUN_STORE_* to the runner (RUNNER_ONLY) before childEnv",
   AGENTRUN_STORE_SCHEMA: "as AGENTRUN_STORE_POOL_SIZE",
