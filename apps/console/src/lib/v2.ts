@@ -30,6 +30,12 @@ export type ToolPin = NonNullable<PinnedSetting["pin"]>;
 /** Tool settings by settings key: the server's (PUT /v2/settings/tools, which replaces the whole map) and an agent's own
  *  (`definition.tool_settings`), over the server's. */
 export type ToolSettings = Record<string, ToolSetting>;
+/** One page of fal's image, video and audio models to pick from (GET /v2/settings/fal/models): the featured order first on
+ *  a first page with no search, then fal's own catalog. */
+export type FalModelsPage = Answer<"listFalModels">;
+export type FalModel = FalModelsPage["models"][number];
+/** A listing's query: search text, one category, a later page. */
+export type FalModelsQuery = { q?: string; category?: string; cursor?: string };
 /** The private-network hosts an MCP server's authorization server may be on (none by default): GET and PUT
  *  /v2/settings/mcp-servers/oauth/private-hosts. Only the owner's password session writes it. */
 export type McpPrivateHosts = Answer<"getMcpPrivateHosts">;

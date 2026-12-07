@@ -34,7 +34,8 @@ import { computerOfPlace, newAgentPlace, placeOf } from "@/lib/place";
 import { computerFields, runnerShellOf } from "@/lib/computers";
 import type { ComputerKindView } from "@/lib/v2";
 import type { Places } from "@/lib/place";
-import type { ToolSettings } from "@/lib/v2";
+import type { FalModelsPage, FalModelsQuery, ToolSettings } from "@/lib/v2";
+import { FalModels } from "@/components/FalModels";
 import { callNodeTools, type ToolChoice, type ToolGate } from "@/lib/toolSettings";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
@@ -94,6 +95,8 @@ export type EditorProps = {
   focusTool?: string;
   /** The server's GET /v2/capabilities answer, as it is: the workflow step's node form offers its choices from it. */
   nodeFormCapabilities?: NodeFormOptions["capabilities"];
+  /** fal's models to pick from (GET /v2/settings/fal/models), for an agent that grants fal: ids alone, never a price. */
+  falModels?: (query: FalModelsQuery, signal?: AbortSignal) => Promise<FalModelsPage>;
 };
 type Step = "context" | "workflow" | "computer" | "tools" | "skills" | "settings" | "learning" | "history";
 /** The workflow in the form's text, when it parses; else undefined (the saved one stands). */
@@ -133,7 +136,7 @@ const STEPS: { id: Step; label: string; note: string; Icon: typeof FileText }[] 
 /** Create and configure agents with one settings editor and one set of configuration controls. A save makes a
  *  new revision. A save made on a revision that is no longer current is refused (If-Match), and the editor says so
  *  instead of overwriting the other save. */
-export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError, onRetrySkills, caps, onSave, onMakeCurrent, onArchive, onReload, onBack, embedded = false, onEditPromptChange, initialInstructions, step: initialStep, problem: initialProblem = null, notice, draft, validate, providerChoices = [], permissionGates = [], focusTool, mcpServers = null, serverToolSettings, onRetryMcp, nodeFormCapabilities }: EditorProps) {
+export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError, onRetrySkills, caps, onSave, onMakeCurrent, onArchive, onReload, onBack, embedded = false, onEditPromptChange, initialInstructions, step: initialStep, problem: initialProblem = null, notice, draft, validate, providerChoices = [], permissionGates = [], focusTool, mcpServers = null, serverToolSettings, onRetryMcp, nodeFormCapabilities, falModels }: EditorProps) {
   const creating = !agent;
   const d = agent?.definition;
   const sdk = backendSdkOf(d);
@@ -500,6 +503,11 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                   <p className="mt-2 font-mono text-small text-muted-foreground">This agent can't reach the web: {webHere.length ? `tick ${webHere.join(" or ")} in Tools.` : `${f.harness ?? "pi"} runs no web tool on this server.`}</p>
                 )}
               </Field>
+              {/* fal's models (tool_settings.fal.models): an agent that grants fal makes a job only on a model it lists. */}
+              {!workflow && (f.tools ?? []).includes("fal") && (
+                <FalModels settings={f.tool_settings ?? d?.tool_settings ?? {}} search={falModels}
+                  onChange={(next) => (!saving && same(next, d?.tool_settings ?? {}) ? setF(({ tool_settings: _gone, ...rest }) => rest) : set({ tool_settings: next }))} />
+              )}
               {/* A workflow agent's tools have no provider here (a call node runs the tool as the server resolves it), but each
                   one's permission is this agent's to set: a call node refused for a tool set to deny or ask is fixed here. */}
               {(
