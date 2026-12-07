@@ -128,10 +128,21 @@ export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = 
   const readBatch = async (batch) => {
     let cursor;
     for (let page = 0; page < 100; page += 1) {
-      if (now() >= deadline) throw late();
+      const left = deadline - now();
+      if (left <= 0) throw late();
       const query = new URLSearchParams(batch.map((id) => ['endpoint_id', id]));
       if (cursor) query.set('cursor', cursor);
-      const response = await get(`${FAL_PRICING}?${query}`, { headers: { authorization: `Key ${key}` }, signal: AbortSignal.timeout(30_000) });
+      // Each request has at most what is left of the deadline (and 30 s), and a read that ends past it is late too.
+      let response;
+      let body;
+      try {
+        response = await get(`${FAL_PRICING}?${query}`, { headers: { authorization: `Key ${key}` }, signal: AbortSignal.timeout(Math.min(30_000, left)) });
+        if (response.ok) body = await response.json();
+      } catch (error) {
+        if (now() >= deadline) throw late();
+        throw error;
+      }
+      if (now() >= deadline) throw late();
       if (response.status === 429) {
         if (!(await waited(response, deadline, now, wait))) throw new Error(`fal's pricing API stayed rate limited past ${deadlineMs / 60_000} minutes`);
         page -= 1;
@@ -139,7 +150,6 @@ export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = 
       }
       if (response.status === 404 && page === 0) return false;
       if (!response.ok) throw new Error(`fal's pricing API answered ${response.status}`);
-      const body = await response.json();
       for (const id of batch) {
         const price = priceIn(body, id);
         // $0 is no price to serve (falMeter refuses the job under a cap), so it is none here too.
@@ -154,15 +164,16 @@ export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = 
   /** A batch, or, where fal answers 404, each half of it in turn, down to the one id it does not know. */
   const read = async (batch) => {
     if (await readBatch(batch)) return;
-    if (batch.length === 1) { unpriced?.add(batch[0]); return; }
+    if (batch.length === 1) { lone += 1; unpriced?.add(batch[0]); return; }
     const half = Math.ceil(batch.length / 2);
     await read(batch.slice(0, half));
     await read(batch.slice(half));
   };
-  const before = unpriced?.size ?? 0;
+  // The ids fal answered 404 for alone, counted whether or not the caller asks for them (`unpriced`).
+  let lone = 0;
   for (let at = 0; at < ids.length; at += PRICING_BATCH) await read(ids.slice(at, at + PRICING_BATCH));
   // A 404 for every id alone says the request is wrong, not that fal knows none of them: an error, never all unpriced.
-  if (ids.length > 1 && unpriced && unpriced.size - before === ids.length) throw new Error(`fal's pricing API answered 404 for each of the ${ids.length} ids alone`);
+  if (ids.length > 1 && lone === ids.length) throw new Error(`fal's pricing API answered 404 for each of the ${ids.length} ids alone`);
   return prices;
 }
 

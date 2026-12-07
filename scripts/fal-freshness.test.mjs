@@ -245,6 +245,18 @@ test('a batch fal answers 404 (an id it does not know) is asked again in halves:
   await assert.rejects(readPrices(ids, 'k', priceIn, { fetch: async (url) => { at += 60_000; return fal(url); }, now: () => at, wait: async () => {}, deadlineMs: 5 * 60_000 }), /was not read within 5 minutes/);
   // A 404 for every id alone is a wrong request, never all unpriced.
   await assert.rejects(readPrices(ids.slice(0, 5), 'k', priceIn, { fetch: async () => json({}, 404), ...clock(), unpriced: new Set() }), /answered 404 for each of the 5 ids alone/);
+  // ...whether or not the caller asks for the unpriced ids.
+  await assert.rejects(readPrices(ids.slice(0, 2), 'k', priceIn, { fetch: async () => json({}, 404), ...clock() }), /answered 404 for each of the 2 ids alone/);
+  // A read that starts within the deadline and ends past it is late, never a success; each request has at most what is left.
+  let now = 0;
+  const signals = [];
+  const slow = async (_url, init) => { signals.push(init.signal); now += 4 * 60_000; return json({ prices: [] }); };
+  await assert.rejects(readPrices(['fal-ai/m0'], 'k', priceIn, { fetch: slow, now: () => now, wait: async () => {}, deadlineMs: 3 * 60_000 }), /was not read within 3 minutes/);
+  assert.equal(signals.length, 1);
+  // A request cut by the time left (its signal's timeout) past the deadline is late too.
+  now = 0;
+  const cut = async () => { now += 3 * 60_000; throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+  await assert.rejects(readPrices(['fal-ai/m0'], 'k', priceIn, { fetch: cut, now: () => now, wait: async () => {}, deadlineMs: 3 * 60_000 }), /was not read within 3 minutes/);
   // 404 on a later page is no unknown id: an error.
   const paged = [json({ prices: [], has_more: true, next_cursor: 'p2' }), json({}, 404)];
   await assert.rejects(readPrices(['fal-ai/m0'], 'k', priceIn, { fetch: async () => paged.shift(), ...clock() }), /answered 404/);
