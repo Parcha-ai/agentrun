@@ -74,6 +74,12 @@ export interface SqliteDatabase extends SqliteExecutor {
  *  `expect` (a fence, a final run) rolls the transaction back when it changes no row. */
 export interface Tx extends SqliteExecutor {
   step(statement: Statement): Promise<StatementResult>;
+  /** Postgres only: sends a statement whose answer the transaction needs only to have succeeded (no `expect`: refused).
+   *  The callback may return before it is answered: the COMMIT is sent behind it (one round trip for both), and the
+   *  transaction resolves only once it and the COMMIT have answered. If it failed, nothing of the transaction landed and
+   *  the transaction rejects with its error. Its own promise settles with its answer. SQLite has none: there each
+   *  statement is awaited (its worker is in this process). */
+  later?(statement: Statement): Promise<StatementResult>;
   /** What this database's SQL says differently, and its locks (store/dialect.ts). */
   readonly dialect: Dialect;
 }
@@ -97,6 +103,13 @@ export interface TransactionOptions {
    *  for it; all of it within SQLITE_LEASE_DEADLINE_MS of its call. An in-memory database has one connection: there it
    *  takes its turn. */
   readonly lease?: boolean;
+  /** A commit that is durable against this process's crash once it returns, and against the database's own crash only
+   *  from the next durable commit on (a flush, or any commit not lazy): SQLite's every commit at synchronous=NORMAL, which
+   *  this changes nothing on; on Postgres the transaction's `synchronous_commit = off`, so its COMMIT does not wait for
+   *  the WAL's fsync. Its rows are seen by every other session once it returns, as any commit's. A database crash loses
+   *  only lazy commits after the last durable one, in commit order: the WAL is one sequence, replayed as a prefix. Never
+   *  with `full`. */
+  readonly lazy?: boolean;
 }
 
 /** The store's connection as its shared domain code (store.ts here, run-patch.ts, journal/storage.ts) uses it, whichever
@@ -117,6 +130,11 @@ export interface StoreConnection {
    *  rejects. */
   transaction<T>(callback: (transaction: Tx) => Promise<T>, options?: TransactionOptions): Promise<T>;
   close(): Promise<void>;
+  /** A database other processes share (Postgres): tells them run `runId` was just committed queued. A hint, after the
+   *  commit, never the write's failure. SQLite has none: a runner in another process finds the run at its poll. */
+  notifyQueued?(runId: string): void;
+  /** Calls `listener` with each run id told queued (notifyQueued) by any process; answers the unsubscribe. */
+  listenQueued?(listener: (runId: string) => void): () => void;
 }
 
 /** A statement's text parameters as the store writes text (dialect.ts cleanText: no NUL), on both stores alike. */
@@ -170,15 +188,16 @@ function whereOf(file: string): string {
   return `sqlite:${realpathSync(file)}`;
 }
 
-/** The flags the store's worker is given when this process was started with code on its command line: this process's
- *  less those that apply only to that code (`--input-type`, `-e`/`--eval` and `-p`/`--print` with their code). A worker
- *  from a file refuses them ("--input-type can only be used with string input via --eval"), and a process started
- *  so (`node --input-type=module -e '…'`, as a test or a server's own `--` command may be) would have no worker. Undefined
- *  when there are none to drop: the worker then inherits this process's flags as Node gives them, untouched (a list given
- *  to Worker is checked flag by flag, and one a worker may not take, a process-wide one, is refused). */
+/** The flags the store's worker is given when this process was started with `--input-type` (`node --input-type=module -e
+ *  '…'`, as a test or a server's own `--` command may be): this process's less those that apply only to its command-line
+ *  code (`--input-type`, `-e`/`--eval` and `-p`/`--print` with their code). A worker from a file inherits --input-type
+ *  and refuses it ("--input-type can only be used with string input via --eval"), so such a process would have no
+ *  worker. Undefined otherwise, `-e` alone included (the launcher's `node -e`): the worker then inherits this process's
+ *  flags as Node gives them, which leaves out what a worker may not take. A list given to Worker is checked flag by flag
+ *  and a process-wide one refused, so a runner the launcher starts with `--max-semi-space-size=4 -e` would have no store
+ *  if it were given one. */
 export function workerExecArgv(given: readonly string[]): string[] | undefined {
-  const codeOnly = given.some((flag) => flag.startsWith("--input-type") || flag === "-e" || flag === "--eval" || flag === "-p" || flag === "--print" || flag.startsWith("--eval=") || flag.startsWith("--print="));
-  if (!codeOnly) return undefined;
+  if (!given.some((flag) => flag.startsWith("--input-type"))) return undefined;
   const out: string[] = [];
   for (let i = 0; i < given.length; i++) {
     const flag = given[i]!;

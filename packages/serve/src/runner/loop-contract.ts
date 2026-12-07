@@ -133,6 +133,14 @@ export class PlatformEnded extends Error {
   override name = "PlatformEnded";
 }
 
+/** A run whose process is gone before its loop ended (it exited, or broke its channel), with no end of its own written:
+ *  its loop throws this, in the process's words. The runner ends the run failed in them, unless the runner is closing:
+ *  a machine that stops may signal every process in it, the run's beside its runner's, and then the run is handed back
+ *  for the next claim to resume, as a run its close stopped is (runner.ts). */
+export class RunProcessGone extends Error {
+  override name = "RunProcessGone";
+}
+
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
 export function endedBy(cancel: boolean | undefined): string {
   return cancel ? "cancelled" : "stopped by a person";
@@ -183,6 +191,10 @@ export interface Loop {
   /** Ends the run for a cause of the machine's (`cause`, its timeline's words): its processes killed, and its start()
    *  throws PlatformEnded in those words. Resolves once the kill is sent. Absent where `processes` is. */
   endFor?(cause: string): Promise<void>;
+  /** The run's own process's pid while it runs, whatever its isolation (run-child-host.ts): the tree the run grows in, which
+   *  its runner's claim reserve reads as it starts (memory-pressure.ts claimReserve). Undefined while it has none (not
+   *  started, or exited). Absent from a loop that runs in the runner's own process. */
+  processRoot?(): number | undefined;
   /** The runner's close set LoopDeps.releaseBy while this loop was already stopping (a person's stop, which stays its
    *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
    *  the loop reads releaseBy only when its release begins. */
@@ -251,6 +263,10 @@ export interface LoopDeps {
    *  The ticker writes it to the run's run_live row, one store transaction per tick for all its loops, never into the
    *  journal. Absent: not reported. */
   live?: (read: () => HeldState | undefined) => void;
+  /** Told as the run's session sends its first model request of the claim (adapter-loop.ts; from a run's own process,
+   *  through its runner's host, run-child-host.ts): its process, its CLI and its session are up, so its runner's claim
+   *  reserve lets go of it (memory-pressure.ts claimReserve). Absent: not told. */
+  modelAsked?: () => void;
   /** The runner's one redactor (redact.ts), the same instance for every loop: an error's text the loop writes to its run's
    *  end goes through it, so no secret the runner holds is stored, its values cut the run's live view (live-ticker.ts),
    *  and a claim carries the run's own tool keys into it (claim-secrets.ts). */

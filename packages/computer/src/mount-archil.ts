@@ -18,6 +18,9 @@ import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js"
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
 
+/** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the whole
+ *  disk, read-only: every other agent's workspace, read live, never written. */
+export const WORKSPACE_VIEW = "/ws";
 /** Where the image has the root helper, root:root 0755. */
 export const ARCHIL_HELPER = "/usr/local/sbin/agentrun-archil";
 /** The user computerd runs every tool as in a computer with an Archil mount: no sudo, no capability, no token. */
@@ -43,7 +46,7 @@ export const MOUNT_LABEL = "agentrun.mount";
 export const SYNC_LABELS: Readonly<Record<string, string>> = Object.freeze({ [MOUNT_LABEL]: JSON.stringify({ kind: "sync" }) });
 
 /** A mount as a computer's label records it (MOUNT_LABEL): an Archil mount's source, never the token, or a synced folder. */
-export type RecordedSource = Omit<ArchilMount, "token"> | { kind: "sync" };
+export type RecordedSource = Omit<ArchilMount, "token" | "viewToken"> | { kind: "sync" };
 
 /**
  * A provider's own root channel into one of its computers: Daytona's toolbox exec, Modal's exec, E2B's commands as
@@ -74,6 +77,8 @@ const REGION = new RegExp(`^${ARCHIL_REGION}$`);
  * The folders an Archil mount may name: a run's work folder, agents/<agent>/runs/<run>/work (its run is group 2), or,
  * EXPERIMENTAL (a Codex pane), its agent's workspace, agents/<agent>/workspace, which every pane of the agent mounts in
  * place of its run's (group 2 undefined: it carries no run). The helper's `matches` (box/agentrun-archil) reads the same.
+ * An agent's workspace on its workspace's disk (serve's workspace-disk.ts) is the same folder, with `view`: the whole
+ * disk read-only at /ws beside it.
  */
 const FOLDER = /^agents\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(?:runs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/work|workspace)$/;
 /** A recorded mount's place (MOUNT_LABEL's `place`): its run's work folder, or its agent's workspace. */
@@ -107,6 +112,9 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	// An agent's workspace carries no run: the folder's run is held to the labelled run where it names one.
 	else if (runWrong === undefined && folder[2] !== undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
 	if (!TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
+	if (mount.view === true && !TOKEN.test(text(mount.viewToken))) refuse("mount", "mount.viewToken is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
+	// The whole disk, read-only at /ws, is a workspace disk's: only beside an agent's workspace on it, never a run's folder.
+	if (mount.view === true && folder !== null && folder[2] !== undefined) refuse("mount", `mount.view (the whole disk read-only at ${WORKSPACE_VIEW}) goes only with an agent's workspace, agents/<agent>/workspace`);
 	return found;
 }
 
@@ -184,6 +192,56 @@ function preflightDrift(output: string, expectedSha: string): string[] {
 	return found;
 }
 
+/** The archil client the image installs (box/install.sh), the one the helper runs. */
+const ARCHIL_CLIENT = "/usr/bin/archil";
+/** Where the view's own archil client mounts the disk: in a folder only root enters, since a --read-only client is a
+ *  shared one and may write a path no client holds. The tools reach the disk through the read-only bind at /ws alone.
+ *  Outside every folder computerd walks at its start (isolate.SystemSockets, /run, walked whole before it listens; and
+ *  probe.SocketRoots): a walk there is a walk of the whole disk over the network, which held every pane's hello past
+ *  its timeout once the disk held a big tree (mount-archil.test.mjs reads both lists from the daemon's source). */
+const VIEW_AT = "/mnt/agentrun-view/disk";
+
+/**
+ * EXPERIMENTAL. The whole workspace disk read-only at /ws, beside the agent's workspace the helper mounted at /workspace:
+ * a fixed script of this package run as root through the provider's own exec, the way PREFLIGHT is, never through
+ * computerd and never as the tool user. It moves into the helper (box/agentrun-archil) at the next box bump; until then
+ * the published box image's helper is unchanged. Its arguments are the disk and region (archilRefusals checked their
+ * shapes), the view's path, the client's mountpoint and the archil client; the token is one line on fd 0, handed to the
+ * client in the environment of its exec alone, never an argument or a file. That token is the view's own
+ * (mount.viewToken): a read-only disk user's, never the folder's (mount.token), so Archil grants the view's client no
+ * write delegation on any folder of the disk, whoever asks it for one. The helper's mount ran first (/proc is
+ * hidepid=2 by then, so the tools see no root process). Steps: the client mounts the disk --read-only at the root-only
+ * folder, its listing cache set to 2 s (new files of other panes show within 2 s, not the default's 30 s), and that mount
+ * is bound at /ws and remounted read-only, so the kernel refuses every write there (EROFS) whatever the client allows. A
+ * /ws there already is nothing to do; a /ws that is not an empty real directory exits 2; a bind that fails exits 4; a
+ * client that refuses exits with its code.
+ */
+export const VIEW = [
+	"# agentrun-computer: archil view",
+	"set -eu",
+	"umask 077",
+	"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+	'disk=$1 region=$2 view=$3 at=$4 archil=$5',
+	'say() { printf \'agentrun-archil view: %s\\n\' "$1" >&2; }',
+	'[ "$(id -u)" = 0 ] || { say "run it as root"; exit 2; }',
+	"token=",
+	'IFS= read -r token || [ -n "$token" ] || { say "no token on fd 0"; exit 2; }',
+	'listed() { awk -v m="$1" \'$2 == m { f = 1 } END { exit !f }\' /proc/self/mounts; }',
+	'if listed "$view"; then say "$view is mounted already"; exit 0; fi',
+	'[ ! -e "$view" ] || { [ ! -L "$view" ] && [ -d "$view" ] && [ -z "$(ls -A "$view")" ]; } || { say "$view is not an empty real directory"; exit 2; }',
+	'mkdir -p "$view" && chmod 0755 "$view"',
+	'mkdir -p "${at%/*}" && chmod 0700 "${at%/*}" && mkdir -p "$at"',
+	'if ! listed "$at"; then',
+	"  rc=0",
+	'  ARCHIL_MOUNT_TOKEN=$token "$archil" mount --read-only "$disk" "$at" --region "$region" || rc=$?',
+	"  token=",
+	'  [ "$rc" -eq 0 ] || exit "$rc"',
+	"fi",
+	"token=",
+	'"$archil" set-cache-expiry --readdir-expiry 2 "$at" >/dev/null 2>&1 || say "the listing cache could not be set to 2 s, so new files of other panes may take about 30 s to show"',
+	'mount --bind "$at" "$view" && mount -o remount,bind,ro "$view" || { say "the disk is mounted, but it could not be bound read-only at $view"; exit 4; }',
+].join("\n");
+
 /** What Archil answers a mount of a folder another client holds. */
 const HELD = "has an outstanding delegation";
 
@@ -231,6 +289,15 @@ function helper(verb: "mount" | "revoke" | "serve" | "checkin", mount?: ArchilMo
 	return [ARCHIL_HELPER, verb];
 }
 
+/**
+ * EXPERIMENTAL. The server's takeover of an agent's workspace on a workspace disk (a mount with view) that another client
+ * holds: it lets the hold go only when Archil lists every delegation on the folder as orphaned and `boxGone` answers true
+ * (this provider lists no other computer recording a mount of the folder), and answers ok then; else it refuses in
+ * words, and nothing was revoked. The caller's (serve's folder-takeover.ts), since the disk's control key is the server's
+ * and never the computer's.
+ */
+export type ArchilTakeOver = (folder: { disk: string; folder: string; boxGone: () => Promise<boolean> }) => Promise<Result<void>>;
+
 export interface ArchilMountOptions {
 	root: ArchilRoot;
 	mount: ArchilMount;
@@ -242,6 +309,13 @@ export interface ArchilMountOptions {
 	timeoutMs: number;
 	/** The egress gateway the archil client reaches Archil through; none, and it reaches Archil as the computer's network allows. */
 	egress?: ArchilEgress;
+	/** A pane's folder found held: the server's takeover (ArchilTakeOver). None, and a held pane's folder is refused. */
+	takeOver?: ArchilTakeOver;
+	/** The computers this provider lists recording a mount of the same folder (its MOUNT_LABEL), for the takeover's
+	 *  `boxGone`: every one but `self` keeps the folder held. */
+	holders?: () => Promise<Result<ComputerRef[]>>;
+	/** Whether the provider lists another server's computer holding this folder, checked before a force. */
+	otherServerHoldsFolder?: () => Promise<Result<boolean>>;
 	signal?: AbortSignal;
 }
 
@@ -261,14 +335,16 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
+	/** What the computer said, with both tokens taken out: the folder's and the view's. */
+	const scrubBoth = (text: string): string => scrub(mount.viewToken ? scrub(text, mount.viewToken) : text, mount.token);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
 		const ran = await root.run(argv, { timeoutMs, ...(stdin === undefined ? {} : { stdin }), ...(signal ? { signal } : {}) });
-		if (!ran.ok) return failAs(ran.error, `archil ${what} in the computer could not run: ${scrub(ran.error.message, mount.token)}`);
+		if (!ran.ok) return failAs(ran.error, `archil ${what} in the computer could not run: ${scrubBoth(ran.error.message)}`);
 		return ran;
 	};
 	const failed = (what: string, ran: { exitCode: number; output: string }, code: ComputerErrorCode = "refused") =>
-		fail(code, `archil ${what} in the computer failed (exit ${ran.exitCode}): ${scrub(ran.output, mount.token)}`);
+		fail(code, `archil ${what} in the computer failed (exit ${ran.exitCode}): ${scrubBoth(ran.output)}`);
 
 	const pre = await step(["sh", "-c", PREFLIGHT, "sh", ARCHIL_HELPER], "preflight");
 	if (!pre.ok) return pre;
@@ -289,8 +365,20 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!again.ok) return failAs(again.error, `the run's computers, listed again right before the force, stop it, so nothing was revoked: ${again.error.message}`);
 		const late = twinsOf(again.value.kept);
 		if (late.length > 0) return fail("refused", `the run has ${late.join(", ")} at this claim's same epoch, listed right before the force: a create never forces off a computer of its own epoch, so nothing was revoked`);
+		if (otherServerHoldsFolder) {
+			const held = await otherServerHoldsFolder();
+			if (!held.ok) return failAs(held.error, `the holders of folder ${mount.folder} could not be listed, so nothing was revoked: ${scrubBoth(held.error.message)}`);
+			if (held.value) return fail("refused", `the folder ${mount.folder} is held by another server, so nothing was revoked`);
+		}
 		return ok(undefined);
 	};
+	// An agent's workspace on a workspace disk (view) is never forced: only the server's takeover (a dead box's orphaned
+	// hold, the box confirmed gone) lets a hold go.
+	if (mount.view === true) {
+		const took = await paneMount();
+		if (!took.ok) return took;
+		return viewAndServe();
+	}
 	const force = twins.length === 0 && (older.value.released.length > 0 || older.value.unproven.length > 0);
 	if (force) {
 		const checked = await beforeForce();
@@ -310,11 +398,41 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!took.ok) return took;
 	}
 	if (took.value.exitCode !== 0) return failed(verb, took.value);
+	return viewAndServe();
 
-	const served = await step(helper("serve"), "serve");
-	if (!served.ok) return served;
-	if (served.value.exitCode !== 0) return failed("serve", served.value);
-	return ok(undefined);
+	/** A pane's folder on a workspace disk: mounted plainly; found held, taken over by the server (takeOver) and mounted
+	 *  once more. */
+	async function paneMount(): Promise<Result<void>> {
+		const first = await step(helper("mount", mount, egress), "mount", `${mount.token}\n`);
+		if (!first.ok) return first;
+		if (first.value.exitCode === 0) return ok(undefined);
+		if (!first.value.output.includes(HELD)) return failed("mount", first.value);
+		if (twins.length > 0) return fail("refused", `the pane's folder ${mount.folder} is held, and the run has ${twins.join(", ")} at this claim's same epoch: release that computer, or attach to it`);
+		if (takeOver === undefined) return fail("refused", `the pane's folder ${mount.folder} is held by another client, and nothing here may take it over`);
+		const boxGone = async (): Promise<boolean> => {
+			if (holders === undefined) return false;
+			const listed = await holders();
+			return listed.ok && listed.value.every((ref) => ref.id === computer.id);
+		};
+		const taken = await takeOver({ disk: mount.disk, folder: mount.folder, boxGone });
+		if (!taken.ok) return failAs(taken.error, `the pane's folder ${mount.folder} is held, and it was not taken over, so nothing is mounted: ${scrubBoth(taken.error.message)}`);
+		const again = await step(helper("mount", mount, egress), "mount", `${mount.token}\n`);
+		if (!again.ok) return again;
+		return again.value.exitCode === 0 ? ok(undefined) : failed("mount", again.value);
+	}
+
+	/** The whole disk read-only at /ws where the mount asks for it, then the resident serve. */
+	async function viewAndServe(): Promise<Result<void>> {
+		if (mount.view === true) {
+			const viewed = await step(["sh", "-c", VIEW, "sh", mount.disk, mount.region, WORKSPACE_VIEW, VIEW_AT, ARCHIL_CLIENT], "view", `${mount.viewToken ?? ""}\n`);
+			if (!viewed.ok) return viewed;
+			if (viewed.value.exitCode !== 0) return failed("view", viewed.value);
+		}
+		const served = await step(helper("serve"), "serve");
+		if (!served.ok) return served;
+		if (served.value.exitCode !== 0) return failed("serve", served.value);
+		return ok(undefined);
+	}
 }
 
 /** An Archil computer's sync, for syncingClient: computerd's mount.sync, which asks the resident serve to sync. */
@@ -433,7 +551,8 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 export function archilLabels(mount: ArchilMount): Record<string, string> {
 	const folder = FOLDER.exec(mount.folder);
 	const place = folder !== null && folder[2] === undefined ? { place: "workspace" } : {};
-	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: folder?.[1] ?? "", ...place }) };
+	// `view`: the whole disk at /ws too (an agent's workspace on its workspace's disk).
+	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: folder?.[1] ?? "", ...place, ...(mount.view === true ? { view: true } : {}) }) };
 }
 
 /**
@@ -445,15 +564,17 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 	if (text === undefined) return undefined;
 	try {
 		const parsed = (JSON.parse(text) ?? {}) as Record<string, unknown>;
-		const { kind, disk, region, agent, place: written, ...rest } = parsed;
+		const { kind, disk, region, agent, place: written, view, ...rest } = parsed;
 		if (kind === "sync") return disk === undefined && region === undefined && agent === undefined && !("place" in parsed) && Object.keys(rest).length === 0 ? { kind } : undefined;
 		// An earlier build's label has no place: a run folder's. A place written is "run" or "workspace", nothing else.
 		const place = "place" in parsed ? written : "run";
 		const run = labels?.[RUN_LABEL];
 		if (place !== "run" && place !== "workspace") return undefined;
+		// A view is an agent's workspace's alone, and is written only as true.
+		if (view !== undefined && (view !== true || place !== "workspace")) return undefined;
 		const folder = folderAt(String(agent), String(run), place);
 		if (kind !== "archil" || typeof disk !== "string" || typeof region !== "string" || typeof agent !== "string" || typeof run !== "string" || Object.keys(rest).length > 0 || !FOLDER.test(folder)) return undefined;
-		return { kind, disk, region, folder };
+		return { kind, disk, region, folder, ...(view === true ? { view: true } : {}) };
 	} catch {
 		return undefined;
 	}
@@ -467,11 +588,8 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
  */
 export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: string; epoch: number | undefined; served: boolean; recorded?: Omit<ArchilMount, "token"> }): MountReadBack | undefined {
 	const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
-	const at = mounts
-		.split("\n")
-		.map((line) => line.split(" ").map(unescape))
-		.filter(([, mountpoint]) => mountpoint === WORKSPACE)
-		.at(-1);
+	const rows = mounts.split("\n").map((line) => line.split(" ").map(unescape));
+	const at = rows.filter(([, mountpoint]) => mountpoint === WORKSPACE).at(-1);
 	if (at === undefined) return undefined;
 	const [source = "", , type = ""] = at;
 	if (type !== "fuse.archil") return { other: `a ${type} mount of ${source} at ${WORKSPACE}, not an Archil mount` };
@@ -481,7 +599,11 @@ export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: st
 	const region = shown ?? recorded?.region;
 	if (region === undefined) return { other: `an Archil mount of ${disk}:/${folder} whose region neither the mount table nor a label shows` };
 	const read = readBackOf({ kind: "archil", disk, region, folder, token: "" }, epoch);
-	return "kind" in read && read.kind === "archil" ? { ...read, exclusive: served } : read;
+	if (!("kind" in read) || read.kind !== "archil") return read;
+	// The whole disk at /ws: an archil mount of this disk's root, read-only (`ro` among its options).
+	const rootOf = (source: string) => source.replace(/\[[a-z0-9-]+\]$/, "").replace(/:\/?$/, "");
+	const view = rows.some(([source = "", mountpoint, fstype, options = ""]) => mountpoint === WORKSPACE_VIEW && fstype === "fuse.archil" && rootOf(source) === disk && options.split(",").includes("ro"));
+	return { ...read, exclusive: served, ...(view ? { view: true } : {}) };
 }
 
 /** What Archil answers a checkin by a client that holds no delegation there: EROFS (30), measured on 0.10.1. */
@@ -540,7 +662,7 @@ export function mountWords(mount: MountReadBack): string {
 	if ("other" in mount) return mount.other;
 	if (mount.kind === "bind") return `a bind of ${mount.path}`;
 	if (mount.kind === "sync") return `a synced folder, epoch ${mount.epoch}`;
-	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${mount.exclusive ? "exclusive" : "not exclusive"}, epoch ${mount.epoch}`;
+	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${mount.exclusive ? "exclusive" : "not exclusive"}${mount.view === true ? `, the whole disk read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
 }
 
 /** Whether two read-backs of a mount are the same mount. */
@@ -554,6 +676,7 @@ function sameMount(read: MountReadBack, expected: MountReadBack): boolean {
 		read.region === expected.region &&
 		read.folder === expected.folder &&
 		read.exclusive === expected.exclusive &&
+		(read.view === true) === (expected.view === true) &&
 		read.epoch === expected.epoch
 	);
 }

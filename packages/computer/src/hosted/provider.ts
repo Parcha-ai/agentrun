@@ -20,15 +20,16 @@ import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
-import { releaseOlder } from "../janitor.js";
+import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
-import { EPOCH_LABEL, epochOf, RUN_LABEL } from "../labels.js";
+import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, serverRequestId } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
 	type ArchilEgress,
 	type ArchilMount,
 	type ArchilRoot,
+	type ArchilTakeOver,
 	archilEgressOf,
 	archilLabels,
 	archilMount,
@@ -654,6 +655,7 @@ export class HostedProvider implements ComputerProvider {
 		return {
 			kind: this.#kind,
 			lifetime: facts.lifetime,
+			...(facts.lifetime === "vendor" && !facts.labels?.named ? { listing: "bulk" as const } : {}),
 			network: [...descriptor.network],
 			// A list is the egress proxy's, init's own (./network.ts): Docker's bounds and ports.
 			...(descriptor.network.includes("allow") ? { allow: structuredClone(HOSTED_ALLOW) } : {}),
@@ -837,7 +839,8 @@ export class HostedProvider implements ComputerProvider {
 		const name = "computer-5f3a9c1e7b2d";
 		const labels = this.#labelsOf(spec, name, "2026-11-16T04:15:29.481Z", "2026-11-17T04:05:29.481Z");
 		if (packed) {
-			const fit = this.#stored(labels, name);
+			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
+			const fit = this.#stored(required, name);
 			return "problem" in fit ? { bytes: true, why: fit.problem } : undefined;
 		}
 		const keys = Object.keys(labels);
@@ -877,6 +880,14 @@ export class HostedProvider implements ComputerProvider {
 		// Before any call to the vendor, so a machine that could never reach this server is never made or billed.
 		const dialed = this.#dialing ? this.#dialed() : undefined;
 		if (dialed !== undefined && "problem" in dialed) return this.#fail("refused", dialed.problem);
+		const server = spec.labels?.[RUN_SERVER_LABEL];
+		if (server !== undefined && this.host.facts.labels?.named) {
+			// The vendor name cannot attest a server label in the guest file.
+			const { [RUN_SERVER_LABEL]: _, ...labels } = spec.labels!;
+			spec = { ...spec, labels };
+		} else if (server !== undefined && this.host.facts.lifetime === "vendor") {
+			context = { ...context, requestId: serverRequestId(context?.requestId, server) };
+		}
 		const refusals = this.check(spec);
 		return this.#requests.create(spec, context, {
 			refuse: (code, message) => this.#fail(code, message),
@@ -884,9 +895,20 @@ export class HostedProvider implements ComputerProvider {
 			// The checks #again makes of a computer listed already, made here of the spec in flight: what it gives is shared
 			// only with a create that asks the same.
 			userOf: (asked) => this.#userOf(asked),
-			make: (name) => (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark))),
+			make: async (name) => {
+				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
+				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
+				try {
+					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
+				} finally {
+					this.#takeOvers.delete(name);
+				}
+			},
 		});
 	}
+
+	/** The takeover each create in flight was given (CreateContext.archilTakeOver), by its computer's name. */
+	readonly #takeOvers = new Map<string, ArchilTakeOver>();
 
 	/**
 	 * A dial create of one request after any other of it on this server, whichever provider instance makes it. A
@@ -928,8 +950,9 @@ export class HostedProvider implements ComputerProvider {
 	#labelDiffer(spec: ComputerSpec, name: string, labels: Record<string, string>, seen: string): string[] {
 		const asked = this.#labelsOf(spec, name, labels[DEADLINE_LABEL] ?? "", labels[MAX_LABEL] ?? "");
 		const differ = Object.entries(asked)
-			// The GPUs' label is read back as the spec's gpu, held where the user and network are (#again).
+			// The GPU is checked in read-back. A packed host may have omitted the optional server label.
 			.filter(([key, value]) => key !== DEADLINE_LABEL && key !== MAX_LABEL && key !== GPU_LABEL && labels[key] !== value)
+			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || packedRoom(this.host) === undefined)
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
@@ -1255,9 +1278,14 @@ export class HostedProvider implements ComputerProvider {
 		const lifetimeMs = runLifetimeMs(spec);
 		const deadline = new Date(now + lifetimeMs).toISOString();
 		const maxDeadline = new Date(now + this.#maxLifetimeMs).toISOString();
-		const labels = this.#labelsOf(spec, name, deadline, maxDeadline);
-		// check() packed stand-ins; these deflate a byte apart from them, so the host is never given labels that don't fit.
-		const stored = this.#stored(labels, name);
+		let labels = this.#labelsOf(spec, name, deadline, maxDeadline);
+		// Pack the actual create labels. The server marker is optional when the required labels alone fit.
+		let stored = this.#stored(labels, name);
+		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined) {
+			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
+			labels = required;
+			stored = this.#stored(labels, name);
+		}
 		if ("problem" in stored) return this.#fail("refused", `labels: ${stored.problem}`);
 		const archil = spec.mount?.kind === "archil";
 		const user = this.#userOf(spec);
@@ -1675,7 +1703,7 @@ export class HostedProvider implements ComputerProvider {
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL] }, signal);
 		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
@@ -1907,7 +1935,7 @@ export class HostedProvider implements ComputerProvider {
 		let wire: Promise<Result<ProbeReport>> | undefined;
 		let kept = false;
 		try {
-			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
+			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder, ...(spec.mount.view === true ? { view: true } : {}) } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
 			at = performance.now();
 			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads, mark);
@@ -2031,13 +2059,39 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch }: { mount: ArchilMount; run: string; epoch: number }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
+		// A computer of the same folder holds it with or without the view at /ws.
+		const folderHolders = async (): Promise<Result<ComputerInfo[]>> => {
+			const { view: _view, ...bare } = mount;
+			const infos = new Map<string, ComputerInfo>();
+			for (const one of [bare, { ...bare, view: true }]) {
+				const listed = await this.list({ [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! }, signal ? { signal } : {});
+				if (!listed.ok) return listed;
+				for (const info of listed.value) infos.set(info.ref.id, info);
+			}
+			return ok([...infos.values()]);
+		};
 		return archilMount({
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
+			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
+			holders: async () => {
+				const listed = await folderHolders();
+				return listed.ok ? ok(listed.value.map(({ ref }) => ref)) : listed;
+			},
+			otherServerHoldsFolder: async () => {
+				const listed = await folderHolders();
+				if (!listed.ok) return listed;
+				return ok(listed.value.some(({ ref, labels }) => {
+					if (ref.id === computer.id || runServerMatches(labels, serverId)) return false;
+					// A run folder's mount label omits the run; the decoded folder includes it.
+					const held = recordedMount(labels);
+					return held?.kind === "archil" && held.folder === mount.folder;
+				}));
+			},
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),
 		});
@@ -2092,6 +2146,7 @@ export class HostedProvider implements ComputerProvider {
 		const until = Date.now() + this.#timeouts.helloMs;
 		let carried = ready;
 		let said: string[] = [];
+		let tries = 0;
 		for (;;) {
 			let words = "";
 			let passed = () => {};
@@ -2100,6 +2155,7 @@ export class HostedProvider implements ComputerProvider {
 				words += text;
 				if (words.split("\n").includes(READY_DONE)) passed();
 			};
+			tries += 1;
 			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard);
 			if (carried !== undefined) {
 				if (opened.ok) {
@@ -2115,7 +2171,12 @@ export class HostedProvider implements ComputerProvider {
 				said = this.#readyNotes(words);
 				carried = undefined;
 			}
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return { ...opened, said };
+			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
+				// A bridge tried after others is given what is left of helloMs: its timeout is said in the whole wait's
+				// words, never in the last try's remainder ("within 0.365 s" after 30 s).
+				if (!opened.ok && opened.error.code === "timeout" && tries > 1) return { ...this.#fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(this.#timeouts.helloMs)} (${tries} bridges tried)`), said };
+				return { ...opened, said };
+			}
 			await pause(LISTEN_RETRY_MS, signal);
 		}
 	}
@@ -3035,10 +3096,10 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
  * A connection that says its computer was deleted (the vendor's own API can delete it mid-run). Once its client answers
  * gone (the stream ended or failed), the machine is read once, and that one read answers every call in flight at that
  * moment and every later call. A machine the vendor no longer has, or reads gone with no why (going), makes each of them
- * not_found in these words; one still there, a failed one, or a read that failed, leaves the client's own answer, as does
- * a caller's abort or a close during the read. A call with no answer by its own timeout answers timeout at once, as the
+ * gone with reason provider_deleted. A machine still there, a failed machine, a failed read, or a caller's abort or
+ * close during the read leaves the client's own answer. A call with no answer by its own timeout answers timeout, as the
  * client says; the machine is read beside it, and a deleted one ends the connection, so every call still waiting on the
- * hung transport and every later call answers not_found. A connection its caller closed is never read back.
+ * hung transport and every later call answers the confirmed deletion. A connection its caller closed is never read back.
  */
 function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, requestMs: number, connection: ComputerConnection): ComputerConnection {
 	const { client } = connection;
@@ -3051,7 +3112,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 		// Gone with no why is being deleted; a failed machine (gone with its why) keeps the client's own answer.
 		if (got.ok && (got.value === undefined || (got.value.state === "gone" && got.value.why === undefined)) && deleted === undefined && !closing.signal.aborted) {
 			const how = got.value === undefined ? `${label} no longer has it` : `${label} reads it going`;
-			deleted = { code: "not_found", message: `the computer ${ref.name} (${ref.id}) was deleted: ${how}` };
+			deleted = { code: "gone", goneReason: "provider_deleted", message: `the computer ${ref.name} (${ref.id}) was deleted: ${how}` };
 			// Every call still waiting on the transport settles now, with these words, as later ones do.
 			void connection.close();
 		}

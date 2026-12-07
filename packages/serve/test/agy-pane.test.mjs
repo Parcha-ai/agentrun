@@ -49,6 +49,15 @@ const problem = (() => {
 })();
 const skip = problem && !required ? problem : false;
 
+/** The proxy's peer check enforced for test `t`, where it can be (Linux's /proc): whether it is. */
+function enforcePeers(t) {
+  if (process.platform !== "linux") return false;
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  return true;
+}
+
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -113,7 +122,7 @@ test("an agy pane: its CLI's words, its driver, its agent file and its flags", (
 
 /** A scripted Gemini API on loopback: each model request (a POST) kept; a turn (one that offers tools) runs the sandbox's bash for
  *  RUN-IT, then reads the file it made, then answers; any other request (agy's title, its tool rater) a short text. */
-async function fakeGemini(t, keys = []) {
+async function fakeGemini(t, keys = [], { bill } = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -136,7 +145,9 @@ async function fakeGemini(t, keys = []) {
     else if (responses.length === 0) part = { functionCall: { name: `${SANDBOX_TOOL}bash`, args: { command: "echo from-box > made.txt && cat made.txt && pwd", toolSummary: "Make a file" } } };
     else if (responses.length === 1) part = { functionCall: { name: `${SANDBOX_TOOL}read`, args: { path: "made.txt", toolSummary: "Read the file" } } };
     else part = { text: "ALL-DONE in the box" };
-    const answer = { candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, totalTokenCount: 110 } };
+    // `bill`: the prompt the answer says it billed, from the request's body as sent (else 100).
+    const prompt = bill ? bill(body) : 100;
+    const answer = { candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: prompt, candidatesTokenCount: 10, totalTokenCount: prompt + 10 } };
     if ((req.url ?? "").includes("alt=sse")) {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(`data: ${JSON.stringify(answer)}\r\n\r\n`);
@@ -288,12 +299,16 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   const base = scratch(t, "agy-pane");
   const home = join(base, "agy-home");
   const cwd = join(base, "pane-agy", "run-agy-pane");
-  const model = await fakeGemini(t);
+  // Each request billed at a quarter of its bytes, a stand-in for Gemini's count.
+  const model = await fakeGemini(t, [], { bill: (body) => Math.ceil(Buffer.byteLength(body, "utf8") / 4) });
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
   const handed = [];
   const booked = [];
   const lines = [];
+  // The proxy refuses the key from any process but the terminals' CLIs (pty-pane-peer.test.mjs): every request the
+  // pinned agy makes, its title's and its tool rater's among them, is still answered.
+  const enforced = enforcePeers(t);
   const session = await startAgyAttach({
     runId: "run-agy-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -359,6 +374,16 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   // Ctrl-] leaves; the CLI goes on.
   term.type("\x1d");
   assert.equal((await attached).left, "escape");
+  // agy sends each step as the last one with the step's call and result appended, all else unchanged: from the turn's
+  // second request on, its input is bounded by the last bill and the bytes it adds. Each request's line in the run's log
+  // says so in numbers, never under what it billed.
+  const boundLines = lines.filter((line) => line.includes("model proxy (agy-gemini): input bound"));
+  assert.ok(boundLines.length >= turns.length, lines.join("\n"));
+  for (const line of boundLines) assert.match(line, /^agy-attach run run-agy-pane model: model proxy \(agy-gemini\): input bound \{"request":\d+,"bound":\d+,"by":"(bytes|earlier)","billed":\d+(,"thoughtBytes":\d+,"signatureBytes":\d+)?\}$/);
+  const bounds = boundLines.map((line) => JSON.parse(line.slice(line.indexOf("{"))));
+  t.diagnostic(`input bounds: ${JSON.stringify(bounds)}`);
+  assert.ok(bounds.filter((b) => b.by === "earlier").length >= 2, `the turn's later steps by the last bill: ${JSON.stringify(bounds)}`);
+  for (const b of bounds) assert.ok(b.bound >= b.billed, `request ${b.request}: bound ${b.bound} under billed ${b.billed}`);
   assert.equal(session.host.terminals().length, 1);
   const argsOf = (pid) => readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
   const first = session.host.terminals()[0];
@@ -409,6 +434,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   await shownClean(back, "the conversation shown after the redeploy");
   assert.equal((await wake).left, "escape");
   assert.deepEqual(argsOf(woken.host.terminals()[0].pid).slice(-2), ["--conversation", id]);
+  if (enforced) assert.deepEqual(lines.filter((line) => /model_proxy\.peer/.test(line)), [], "the proxy refused none of agy's own requests");
 });
 
 /** Waits for a resumed conversation's answer (ALL-DONE) and the input box agy draws under it, leaves (Ctrl-]), then checks
@@ -505,7 +531,8 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   await until(() => term.written.includes(`BANG-${root}`), "the ! line's answer from the sandbox", 30_000).catch((error) => { throw fail(error); });
   // An @ path to the runner's file, and a turn that says hello.
   await type(`Hello. Read @${marker} and then say hello`);
-  await until(() => term.written.includes("Hello from the pane"), "the answer", 120_000).catch((error) => { throw fail(error); });
+  // As the screen shows it: agy may draw one line in pieces, its cursor moved between them, so the bytes need not hold it.
+  await until(async () => (await rendered(term.written)).includes("Hello from the pane"), "the answer", 120_000).catch((error) => { throw fail(error); });
 
   const sent = model.requests.map((r) => r.body).join("\n");
   assert.ok(model.requests.length > 0);

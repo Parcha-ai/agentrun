@@ -9,17 +9,15 @@
 // server's own (the transport's rule against DNS rebinding; on loopback the Host check comes first, in server.ts).
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { Readable, Writable } from "node:stream";
-import { answerOf, logged } from "./agents.js";
-import { captureFault, routeTag } from "./sentry.js";
 import { ApiError, invalid } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESSES } from "./harness.js";
+import { inProcess, type Route } from "./in-process.js";
 import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
-import { createdRunTask, declaresTasks, TASKS_EXTENSION } from "./mcp-tasks.js";
-import { COMPUTER_INSTRUCTIONS, type ComputerToolsDeps, computerTools } from "./mcp-computers.js";
-import { type Answered, ArgumentError, type Call, type Context, id, json, MAX_ANSWER, MAX_TEXT, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, without, WRITE } from "./mcp-tool.js";
+import { createdRunTask, declaresTasks, tasksExtension } from "./mcp-tasks.js";
+import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS } from "./mcp-computers.js";
+import { ArgumentError, type Context, id, json, keyHeader, keyInput, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, withKey, within, without, WRITE } from "./mcp-tool.js";
 
 export { MAX_TEXT };
 export const MCP_PATH = "/v2/mcp";
@@ -52,14 +50,12 @@ export type Extension = {
   methods: Record<string, { named?: string }>;
   answer: (method: string, params: Json, context: Context, client: Json) => Promise<{ result: Json } | Failure>;
 };
-const EXTENSIONS: readonly Extension[] = [TASKS_EXTENSION];
+/** The Tasks extension over the runs and the computer tools' commands in the background. */
+const EXTENSIONS: readonly Extension[] = [tasksExtension(new Map([["exec", EXEC_TASKS]]))];
 const extensionOf = (method: string): Extension | undefined => EXTENSIONS.find((extension) => Object.hasOwn(extension.methods, method));
 const MAX_BODY = 1 << 20;
 /** `runs_events`' page when the caller names no limit: small enough for a client's tool output. */
 const EVENTS_LIMIT = 100;
-
-/** A route of this server: server.ts's `route`, which throws ApiError for a refusal. */
-export type Route = (req: IncomingMessage, res: ServerResponse, url: URL, path: string) => Promise<void>;
 
 const AGENT_ID = { type: "string", description: "The agent's id." };
 const DEFINITION = {
@@ -86,11 +82,18 @@ function definitionOf(args: Json, skip: string[]): Json {
   return { ...(extra ?? {}), ...without(args, ["definition", ...skip]) };
 }
 
+/** What a call again under its idempotency_key does, for each tool whose route takes an Idempotency-Key. */
+const CREATE_AGAIN = "answers the agent the first call created and creates no second one";
+const START_AGAIN = "answers the run the first call started and starts no second one (idempotency_in_progress: that start is still at work, so call again in a few seconds)";
+const RESPOND_AGAIN = "answers the message the first call sent and sends no second one (idempotency_in_progress: that one is still being sent, so call again in a few seconds)";
+
 /** Each tool, by the /v2 routes it calls. Field names are the routes'. */
 export const TOOLS: Tool[] = [
   {
     name: "whoami", title: "Check the connection", annotations: READ,
     description: "Checks the connection and the token, and says what this server runs: its version, its address and console, the harnesses, tools, efforts, thinking levels and default model it has (GET /v2/capabilities). Call it first.",
+    // Capabilities waits for a change to Claude Code's login on this machine, and the model offers read after it.
+    late: () => "The server is reading its model offers, or a change to Claude Code's login on this machine: call whoami again in a few seconds.",
     inputSchema: { type: "object", properties: {} },
     outputSchema: output({
       type: "object",
@@ -132,14 +135,19 @@ export const TOOLS: Tool[] = [
         name: { type: "string", description: "The agent's name." },
         description: { type: "string", description: "Optional: one line on what it is for." },
         ...DEFINITION,
+        idempotency_key: keyInput(CREATE_AGAIN),
       },
     },
-    run: routed((args) => ({ method: "POST", path: "/agents", body: { definition: definitionOf(args, []) } })),
+    keyed: CREATE_AGAIN,
+    late: () => "Read agents_list to see whether it was created.",
+    run: routed((args) => ({ method: "POST", path: "/agents", body: { definition: definitionOf(args, ["idempotency_key"]) }, headers: keyHeader(args) })),
   },
   {
     name: "agents_revise", title: "Revise an agent", annotations: WRITE,
     description: "Makes the agent's next revision from its current definition with these fields changed, and any other field in definition (GET /v2/agents/{agent_id}, then PUT /v2/agents/{agent_id}/definition on that revision): fields you leave out stay; null clears model or thinking. definition.computer and definition.place are one setting: give either one alone to change it (the other is set from it), or give both only when they name the same thing. definition.max_cost_usd sets the agent's default spend cap of each run started without one; 0 clears it (null is refused), and a revise that leaves it out keeps it. Its next run runs the new revision. A revision saved in between is refused (precondition_failed), never overwritten. Its name and description stay as it was created.",
     inputSchema: { type: "object", required: ["agent_id"], properties: { agent_id: AGENT_ID, ...DEFINITION, note: { type: "string", description: "Optional: what this revision changes." } } },
+    // Its PUT takes no Idempotency-Key, and a revise again reads the revision this one may have saved: read first.
+    late: () => "Read the agent with agents_list: its current definition shows whether this revision was saved. Revise it again only if it was not, since a revise sent again on top of a saved one makes another revision.",
     run: async (args, context) => {
       const agent = text(args, "agent_id");
       const read = await context.call({ method: "GET", path: `/agents/${id(agent)}` });
@@ -172,12 +180,15 @@ export const TOOLS: Tool[] = [
         effort: { type: "string", enum: ["low", "medium", "high"], description: "Optional: how hard the model works on this run. Absent, the revision's own." },
         revision: { type: "string", description: "Optional: a revision id of this agent to run in place of the current one." },
         max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Optional: this run's spend cap in dollars, above 0. Absent, the agent's default (its definition's max_cost_usd), or none. A run that reaches it pauses at input_required, pending kind budget, until a person raises it." },
+        idempotency_key: keyInput(START_AGAIN),
       },
     },
+    keyed: START_AGAIN,
+    late: () => "Read the run with runs_get once you have its id, or find it among the agent's runs in the console (whoami's console_url).",
     // A caller that declares the Tasks extension gets the run started as a task (mcp-tasks.ts); a refusal is the tool's
     // error either way.
     run: async (args, context) => {
-      const answer = await context.call({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id"]) });
+      const answer = await context.call({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id", "idempotency_key"]), headers: keyHeader(args) });
       return answer.status < 300 && !answer.tooBig && declaresTasks(context.client) ? createdRunTask(json(answer)) : resultOf(answer);
     },
   },
@@ -234,57 +245,22 @@ export const TOOLS: Tool[] = [
   {
     name: "runs_respond", title: "Answer a run", annotations: { ...WRITE, openWorldHint: true },
     description: "Sends an agentic run a message (POST /v2/runs/{run_id}/messages): the answer to the question it asked (its status is input_required; runs_get's pending holds the question), or a follow-up once it completed or was stopped: a fresh turn with its history (a stopped turn is not replayed). mode in the answer says which. A cancelled run takes none: 409 not_continuable, start a new run. A run paused at its spend cap (pending kind budget) takes no message: 409 budget_reached; it waits for its cap to be raised, so tell the person (console_url), never answer it. Then poll runs_get again.",
-    inputSchema: { type: "object", required: ["run_id", "content"], properties: { run_id: RUN_ID, content: { type: "string", description: "The answer, or the message." } } },
-    run: routed((args) => ({ method: "POST", path: `/runs/${id(text(args, "run_id"))}/messages`, body: without(args, ["run_id"]) })),
+    inputSchema: { type: "object", required: ["run_id", "content"], properties: { run_id: RUN_ID, content: { type: "string", description: "The answer, or the message." }, idempotency_key: keyInput(RESPOND_AGAIN) } },
+    keyed: RESPOND_AGAIN,
+    late: (args) => `Read the run with runs_get ${JSON.stringify(String(args.run_id ?? ""))} (or its messages with runs_events) to see whether it took the message.`,
+    run: routed((args) => ({ method: "POST", path: `/runs/${id(text(args, "run_id"))}/messages`, body: without(args, ["run_id", "idempotency_key"]), headers: keyHeader(args) })),
   },
   {
     name: "runs_cancel", title: "Cancel a run", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     description: "Ends a run for good (POST /v2/runs/{run_id}/cancel): its status turns cancelled once its process has exited. It keeps what it did, and takes no more messages: a message to it is 409 not_continuable, so go on in a new run (runs_start).",
     inputSchema: { type: "object", required: ["run_id"], properties: { run_id: RUN_ID } },
+    late: (args) => `Read the run with runs_get ${JSON.stringify(String(args.run_id ?? ""))}: its status turns cancelled once its process has exited.`,
     run: routed((args) => ({ method: "POST", path: `/runs/${id(text(args, "run_id"))}/cancel` })),
   },
 ];
 
 const INSTRUCTIONS =
   "Tools over this AgentRun server's agents and runs. Call whoami first. To run an agent: agents_list (or agents_create, after asking the person), then runs_start, then runs_get every few seconds until its status is completed, failed or cancelled. input_required means it asked a question (runs_get's pending, kind question): answer it with runs_respond, or leave it for the person in the console (console_url). With pending kind budget the run is paused at its spend cap and waits for its cap to be raised: do not answer it (runs_respond is refused 409 budget_reached); tell the person, with its console_url. Read its steps with runs_events and what it wrote with runs_files.";
-
-/** A route's answer, captured: its status, headers and bytes up to `limit`. A route that writes past it is cut off
- *  there (`tooBig`): a file stream stops. */
-class Answer extends Writable {
-  status = 200;
-  headers: Record<string, string> = {};
-  headersSent = false;
-  private tooBig = false;
-  private size = 0;
-  private readonly chunks: Buffer[] = [];
-  readonly settled: Promise<void>;
-  constructor(private readonly limit: number) {
-    super();
-    this.settled = new Promise((done) => (this.once("finish", done), this.once("close", done)));
-    // The cut-off is this stream's own error: whoever pipes into it sees it, and nothing else is told.
-    this.on("error", () => undefined);
-  }
-  writeHead(status: number, headers: Record<string, string | number> = {}): this {
-    this.status = status;
-    this.headers = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
-    this.headersSent = true;
-    return this;
-  }
-  override _write(chunk: Buffer, _encoding: BufferEncoding, next: (error?: Error | null) => void): void {
-    const room = this.limit - this.size;
-    this.size += chunk.length;
-    if (chunk.length > room) {
-      this.chunks.push(chunk.subarray(0, Math.max(0, room)));
-      this.tooBig = true;
-      return next(new Error("over the answer limit"));
-    }
-    this.chunks.push(chunk);
-    next();
-  }
-  answered(): Answered {
-    return { status: this.status, headers: this.headers, bytes: Buffer.concat(this.chunks), tooBig: this.tooBig };
-  }
-}
 
 const rpcError = (id: unknown, code: number, message: string, data?: unknown) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data === undefined ? {} : { data }) } });
 /** A request refused before it is handled: the HTTP status, and the JSON-RPC error it carries. */
@@ -350,53 +326,27 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
 }
 
 /** The endpoint: `route` serves each tool, `authorized` checks an Authorization header against the server's tokens (and keeps which one opened `req`).
- *  `computers`: the computer tools' deps (mcp-computers.ts), given only on a server started with AGENTRUN_MCP_COMPUTERS=1;
- *  absent, the endpoint has no computer tool at all: tools/list names none and a call of one is a tool it does not have. */
-export function mcpEndpoint({ route, authorized, authFailed, version, computers }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; computers?: ComputerToolsDeps }) {
-  const tools = computers ? [...TOOLS, ...computerTools(computers)] : TOOLS;
-  const instructions = computers ? `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}` : INSTRUCTIONS;
+ *  The computer tools (mcp-computers.ts) are always listed (tools/list is the same for every caller and clients keep
+ *  it): they call the held computers' routes (computers-held.ts), which, with no provider ready, say why for each. */
+export function mcpEndpoint({ route, authorized, authFailed, version, timing: shortened }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; timing?: Partial<McpTiming> }) {
+  const tools = [...TOOLS, ...computerTools()];
+  const timing: McpTiming = { ...MCP_TIMING, ...shortened };
+  const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}`;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
     res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
     res.end(body === undefined ? undefined : JSON.stringify(body));
   }
   const refuse = (res: ServerResponse, id: unknown, { status, code, message, data }: Refusal) => reply(res, status, rpcError(id, code, message, data));
 
-  /** A route's answer to `call`, made with the caller's own Authorization, and its Host and scheme (so a link in the
-   *  answer is at the address the caller reached): a synthetic request into `route`, and a response that captures what
-   *  it writes. A refusal is the route's error envelope, as it would have gone out. */
-  async function dispatch(call: Call, caller: IncomingMessage, requestId: string, limit = MAX_ANSWER): Promise<Answered> {
-    const search = new URLSearchParams(Object.entries(call.query ?? {}).map(([k, v]) => [k, String(v)]));
-    const target = `/v2${call.path}${search.size ? `?${search}` : ""}`;
-    const body = call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
-    const from = Object.fromEntries((["authorization", "host", "x-forwarded-proto"] as const).flatMap((name) => (caller.headers[name] === undefined ? [] : [[name, String(caller.headers[name])]])));
-    const headers = { ...from, accept: "application/json", ...(call.body === undefined ? {} : { "content-type": "application/json" }), ...call.headers };
-    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers }) as unknown as IncomingMessage;
-    const res = new Answer(limit);
-    try {
-      await route(req, res as unknown as ServerResponse, new URL(target, "http://serve"), call.path);
-      if (!res.writableEnded && !res.destroyed) throw new Error(`${call.method} ${target} gave no answer`);
-      await res.settled;
-    } catch (error) {
-      // The same answer the HTTP route gives (answerOf): a store busy or past a write's deadline is home_busy, never 500.
-      const known = answerOf(error);
-      if (logged(error)) {
-        process.stderr.write(`agentrun-serve: mcp: ${(error as Error)?.stack ?? String(error)}\n`);
-        // A Sentry issue too, with SENTRY_DSN set (sentry.ts), when its answer is a 5xx, as the HTTP route's.
-        if (known.status >= 500) void captureFault(error, { where: "mcp", tags: { method: call.method, route: routeTag(target), request_id: requestId } });
-      }
-      return { status: known.status, headers: { "content-type": "application/json" }, bytes: Buffer.from(JSON.stringify(known.body(requestId))), tooBig: false };
-    }
-    return res.answered();
-  }
-
   const serverInfo = { name: "agentrun-serve", title: "AgentRun Server", version };
 
-  /** What a tool or an extension's method answering `req` works with. */
-  function contextOf(req: IncomingMessage, requestId: string, client: Json): Context {
+  /** What a tool or an extension's method answering `req` works with; `signal` is aborted once the call is answered
+   *  past the answer time. */
+  function contextOf(req: IncomingMessage, requestId: string, client: Json, signal?: AbortSignal): Context {
     const context: Context = {
-      call: (call, limit) => dispatch(call, req, requestId, limit),
+      call: inProcess(route, req, requestId, "mcp"),
       tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
-      client, origin: ownOrigin(req), version, requestId,
+      client, origin: ownOrigin(req), version, requestId, timing, ...(signal ? { signal } : {}),
     };
     return context;
   }
@@ -405,7 +355,15 @@ export function mcpEndpoint({ route, authorized, authFailed, version, computers 
    *  and has `server/discover` and the extensions' methods; `client`, its client capabilities. */
   async function handle(method: string, params: unknown, req: IncomingMessage, requestId: string, modern: boolean, client: Json): Promise<{ result: Json } | Failure> {
     const extension = modern ? extensionOf(method) : undefined;
-    if (extension) return extension.answer(method, isObject(params) ? params : {}, contextOf(req, requestId, client), client);
+    if (extension) {
+      // A task's read, update or cancel answers within the answer time too: past it, an error that says to ask again.
+      const late = new AbortController();
+      const named = isObject(params) && typeof params.taskId === "string" ? ` of task ${params.taskId}` : "";
+      return within(extension.answer(method, isObject(params) ? params : {}, contextOf(req, requestId, client, late.signal), client), timing.answerMs, () => {
+        late.abort();
+        return { error: { code: -32603, message: `${method}${named} did not answer within ${timing.answerMs / 1000} s; the task may still be working: call tasks/get again` } };
+      });
+    }
     switch (method) {
       case "initialize": {
         if (modern) break;
@@ -420,14 +378,19 @@ export function mcpEndpoint({ route, authorized, authFailed, version, computers 
         if (!modern) break;
         return { result: { supportedVersions: PROTOCOL_VERSIONS, capabilities: capabilities(true), instructions, ...CACHED } };
       case "tools/list":
-        return { result: { tools: tools.map(({ run: _run, ...tool }) => tool), ...(modern ? CACHED : {}) } };
+        // What a tool is made of beyond its description (run, keyed, late) is the endpoint's, never sent.
+        return { result: { tools: tools.map(({ run: _run, keyed: _keyed, late: _late, ...tool }) => tool), ...(modern ? CACHED : {}) } };
       case "tools/call": {
         if (!isObject(params) || typeof params.name !== "string") return { error: { code: -32602, message: "tools/call takes {name, arguments}" } };
         const tool = tools.find((t) => t.name === params.name);
         if (!tool) return { error: { code: -32602, message: `no tool ${params.name}: tools/list names them` } };
         try {
           if (params.arguments !== undefined && !isObject(params.arguments)) throw new ArgumentError("arguments", "wrong_type", "arguments is an object");
-          return { result: await tool.run((params.arguments as Json | undefined) ?? {}, contextOf(req, requestId, client)) };
+          const given = (params.arguments as Json | undefined) ?? {};
+          const args = tool.keyed === undefined ? given : withKey(given);
+          // Answered within the answer time, whatever the tool waits on: past it, in words saying how to read what it did.
+          const late = new AbortController();
+          return { result: await within(tool.run(args, contextOf(req, requestId, client, late.signal)), timing.answerMs, () => (late.abort(), lateResult(tool, args, timing.answerMs, requestId))) };
         } catch (error) {
           // An argument the tool cannot take is the tool's error, as the protocol asks, in the routes' own 422 shape.
           if (!(error instanceof ArgumentError)) throw error;

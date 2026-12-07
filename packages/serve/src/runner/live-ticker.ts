@@ -179,6 +179,8 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
         closing: () => loop.closing?.(),
         // A loop that knows its run's processes is endable for memory through this one too (Runner.endable).
         ...(loop.processes && loop.endFor ? { processes: () => loop.processes!(), endFor: (cause: string) => loop.endFor!(cause) } : {}),
+        // And read by the claim reserve as it starts (memory-pressure.ts claimReserve).
+        ...(loop.processRoot ? { processRoot: () => loop.processRoot!() } : {}),
       };
     },
     close: async () => {

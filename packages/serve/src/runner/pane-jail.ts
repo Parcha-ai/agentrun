@@ -20,6 +20,7 @@
 // the jail that is all: as the runner's user, the CLI can still read the runner's keys (its /proc environ, its files).
 import { spawn, type ChildProcess } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { dirname, sep } from "node:path";
 
 /** Where the image puts the jail (packages/serve/docker/Dockerfile): root's, no capabilities. */
@@ -29,8 +30,8 @@ export const PANE_JAIL = "/usr/local/bin/agentrun-jail";
 export const JAIL_REFUSED = 126;
 
 /** How a pane's CLI is confined on this runner: the jail's tier (A, a uid of its own; B, Landlock's signal scope; or
- *  both), or none, with why. */
-export type PaneIsolation = { readonly tier: "A" | "B" | "A+B" } | { readonly tier: "none"; readonly why: string };
+ *  both), with that uid under A as the jail named it, or none, with why. */
+export type PaneIsolation = { readonly tier: "A" | "B" | "A+B"; readonly uid?: number } | { readonly tier: "none"; readonly why: string };
 
 /** The line a runner logs for a pane's isolation. */
 export const paneIsolationLine = (isolation: PaneIsolation): string => `pane_isolation: ${isolation.tier}${isolation.tier === "none" ? ` (${isolation.why})` : ""}`;
@@ -141,8 +142,11 @@ export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | 
       if (refused) return HOST_CANT.some((fact) => fact.test(refused)) ? resolve({ tier: "none", why: refused }) : failed(refused);
       // The jail says its tier at its gate, before the probe runs: a tier counts only from a probe that then ended well.
       if (code !== 0 || signal !== null) return failed(`its probe ended with ${code !== null ? `exit ${code}` : signal}: ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}`);
-      const tier = said.split("\n").filter((line) => line.startsWith("agentrun-jail:")).map((line) => /\btier (A\+B|A|B)\b/.exec(line)?.[1]).find(Boolean);
-      if (tier) resolve({ tier: tier as "A" | "B" | "A+B" });
+      const gate = said.split("\n").filter((line) => line.startsWith("agentrun-jail:")).find((line) => /\btier (A\+B|A|B)\b/.test(line));
+      const tier = gate && /\btier (A\+B|A|B)\b/.exec(gate)![1];
+      // Under tier A the gate names the uid (pane.go signalGate: "a uid of its own (1003, …)"): the CLI's, the jail's.
+      const uid = tier?.startsWith("A") ? Number(/\ba uid of its own \((\d+)\b/.exec(gate!)?.[1] ?? Number.NaN) : Number.NaN;
+      if (tier) resolve({ tier: tier as "A" | "B" | "A+B", ...(Number.isSafeInteger(uid) ? { uid } : {}) });
       else failed(`it named no tier (${code ?? signal}): ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}`);
     });
   });
@@ -153,4 +157,50 @@ export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | 
 export function spawnPane(cli: PaneJailed, isolation: PaneIsolation, jail = PANE_JAIL): ChildProcess {
   if (isolation.tier !== "none") return spawnPaneJailed(cli, jail);
   return spawn(cli.program, [...cli.args], { cwd: cli.cwd, env: { ...cli.env }, stdio: ["pipe", "pipe", "pipe"] });
+}
+
+/** How long jailedProcessOf looks for the jail's CLI before it gives up. */
+const CHILD_WAIT_MS = 15_000;
+
+/** The parent pid of `pid`, from /proc/<pid>/stat, or undefined once it is gone. The command name (field 2) may hold
+ *  spaces and parentheses, so the fields are read after its last `)`. */
+async function parentOf(pid: number): Promise<{ ppid: number; start: number } | undefined> {
+  try {
+    const after = (await readFile(`/proc/${pid}/stat`, "utf8")).split(") ").at(-1)!.split(" ");
+    return { ppid: Number(after[1]), start: Number(after[19]) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The children of `pid` now: from each of its threads' children lists (a Go program forks from any thread), else, where
+ *  the kernel keeps none, from every process's parent. */
+async function childrenOf(pid: number): Promise<number[]> {
+  try {
+    const threads = await readdir(`/proc/${pid}/task`);
+    const lists = await Promise.all(threads.map((tid) => readFile(`/proc/${pid}/task/${tid}/children`, "utf8")));
+    return lists.flatMap((list) => list.split(" ").filter(Boolean).map(Number));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return [];
+    const all = (await readdir("/proc").catch(() => [] as string[])).filter((name) => /^\d+$/.test(name)).map(Number);
+    const parents = await Promise.all(all.map(async (each) => [each, (await parentOf(each))?.ppid] as const));
+    return parents.filter(([, ppid]) => ppid === pid).map(([each]) => each);
+  }
+}
+
+/** The CLI a pane's jail (`jail`, its pid) started: its first child, the one the jail forks and then runs the CLI in
+ *  (pane.go startPaneChild: the same pid from the fork on). Looked for until it shows, the jail ends, or CHILD_WAIT_MS
+ *  pass (undefined then). The earliest started child, since any later one is a process the CLI left behind that the
+ *  jail took in (it reaps the pane's orphans). */
+export async function jailedProcessOf(jail: number, waitMs = CHILD_WAIT_MS): Promise<number | undefined> {
+  const end = Date.now() + waitMs;
+  for (let pause = 2; ; pause = Math.min(pause * 2, 50)) {
+    const children = await childrenOf(jail);
+    if (children.length > 0) {
+      const started = await Promise.all(children.map(async (pid) => [pid, (await parentOf(pid))?.start ?? Number.POSITIVE_INFINITY] as const));
+      return started.reduce((first, each) => (each[1] < first[1] ? each : first))[0];
+    }
+    if ((await parentOf(jail)) === undefined || Date.now() >= end) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, pause));
+  }
 }

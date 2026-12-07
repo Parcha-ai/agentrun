@@ -48,7 +48,7 @@ if (process.env.AGENTRUN_SECRETS_FD !== undefined) {
   }
   secrets = bytes.toString("hex");
 }
-log("up " + JSON.stringify({ pid: process.pid, ppid: process.ppid, args, secrets }));
+log("up " + JSON.stringify({ pid: process.pid, ppid: process.ppid, args, v8: process.execArgv, secrets }));
 process.stdout.write(role + " says on stdout\n");
 process.stderr.write(role + " says on stderr\n");
 let server;
@@ -168,6 +168,8 @@ test("server-and-runner starts the server with --no-runner, then a runner on its
     ["runner", "--data", "/data", "--drain-timeout", "6s", "--loops", "3", "--faux", "/walk/faux.mjs", "--faux-browser", "/walk/browser.mjs", "--harness-module", "/walk/one harness.mjs", "--harness-module", "/walk/two.mjs"],
     "the runner takes the server's data, drain, run limit, faux, fake browser and each harness module, in order",
   );
+  assert.deepEqual(runner.v8, ["--max-semi-space-size=4"], "the runner's node caps its young generation, on its command line");
+  assert.deepEqual(server.v8, [], "the server's node keeps V8's own");
   assert.equal(server.secrets, secrets.toString("hex"), "the server got the launcher's secrets, byte for byte");
   assert.equal(runner.secrets, runnerSecrets.toString("hex"), "the runner got the same bytes less the server's own three, over a pipe of its own");
   assert.notEqual(server.pid, runner.pid);
@@ -239,6 +241,7 @@ test("any other command is that one process, run as given, the launcher's pipe h
     assert.equal(ups.length, 1, `one process for ${args.join(" ")}`);
     assert.equal(ups[0].detail.pid, run.child.pid, "the script's own process, by exec");
     assert.deepEqual(ups[0].detail.args, args[0] === "server-and-runner" ? args.slice(1) : args);
+    assert.deepEqual(ups[0].detail.v8, args[0] === "runner" ? ["--max-semi-space-size=4"] : [], "a runner alone caps its young generation too");
     assert.equal(ups[0].detail.secrets, secrets.toString("hex"));
   }
 });

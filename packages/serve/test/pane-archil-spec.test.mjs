@@ -23,6 +23,8 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
+/** A redactor that holds no value: the Workspace writes each file as it is given. */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const RUN = "01a1d0b9-3e8b-7352-9497-a407e2909f53";
 const AGENT = "coder";
@@ -62,7 +64,7 @@ test("a pane's own Mode 2 Workspace, its agent's workspace, passes the E2B provi
   const sdk = recorder();
   const disk = new FakeArchilDisk();
   const lines = [];
-  const opened = await openRunWorkspace({ mode: 2, folder: "agent", agentId: AGENT, runId: RUN, archil: { disk, region: "aws-us-east-1", token: async () => TOKEN }, log: (line) => lines.push(line) });
+  const opened = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, folder: "agent", agentId: AGENT, runId: RUN, archil: { disk, region: "aws-us-east-1", token: async () => TOKEN }, log: (line) => lines.push(line) });
   t.after(() => opened.end());
   const workspace = opened.workspace;
   const mount = await workspace.mountSpec();

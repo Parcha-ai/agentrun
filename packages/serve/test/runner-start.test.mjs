@@ -2,7 +2,7 @@
 // same bin and Node as the server, its secrets over the launcher's pipe. Each case spawns the launcher as a real child
 // (no test runner context in its environment) and drives it by its own lines, never a sleep:
 //   - one ready line once it can claim: `Runner <name> ready: store sqlite schema v<N>, <N> loops`, then its memory
-//     budget on a line of its own: `Runner <name> memory: <N> MiB for runs, each weighed by its harness`; before them,
+//     budget on a line of its own: `Runner <name> memory: <N> MiB for runs, each weighed by its harness; memory.oom.group <0|1|unknown>`; before them,
 //     what its cgroup allows (an `event=runner_cgroup` line, runner/cgroup-report.ts);
 //   - exit 2 on bad arguments (runnerArgs' words), 3 on a store the server has not set up or has yet to upgrade, 0 on
 //     SIGTERM after closing;
@@ -43,6 +43,7 @@ const main = await import("../dist/runner/main.js");
 const { SCHEMA_VERSION } = await import("../dist/store/schema.js");
 const { hostMemory, runsMemoryMib } = await import("../dist/host.js");
 const { cgroupFields, cgroupReport } = await import("../dist/runner/cgroup-report.js");
+const { oomGroup } = await import("../dist/runner/memory-pressure.js");
 
 const LAUNCHER = fileURLToPath(new URL("../launcher/agentrun-serve", import.meta.url));
 const MODEL = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
@@ -255,7 +256,10 @@ test("on the server's store the runner says what its cgroup allows, that it is r
   // What its runs may hold: this host's memory (its container's limit, where it has one; the child shares this process's
   // cgroup) less the server's own, as memory-claim.ts budgets it. The line after the ready line, never in it.
   const memory = await child.line(/^Runner runner-solo memory: /);
-  assert.equal(memory, `Runner runner-solo memory: ${runsMemoryMib(hostMemory())} MiB for runs, each weighed by its harness`);
+  // And whether its container's OOM kill takes every process in it at once (memory.oom.group): the child's cgroup is this
+  // process's.
+  const group = oomGroup();
+  assert.equal(memory, `Runner runner-solo memory: ${runsMemoryMib(hostMemory())} MiB for runs, each weighed by its harness; memory.oom.group ${group === undefined ? "unknown" : group ? 1 : 0}`);
   assert.equal(child.out.indexOf(memory), child.out.findIndex((line) => READY.test(line)) + 1, "right after the ready line");
   // What its cgroup allows, said once before the ready line: the child shares this process's cgroup, so the same facts.
   const said = child.out.filter((line) => / event=runner_cgroup /.test(line));

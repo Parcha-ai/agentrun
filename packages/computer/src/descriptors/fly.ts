@@ -27,7 +27,10 @@ export const FLY = defineProvider({
 	network: ["none", "open", "allow"],
 	// A linux computer, or a desktop: the box image's X server and xfwm4, started through computerd over the socket the
 	// machine dialed. A desktop's size is the sandbox's, the adapter's default of 2 shared CPUs and 4 GiB (fly.ts).
-	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
+	capabilities: [
+		{ ...SANDBOX, isolation: "microvm" },
+		{ ...LINUX_DESKTOP, isolation: "microvm", options: { kind: "desktop" } },
+	],
 	// No default image: every computer starts from the box image its prepareImage() answers.
 	prepareImage: true,
 	load: () => import("../fly.js"),

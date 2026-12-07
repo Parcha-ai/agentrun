@@ -32,8 +32,9 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
-import type { CapCut } from "@parcha/agentrun-kernel";
+import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
+import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
@@ -816,6 +817,16 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
     // (Gemini documents none of its own).
     serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
+    // A step after one Gemini billed, carried whole (its system instruction, tools and earlier contents unchanged): its
+    // input bound is that bill and the bytes it adds (geminiInputAfter), where its own bytes bound every earlier step
+    // again. Gemini through a gateway counts nothing, and no local count reads its tokenizer.
+    inputAfter: geminiInputAfter,
+    // agy's turn, its title and its tool rater go on one model, interleaved, each with its own system instruction and
+    // tools: each step reads the last bill of its own conversation.
+    conversationOf: geminiConversation,
+    // Beside a bound read from the last bill, on its log line: the thought text and signature bytes it counts, which
+    // Gemini may not bill as a prompt (a later, tighter bound is decided on those lines).
+    inputAfterParts: geminiAfterParts,
     outputAsked,
     outputLeast: geminiOutputLeast,
     outputShare: AGY_OUTPUT_SHARE,
@@ -833,7 +844,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     cut,
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
     ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
-    ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords) } : {}),
+    ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords), againOf: againAfterRefusal(options.capWords) } : {}),
     ...(options.capCutWords ? { capCutAnswer: capCutAnswer(options.capCutWords) } : {}),
   };
 }
@@ -855,12 +866,70 @@ function endedClean(answer: unknown, words: (outputTokens: number | undefined) =
   return { ...answer, candidates: [{ ...candidate, content: { ...content, parts: [...parts, { text }] }, finishReason: "STOP" }, ...answer.candidates.slice(1)] };
 }
 
+/** The person's last prompt in a Gemini body: its last user content that carries text and no tool's result. What agy
+ *  sends again when its person asks again after the cap stopped a step. */
+function promptOf(body: Record<string, unknown> | undefined): unknown {
+  const contents = Array.isArray(body?.contents) ? body.contents : [];
+  for (let k = contents.length - 1; k >= 0; k--) {
+    const content = contents[k];
+    if (!isPlain(content) || content.role !== "user" || !Array.isArray(content.parts)) continue;
+    if (content.parts.some((part) => isPlain(part) && typeof part.text === "string") && !content.parts.some((part) => isPlain(part) && part.functionResponse !== undefined)) return content;
+  }
+  return undefined;
+}
+
+/** The bytes of `value` as JSON: what geminiInputAfter counts a content it adds at, a token a byte. */
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/** What agy's next request adds after the cap refused a turn's request for room (ProviderPolicy.againOf), as the pinned
+ *  build asks again: the refusal's words (capRefusalAnswer) as the model's turn, then its person's prompt again, each at
+ *  its bytes with the local count's margin. The words are the most `words` says: the proxy gives it at most 300
+ *  characters of the cap's words, here each the widest a character is in UTF-8 but for an escape, and figures of
+ *  $99,999.99. Undefined for a body with no prompt. */
+const againAfterRefusal = (words: (refusal: CapRefusalSaid) => string | undefined) => {
+  let most: number | undefined;
+  return (body: Record<string, unknown>): number | undefined => {
+    const prompt = promptOf(body);
+    if (prompt === undefined) return undefined;
+    if (most === undefined) {
+      const said = words({ message: "\u2026".repeat(300), figures: { spentUsd: 99_999.99, needsUsd: 99_999.99, leastCapUsd: 99_999.99 } });
+      most = said === undefined ? 0 : jsonBytes({ role: "model", parts: [{ text: said }] });
+    }
+    return most + jsonBytes(prompt) + LOCAL_COUNT_MARGIN.perItem * 2;
+  };
+};
+
+/** The cap's cut `cut` of a step agy asks again: agy keeps the cut answer whole in its history (`parts`, every part it
+ *  streamed: its thought text, its words, its thought signatures; never the cap's words), and its person sends the prompt
+ *  again (the last of `body`'s). The figure counts both at their bytes with the local count's margin (capCutAgain). */
+const cutAsked = (cut: CapCut & { again?: CapCutAgain }, parts: readonly unknown[], body: Record<string, unknown> | undefined): CapCut => {
+  const prompt = promptOf(body);
+  return capCutAgain(cut, jsonBytes({ role: "model", parts }) + (prompt === undefined ? 0 : jsonBytes(prompt)) + LOCAL_COUNT_MARGIN.perItem * 2);
+};
+
+/** Each part of the first candidate of a Gemini answer (one streamed event, or the whole answer). */
+const partsOf = (answer: unknown): unknown[] => {
+  if (!isPlain(answer) || !Array.isArray(answer.candidates) || !isPlain(answer.candidates[0])) return [];
+  const content = answer.candidates[0].content;
+  return isPlain(content) && Array.isArray(content.parts) ? content.parts : [];
+};
+
 /** A turn's answer the run's cap cut (ProviderPolicy.capCutAnswer), ended clean in `words` of the cut: on the streamed
  *  path each whole event is read, and the one whose candidate stopped at MAX_TOKENS is written ended; every other byte
  *  goes as it came. */
-const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => string) => (response: Response, cut: CapCut, request: { path: string }): Response => {
+const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => string) => (response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown>; cutSaid?: (said: CapCutSaid) => void }): Response => {
   if (!response.ok || !response.body) return response;
-  const say = (outputTokens: number | undefined) => words(cut, outputTokens);
+  /** Every part the answer streamed, read event by event: what agy keeps of it. */
+  const streamed: unknown[] = [];
+  const say = (outputTokens: number | undefined) => {
+    const asked = cutAsked(cut, streamed, request.body);
+    try {
+      request.cutSaid?.({ ...(outputTokens === undefined ? {} : { outputTokens }), capUsd: asked.capUsd, raiseToUsd: asked.raiseToUsd });
+    } catch {
+      /* only the log line: the answer ends in its words */
+    }
+    return words(asked, outputTokens);
+  };
   const headers = response.headers;
   if (!request.path.endsWith(":streamGenerateContent")) {
     const body = response.text().then((text) => {
@@ -870,6 +939,7 @@ const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => 
       } catch {
         return text;
       }
+      streamed.push(...partsOf(answer));
       const ended = endedClean(answer, say);
       return ended ? JSON.stringify(ended) : text;
     });
@@ -882,13 +952,15 @@ const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => 
   const eventOut = (event: string): string => {
     const lines = event.split(/\r?\n/);
     const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, ""));
-    if (data.length !== 1 || !data[0]!.includes("MAX_TOKENS")) return event;
+    if (data.length !== 1) return event;
     let answer: unknown;
     try {
       answer = JSON.parse(data[0]!);
     } catch {
       return event;
     }
+    streamed.push(...partsOf(answer));
+    if (!data[0]!.includes("MAX_TOKENS")) return event;
     const ended = endedClean(answer, say);
     return ended ? `data: ${JSON.stringify(ended)}${event.slice(event.search(/\r?\n\r?\n$/))}` : event;
   };

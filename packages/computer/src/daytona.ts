@@ -7,7 +7,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { daytonaBake } from "./daytona-bake.js";
 import { connectOf, kindRefusal, mountsOf } from "./descriptor.js";
-import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuSnapshot } from "./descriptors/daytona.js";
+import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuImages, daytonaGpuSnapshot } from "./descriptors/daytona.js";
 import { COMPUTER_LABEL } from "./drift.js";
 import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-exec.js";
@@ -270,7 +270,7 @@ async function sandboxOf(api: Rest, idOrName: string, signal?: AbortSignal): Pro
 	return typeof sb?.id === "string" ? ok(sb) : vendorFail("daytona", `GET /sandbox/${idOrName}: no sandbox in the answer`);
 }
 
-/** Daytona's sandboxes as a MachineHost (../host.ts). */
+/** Daytona's sandboxes as a MachineHost (./host.ts). */
 class DaytonaHost implements MachineHost {
 	/**
 	 * Daytona's descriptor, the registry's, as the constructor gives it with the mounts of the keys this provider was made
@@ -380,8 +380,9 @@ class DaytonaHost implements MachineHost {
 		if (given.gpu !== undefined && this.facts.connect === "dial") return [...refusals, { field: "gpu", message: DIAL_NO_GPU }];
 		if (image === DAYTONA_DEFAULT_SNAPSHOT && this.facts.connect === "dial") refusals.push({ field: "image", message: DIAL_NO_DEFAULT });
 		const gpuSnapshot = this.#gpu.snapshot;
-		const offered = { gpu: { ...DAYTONA_GPU, types: [this.#gpu.type], max: this.#gpu.count } };
-		if (given.gpu !== undefined && checkGpu(given.gpu, offered, given.mount).length === 0 && typeof image === "string" && image !== DAYTONA_DEFAULT_SNAPSHOT && image !== gpuSnapshot) {
+		// The images a GPU computer starts from: the ones the descriptor declares for it (daytonaGpuImages), the router's too.
+		const offered = { gpu: { ...DAYTONA_GPU, types: [this.#gpu.type], max: this.#gpu.count, images: daytonaGpuImages(gpuSnapshot) } };
+		if (given.gpu !== undefined && checkGpu(given.gpu, offered, given.mount).length === 0 && typeof image === "string" && !offered.gpu.images.includes(image)) {
 			refusals.push({
 				field: "image",
 				message: `a Daytona GPU computer here is made from the GPU snapshot ${gpuSnapshot} alone, not ${JSON.stringify(image)}: give "${gpuSnapshot}" or "${DAYTONA_DEFAULT_SNAPSHOT}"; no other snapshot is proven to give a GPU computer`,

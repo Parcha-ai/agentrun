@@ -1,6 +1,6 @@
 // The store's connection on Postgres (sqlite/connection.ts StoreConnection): a pool of node-postgres clients, every one in
-// the store's schema (search_path), its lock waits bounded (lock_timeout) and its commits durable (synchronous_commit on).
-// Statements are the shared code's, with `?` parameters, numbered here. Postgres has many writers, so unlike SQLite's one
+// the store's schema (search_path), its lock waits bounded (lock_timeout) and its commits durable (synchronous_commit on),
+// but a journal's lazy commit (TransactionOptions.lazy: synchronous_commit off, durable at the next flush). Statements are the shared code's, with `?` parameters, numbered here. Postgres has many writers, so unlike SQLite's one
 // queue, calls run side by side; what must not interleave locks (postgres/dialect.ts), and a fenced statement that changes
 // no row rolls its transaction back with the typed error, as SQLite's worker does. A server's connection also holds the
 // store's owner lock (one server per schema): a session advisory lock on a client of its own, held until close. Beside its
@@ -110,6 +110,8 @@ const IDLE_IN_TRANSACTION_SLACK_MS = 5_000;
 /** TCP keepalives, on both ends: a peer that vanished without a word is found dead in about 25 s (10 s idle, then 3 probes
  *  5 s apart on the database's end; the OS default waits 2 h). */
 const KEEPALIVE_IDLE_S = 10;
+/** How long a lost LISTEN connection for queued runs (PgConnection.listenQueued) waits before it is opened again (ms). */
+const LISTEN_RETRY_MS = 2_000;
 
 /** A statement the database never answered within its bound: its connection taken as silent and let go. For a COMMIT,
  *  whether it landed is unknown. */
@@ -465,6 +467,13 @@ export class PgConnection implements StoreConnection {
   /** The bound on a wait for a busy pool's connection to come free (PgConnectionOptions.poolWaitMs), and the pool's size. */
   readonly #poolWait: { readonly ms: number; readonly size: number };
   #closed = false;
+  /** The database's URL, for the connection that listens for queued runs (listenQueued); set by open. */
+  #url: string | undefined;
+  /** Whom a queued run's NOTIFY wakes (listenQueued), and the connection that listens while any does. */
+  readonly #queuedListeners = new Set<(runId: string) => void>();
+  #listener: pg.Client | undefined;
+  /** Set while a listening connection is being opened, or waited for after its loss (LISTEN_RETRY_MS). */
+  #listening = false;
   /** Set while the owner lock is not held (its connection ended or failed, and it is being taken back), and for good once
    *  another server has the schema: every call is refused with it meanwhile. */
   #ownerLost: StoreOwned | undefined;
@@ -607,7 +616,12 @@ export class PgConnection implements StoreConnection {
         await sleep(OWNER_POLL_MS);
       }
     }
-    const pool = new StorePool(config, poolWait);
+    // Its clients in node-postgres's pipeline mode: a statement is written to the socket at once, behind any still
+    // unanswered, each with its own Sync, and answered in order. A caller that awaits each statement waits as it always
+    // did; one that sends several before awaiting (a journal commit's checks, a transaction's writes and its COMMIT:
+    // transaction) waits for one round trip for all of them, not one each: on a database a network hop away that is most
+    // of a step's time.
+    const pool = new StorePool({ ...config, pipeline: true }, poolWait);
     // The lease connection: one more, for renewing claims only (TransactionOptions.lease), so a renew never waits for a
     // client behind the pool's other work, whatever the runner's loops hold.
     // Its connection named for its schema, as the owner lock's is. A lease connection whose backend dies while idle is
@@ -626,7 +640,91 @@ export class PgConnection implements StoreConnection {
       each.on("error", () => undefined);
       each.on("connect", (fresh) => fresh.on("error", () => undefined));
     }
-    return new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, readyPool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck } : undefined);
+    const made = new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, readyPool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck } : undefined);
+    made.#url = url;
+    return made;
+  }
+
+  /** The channel a run queued in this schema is told on (NOTIFY): its run id as the payload, a hint to claim now and never
+   *  a source of truth (a runner's poll finds the run without it). One per schema, within Postgres's 63-byte names. */
+  get #queuedChannel(): string {
+    return `agentrun_queued_${this.schema}`.slice(0, 63);
+  }
+
+  /** Tells every runner listening on this schema (listenQueued), in any process, that run `runId` was just committed
+   *  queued. After the commit, on its own: a NOTIFY that fails is never the write's failure. */
+  notifyQueued(runId: string): void {
+    if (this.#closed || this.#ownerLost) return;
+    void this.#single({ sql: "SELECT pg_notify(?, ?)", params: [this.#queuedChannel, runId] }).catch(() => undefined);
+  }
+
+  /** Calls `listener` with each run id queued in this schema by any process (notifyQueued), over one connection of its
+   *  own held while any listener is: LISTEN. A lost connection is opened again after LISTEN_RETRY_MS; what is queued
+   *  meanwhile the runner's poll finds. Answers the unsubscribe. */
+  listenQueued(listener: (runId: string) => void): () => void {
+    this.#queuedListeners.add(listener);
+    void this.#listen();
+    return () => {
+      this.#queuedListeners.delete(listener);
+      if (this.#queuedListeners.size === 0) this.#unlisten();
+    };
+  }
+
+  async #listen(): Promise<void> {
+    if (this.#listener || this.#listening || this.#closed || this.#url === undefined || this.#queuedListeners.size === 0) return;
+    this.#listening = true;
+    const client = new (storeClient(this.#connectMs))({ connectionString: this.#url, types, application_name: `agentrun-store-listen:${this.schema}`, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 });
+    let ended = false;
+    const lost = () => {
+      ended = true;
+      if (this.#listener !== client) return;
+      this.#listener = undefined;
+      void client.end().catch(() => undefined);
+      this.#retryListen();
+    };
+    client.on("error", lost);
+    client.on("end", lost);
+    client.on("notification", (message) => {
+      if (message.channel !== this.#queuedChannel) return;
+      for (const listener of [...this.#queuedListeners]) {
+        try {
+          listener(message.payload ?? "");
+        } catch {
+          // A listener's failure is its own.
+        }
+      }
+    });
+    try {
+      await client.connect();
+      await answered(client.query(`LISTEN "${this.#queuedChannel}"`), OWNER_ASK_MS, "the LISTEN for queued runs");
+    } catch {
+      await destroyed(client);
+      this.#listening = false;
+      return this.#retryListen();
+    }
+    this.#listening = false;
+    if (this.#closed || this.#queuedListeners.size === 0) return void (await client.end().catch(() => undefined));
+    // Lost between the LISTEN's answer and here: nothing holds it yet, so the retry is this one's to start.
+    if (ended) {
+      await destroyed(client);
+      return this.#retryListen();
+    }
+    this.#listener = client;
+  }
+
+  #retryListen(): void {
+    if (this.#closed || this.#queuedListeners.size === 0 || this.#listening) return;
+    this.#listening = true;
+    setTimeout(() => {
+      this.#listening = false;
+      void this.#listen();
+    }, LISTEN_RETRY_MS).unref();
+  }
+
+  #unlisten(): void {
+    const client = this.#listener;
+    this.#listener = undefined;
+    void client?.end().catch(() => undefined);
   }
 
   /** `work`, counted in flight, refused after close. A connection it never got in time is StoreDeadline, naming the
@@ -682,6 +780,11 @@ export class PgConnection implements StoreConnection {
   }
 
   write(statements: readonly Statement[], { full = false }: { full?: boolean } = {}): Promise<StatementResult[]> {
+    // Statements whose answers decide nothing (no `expect`) are sent together with the COMMIT behind them (Tx.later): one
+    // round trip once BEGIN has answered, not one each. One with an `expect` is stepped, each answered before the next.
+    if (statements.every((statement) => statement.expect === undefined)) {
+      return this.transaction(async (tx) => statements.map((statement) => tx.later!(statement)), { full }).then((results) => Promise.all(results));
+    }
     return this.transaction(async (tx) => {
       const results: StatementResult[] = [];
       for (const statement of statements) results.push(await tx.step(statement));
@@ -692,9 +795,11 @@ export class PgConnection implements StoreConnection {
   /** A transaction on one client of the pool: READ COMMITTED for a write (its locks are explicit, dialect.ts); REPEATABLE
    *  READ READ ONLY for a read, one snapshot. Its statements are bounded by its deadline (statement_timeout), and a callback
    *  still running at the deadline is answered StoreDeadline while the rollback follows its statement in flight. Every
-   *  commit is durable (synchronous_commit on), so `full` asks nothing more. */
+   *  commit is durable (synchronous_commit on), so `full` asks nothing more; but a `lazy` one (TransactionOptions.lazy)
+   *  sets synchronous_commit off for itself alone, in the BEGIN's own round trip, and its COMMIT waits for no fsync. */
   transaction<T>(callback: (transaction: Tx) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
     const { read = false, lease = false } = options;
+    const lazy = options.lazy === true && !read && options.full !== true;
     // fromCall: the deadline runs from the call, so the wait for a client counts against it (the client got past it is
     // let go unused, nothing begun); else from the begin. A lease's renew runs on the store's own lease connection, never
     // behind the pool's other work, and all of it within LEASE_DEADLINE_MS of its call (TransactionOptions.lease).
@@ -756,23 +861,70 @@ export class PgConnection implements StoreConnection {
         }
         return this.#columnsOf(index, client);
       };
+      // BEGIN, sent and not awaited (below): `begun` settles with its answer. Until then only a statement that starts with
+      // SELECT is sent behind it (pipelined, the same round trip): were BEGIN ever to fail, such a statement would run on its
+      // own and write nothing, and its answer is held until BEGIN's, so the callback meets BEGIN's error first. Any other
+      // statement waits for BEGIN's answer before it is sent, so no write ever runs outside the transaction.
+      // Statements keep the order they are asked in: once one waits for BEGIN's answer, every one asked after it waits too.
+      let begun: Promise<void> = Promise.resolve();
+      let beginAnswered = false;
+      // BEGIN's own failure, in the store's words (typed), as it was when BEGIN was awaited on its own: never read as the
+      // session's end (lost) when a statement behind it meets it.
+      let beginError: Error | undefined;
+      let holding = false;
+      // SELECTs that act (pg_advisory_xact_lock, set_config, any function with side effects) also match /^SELECT/; never
+      // pipeline such a statement ahead of BEGIN: if BEGIN failed it would run in autocommit. The journal commit's own
+      // (its row's FOR KEY SHARE / FOR UPDATE, lockKey's pg_advisory_xact_lock) are the one exception, on purpose: a
+      // transaction-scoped lock taken in autocommit is let go as that statement ends, and no write is sent before BEGIN
+      // has answered. A session-scoped effect (pg_advisory_lock, set_config(..., false)) must wait for BEGIN.
+      const reads = (sql: string) => /^\s*SELECT\b/i.test(sql);
+      // The statements sent with Tx.later, not yet answered: the COMMIT goes behind them, and the transaction resolves once
+      // they and it have answered.
+      const laters = new Set<Promise<StatementResult>>();
+      // Each statement's run ends after the one sent before it (`settledBefore`): a statement sent behind one that failed
+      // (pipelined) is judged once that failure is known, so it answers the first failure, never the aborted block's.
+      let settledBefore: Promise<void> = Promise.resolve();
       const run = async (statement: Statement) => {
         check();
         // A statement that failed has aborted the transaction (or rolled it back): no later statement of it runs.
         if (broken) throw broken;
+        const before = settledBefore;
+        let settle = () => {};
+        settledBefore = new Promise<void>((resolve) => (settle = resolve));
         try {
-          return await step(client, statement, columnsOf, deadlineMs);
+          if (!beginAnswered && (holding || !reads(statement.sql))) {
+            holding = true;
+            await begun;
+          }
+          // Sent now (step writes it before its first await). A statement answered after BEGIN failed is never this
+          // transaction's: BEGIN's error is the one met.
+          const answer = step(client, statement, columnsOf, deadlineMs);
+          answer.catch(() => undefined);
+          if (!beginAnswered) await begun;
+          return await answer;
         } catch (error) {
+          await before;
           // A statement that failed has aborted the transaction: no later statement of it runs. On a session the database
-          // ended, it is the transaction's deadline.
-          const failure = lost(error) ?? (error as Error);
+          // ended, it is the transaction's deadline. Statements sent behind one that failed (pipelined) fail with the
+          // aborted transaction's own error: the first failure is the one each of them answers.
+          const failure = broken ?? (error === beginError ? beginError : (lost(error) ?? (error as Error)));
           broken ??= failure;
           throw failure;
+        } finally {
+          settle();
         }
       };
       const tx: Tx = {
         dialect: this.dialect,
         step: (statement) => run(statement),
+        later: (statement) => {
+          // Its answer decides nothing but its own success: a statement whose rows decide (expect) is stepped instead.
+          if (statement.expect !== undefined) throw new TypeError("a statement with an expect is stepped (its answer decides whether to commit), never sent later");
+          const answer = run(statement);
+          answer.catch(() => undefined);
+          laters.add(answer);
+          return answer;
+        },
         exec: async (sql) => void (await run({ sql })),
         run: async (sql, ...params) => void (await run({ sql, params })),
         runCounted: async (sql, ...params) => (await run({ sql, params })).changes,
@@ -807,24 +959,36 @@ export class PgConnection implements StoreConnection {
         (client as unknown as { connection?: { stream?: { destroy(): void } } }).connection?.stream?.destroy();
         client.release(error);
       };
-      try {
-        // statement_timeout: a statement still running at the deadline (a lock wait) is cancelled by the database itself;
-        // idle_in_transaction_session_timeout: a transaction whose client vanished between statements is ended, its locks
-        // let go (IDLE_IN_TRANSACTION_SLACK_MS).
-        await Promise.race([client.query(`${read ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN"}; SET LOCAL statement_timeout = ${ms}; SET LOCAL idle_in_transaction_session_timeout = ${ms + IDLE_IN_TRANSACTION_SLACK_MS}`), deadline]);
-      } catch (error) {
-        abandon(error as Error);
-        throw error instanceof StoreDeadline ? error : typed(error, deadlineMs);
-      }
+      // statement_timeout: a statement still running at the deadline (a lock wait) is cancelled by the database itself;
+      // idle_in_transaction_session_timeout: a transaction whose client vanished between statements is ended, its locks
+      // let go (IDLE_IN_TRANSACTION_SLACK_MS). Not awaited here: the callback's first statements go behind it (run's rule),
+      // and its answer is raced with the deadline wherever it is awaited.
+      begun = Promise.race([client.query(`${read ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN"}; SET LOCAL statement_timeout = ${ms}; SET LOCAL idle_in_transaction_session_timeout = ${ms + IDLE_IN_TRANSACTION_SLACK_MS}${lazy ? "; SET LOCAL synchronous_commit = off" : ""}`), deadline]).then(
+        () => void (beginAnswered = true),
+        (error: unknown) => {
+          beginError = error instanceof StoreDeadline ? error : typed(error, deadlineMs);
+          throw beginError;
+        },
+      );
+      begun.catch(() => undefined);
       let value: T;
       try {
         const running = callback(tx);
         running.catch(() => undefined);
         value = await Promise.race([running, deadline]);
+        // A callback that sent nothing still meets BEGIN's answer before its commit.
+        await begun;
       } catch (error) {
         if (error instanceof StoreDeadline) {
           abandon(error);
           throw error;
+        }
+        // BEGIN failed (met by a statement, or after the callback): the client let go, its socket destroyed, as before
+        // when BEGIN was awaited on its own.
+        const failedBegin = await begun.then(() => undefined, (failure: unknown) => failure as Error);
+        if (failedBegin !== undefined) {
+          abandon(failedBegin);
+          throw failedBegin;
         }
         live = false;
         timer?.clear();
@@ -840,7 +1004,25 @@ export class PgConnection implements StoreConnection {
         if (endedBefore) throw endedBefore;
         // A callback that caught a failed statement's error and went on still rolls back: Postgres aborted the transaction.
         if (broken) throw broken;
-        await answered(client.query("COMMIT"), Math.max(COMMIT_FLOOR_MS, deadlineAt + (timer?.held() ?? 0) - performance.now()), "its commit");
+        // Behind the statements sent with Tx.later and not yet answered (pipelined: one round trip for them and it). In a
+        // transaction block a statement that failed aborts it, and the COMMIT behind it answers ROLLBACK: nothing landed,
+        // and the transaction rejects with that statement's own error.
+        const commitMs = Math.max(COMMIT_FLOOR_MS, deadlineAt + (timer?.held() ?? 0) - performance.now());
+        const commit = answered(client.query("COMMIT"), commitMs, "its commit");
+        commit.catch(() => undefined);
+        // Answered in order, so the statements ahead of the COMMIT have their answers once it has (their settling may lag
+        // by a few ticks, so it is still waited for). A COMMIT that fails first (unanswered within its bound, a connection
+        // silent since BEGIN) ends the wait: those statements are never answered, and it goes on to its cleanup below.
+        // Once the COMMIT has answered, what a statement may still wait on is a failed one's error lookup (its unique
+        // index's columns: columnsOf, a ROLLBACK and a catalog read on this client): it gets the commit's bound again, and
+        // past it the client is let go (Unanswered), never waited on with nothing left to end the wait.
+        if (laters.size > 0) {
+          const settled = Promise.allSettled([...laters]);
+          await Promise.race([settled, commit.then(() => answered(settled, commitMs, "a statement sent before its commit"), () => undefined)]);
+        }
+        const committed = await commit;
+        if (broken) throw broken;
+        if ((committed as { command?: string }).command === "ROLLBACK") throw new Error("the store's Postgres rolled the transaction back at its commit");
       } catch (error) {
         if (endedBefore !== undefined || (error as { code?: unknown } | null)?.code === "25P03") {
           client.off("error", onEnded);
@@ -918,6 +1100,8 @@ export class PgConnection implements StoreConnection {
     await this.#pool.end().catch(() => undefined);
     await this.#leasePool.end().catch(() => undefined);
     await this.#readyPool.end().catch(() => undefined);
+    this.#queuedListeners.clear();
+    this.#unlisten();
     await this.#owner?.client.end().catch(() => undefined);
   }
 }

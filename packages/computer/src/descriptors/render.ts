@@ -26,7 +26,7 @@ export const RENDER = defineProvider({
 	// server and dials it.
 	network: ["none", "open", "allow"],
 	// A linux computer alone: no desktop yet.
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	// No default image: Render's base image has no agentrun-dial, so every computer starts from the box build its
 	// prepareImage() answers.
 	prepareImage: true,

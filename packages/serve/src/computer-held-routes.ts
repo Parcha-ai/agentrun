@@ -39,15 +39,17 @@ async function holdOfRun(store: Pick<Store, "runs">, runId: string): Promise<Run
 }
 
 /** The run read's `computer.held`: where the run's hold is ("starting" until its computer first comes up held), its
- *  minutes, when it lapses with no call, and why it ended when no release did. Undefined for a run that holds none. */
-export async function heldField(store: HeldStore, runId: string, options: HeldOptions = {}): Promise<{ state: HeldState | "starting"; minutes: number; until?: string; why?: string } | undefined> {
+ *  minutes, when it lapses with no call, and why it ended when no release did; `agent: false` for a computer held with no
+ *  agent (POST /v2/computers/held). Undefined for a run that holds none. */
+export async function heldField(store: HeldStore, runId: string, options: HeldOptions = {}): Promise<{ state: HeldState | "starting"; minutes: number; until?: string; why?: string; agent?: false } | undefined> {
   const hold = await holdOfRun(store, runId);
   if (!hold) return undefined;
+  const agent = hold.agent === false ? { agent: false as const } : {};
   const read = heldIn(await entriesOf(store, runId, options));
-  if (!read) return (await runOver(store, runId)) ? { state: "released", minutes: hold.minutes } : { state: "starting", minutes: hold.minutes };
+  if (!read) return (await runOver(store, runId)) ? { state: "released", minutes: hold.minutes, ...agent } : { state: "starting", minutes: hold.minutes, ...agent };
   // A run that ended while it held its computer (a stop, a failure) let it go with its end.
   const state = read.state !== "released" && (await runOver(store, runId)) ? "released" : read.state;
-  return { state, minutes: read.minutes, ...(state === "released" ? {} : { until: new Date(read.until).toISOString() }), ...(read.why ? { why: read.why } : {}) };
+  return { state, minutes: read.minutes, ...(state === "released" ? {} : { until: new Date(read.until).toISOString() }), ...(read.why ? { why: read.why } : {}), ...agent };
 }
 
 /** Whether parked run `runId`'s computer of `kind` was let go: a park's claim releases it but for a desktop, a phone or a

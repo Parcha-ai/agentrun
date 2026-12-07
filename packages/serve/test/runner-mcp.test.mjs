@@ -238,14 +238,45 @@ test("R3b: a run's MCP call is counted on its web_fetch budget for the server's 
   t.after(() => forgetFetchBudgets());
   // Another run of the run's group reads the fake's host (127.0.0.1) once, which spends the group's hour; its own run's
   // budget is untouched. A run of another group, or the run itself before this, would leave it room.
-  forgetFetchBudgets({ run: { minute: 100, hour: 100 }, workspace: { minute: 100, hour: 1 }, log: () => undefined });
+  let at = Date.UTC(2026, 0, 1);
+  const sleeps = [];
+  forgetFetchBudgets({
+    now: () => at++, sleep: async (ms) => { sleeps.push(ms); at += ms; },
+    run: { minute: 100, hour: 100 }, workspace: { minute: 100, hour: 1 }, log: () => undefined,
+  });
   assert.equal(await runnerAdmit("run-other", async () => ({ name: "user:9", by: "group" }))("127.0.0.1"), undefined);
   const script = [{ call: "mcp__fake__add", args: { a: 1, b: 1 } }, { sayLastResult: true }];
   const run = await mcpRun(t, { script, grants: ["mcp:fake/add"], settings: { "mcp:fake/add": { permission: "allow" } }, fetchGroup: "user:9" });
   assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.deepEqual(sleeps, [], "the hour has no room within the wait bound");
   assert.match(lastResult(run.sent), /^this account's runs together reached the limit of 1 requests an hour to 127\.0\.0\.1 that MCP tool calls share with web_fetch's new pages, so this call was not sent\. 127\.0\.0\.1 can be called again in about \d+ minutes; other hosts are called as before\.$/);
   assert.equal(toolCalls(run.fake).length, 0, "nothing sent");
   assert.deepEqual(await entriesOf(run.server, TOOL_UNMETERED), [], "nor booked");
+});
+
+test("an MCP call refused after waiting for its group's budget says how long it waited", async (t) => {
+  t.after(() => forgetFetchBudgets());
+  let at = Date.UTC(2026, 0, 1, 0, 0, 45);
+  const sleeps = [];
+  const otherRead = runnerAdmit("run-other", async () => ({ name: "user:9", by: "group" }));
+  forgetFetchBudgets({
+    now: () => at,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      at += ms;
+      // The minute's room has opened. The other run takes the last request for the hour.
+      assert.equal(await otherRead("127.0.0.1"), undefined);
+    },
+    workspace: { minute: 2, hour: 3 }, log: () => undefined,
+  });
+  assert.equal(await otherRead("127.0.0.1"), undefined);
+  assert.equal(await otherRead("127.0.0.1"), undefined);
+  const script = [{ call: "mcp__fake__add", args: { a: 1, b: 1 } }, { sayLastResult: true }];
+  const run = await mcpRun(t, { script, grants: ["mcp:fake/add"], settings: { "mcp:fake/add": { permission: "allow" } }, fetchGroup: "user:9" });
+  assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.deepEqual(sleeps, [45_000]);
+  assert.match(lastResult(run.sent), /reached the limit of 3 requests an hour.*this call was not sent after waiting about 45 seconds for room\./);
+  assert.equal(toolCalls(run.fake).length, 0, "nothing sent");
 });
 
 test("R3c: with room on its host, a run's MCP call is counted under its run on the runner: web_fetch's next read of that host is refused on the run's counter", async (t) => {

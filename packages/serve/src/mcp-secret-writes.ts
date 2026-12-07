@@ -161,7 +161,7 @@ registerNotSecretWrite("previewMcpServer", "A preview lists a server's tools and
 // ---- where a refused MCP secret write is finished ---------------------------------------------------------------------
 //
 // The console's Settings → MCP servers (`/#/settings/mcp`). A save or a sign-in's start opens its form filled with what
-// the request held that is no secret (the console reads these: apps/console src/lib/mcp.ts addOf): `add=<name>` for a new
+// the request held that is no secret (the console reads these: apps/console/src/lib/mcp.ts addOf): `add=<name>` for a new
 // server, `change=<name>` for a saved one (its Change form, so the save lands on it and never on a `<name>-2`); `url`,
 // only when nothing in it could be a credential (linkableUrl); `auth`, the kind of credential (never one); `toolkit`.
 // A Composio save or listing opens the Composio form with its toolkit and the actions to tick. Never a token, a header's

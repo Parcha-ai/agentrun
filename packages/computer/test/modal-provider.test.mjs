@@ -124,6 +124,7 @@ test("capabilities: a linux VM whose lifetime Modal enforces up to 24 hours, ini
 	assert.deepEqual(provider.capabilities(), {
 		kind: "linux",
 		lifetime: "vendor",
+		listing: "bulk",
 		network: ["none", "open", "allow"],
 		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true },
 		networkReadBack: false,
@@ -260,6 +261,35 @@ test("Modal keeps its tags packed: a computer with more labels than Modal's 10 t
 	assert.equal(made.error?.code, "refused");
 	assert.equal(made.error.message, `labels: ${refusals[0].message}`, "create's words are check's");
 	assert.deepEqual(tight.rec.calls, [], "create refused before any SDK call: no app lookup, no listing, no sandboxes.create");
+});
+
+test("a run's hosted create keeps its server marker when the packed labels fit", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 7) });
+	const request = { requestId: "run-with-labels#3" };
+	const server = "0123456789ab";
+	const labels = { "agentrun.run": "run-with-labels", "agentrun.epoch": "3", "agentrun.run.server": server };
+	const original = setup();
+	await original.provider.create({ ...SPEC, labels }, request);
+	const marked = labelsIn(original.rec.params().tags);
+	assert.notEqual(marked[NAME], computerNameFor(request.requestId));
+	assert.equal(marked["agentrun.run.server"], server);
+
+	const { ["agentrun.run.server"]: _, ...unmarked } = marked;
+	const contents = Array.from({ length: 6 }, (_, i) => createHash("sha512").update(String(i)).digest("base64url")).join("");
+	const room = { count: 10, bytes: 512 };
+	const candidates = Array.from({ length: contents.length }, (_, i) => contents.slice(0, i + 1));
+	const padding = candidates.find((value) => {
+		const small = packLabels({ ...unmarked, padding: value }, marked[NAME], room);
+		const large = packLabels({ ...marked, padding: value }, marked[NAME], room);
+		return "labels" in small && bytesOf(small.labels) <= 503 && "problem" in large;
+	});
+	assert.ok(padding, "the required labels fit and the extra marker would go over the budget");
+	const tight = setup();
+	await tight.provider.create({ ...SPEC, labels: { ...labels, padding } }, request);
+	const sent = labelsIn(tight.rec.params().tags);
+	assert.equal(sent[NAME], marked[NAME], "the name is still scoped");
+	assert.equal(sent.padding, padding);
+	assert.equal(sent["agentrun.run.server"], undefined);
 });
 
 test("a caller's label under the packed map's keys (agentrun, agentrun-<n>) is refused at check() and at create, in words naming them, before any SDK call: it could pass for a packed map where tags are read as given", async () => {

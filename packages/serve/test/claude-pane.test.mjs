@@ -53,6 +53,15 @@ async function until(check, what, ms = 60_000) {
 
 const RUN = { agentId: "agt_1", runId: "run_1" };
 
+/** The proxy's peer check enforced for test `t`, where it can be (Linux's /proc): whether it is. */
+function enforcePeers(t) {
+  if (process.platform !== "linux") return false;
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  return true;
+}
+
 test("Claude Code's working directory is in a folder the run's own slot owns (its uid's, under uid isolation) and the same at every claim of the run", () => {
   const host = { data: "/srv/data" };
   const cwd = claudeCwd(host, RUN);
@@ -208,6 +217,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // A runner-only variable in the server's environment: never the CLI's.
   process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
   t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
+  // The proxy refuses the key from any process but the terminals' CLIs (pty-pane-peer.test.mjs): every request the
+  // pinned CLI makes is still answered.
+  const enforced = enforcePeers(t);
   const session = await startClaudeAttach({
     runId: "run-claude-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -221,6 +233,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     path: process.env.PATH,
     // An output bound below Claude Code's own and the pane's: every request the CLI sends asks for no more.
     outputTokens: 8_000,
+    // The pane's instructions (pane-loop.ts composePaneInstructions: the agent's, the workspace's and the agent's
+    // AGENTS.md on the workspace disk): every request the CLI sends carries them in its system prompt.
+    instructions: "When asked for the workspace word, say BANANA-PANE-MARK.",
     // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
     // the image's, missing here: none.
     ...(JAIL ? { jail: JAIL } : {}),
@@ -290,6 +305,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // refusal there never reaches the fake model above, so it is read from the session's log.
   assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
+  const systemOf = (r) => (typeof r.body.system === "string" ? r.body.system : (r.body.system ?? []).map((block) => block.text ?? "").join("\n"));
+  assert.ok(answers.length > 0 && answers.every((r) => systemOf(r).includes("BANANA-PANE-MARK")), `the pane's instructions in every answer's system prompt: ${JSON.stringify(answers.map((r) => systemOf(r).slice(-400)))}`);
   // CLAUDE_CODE_MAX_OUTPUT_TOKENS held: the CLI asked for at most the pane's bound in every request, answer and side
   // request alike, so the run's cap holds at most that much output for each.
   const asked = model.messages().map((r) => r.body.max_tokens);
@@ -345,6 +362,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   await attach({ pty: "new", pick: true }, (text) => text.includes("Pane title") || /Resume|Search/.test(text));
   const picker = session.host.terminals().find((view) => view.id !== third.id);
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
+  if (enforced) assert.deepEqual(lines.filter((line) => /model_proxy\.peer/.test(line)), [], "the proxy refused none of the CLI's own requests");
 });
 
 test("a fresh claim's Claude pane passes the jail's probe: every path the jail is given is there at the probe, the shell prefix's folder too", { skip }, async (t) => {

@@ -15,7 +15,7 @@ export const SPRITES = defineProvider({
 	mounts: [],
 	// All three are init's, through root in the microVM (unverified until the live run: the exec user's passwordless sudo).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	defaultImage: { sandbox: SPRITES_IMAGE },
 	load: () => import("../sprites.js"),
 });
