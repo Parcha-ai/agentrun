@@ -1,6 +1,6 @@
 {
   "name": "@parcha/agentrun-slack",
-  "version": "0.1.0-beta.83",
+  "version": "0.1.0-beta.374",
   "private": true,
   "description": "Puts an AgentRun agent in Slack: a mention starts a run, its progress streams into the thread, and thread replies steer it. Built on the Chat SDK (the chat package); talks to AgentRun over its public API only.",
   "keywords": [
@@ -44,11 +44,11 @@
   "dependencies": {
     "@chat-adapter/slack": "4.45.0",
     "@chat-adapter/state-memory": "4.45.0",
-    "@parcha/agentrun-client": "0.1.0-beta.83",
+    "@parcha/agentrun-client": "0.1.0-beta.374",
     "chat": "4.45.0"
   },
   "devDependencies": {
-    "@parcha/agentrun-serve": "0.1.0-beta.83"
+    "@parcha/agentrun-serve": "0.1.0-beta.374"
   },
   "repository": {
     "type": "git",
