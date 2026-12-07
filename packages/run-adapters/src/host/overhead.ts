@@ -20,6 +20,7 @@
 // (a model on another tokenizer, a file input) has no local count, and keeps its byte bound; Anthropic counts its own
 // models' (the claude-agent policy's countInput). A Messages request that carries an earlier one its provider billed
 // (a session's next step) is bounded by that bill and the bytes it adds (`messagesInputAfter`), on any model and route.
+import { createHash } from "node:crypto";
 import { o200kModel, o200kTokens } from "./o200k.js";
 
 /** One image a request carries: the bytes its data takes in the body (its base64, or its data URL; 0 for an image the
@@ -654,6 +655,77 @@ export function responsesInputAfter(earlier: BilledRequest, body: Record<string,
   const images = responsesImagesIn(added).reduce((sum, image) => sum + imageTokens(model, image) - image.bytes, 0);
   const items = added.length + added.reduce<number>((sum, item) => sum + (plain(item) && item.type === "function_call_output" ? list(item.output).filter(plain).length : 0), 0);
   return earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + images + LOCAL_COUNT_MARGIN.perItem * items + LOCAL_COUNT_MARGIN.perRequest;
+}
+
+/** The conversation a Gemini `generateContent` `body` is a request of (ProviderPolicy.conversationOf): a hash of every
+ *  field that bills input but its contents, so agy's turn, its title and its tool rater, sent on one model with their own
+ *  system instructions and tools, each read their own last bill (`geminiInputAfter`). */
+export function geminiConversation(body: Record<string, unknown>): string | undefined {
+  if (!plain(body)) return undefined;
+  const fields = Object.keys(body).filter((name) => name !== "contents" && !GEMINI_UNBILLED_FIELDS.has(name)).sort();
+  return createHash("sha256").update(JSON.stringify(fields.map((name) => [name, body[name]]))).digest("hex").slice(0, 32);
+}
+
+/** The fields of a Gemini `generateContent` body that bill no input: how the answer is generated, and what it filters. */
+const GEMINI_UNBILLED_FIELDS: ReadonlySet<string> = new Set(["generationConfig", "safetySettings"]);
+
+/**
+ * The most input tokens a Gemini `generateContent` `body` can be billed for, from `earlier`, the session's last request
+ * on the same model whose answer reported its whole prompt (`promptTokenCount`, its cached part in it): that bill, the
+ * bytes of the contents `body` adds after all of `earlier`'s, and the local count's margin for each added content and the
+ * request (`LOCAL_COUNT_MARGIN`). Undefined, so the request keeps its byte bound, when `body` is not `earlier` with
+ * contents added: any field that bills input (its system instruction, its tools, its tool config, any other but
+ * `generationConfig` and `safetySettings`) differs in any byte, or any of `earlier`'s contents is edited, dropped or moved;
+ * and when an added content carries an image or a file (`inlineData`, `fileData`), which Gemini bills by its size, not
+ * its bytes. Where the host placed a note in `earlier` (`clientBody`), `body` is compared with the client's own body:
+ * the bill counted the note too, which only adds to the figure.
+ *
+ * Why that figure: Gemini bills a request's prompt as its system instruction, its tools and each of its contents, each
+ * content between its own turn markers, so the earlier request's part of a later one bills as it did then. What the later
+ * request adds is bounded as the byte bound bounds any body: a token covers at least one byte, and each added content's
+ * JSON keys cover its turn markers. agy (the pinned build) sends each step and each next prompt as the last request with
+ * its answer and the new turn appended, every earlier content as it sent it, its thought signatures in place.
+ */
+export function geminiInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
+  const added = geminiAdded(earlier, body);
+  if (added === undefined) return undefined;
+  return earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + LOCAL_COUNT_MARGIN.perItem * added.length + LOCAL_COUNT_MARGIN.perRequest;
+}
+
+/** Of the contents a Gemini `body` adds after `earlier` (`geminiInputAfter`), the bytes of its thought text (parts marked
+ *  `thought`) and of its thought signatures, for the input bound's log line (ProviderPolicy.inputAfterParts): what of the
+ *  figure Gemini may not bill as a prompt. Undefined where `body` takes no figure from `earlier`. */
+export function geminiAfterParts(earlier: BilledRequest, body: Record<string, unknown>): { thoughtBytes: number; signatureBytes: number } | undefined {
+  const added = geminiAdded(earlier, body);
+  if (added === undefined) return undefined;
+  let thoughtBytes = 0;
+  let signatureBytes = 0;
+  for (const content of added) {
+    for (const part of list((content as Record<string, unknown>).parts)) {
+      if (!plain(part)) continue;
+      if (part.thought === true && typeof part.text === "string") thoughtBytes += Buffer.byteLength(JSON.stringify(part.text), "utf8");
+      if (part.thoughtSignature !== undefined) signatureBytes += Buffer.byteLength(JSON.stringify(part.thoughtSignature), "utf8");
+    }
+  }
+  return { thoughtBytes, signatureBytes };
+}
+
+/** The contents `body` adds after all of `earlier`'s, where it is `earlier` with contents added (`geminiInputAfter`):
+ *  every field that bills input alike, byte for byte, and every earlier content first and unchanged. Undefined otherwise,
+ *  and where an added content carries an image or a file, or `earlier` holds no count. */
+function geminiAdded(earlier: BilledRequest, body: Record<string, unknown>): unknown[] | undefined {
+  const before = earlier?.clientBody ?? earlier?.body;
+  if (!plain(before) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
+  const fields = new Set([...Object.keys(before), ...Object.keys(body)].filter((name) => name !== "contents" && !GEMINI_UNBILLED_FIELDS.has(name)));
+  for (const name of fields) if (JSON.stringify(before[name]) !== JSON.stringify(body[name])) return undefined;
+  if (!Array.isArray(before.contents) || !Array.isArray(body.contents)) return undefined;
+  const earlierContents = before.contents;
+  const laterContents = body.contents;
+  if (laterContents.length < earlierContents.length) return undefined;
+  for (let k = 0; k < earlierContents.length; k++) if (JSON.stringify(earlierContents[k]) !== JSON.stringify(laterContents[k])) return undefined;
+  const added = laterContents.slice(earlierContents.length);
+  if (added.some((content) => !plain(content) || list(content.parts).some((part) => !plain(part) || "inlineData" in part || "fileData" in part))) return undefined;
+  return added;
 }
 
 /** The image a body's `data` (base64, or a data URL) carries: the bytes it takes, and its size when its header says it.
