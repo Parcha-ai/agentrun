@@ -7,10 +7,10 @@
 # /data: mount one volume there, the same one in each.
 # The base is pinned by digest (a multi-arch index); the dependencies by the workspace's pnpm-lock.yaml, dev ones
 # included: the pi packages the server loads are the workspace's development dependencies, peers of its packages.
-# Node is 24.22.3, Node's November 2026 security release, installed from nodejs.org by install-node.sh, which verifies
-# the release's signed checksums: the official node:24.22.3 image was not yet published for amd64 and arm64 when this
-# was pinned. The base is plain Debian trixie, so no other Node is in any layer. Moves back to the official node image
-# next release.
+# Node is 26.13.0, the official build, installed from nodejs.org by install-node.sh, which verifies
+# the release's signed checksums (the image has run Node 24.22.3 until now, and the package's `engines` floor is unchanged). The
+# base is plain Debian trixie, so no other Node is in any layer. Node 26 holds more runs per runner pod than Node 24 (the
+# memory the runner and each run process keep is smaller); the PR that moved it has the measurements.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS node
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg xz-utils >/dev/null \
@@ -18,11 +18,11 @@ RUN apt-get update -qq \
 COPY packages/serve/docker/install-node.sh /usr/local/sbin/install-node.sh
 ARG TARGETARCH
 # The key that signed this release's SHASUMS256.txt, by fingerprint, read from nodejs/release-keys at a pinned commit.
-ARG NODE_VERSION=24.22.3
-ARG NODE_SIGNER=5BE8A3F6C8A5C01D106C0AD820B1A390B168D356
+ARG NODE_VERSION=26.13.0
+ARG NODE_SIGNER=C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C
 ARG NODE_RELEASE_KEYS=481637f813e912c4aa3622d7964ab426c97b8e8d
 RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
-# npm 11.21.3 in place of the 11.19.1 this Node ships: 11.19.1 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
+# npm 11.21.3 in place of the 11.20.0 this Node ships: 11.20.0 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
 # a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
 # (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
 # install fetches nothing (--offline).
@@ -119,7 +119,7 @@ RUN JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phone
 # again; an edit to a manifest, a lockfile, the workspace's settings or a bin's `#!` line does, and rebuilds those three.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS deps
 COPY --from=node /opt/node/ /usr/local/
-RUN [ "$(node --version)" = v24.22.3 ]
+RUN [ "$(node --version)" = v26.13.0 ]
 COPY --from=inputs /out/pnpm-version /tmp/pnpm-version
 RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(cat /tmp/pnpm-version)" \
  && [ "$(pnpm --version)" = "$(cat /tmp/pnpm-version)" ]
@@ -407,8 +407,8 @@ COPY --from=build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex
 # The build fails if any of it is left anywhere in the tree, a nested copy included, or if the Codex CLI the tree holds
 # is not the build its adapter is pinned to.
 RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
-# One Node in the image, the verified 24.22.3: the build fails on any other executable named node.
-RUN [ "$(node --version)" = v24.22.3 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
+# One Node in the image, the verified 26.13.0: the build fails on any other executable named node.
+RUN [ "$(node --version)" = v26.13.0 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
  && other="$(find / -xdev -type f -name node ! -path /usr/local/bin/node -print)" \
  && { [ -z "$other" ] || { printf 'another node binary in the image:\n%s\n' "$other" >&2; exit 1; }; }
 # The package's own command on PATH, so the words the console and the CLI give work in the image's shell as written
