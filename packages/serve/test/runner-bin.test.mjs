@@ -1,17 +1,28 @@
-// The runner on its own entry (dist/runner/bin.js) and the switch that starts each run's process from the run bundle
-// (scripts/bundle-runner.mjs, AGENTRUN_RUN_CHILD_BUNDLE): the entry takes the runner's arguments and exit codes without
-// loading the CLI's server-only top level, and the switch is off unless set to 1, and refuses a start with no bundle.
+// The runner on its own entry (dist/runner/bin.js), the runner's bundle (scripts/bundle-runner.mjs, dist/runner-bundle/,
+// which the package's build writes) and where each run's process starts from (run-child-host.ts childArgv,
+// AGENTRUN_RUN_CHILD_BUNDLE): the entry takes the runner's arguments and exit codes without loading the CLI's
+// server-only top level; the bundle holds no usage counts and no CLI, and holds one instance of each workspace package,
+// however a module names it; a runner started from the bundle starts its runs from the same bundle, unless told 0.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { childArgv, RUN_CHILD_BUNDLE, RUN_CHILD_BUNDLE_ENV, RunChildBundleMissing } from "../dist/runner/run-child-host.js";
+import { bundleRunner } from "../scripts/bundle-runner.mjs";
+import { agent, client, FAUX, follow, printed, scratch } from "./support.mjs";
 
-const BIN = fileURLToPath(new URL("../dist/runner/bin.js", import.meta.url));
-const BUNDLE = fileURLToPath(new URL(`../${RUN_CHILD_BUNDLE}`, import.meta.url));
+const PACKAGE = fileURLToPath(new URL("../", import.meta.url));
+const BIN = join(PACKAGE, "dist/runner/bin.js");
+const BUNDLE = join(PACKAGE, dirname(RUN_CHILD_BUNDLE));
+const LAUNCHER = join(PACKAGE, "launcher/agentrun-serve");
+const TOKEN = `ar_test_${"c".repeat(40)}`;
+const SEAL = Buffer.alloc(32, 9).toString("base64");
 // Says each of serve's own CLI, server or usage-count modules the process loads (never another package's of that name).
-const WATCHED = ["telemetry.js", "cli.js", "server.js"].map((name) => fileURLToPath(new URL(`../dist/${name}`, import.meta.url)));
+const WATCHED = ["telemetry.js", "cli.js", "server.js"].map((name) => join(PACKAGE, "dist", name));
 const HOOK = `data:text/javascript,${encodeURIComponent(`import { registerHooks } from "node:module"; import { fileURLToPath } from "node:url"; const watched = new Set(${JSON.stringify(WATCHED)}); registerHooks({ load(url, context, next) { if (url.startsWith("file:") && watched.has(fileURLToPath(url))) process.stderr.write("LOADED " + url + "\\n"); return next(url, context); } });`)}`;
 
 test("bin.js refuses bad arguments as `agentrun-serve runner` does (exit 2), loading neither the CLI, the server nor the usage counts", () => {
@@ -21,23 +32,103 @@ test("bin.js refuses bad arguments as `agentrun-serve runner` does (exit 2), loa
   assert.doesNotMatch(ran.stderr, /LOADED /);
 });
 
-test("each run's process starts from tsc's run-child.js unless the runner's environment sets the switch to exactly 1", () => {
-  for (const env of [{}, { [RUN_CHILD_BUNDLE_ENV]: "0" }, { [RUN_CHILD_BUNDLE_ENV]: "true" }]) {
-    const argv = childArgv(env);
+test("the build writes the runner's bundle, and its bin.js refuses bad arguments as `agentrun-serve runner` does (exit 2)", () => {
+  assert.ok(existsSync(join(BUNDLE, "bin.js")), "the package's build runs scripts/bundle-runner.mjs");
+  const ran = spawnSync(process.execPath, [join(BUNDLE, "bin.js"), "--no-such-flag"], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  assert.equal(ran.status, 2, ran.stderr);
+  assert.match(ran.stderr, /agentrun-serve runner: /);
+});
+
+test("each run's process starts where its runner started from, unless the runner's environment says 1 (the bundle) or 0 (tsc's files)", () => {
+  const tsc = (argv) => {
     assert.equal(argv[0], process.execPath);
-    assert.equal(argv[1], "--import");
-    assert.match(argv[2], /\/dist\/secrets\.js$/);
-    assert.match(argv[3], /\/dist\/runner\/run-child\.js$/);
+    assert.deepEqual(argv.slice(1).map((arg) => relative(PACKAGE, arg)), ["--import", "dist/secrets.js", "dist/runner/run-child.js"]);
+  };
+  const bundled = (argv, folder) => {
+    assert.equal(argv[0], process.execPath);
+    assert.deepEqual(argv.slice(1), ["--import", join(folder, "secrets.js"), join(folder, "run-child.js")], "the bundle's run-child under the bundle's own secrets");
+  };
+  const from = pathToFileURL(`${BUNDLE}/`).href;
+  for (const env of [{}, { [RUN_CHILD_BUNDLE_ENV]: "0" }, { [RUN_CHILD_BUNDLE_ENV]: "true" }]) tsc(childArgv(env, undefined));
+  tsc(childArgv({ [RUN_CHILD_BUNDLE_ENV]: "0" }, from));
+  for (const env of [{}, { [RUN_CHILD_BUNDLE_ENV]: "1" }, { [RUN_CHILD_BUNDLE_ENV]: "yes" }]) bundled(childArgv(env, from), BUNDLE);
+  bundled(childArgv({ [RUN_CHILD_BUNDLE_ENV]: "1" }, undefined), BUNDLE);
+  const empty = mkdtempSync(join(tmpdir(), "runner-bin-no-bundle-"));
+  try {
+    assert.throws(() => childArgv({ [RUN_CHILD_BUNDLE_ENV]: "1" }, pathToFileURL(`${empty}/`).href), (error) => error instanceof RunChildBundleMissing && /scripts\/bundle-runner\.mjs/.test(error.message));
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
   }
 });
 
-test("with the switch on, the bundle's run-child under the same dist/secrets.js, or a refusal naming the build step when none is built", () => {
-  const on = { [RUN_CHILD_BUNDLE_ENV]: "1" };
-  if (existsSync(BUNDLE)) {
-    const argv = childArgv(on);
-    assert.match(argv[2], /\/dist\/secrets\.js$/);
-    assert.equal(argv[3], BUNDLE);
-  } else {
-    assert.throws(() => childArgv(on), (error) => error instanceof RunChildBundleMissing && /scripts\/bundle-runner\.mjs/.test(error.message));
+test("the runner's bundle holds neither the usage counts nor the CLI", { timeout: 120_000 }, async (t) => {
+  const out = mkdtempSync(join(tmpdir(), "runner-bundle-meta-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const meta = join(out, "meta.json");
+  await bundleRunner(PACKAGE, { outDir: join(out, "bundle"), meta });
+  const { inputs } = (await import(pathToFileURL(meta).href, { with: { type: "json" } })).default;
+  for (const module of ["dist/telemetry.js", "dist/cli.js"]) assert.ok(!(module in inputs), `${module} is not in the bundle`);
+  assert.ok("dist/runner/main.js" in inputs && "dist/runner/run-child.js" in inputs);
+});
+
+test("in a process started from the bundle, a workspace package imported by name, by its file's path or by require is the bundle's one instance", () => {
+  const computer = pathToFileURL(join(PACKAGE, "../computer/dist/index.js")).href;
+  const script = `
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+const own = await import(${JSON.stringify(pathToFileURL(join(BUNDLE, "ws-agentrun-computer.js")).href)});
+assert.equal(await import("@parcha/agentrun-computer"), own, "by name");
+assert.equal(await import(${JSON.stringify(computer)}), own, "by its file's path");
+assert.equal(createRequire(${JSON.stringify(pathToFileURL(join(PACKAGE, "package.json")).href)})("@parcha/agentrun-computer"), own, "by require");
+assert.equal(typeof own.recoverCreate, "function");
+assert.equal(typeof globalThis[Symbol.for("agentrun.runner-bundle")], "string", "the process says it is the bundle's");
+process.stdout.write("one instance");
+`;
+  const ran = spawnSync(process.execPath, ["--import", join(BUNDLE, "secrets.js"), "--input-type=module", "-e", script], { encoding: "utf8", cwd: PACKAGE, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout, "one instance");
+});
+
+test("a runner started through the launcher from the bundle's bin.js claims a run beside its server and runs it to the end in a process started from the same bundle", { timeout: 180_000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
+  const home = await scratch(t);
+  const base = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: home, TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_SEAL_KEY: SEAL, AGENTRUN_RUN_USER: "same" };
+  const children = [];
+  t.after(async () => {
+    for (const child of children.reverse()) {
+      if (child.exitCode !== null || child.signalCode !== null) continue;
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await exited;
+    }
+  });
+  const server = spawn(process.execPath, [join(PACKAGE, "dist/cli.js"), "--data", data, "--port", "0", "--no-runner", "--faux", FAUX], { env: { ...base, AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: TOKEN }, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(server);
+  const port = Number(/^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(await printed(server, /^agentrun-serve on /m))[1]);
+  const runner = spawn("sh", [LAUNCHER, "--", process.execPath, join(BUNDLE, "bin.js"), "--data", data, "--name", "bundled", "--faux", FAUX], { env: base, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(runner);
+  const lines = [];
+  for (const stream of [runner.stdout, runner.stderr]) createInterface({ input: stream }).on("line", (line) => lines.push(line));
+  for (let waited = 0; !lines.some((line) => /^Runner bundled ready: /.test(line)); waited += 100) {
+    assert.ok(waited < 60_000 && runner.exitCode === null, `the bundled runner is ready: ${lines.join("\n")}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
+  const api = client(`http://127.0.0.1:${port}/v2`, TOKEN);
+  assert.equal((await api("POST", "/agents", agent("plain"))).status, 201);
+  const run = await api("POST", "/agents/plain/runs", { input: { content: "Say hello." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  // The run's process, by its command line: a child of the runner started from the bundle's run-child.js.
+  const runChildren = new Set();
+  const look = setInterval(() => {
+    const ps = spawnSync("ps", ["-o", "args=", "--ppid", String(runner.pid)], { encoding: "utf8" }).stdout;
+    const node = spawnSync("pgrep", ["-P", String(runner.pid)], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean);
+    for (const line of [ps, ...node.map((pid) => spawnSync("ps", ["-o", "args=", "--ppid", pid], { encoding: "utf8" }).stdout)].join("\n").split("\n")) if (line.includes("run-child.js")) runChildren.add(line.trim());
+  }, 50);
+  t.after(() => clearInterval(look));
+  const { last, rows } = await follow(api, run.body.run_id, ["completed", "failed", "cancelled"], { deadlineMs: 90_000 });
+  clearInterval(look);
+  assert.equal(last.status, "completed", `${JSON.stringify((await api("GET", `/runs/${run.body.run_id}`)).body)}\n${lines.join("\n")}`);
+  assert.ok(JSON.stringify(rows).includes("On Say hello.: done."), "the faux model's answer");
+  assert.ok(runChildren.size > 0, "the run's process was seen");
+  for (const line of runChildren) assert.ok(line.includes(join(BUNDLE, "run-child.js")) && line.includes(join(BUNDLE, "secrets.js")), `the run's process started from the bundle: ${line}`);
 });

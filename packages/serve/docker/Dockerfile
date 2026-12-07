@@ -451,7 +451,9 @@ VOLUME ["/data"]
 # The launcher hands the secrets over its pipe; tini is PID 1; docker/start.sh runs the command. `server-and-runner` and
 # the server's options: the server with --no-runner and a runner beside it, each a process of its own, so the runner's
 # journal writes never queue the API's reads; one ending ends the container, non-zero. Any other command (`runner ...`,
-# `reset-password ...`, server options alone) is that one process, as given.
+# `reset-password ...`, server options alone) is that one process, as given. A runner, either way, starts from the
+# runner's own bundle (dist/runner-bundle/bin.js, which the packed package carries), and its runs' processes from the
+# same bundle; AGENTRUN_RUNNER_BUNDLE=0 starts it as `agentrun-serve runner` instead.
 ENTRYPOINT ["/opt/agentrun/packages/serve/launcher/agentrun-serve", "--", "/usr/bin/tini", "--", "/bin/sh", "/opt/agentrun/packages/serve/docker/start.sh"]
 # SIGTERM reaches both. The runner gives a busy run 6 s to finish its turn, so a stop (about 1.5 s more) ends inside
 # Docker's default 10 s grace; a turn cut off resumes at the next start.

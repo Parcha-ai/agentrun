@@ -1,7 +1,8 @@
 // scripts/pack-stage.mjs lays what npm packs for this package: tsc's dist with its JavaScript bundled by esbuild. The
 // tests elsewhere run tsc's dist; these run the bundle, laid under the package's node_modules so it resolves its dependencies as an
-// install does, and hold it to what reaches it by path: each entry, each file the server names through serveFile, and a
-// server that starts from it and runs an agent to the end.
+// install does, and hold it to what reaches it by path: each entry, each file the server names through serveFile, a
+// server that starts from it and runs an agent to the end, and a runner started from the runner's bundle the stage lays
+// (scripts/bundle-runner.mjs, dist/runner-bundle/) that runs one in a process started from that bundle.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -37,14 +38,15 @@ test("each entry keeps its path under dist/, tsc's other JavaScript is left only
   for (const [entry, why] of Object.entries({ ...ENTRIES, ...ALONE })) assert.ok(written.includes(`dist/${entry}.js`), `dist/${entry}.js stays a file of its own (${why})`);
   const isScript = (file) => /\.m?js$/.test(file);
   const compiled = (file) => [".ts", ".tsx", ".mts", ".js", ".mjs"].some((extension) => existsSync(join(PACKAGE, "src", `${file.slice("dist/".length).replace(/\.m?js$/, "")}${extension}`)));
-  // The run bundle (scripts/bundle-runner.mjs) is a local opt-in build the stage never packs.
+  // The runner's bundle (scripts/bundle-runner.mjs) is bundled afresh into the stage, never copied from the build.
   const built = walk(join(PACKAGE, "dist")).map((file) => relative(PACKAGE, file)).filter((file) => !file.startsWith("dist/runner-bundle/"));
   const kept = built.filter((file) => !(isScript(file) && compiled(file)));
   assert.ok(kept.some((file) => /^dist\/console\/assets\/index-.+\.js$/.test(file)), "the console's scripts are among the files kept");
   for (const file of kept) assert.ok(readFileSync(join(out, file)).equals(readFileSync(join(PACKAGE, file))), `${file} is in the stage as the build left it`);
   const scripts = walk(join(out, "dist")).map((file) => relative(out, file)).filter(isScript).sort();
   assert.deepEqual(scripts, [...written.filter(isScript), ...kept.filter(isScript)].sort(), "the JavaScript under dist/ is the bundle's and the scripts no module of src/ built");
-  assert.ok(written.filter(isScript).every((file) => file.startsWith("dist/chunks/") || Object.keys({ ...ENTRIES, ...ALONE }).includes(file.slice("dist/".length, -".js".length))), "each of the bundle's files is an entry, a file bundled alone, or a shared chunk");
+  assert.ok(written.filter(isScript).every((file) => file.startsWith("dist/chunks/") || file.startsWith("dist/runner-bundle/") || Object.keys({ ...ENTRIES, ...ALONE }).includes(file.slice("dist/".length, -".js".length))), "each of the bundle's files is an entry, a file bundled alone, a shared chunk, or the runner's bundle");
+  for (const file of ["bin.js", "run-child.js", "secrets.js", "bundle-hook.js", "workspace.json"]) assert.ok(written.includes(`dist/runner-bundle/${file}`), `the runner's bundle has ${file}`);
 });
 
 test("every file the server names through serveFile, and every file the package's manifest points at, is in the bundle", async () => {
@@ -62,8 +64,15 @@ test("every file the server names through serveFile, and every file the package'
 });
 
 test("no file of the bundle imports a relative path outside the package, or one that is not there", async () => {
-  const { out } = await bundled();
-  for (const file of walk(join(out, "dist")).filter((path) => /\.(?:m?js)$/.test(path))) {
+  const { out, runnerImports } = await bundled();
+  // The runner's bundle carries its dependencies' code, whose strings may read as imports (a parser's error messages):
+  // esbuild's own list of each file's imports is what it is held to.
+  const runner = join(out, "dist", "runner-bundle");
+  for (const [file, imported] of Object.entries(runnerImports)) {
+    for (const target of imported) assert.ok(target.startsWith("dist/runner-bundle/") && existsSync(join(out, target)), `${file} imports ${target}, which the runner's bundle does not hold`);
+  }
+  assert.ok(Object.keys(runnerImports).includes("dist/runner-bundle/bin.js"));
+  for (const file of walk(join(out, "dist")).filter((path) => /\.(?:m?js)$/.test(path) && !path.startsWith(`${runner}/`))) {
     for (const [, spec] of readFileSync(file, "utf8").matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g)) {
       const target = resolve(dirname(file), spec);
       assert.ok(target.startsWith(`${out}/`), `${relative(out, file)} imports ${spec}, outside the package`);
@@ -189,4 +198,48 @@ test("a server started from the bundle's cli.js runs an agent on the faux model 
   const { last, rows } = await follow(api, run.body.run_id, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${run.body.run_id}`)).body));
   assert.ok(JSON.stringify(rows).includes("On Say hello.: done."), "the faux model's answer");
+});
+
+test("a runner started from the stage's runner bundle claims a run beside a server started from the stage, and runs it in a process started from that bundle", { timeout: 180_000 }, async (t) => {
+  const { out } = await bundled();
+  const data = join(await scratch(t), "agents");
+  const home = await scratch(t);
+  const base = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: home, TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_SEAL_KEY: Buffer.alloc(32, 3).toString("base64"), AGENTRUN_RUN_USER: "same" };
+  const children = [];
+  t.after(async () => {
+    for (const child of children.reverse()) {
+      if (child.exitCode !== null || child.signalCode !== null) continue;
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await exited;
+    }
+  });
+  const server = spawn(process.execPath, [join(out, "dist", "cli.js"), "--data", data, "--port", "0", "--no-runner", "--faux", FAUX], { env: { ...base, AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: TOKEN }, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(server);
+  const port = Number(/^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(await printed(server, /^agentrun-serve on /m))[1]);
+  const bundle = join(out, "dist", "runner-bundle");
+  const runner = spawn(process.execPath, [join(bundle, "bin.js"), "--data", data, "--name", "packed", "--faux", FAUX], { env: base, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(runner);
+  await printed(runner, /^Runner packed ready: /m);
+  const api = client(`http://127.0.0.1:${port}/v2`, TOKEN);
+  assert.equal((await api("POST", "/agents", agent("plain"))).status, 201);
+  const run = await api("POST", "/agents/plain/runs", { input: { content: "Say hello." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const seen = new Set();
+  const look = setInterval(() => {
+    for (const task of readdirSync(`/proc/${runner.pid}/task`)) {
+      for (const pid of readFileSync(`/proc/${runner.pid}/task/${task}/children`, "utf8").trim().split(/\s+/).filter(Boolean)) {
+        try {
+          seen.add(readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" "));
+        } catch {}
+      }
+    }
+  }, 50);
+  t.after(() => clearInterval(look));
+  const { last } = await follow(api, run.body.run_id, ["completed", "failed", "cancelled"], { deadlineMs: 90_000 });
+  clearInterval(look);
+  assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${run.body.run_id}`)).body));
+  const runChildren = [...seen].filter((line) => line.includes("run-child.js"));
+  assert.ok(runChildren.length > 0, `the run's process was seen among the runner's children: ${[...seen].join(" | ")}`);
+  for (const line of runChildren) assert.ok(line.includes(`--import ${join(bundle, "secrets.js")} ${join(bundle, "run-child.js")}`), `the run's process started from the stage's runner bundle: ${line}`);
 });
