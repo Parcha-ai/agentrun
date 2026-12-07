@@ -28,7 +28,7 @@
 import { noExecWords } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, type ProviderEntry, providerSizes, type Result, selectingImage, type SettingKindSpec, sizeFit, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
+import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, selectingImage, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -596,20 +596,20 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     if (refused) return { refused: `${aLabel(entry.label, true)} sandbox can't have this agent's GPUs: ${refused.words}. Change the GPUs or the provider for this agent's computer in ${SETTINGS}.` };
   }
 
-  // Its size, a sandbox's or a desktop's: the one its provider's catalog for the kind and image gives for the CPUs and
-  // memory the setting names (sizeFit: the range's, or the smallest named size that holds them), sent to its create; one
-  // its catalog can't hold is refused in its words. A size the provider fixes (its default, an exact type's snapshot) is
-  // sent no size: it has it already. An exact type's size comes with its own image alone: a fit that is another type than
-  // the image the setting selected is refused, naming the image to set.
+  // Its size, a sandbox's or a desktop's: fitted as the router fits it (offerOf), against the configuration the setting's
+  // image and GPUs select: an exact type's own size where its image names one, a GPU's where the provider fixes it, else
+  // its catalog's (the range's, or the smallest named size that holds the CPUs and memory). A range's or a named size is
+  // sent to its create; one the provider fixes (its default, an exact type's snapshot, a GPU's) is sent no size: it has
+  // it already. One that can't be had is refused in the router's words. An exact type's size comes with its own image
+  // alone: a fit that is another type than the one the setting selected is refused, naming the image to set.
   const asked = setting.kind === "sandbox" || setting.kind === "desktop" ? { ...(setting.cpus === undefined ? {} : { cpus: setting.cpus }), ...(setting.memory_mb === undefined ? {} : { memoryGb: setting.memory_mb / 1024 }) } : {};
   let size: ComputerSize | undefined;
   if (asksSize(asked)) {
-    const fitted = sizeFit(asked, providerSizes(entry, kind, setting.image), entry.label, entry.unsized);
-    if ("reason" in fitted) return { refused: `${aLabel(entry.label, true)} ${kind} can't have this agent's size: ${fitted.reason}. Change the size or the provider for this agent's computer in ${SETTINGS}.` };
-    const { fit } = fitted;
-    const typed = fit.via === "configuration" && fit.name !== configuration.type ? entry.capabilities.find((one) => one.type === fit.name)?.image : undefined;
-    if (typed !== undefined) return { refused: `${aLabel(entry.label, true)} ${kind} of this agent's size is its ${fit.name} type, which starts from its own image: set image ${JSON.stringify(typed)}, or change the size, for this agent's computer in ${SETTINGS}.` };
-    if (fit.via === "range" || fit.via === "type") size = { ...(fit.cpus === undefined ? {} : { cpus: fit.cpus }), ...(fit.memoryGb === undefined ? {} : { memoryMb: Math.ceil(fit.memoryGb * 1024) }) };
+    const offered = offerOf({ kind, ...(setting.image === undefined ? {} : { image: setting.image }), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...asked }, entry);
+    if ("reason" in offered) return { refused: `${aLabel(entry.label, true)} ${kind} can't have this agent's size: ${offered.reason}. Change the size or the provider for this agent's computer in ${SETTINGS}.` };
+    const { setting: typed, size: fit } = offered;
+    if (typed?.type !== undefined && typed.type !== configuration.type) return { refused: `${aLabel(entry.label, true)} ${kind} of this agent's size is its ${typed.type} type, which starts from its own image: set image ${JSON.stringify(typed.image)}, or change the size, for this agent's computer in ${SETTINGS}.` };
+    if (fit?.via === "range" || fit?.via === "type") size = { ...(fit.cpus === undefined ? {} : { cpus: fit.cpus }), ...(fit.memoryGb === undefined ? {} : { memoryMb: Math.ceil(fit.memoryGb * 1024) }) };
   }
 
   // The agent's own computer, kept between its runs: only where the configuration keeps one, and never one that mounts

@@ -272,6 +272,16 @@ test("a sandbox's size (cpus, memory_mb): held to its provider's sizes in their 
   assert.equal("size" in plain.launched[0][1], false, "no size asked, none handed");
 });
 
+test("an agent's size is fitted to the configuration its image and GPUs select, as the router fits it: a bigger exact type, or a GPU's own size, holds a smaller ask", async () => {
+  const held = (setting) => resolveComputer(setting, 2, KINDS, claim(scratch()), { noFolder: true });
+  const large = await held({ kind: "sandbox", provider: "daytona", image: "daytona-large", cpus: 2 });
+  assert.equal(large.refused, undefined, JSON.stringify(large.refused));
+  const h100 = await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 }, cpus: 8 });
+  assert.equal(h100.refused, undefined, JSON.stringify(h100.refused));
+  assert.match((await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 }, cpus: 32 })).refused ?? "", /^A Daytona sandbox can't have this agent's size: Daytona gives no computer of 32 CPUs or more: its sizes are 1xH100 \(16 CPUs, 100 GB, 400 GB disk\)/);
+  assert.match((await held({ kind: "sandbox", provider: "daytona", image: "daytona-small", cpus: 2 })).refused ?? "", /^A Daytona sandbox can't have this agent's size: Daytona's sandbox image "daytona-small" is its "daytona-small" type, which is not the size asked/);
+});
+
 test("noFolder (a computer held with no agent): no run's folder in either mode on any provider, Docker included; a vendor's sandbox resolves in Mode 1, Docker's in Mode 2; its GPUs are checked for themselves alone; its start mints no mount and launches with none", async () => {
   const held = (setting, mode, kinds = KINDS, saved = SAVED) => resolveComputer(setting, mode, kinds, claim(scratch(), saved), { noFolder: true });
   const SANDBOX = { mounts: false, ports: ["files", "exec", "processes"] };
