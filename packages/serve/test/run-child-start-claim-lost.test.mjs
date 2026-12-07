@@ -4,9 +4,10 @@
 // lease to settle.
 //
 // The loss is the runner's own (runner.ts loseClaim): the claim's deadline passes with no renew, on a clock the test moves,
-// while the start waits at one of two points: its own read of the run's launch (before its keys and its slot, where a slow
-// store held it), or its tracing (after its keys, its slot and its viewer, before its inputs and its spawn). Runs on
-// SQLite, and on Postgres with AGENTRUN_TEST_PG_URL.
+// while the start waits at one of three points: its own read of the run's launch (before its keys and its slot, where a
+// slow store held it), its tracing (after its keys, its slot and its viewer, before its inputs), or its inputs' read of
+// the server's Archil settings (its Workspace's open, the last wait before its spawn). Runs on SQLite, and on Postgres
+// with AGENTRUN_TEST_PG_URL.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,10 +18,12 @@ import { fakeClock, release, stores, until } from "./runner-support.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { launchBody } = await import("../dist/run-launch.js");
+const { ARCHIL_SETTINGS_KEY } = await import("../dist/archil-settings.js");
 
 const LEASE_MS = 30_000;
 
-/** A runner whose one claim's start waits `at` its reads or its tracing until the claim is lost; what it did meanwhile. */
+/** A runner whose one claim's start waits `at` its reads, its tracing or its inputs until the claim is lost; what it did
+ *  meanwhile. */
 async function lostDuring(t, at) {
   const s = await stores();
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-start-lost-"));
@@ -51,9 +54,28 @@ async function lostDuring(t, at) {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  // The inputs' read of the server's Archil settings (archil-settings.ts loadArchilSettings), once the start's scratch is
+  // laid: its runner.scratch step said, so no earlier read of the same row waits.
+  const lines = [];
+  const settings = new Proxy(inner.settings, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (key === "get" && at === "inputs") {
+        return async (...args) => {
+          if (args[0] === ARCHIL_SETTINGS_KEY && lines.some((line) => /step=runner\.scratch\b/.test(line))) {
+            waiting();
+            await claimLost;
+          }
+          return value.apply(target, args);
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   const store = new Proxy(inner, {
     get(target, key) {
       if (key === "runs") return runs;
+      if (key === "settings") return settings;
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -62,7 +84,6 @@ async function lostDuring(t, at) {
   // said): none, once the claim is lost.
   const tracing = at === "tracing" ? claimLost.then(() => undefined) : Promise.resolve(undefined);
 
-  const lines = [];
   const starts = [];
   const loops = childLoops({
     deps: { store, data: join(dir, "data"), sealKey: Buffer.alloc(32, 7), env: {}, computerForClaim: async () => { throw new Error("no computer here"); } },
@@ -107,7 +128,7 @@ async function lostDuring(t, at) {
   return { end, spawned: existsSync(spawned), lines, events, row: await s.server.runs.get("run-1") };
 }
 
-for (const at of ["reads", "tracing"]) {
+for (const at of ["reads", "tracing", "inputs"]) {
   test(`a claim lost between its claim and its process's spawn (at the start's ${at}): no process is spawned, and the fenced runner writes nothing for it`, { timeout: 60_000 }, async (t) => {
     const { end, spawned, lines, events, row } = await lostDuring(t, at);
     assert.deepEqual(end, { state: "interrupted" }, "the start ends interrupted, its claim gone");
