@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { glob, readdir, readFile } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const src = fileURLToPath(new URL("../src", import.meta.url));
+const consoleRoot = fileURLToPath(new URL("../../../apps/console", import.meta.url));
 const terminal = ["completed", "failed", "cancelled"];
 const waiting = ["input_required", "paused"];
 const graph = [...terminal, "stopped", "escalated"];
@@ -95,4 +96,40 @@ test("the CLI and Python client use the same terminal and person-wait members", 
       assert.deepEqual(sets.get(name).sort(), [...expected].sort(), `${reader} ${name} differs from the wire status set`);
     }
   }
+});
+
+test("the console shares its terminal run statuses", async () => {
+  const copies = [];
+  for await (const file of glob("src/**/*.{ts,tsx}", { cwd: consoleRoot })) {
+    if (/\.(test|stories|generated)\./.test(file) || file.startsWith(join("src", "demo") + sep)) continue;
+    for (const { key, line } of statusSets(await readFile(join(consoleRoot, file), "utf8"), file)) {
+      if (key === signature(terminal)) copies.push({ file, line });
+    }
+  }
+  // The console's list and waiting-status pass adopts runState's remaining copy.
+  assert.deepEqual(copies.map(({ file }) => file).sort(), [join("src", "lib", "runState.ts")],
+    copies.map(({ file, line }) => `${file}:${line}`).sort().join("\n"));
+});
+
+test("only the console run status module imports from the client", async () => {
+  const clientRoot = fileURLToPath(new URL("../../client", import.meta.url));
+  const { config } = ts.readConfigFile(join(consoleRoot, "tsconfig.json"), ts.sys.readFile);
+  const { options } = ts.parseJsonConfigFileContent(config, ts.sys, consoleRoot);
+  const cache = ts.createModuleResolutionCache(consoleRoot, path => path, options);
+  const scripts = "*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
+  const imports = [];
+  for await (const file of glob([`**/${scripts}`, `.storybook/**/${scripts}`], {
+    cwd: consoleRoot, exclude: ["node_modules", "dist", "coverage"],
+  })) {
+    const source = await readFile(join(consoleRoot, file), "utf8");
+    for (const { fileName: spec } of ts.preProcessFile(source, true, true).importedFiles) {
+      const name = spec.split("?")[0];
+      const resolved = ts.resolveModuleName(name, join(consoleRoot, file), options, ts.sys, cache).resolvedModule;
+      const target = resolved?.resolvedFileName ?? resolve(consoleRoot, dirname(file), name);
+      if (target === clientRoot || target.startsWith(clientRoot + sep) || /^@parcha\/agentrun-client(?:\/|$)/.test(name)) {
+        imports.push(`${file}: ${spec}`);
+      }
+    }
+  }
+  assert.deepEqual(imports, [`${join("src", "lib", "run-status.ts")}: ../../../../packages/client/src/run-status`]);
 });
