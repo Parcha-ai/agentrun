@@ -423,11 +423,12 @@ async function applyHold(deps: AuditDeps, rows: readonly AuditRow[], loop: Audit
   const current = promotionOf(records, workflow, digest);
   if (current?.decided !== "promote") return;
   const promotedAt = promotionStartOf(records, workflow, digest)?.at ?? null;
-  // A step-down (learn/step-down.ts): one disagreement among the first STEP_DOWN_AUDITED counted rows of its promotion
-  // holds it; past them, the agent's own bar. Its hold is never a stop, and asks no recompile: the revision it stepped
-  // down from serves again.
+  // A step-down (learn/step-down.ts): one disagreement on any of the first STEP_DOWN_AUDITED served runs of its promotion
+  // the ledger names (each drawn, in the order their audits began), whenever its row lands, holds it; past them, the
+  // agent's own bar. Its hold is never a stop, and asks no recompile: the revision it stepped down from serves again.
   const down = current.step_down !== undefined;
-  const early = down ? windowOf(rows, workflow, digest, promotedAt, { hold_window: Number.POSITIVE_INFINITY }).slice(0, STEP_DOWN_AUDITED) : [];
+  const firstRuns = down ? new Set([...new Set((await readLedger(deps)).filter((line) => line.workflow === workflow && line.digest === digest && line.promoted_at === promotedAt).map((line) => line.run))].slice(0, STEP_DOWN_AUDITED)) : undefined;
+  const early = firstRuns ? windowOf(rows, workflow, digest, promotedAt, { hold_window: Number.POSITIVE_INFINITY }).filter((row) => firstRuns.has(row.run)) : [];
   const heavy = early.some((row) => row.agreed === false) ? { rows: early, disagreed: early.filter((row) => row.agreed === false) } : undefined;
   const hold = heavy ?? holdOf(rows, workflow, digest, promotedAt, loop);
   if (!hold) return;

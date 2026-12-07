@@ -353,8 +353,9 @@ answer. Every record of it carries `step_down: {from}`, a later record of its di
 it. While it is checked the revision it stepped down from serves. Promoted (only while that revision is still the
 champion, read in the same write), it serves the runs that may be served one; any other run, and every run once the
 setting is off, is served the revision it stepped down from. Each of its first 10 served runs is audited (its shadow
-drawn at 1 in 1), and one disagreement among their rows holds it; past them, the agent's own `hold_window` and
-`hold_disagree`. Held, by its check, its audits or a correction, the revision it stepped down from is the champion again
+drawn at 1 in 1), and one disagreement on any of those runs holds it, however late its row lands; past them, the
+agent's own `hold_window` and `hold_disagree`. Its owner can't replay it (`askReplay` refuses with 409): only a claim,
+whose run says whether it may be stepped down, checks it. Held, by its check, its audits or a correction, the revision it stepped down from is the champion again
 (`learn/promote.ts` championOf), never the agent; its hold asks no recompile and never stops (`learn/compile.ts`
 heldNamesOf, stopsOf), and the claim that finds it held writes that revision's text back as the folder's (merge key
 `answer-step-back:<name>@<digest>`). It is not tried again for that revision: new evidence is a new revision of the

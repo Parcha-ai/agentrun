@@ -1581,8 +1581,9 @@ function heldInputsOf(records: readonly PromotionRecord[], name: string, digest:
  *  the agent's newest that many (each a completed run of its own the workflow fits). Its runs end as a claim's do, and it
  *  is decided by settleCheck: at a claim that lays the revision, or at its read (replayView). Refused (ReplayRefused): no
  *  such workflow or revision; one replaying already, or another revision of it replaying (one at a time); a promoted one
- *  (it serves already); no input it fits (nothing is reserved); an agent that does not learn here. The replay's id and
- *  its inputs. */
+ *  (it serves already); a fast-answer revision (learn/step-down.ts: checked only at a claim, whose run says whether it
+ *  may be, never retried once held); no input it fits (nothing is reserved); an agent that does not learn here. The
+ *  replay's id and its inputs. */
 export async function askReplay(ask: ReplayAsk, name: string, digest: string, inputs: "held" | number): Promise<{ replay: string; inputs: number }> {
   const records = await promotionsOf(ask.store.learning, ask.agentId);
   const found = await revisionOf(ask, records, name, digest);
@@ -1590,6 +1591,8 @@ export async function askReplay(ask: ReplayAsk, name: string, digest: string, in
   const own = promotionOf(records, name, digest);
   if (own?.decided === "replaying") throw new ReplayRefused("conflict", `${name} at ${digest} is replaying already: read that replay, or wait for it to end.`);
   if (own?.decided === "promote") throw new ReplayRefused("conflict", `${name} at ${digest} is promoted: it serves already. A replay checks a revision that does not serve yet, or was held.`);
+  const from = own ? own.step_down?.from : await stepDownFrom(ask, name, digest);
+  if (from !== undefined) throw new ReplayRefused("conflict", `${name} at ${digest} is the fast-answer revision of ${from} (learning.answer_step_down): it is checked only at a claim of the agent, and once held it is not checked again. A new revision of the workflow, once promoted, steps down in turn.`);
   const rival = replayingOf(records, name, digest)[0];
   if (rival) throw new ReplayRefused("conflict", `${name} at ${rival.digest} is replaying: one revision of a workflow is checked at a time, and a running check finishes. Ask again once it ends.`);
   const last = inputs === "held" ? heldInputsOf(records, name, digest) : undefined;
