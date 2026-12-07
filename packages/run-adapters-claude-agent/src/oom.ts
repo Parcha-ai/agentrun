@@ -1,7 +1,7 @@
 // Whether the kernel's OOM kill ended the CLI. Written for AgentRun.
 //
-// A runner's run processes score above it for the kernel's OOM kill (serve's runner/oom-score.ts), and the CLI inherits
-// its run's score, so where a container runs out of memory the kernel may take a run's CLI while the run's own process
+// A runner's run processes score above it for the kernel's OOM kill (packages/serve/src/runner/oom-score.ts), and the
+// CLI inherits its run's score, so where a container runs out of memory the kernel may take a run's CLI while the run's own process
 // lives on. A CLI that exits mid-turn is restarted from the log (harness.ts cliExited), which would bring its memory
 // back while the container is still short. One the kernel's OOM kill ended is not: its turn fails in those words. The
 // kernel tells no process which process it killed, so it is read from two facts: the CLI died of SIGKILL that the drive
