@@ -2817,6 +2817,12 @@
         "default": null,
         "collation": null
       },
+      "fault": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
       "from_state": {
         "type": "text",
         "nullable": false,
@@ -2858,6 +2864,7 @@
       "( cause is null or cause in ( 'drain' , 'crash' , 'lease_lapse' , 'retry' ) )",
       "( cut is null or cut in ( 'drain' , 'lease_lapse' , 'retry' ) )",
       "( died is null or died in ( 'oom-kill' , 'signal' , 'crash' , 'hung' , 'gone' ) )",
+      "( fault is null or fault = 'store' )",
       "attempt >= 1",
       "turn >= 1"
     ],

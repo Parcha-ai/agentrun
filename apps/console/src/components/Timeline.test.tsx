@@ -16,6 +16,39 @@ const row = (over: Partial<TimelineRow>): TimelineRow => ({
 const html = (r: TimelineRow) => renderToStaticMarkup(<Timeline rows={[r]} live={false} />);
 
 describe("Timeline, a tool result", () => {
+  const diagnostic = "<harness>\n[error] Tool bash is not available\n</harness>";
+  const mixedBefore = "make: *** No rule to make target\n<harness>\n[error] Command exited with code 2\n</harness>";
+  const mixedAfter = `${diagnostic}\nThe tool's own output.\nAnother line.`;
+  const partial = "<harness>\n[error] Tool bash is not available";
+
+  it.each([
+    ["complete", diagnostic, "[error] Tool bash is not available"],
+    ["output before the wrapper", mixedBefore, mixedBefore],
+    ["output after the wrapper", mixedAfter, mixedAfter],
+    ["partial", partial, partial],
+  ])("renders a %s harness preview", (_name, preview, expected) => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    const result = row({ tool_name: "bash", tool_status: "failed", summary: "The command failed", tool_result_preview: preview });
+    act(() => root!.render(<Timeline rows={[result]} live={false} />));
+    act(() => el.querySelector("button")!.click());
+    expect(el.querySelector("pre")?.textContent).toBe(expected);
+    expect(result.tool_result_preview).toBe(preview);
+  });
+
+  it("opens a folded call to its input and unwrapped result", () => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    const call = row({ id: "call", kind: "tool_use", tool_name: "bash", tool_use_id: "bash1", tool_input_preview: "echo test" });
+    const result = row({ id: "result", seq: 2, tool_name: "bash", tool_use_id: "bash1", tool_status: "failed", summary: "The command failed", tool_result_preview: diagnostic });
+    act(() => root!.render(<Timeline rows={[call, result]} live={false} />));
+    act(() => el.querySelector("button")!.click());
+    expect(el.querySelector("pre")?.textContent).toBe("echo test\n\n→ [error] Tool bash is not available");
+    expect(result.tool_result_preview).toBe(diagnostic);
+  });
+
   it("reads as failed when the call failed", () => {
     const h = html(row({ tool_name: "fetch", tool_status: "failed", summary: "fetch failed: timeout" }));
     expect(h).toContain("border-destructive");
