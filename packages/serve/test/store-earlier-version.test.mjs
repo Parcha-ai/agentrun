@@ -2,11 +2,12 @@
 // found, with two choices: keep the directory with the earlier version, or start in a new, empty directory. Nothing is read, moved or changed there. An empty directory (or one
 // not made yet, or one holding this version's store) opens.
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test as nodeTest } from "node:test";
+import { loadSqliteFixture } from "./store-fixtures/load-release-store.mjs";
 import { sqliteAdapterTests } from "./store-target.mjs";
 
 const test = sqliteAdapterTests(nodeTest, "an earlier version's data directory files");
@@ -44,7 +45,8 @@ after(() => {
 });
 
 const SHAPES = [
-  ["an earlier version's store.sqlite (no schema_version row)", (dir) => sqlite(join(dir, "store.sqlite")), "store.sqlite"],
+  ["an earlier version's store.sqlite (no schema_version row)", (dir) => copyFileSync(new URL("./store-fixtures/store-v0.1.0-beta.29.sqlite", import.meta.url), join(dir, "store.sqlite")), "store.sqlite"],
+  // These cases isolate one marker or symlink at a time, which opening a released server cannot produce.
   ["an agent home's agent.sqlite", (dir) => sqlite(join(dir, "agent-1", "agent.sqlite")), join("agent-1", "agent.sqlite")],
   ["an agents/ home's agent.sqlite", (dir) => sqlite(join(dir, "agents", "agent-1", "agent.sqlite")), join("agents", "agent-1", "agent.sqlite")],
   ["a run's run.sqlite under runs/", (dir) => sqlite(join(dir, "runs", "run-1", "run.sqlite")), join("runs", "run-1", "run.sqlite")],
@@ -122,20 +124,7 @@ test("an empty data directory, one not made yet, and one holding this version's 
 
 test("a store an earlier build of this version made (no revisions.mcp_pin, a per-run mcp_pins table) opens: the server adds the column and drops the table, an earlier revision has no pin, and a revision saved after pins", async (t) => {
   const dir = dataDir(t);
-  const first = await openSqliteStore({ dataDir: dir, role: "server" });
-  await first.agents.create({ id: "agent-old", name: "agent-old" }, { id: "rev-old", kind: "agentic", body: { instructions: "Answer." } });
-  await first.runs.create({ id: "run-old", agentId: "agent-old", revisionId: "rev-old" });
-  await first.close();
-  // The earlier build's shape: version 11, revisions without mcp_pin, and each run's pin in mcp_pins (as main had it).
-  const raw = new DatabaseSync(join(dir, "store.sqlite"));
-  try {
-    raw.exec("ALTER TABLE revisions DROP COLUMN mcp_pin");
-    raw.exec("CREATE TABLE mcp_pins (run_id TEXT PRIMARY KEY REFERENCES runs (id), body TEXT NOT NULL CHECK (body IS NULL OR json_valid(body)), pinned_at INTEGER NOT NULL) STRICT");
-    raw.prepare("INSERT INTO mcp_pins (run_id, body, pinned_at) VALUES (?, ?, ?)").run("run-old", JSON.stringify({ fake: { url: "http://127.0.0.1:1/mcp", tools: [{ name: "add" }] } }), 1);
-    raw.exec("UPDATE store_meta SET schema_version = 11 WHERE singleton = 1");
-  } finally {
-    raw.close();
-  }
+  await loadSqliteFixture(join(dir, "store.sqlite"), "store-v0.1.0-beta.37-mcp-pin.sql");
   const store = await openSqliteStore({ dataDir: dir, role: "server" });
   try {
     const check = new DatabaseSync(join(dir, "store.sqlite"), { readOnly: true });
@@ -169,6 +158,7 @@ test("a store an earlier build of this version made (no revisions.mcp_pin, a per
 
 test("a store an earlier build of this version made (no runs.cost_upper_bound) opens: a runner refuses it until the server adds the column, and a run ended before reads its cost as no bound", async (t) => {
   const dir = dataDir(t);
+  // Every released SQLite 18 store includes this column, so construct the same-version refusal here.
   const first = await openSqliteStore({ dataDir: dir, role: "server" });
   await first.agents.create({ id: "agent-old", name: "agent-old" }, { id: "rev-old", kind: "agentic", body: { instructions: "Answer." } });
   await first.runs.create({ id: "run-old", agentId: "agent-old", revisionId: "rev-old" });
@@ -213,6 +203,7 @@ for (const missing of [["mcp_pin"], ["monid_pin"], ["mcp_pin", "monid_pin"], []]
     await first.agents.create({ id: "agent-readiness", name: "Readiness" }, { id: "rev-readiness", kind: "agentic", body, mcpPin: mcp, monidPin: monid });
     await first.close();
     const file = join(dir, "store.sqlite");
+    // No released store combines the current schema version with these missing revision columns.
     const old = new DatabaseSync(file);
     try {
       for (const column of missing) old.exec(`ALTER TABLE revisions DROP COLUMN ${column}`);
