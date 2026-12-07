@@ -375,8 +375,12 @@ test("a turn the guard ends whose journal refuses its end still ends failed on i
   assert.equal(error.details, undefined, JSON.stringify(error));
 });
 
-/** `store` whose write ending a run failed is refused, as a write the database does not take: every other call as is. */
-const failedWriteRefused = (store) => {
+/** `store` whose write ending a run failed is refused, as a write the database does not take, its row's and its journal's
+ *  (the end and the row in one commit, journalRefused): every other call as is. */
+const failedWriteRefused = (store) => journalRefused(failedRowRefused(store));
+
+/** `store` whose row write ending a run failed is refused: every other call as is. */
+const failedRowRefused = (store) => {
   const bound = (target, key) => {
     const value = Reflect.get(target, key);
     return typeof value === "function" ? value.bind(target) : value;

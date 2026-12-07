@@ -1428,8 +1428,11 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       // What its earlier claims spent, as their journal booked it (bookedOf): the failed row keeps it as the run's cost.
       const cost = await bookedOf(claim);
-      await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...cost, ...(await censusFor(claim.runId)) });
-      only.landed = true;
+      // Its end in its journal with its class (endRun: an agentrun.end entry and the failed row in one commit), so its
+      // served error names it (details.reason platform), as a loop's end does. A final row ends the claim (its epoch
+      // moves on), so the end can't be appended after the row: it goes in the row's own commit. A journal that refuses
+      // that commit costs it the class only: endRun writes the row alone then. A lost claim (Fenced) writes neither.
+      await endRun(claim, { state: "failed", summary: lostTooOftenWords(lost), cause: "platform" }, [], "withdrawn", () => void (only.landed = true), cost);
       await store.flush();
       await announceEnd(claim, "platform");
     } catch (error) {
