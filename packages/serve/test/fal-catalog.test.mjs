@@ -52,13 +52,14 @@ test("the first page leads with the featured order, fal's entry for each where i
 
 test("a category narrows the featured order and fal's page; a search or a later page is fal's alone", async () => {
   forgetFalCatalog();
-  const fal = faked(json({ models: [entry("fal-ai/a", "text-to-audio")], has_more: false }), json({ models: [entry("fal-ai/flux/dev", "text-to-image")], has_more: true, next_cursor: "Mw" }), json({ models: [], has_more: false }));
+  const fal = faked(json({ models: [entry("fal-ai/a", "text-to-audio")], has_more: false }), json({ models: [entry("fal-ai/flux/dev", "text-to-image")], has_more: true, next_cursor: "Mw" }), json({ models: [entry(FAL_FEATURED[0].id, FAL_FEATURED[0].category)], has_more: false }));
   const audio = await falCatalogModels(query("category=text-to-audio"), { fetch: fal.fetch });
   assert.deepEqual(audio.models.filter((model) => model.featured).map((model) => model.id), FAL_FEATURED.filter((model) => model.category === "text-to-audio").map((model) => model.id));
   assert.equal(audio.next_cursor, undefined);
   const searched = await falCatalogModels(query("q=flux&category=text-to-image"), { fetch: fal.fetch });
   assert.deepEqual(searched, { models: [{ id: "fal-ai/flux/dev", name: "fal-ai/flux/dev name", category: "text-to-image" }], next_cursor: "Mw" });
-  await falCatalogModels(query("cursor=Mw"), { fetch: fal.fetch });
+  const later = await falCatalogModels(query("cursor=Mw"), { fetch: fal.fetch });
+  assert.deepEqual(later.models, [], "a featured model on a later page is not listed again");
   assert.deepEqual(fal.asked.map(({ url }) => new URL(url).search), [`?limit=${PAGE}&category=text-to-audio`, `?limit=${PAGE}&q=flux&category=text-to-image`, `?limit=${PAGE}&cursor=Mw`]);
 });
 
@@ -93,6 +94,10 @@ test("a busy or failed catalog is 424 upstream_failed in words, with fal's wait;
   await refused(new Response("<html>", { status: 200 }), /no JSON/);
   await refused(json({ data: [] }), /no list of models/);
   await refused(() => { throw new TypeError("fetch failed"); }, /did not answer: fetch failed/);
+  const broken = () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"models": [')); controller.error(new Error("socket hang up")); } }), { status: 200 });
+  await refused(broken, /stopped answering part way: socket hang up/);
+  const huge = () => new Response(new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024).fill(32)); } }), { status: 200 });
+  await refused(huge, /answered more than the 2 MiB this server reads/);
 });
 
 test("a query is q, category and cursor alone, each checked: 422 for anything else", async () => {

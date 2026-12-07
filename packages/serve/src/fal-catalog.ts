@@ -6,6 +6,7 @@
 //
 // fal limits unkeyed reads (a 429 names a Retry-After of about a minute), so each answer is kept CACHE_MS by its query,
 // and a 429 is answered as fal's catalog being busy, with the wait it named, never as an empty list.
+import { textUpTo } from "./answer-text.js";
 import { ApiError, invalid } from "./errors.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { falModelIdIssue } from "./fal-gateway-models.js";
@@ -113,8 +114,14 @@ async function catalogPage(query: { q?: string; category?: string; cursor?: stri
     throw new ApiError("upstream_failed", `fal's model catalog is busy (it limits listings without a key): try again in ${wait} s. Nothing was listed.`, { retry_after_ms: wait * 1000 });
   }
   if (!response.ok) throw new ApiError("upstream_failed", `fal's model catalog answered ${response.status}. Nothing was listed.`);
-  const raw = await response.text();
-  if (raw.length > ANSWER_MAX_BYTES) throw new ApiError("upstream_failed", "fal's model catalog answered more than this server reads. Nothing was listed.");
+  let raw: string | undefined;
+  try {
+    // Read up to the limit and no further, so an answer past it is never held whole.
+    raw = await textUpTo(response, ANSWER_MAX_BYTES);
+  } catch (error) {
+    throw new ApiError("upstream_failed", `fal's model catalog stopped answering part way: ${error instanceof Error ? error.message.slice(0, 200) : "the read failed"}. Nothing was listed.`);
+  }
+  if (raw === undefined) throw new ApiError("upstream_failed", `fal's model catalog answered more than the ${ANSWER_MAX_BYTES / (1024 * 1024)} MiB this server reads. Nothing was listed.`);
   let body: unknown;
   try {
     body = JSON.parse(raw);
@@ -131,14 +138,16 @@ async function catalogPage(query: { q?: string; category?: string; cursor?: stri
 
 /** GET /settings/fal/models: one page of fal's image, video and audio models. The first page of a listing with no search
  *  text leads with FAL_FEATURED (of its category, where it names one), each marked `featured`, and leaves them out of the
- *  catalog's models after it; fal's own entry for a featured model gives its name, category and retirement where it lists
+ *  catalog's models after it and on its later pages; fal's own entry for a featured model gives its name, category and retirement where it lists
  *  one on that page. */
 export async function falCatalogModels(params: URLSearchParams, deps: FalCatalogDeps = {}): Promise<FalCatalogPage> {
   const query = falCatalogQuery(params);
   const page = await catalogPage(query, deps);
-  if (query.q || query.cursor) return page;
+  if (query.q) return page;
   const featured = FAL_FEATURED.filter((model) => !query.category || model.category === query.category);
   const ids = new Set(featured.map((model) => model.id));
+  // A later page of the same listing leaves the featured models out too: the first page led with them.
+  if (query.cursor) return { ...page, models: page.models.filter((model) => !ids.has(model.id)) };
   const listed = new Map(page.models.map((model) => [model.id, model]));
   return {
     models: [...featured.map((model): FalCatalogModel => ({ ...model, ...listed.get(model.id), featured: true })), ...page.models.filter((model) => !ids.has(model.id))],
