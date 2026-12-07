@@ -2,10 +2,13 @@
 // dist/runner-bundle/bin.js (the runner, src/runner/bin.ts), dist/runner-bundle/run-child.js (a run's process) and
 // dist/runner-bundle/secrets.js (what a run's process is started with `--import`), one esbuild bundle of their whole module
 // graph, the workspace's packages and every other dependency included, minified, code-split so every import() stays a
-// chunk loaded when it is reached. A run's process loads ~300 modules in place of ~2,150 and holds about half the heap
+// chunk loaded when it is reached. A run's process loads ~300 modules in place of ~1,800 and holds about 40 MiB less
 // (changes/runner-bundle.md has the numbers). A runner started from bin.js starts each run's process from run-child.js
-// (run-child-host.ts childArgv); pack-stage.mjs lays the bundle in the published package, and the image starts its
-// runners from it (docker/start.sh).
+// (run-child-host.ts childArgv).
+//
+// Where it is built: the package's build (package.json), and the image, from the package as its archive lays it
+// (docker/Dockerfile's layout stage, `--package`), whose runners start from it (docker/start.sh). It is never packed
+// (pack-stage.mjs): it holds its dependencies' code, which an install of the package lays beside it anyway.
 //
 // One instance of each module. Code the bundle loads at run time by a name or path esbuild cannot follow (a package named
 // by a constant, `require` of an optional package, a harness module, a test's faux module) would otherwise load the
@@ -24,7 +27,8 @@
 //    that bundled it. A worker is a thread of its own with its own modules, so it loads its own files as before.
 //  - native addons and packages loaded only when asked for (EXTERNAL).
 //
-//   node scripts/bundle-runner.mjs [--no-minify] [--out DIR] [--meta FILE]
+//   node scripts/bundle-runner.mjs [--package DIR] [--no-minify] [--out DIR] [--meta FILE]
+//       --package: the serve package to bundle, built or laid from its archive (default: the one this script is in)
 import { build } from "esbuild";
 import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -118,7 +122,7 @@ const entryName = (name, subpath) => `${WORKSPACE_PREFIX}${name.slice(WORKSPACE_
 // import of the package from here is (require.resolve.paths: each node_modules folder up from here), and this package's
 // own root (the nearest package.json named SERVE_NAME above this file, as serve-file.ts finds it). Its first line loads the
 // resolve hook before any module of the file runs.
-const BANNER = `import "./${HOOK}";
+const BANNER = `import ${JSON.stringify(`./${HOOK}`)};
 import { createRequire as __bundleCreateRequire } from "node:module";
 import { existsSync as __bundleExists, readFileSync as __bundleRead } from "node:fs";
 import { join as __bundleJoin, dirname as __bundleDirname } from "node:path";
@@ -289,6 +293,8 @@ if (isMain(import.meta)) {
   const metaAt = args.indexOf("--meta");
   const outAt = args.indexOf("--out");
   const outDir = outAt >= 0 ? resolve(args[outAt + 1]) : OUT;
-  const { modules, files, bytes } = await bundleRunner(PACKAGE, { minify: !args.includes("--no-minify"), outDir, ...(metaAt >= 0 ? { meta: args[metaAt + 1] } : {}) });
-  console.log(`bundle-runner: ${modules} modules into ${files} files under ${relative(PACKAGE, isAbsolute(outDir) ? outDir : join(PACKAGE, outDir)) || outDir} (${(bytes / 1048576).toFixed(1)} MiB)`);
+  const packageAt = args.indexOf("--package");
+  const root = packageAt >= 0 ? resolve(args[packageAt + 1]) : PACKAGE;
+  const { modules, files, bytes } = await bundleRunner(root, { minify: !args.includes("--no-minify"), outDir, ...(metaAt >= 0 ? { meta: args[metaAt + 1] } : {}) });
+  console.log(`bundle-runner: ${modules} modules into ${files} files under ${relative(root, isAbsolute(outDir) ? outDir : join(root, outDir)) || outDir} (${(bytes / 1048576).toFixed(1)} MiB)`);
 }

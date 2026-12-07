@@ -9,15 +9,11 @@
 // (ALONE): one file that shares no chunk, since the script jail lets the child that runs it read no other file of the
 // package. A module named nowhere here is reachable only from inside the bundle. Declarations, JSON, the console (its scripts too) and every other file under dist/
 // that is not tsc's build of a module in src/ are copied as the build left them.
-// The runner's own bundle (scripts/bundle-runner.mjs: the runner and a run's process, dependencies included) is laid in
-// dist/runner-bundle/, bundled afresh from the same build, never copied from the build's folder; the image starts its
-// runners from it (docker/start.sh).
 import { build } from "esbuild";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../../../scripts/is-main.mjs";
-import { bundleRunner, OUT as RUNNER_BUNDLE } from "./bundle-runner.mjs";
 
 const PACKAGE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -80,8 +76,7 @@ const compiled = (root, file) => {
 };
 
 /** Lays the package to pack from `root` (this package, built) in `out`. Returns the count of modules bundled, the files
- *  written, `from`: for each JavaScript file written, the dist modules (paths from `root`) whose code it holds, and
- *  `runnerImports`: for each file of the runner's bundle, the files of that bundle it imports. */
+ *  written, and `from`: for each JavaScript file written, the dist modules (paths from `root`) whose code it holds. */
 export async function stage(root = PACKAGE, out) {
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   rmSync(out, { recursive: true, force: true });
@@ -90,20 +85,18 @@ export async function stage(root = PACKAGE, out) {
   const dist = join(root, "dist");
   for (const entry of manifest.files) {
     if (!existsSync(join(root, entry))) continue;
-    // The runner's bundle is laid below, from this build, never copied.
-    cpSync(join(root, entry), join(out, entry), { recursive: true, filter: (source) => source !== join(root, RUNNER_BUNDLE) && !(source.startsWith(`${dist}/`) && isScript(source) && statSync(source).isFile() && compiled(root, source)) });
+    // The runner's bundle (scripts/bundle-runner.mjs) is never packed: it carries its dependencies' code, which the
+    // package installs beside it, and the image bundles it from the laid package (docker/Dockerfile's layout stage).
+    cpSync(join(root, entry), join(out, entry), { recursive: true, filter: (source) => source !== join(dist, "runner-bundle") && !(source.startsWith(`${dist}/`) && isScript(source) && statSync(source).isFile() && compiled(root, source)) });
   }
   const missing = [...Object.keys(ENTRIES), ...Object.keys(ALONE)].filter((entry) => !existsSync(join(dist, `${entry}.js`)));
   if (missing.length) throw new Error(`pack-stage: the build left no ${missing.map((entry) => `dist/${entry}.js`).join(", ")}: build the package first`);
   const shared = await bundle(root, out, ENTRIES, true);
   const alone = await bundle(root, out, ALONE, false);
-  const runner = await bundleRunner(root, { outDir: join(out, RUNNER_BUNDLE) });
   const outputs = [...shared.outputs, ...alone.outputs];
-  const written = [...outputs.map(([file]) => file), ...runner.written.map((file) => relative(out, file))].sort();
+  const written = outputs.map(([file]) => file).sort();
   const from = Object.fromEntries(outputs.filter(([file]) => isScript(file)));
-  // The runner's bundle's own imports, each file of it with the files of the bundle it imports (paths from `out`).
-  const runnerImports = Object.fromEntries(runner.imports.map(([file, imported]) => [relative(out, file), imported.map((one) => relative(out, one))]));
-  return { bundled: new Set([...shared.inputs, ...alone.inputs]).size, written, from, runnerImports };
+  return { bundled: new Set([...shared.inputs, ...alone.inputs]).size, written, from };
 }
 
 /** esbuild's bundle of `entries` from `root`'s dist into `out`'s, split into shared chunks or each alone. Returns each

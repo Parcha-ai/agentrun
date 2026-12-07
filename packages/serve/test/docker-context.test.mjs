@@ -377,9 +377,10 @@ test("the image's packages are laid from the archives the release packs: packed 
     "packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/",
     "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
     "packages/serve/docker packages/serve/docker",
-    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/",
+    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/",
     "scripts/is-main.mjs scripts/",
   ], "of the checkout, the layout's tools and the image's own additions alone");
+  assert.ok(runs(layout).includes("RUN node packages/serve/scripts/bundle-runner.mjs && test -f packages/serve/dist/runner-bundle/bin.js"), "the runner's bundle, from the laid serve package, which the image's runners start from");
   assert.deepEqual([...layout.matchAll(/^COPY --from=(computerd|phoned) (\S+)/gm)].map(([, stage, path]) => `${stage} ${path}`), [
     "computerd /src/packages/computer/dist/computerd-fixture-linux-amd64",
     "phoned /src/packages/computer/dist/phoned.jar",
