@@ -3,11 +3,11 @@
 // Command agentrun-jail starts a codemode script's host confined, on the runner, with no keys, no network and no way
 // to reach another process:
 //
-//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] -- PROGRAM [ARGS...]
+//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] -- PROGRAM [ARGS...]
 //
 // On one locked thread it refuses uid 0 and mixed ids, has the kernel kill it when its caller goes (--parent, the
 // caller's own pid: if that is no longer its parent, the caller is gone and nothing runs), drops every capability, caps
-// the uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, 1 to 65536, held to the hard limit in force), starts a session of its own, marks
+// the uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, 1 to 65536), starts a session of its own, marks
 // every descriptor above 2 close-on-exec, sets its limits (CPU time always: --cpu, 900 s by default, 1 to 86400; no
 // core, file writes, locked memory, real-time or raised priority, or POSIX message queues), sets no_new_privs, confines
 // the file system with Landlock (read and execute beneath the --read paths, nothing else), loads a seccomp filter
@@ -16,15 +16,17 @@
 // contents), and the program's own stdio. The parent-death signal holds for a program inside its engine; one past it
 // can drop it (an exec from another thread), and its CPU limit then ends it if it loops.
 //
-// Two flags fit it to a program its caller can't start as a script host is started, a code-mode host (the Codex
-// adapter's wrapper, which passes both): --group-leader-ok runs a program its caller made a process-group leader of its
-// own (setsid then answers EPERM) in its caller's session, only with no controlling terminal, its filter refusing
-// TIOCSTI and TIOCLINUX; --unix-pairs lets its filter make an AF_UNIX socketpair, and no socket of any other kind.
+// Three flags fit it to a program its caller can't start as a script host is started, a code-mode host (the Codex
+// adapter's wrapper, which passes all three): --group-leader-ok runs a program its caller made a process-group leader
+// of its own (setsid then answers EPERM) in its caller's session, only with no controlling terminal, its filter
+// refusing TIOCSTI and TIOCLINUX; --unix-pairs lets its filter make an AF_UNIX socketpair, and no socket of any other
+// kind; --threads-hard-ok holds RLIMIT_NPROC to the hard limit in force where the uid's tasks plus --threads pass it
+// (which an unprivileged jail can't raise), where without it the jail refuses.
 //
 //	agentrun-jail probe [--victim PID] [--secret PATH] [--scratch DIR] [exec's limits and flags]
 //
-// applies the same layers to itself (with exec's --cpu, --memory, --data, --files, --threads, --group-leader-ok and
-// --unix-pairs as given, and rows for each of those two flags), execs itself as exec execs a program, tries each reach a script must not have
+// applies the same layers to itself (with exec's limits and flags as given, and rows for --group-leader-ok, --unix-pairs
+// and the host's memory), execs itself as exec execs a program, tries each reach a script must not have
 // (rows.go) against the victim (by default its parent: the server that asks), and prints what held as JSON; it exits
 // 0 only if every layer held, every reach was blocked, and its report was written (to a pipe or a terminal).
 //
@@ -79,8 +81,8 @@ const (
 )
 
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N]" +
-	" [--group-leader-ok] [--unix-pairs] -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR] [--cpu SECONDS]" +
-	" [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs]" +
+	" [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR] [--cpu SECONDS]" +
+	" [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok]" +
 	" | pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
 	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
 
@@ -139,6 +141,8 @@ func policySwitch(p *policy, flag string) bool {
 		p.groupLeaderOK = true
 	case "--unix-pairs":
 		p.unixPairs = true
+	case "--threads-hard-ok":
+		p.threadsHardOK = true
 	default:
 		return false
 	}

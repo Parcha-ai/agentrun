@@ -41,6 +41,8 @@ func TestHelper(t *testing.T) {
 		os.Exit(cttyHelper(args[1:]))
 	case "nproc":
 		os.Exit(nprocHelper())
+	case "thread-loop":
+		os.Exit(threadLoopHelper(args[1:]))
 	case "late-threads":
 		os.Exit(lateThreadsHelper(args[1:]))
 	case "gatewhy":

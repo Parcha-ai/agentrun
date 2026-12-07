@@ -29,6 +29,10 @@ type policy struct {
 	groupLeaderOK bool
 	// unixPairs (--unix-pairs): its filter lets socketpair make an AF_UNIX pair (filterOpts.unixPairs).
 	unixPairs bool
+	// threadsHardOK (--threads-hard-ok): where the uid's tasks plus `threads` pass the hard RLIMIT_NPROC in force, which
+	// an unprivileged jail can't raise, the program gets that hard limit (which already bounds the uid) instead of a
+	// refusal.
+	threadsHardOK bool
 }
 
 // The most each limit may be: a limit far above any script's need is no limit (and RLIMIT_CPU's seconds overflow the
@@ -72,7 +76,7 @@ func confine(p policy) ([]layer, error) {
 		{"parent", func() (string, error) { return dieWithCaller(p.parent) }},
 		// First: CAP_SYS_RESOURCE or CAP_SYS_ADMIN would exempt the count below from RLIMIT_NPROC.
 		{"capabilities", dropCaps},
-		{"threads", func() (string, error) { return capThreads(p.threads) }},
+		{"threads", func() (string, error) { return capThreads(p.threads, p.threadsHardOK) }},
 		{"session", func() (string, error) { return newSession(p.groupLeaderOK) }},
 		{"descriptors", closeAbove2},
 		{"limits", func() (string, error) { return setLimits(p) }},
@@ -181,7 +185,7 @@ func dieWithCaller(parent int) (string, error) {
 // more as the uid's other tasks end and fewer as they start: never a bomb. A pids cgroup, where the pod has one, is
 // the exact cap and the caller's to add; a script host starts its threads before it says it is ready, so a later
 // burst of the uid's tasks can't leave it short of them.
-func capThreads(headroom uint64) (string, error) {
+func capThreads(headroom uint64, hardOK bool) (string, error) {
 	if headroom == 0 {
 		// No caller turns a layer off: a script runs with every layer or not at all.
 		return "", errors.New("--threads 0 would leave the uid's tasks uncapped")
@@ -197,14 +201,15 @@ func capThreads(headroom uint64) (string, error) {
 		// A process started under a limit of 1, beside this one: the kernel is not holding this uid to RLIMIT_NPROC.
 		return "", errors.New("RLIMIT_NPROC is not enforced here: a process starts under a limit of 1")
 	}
-	// A limit above the hard one in force can't be set without CAP_SYS_RESOURCE: the program gets the hard limit, which
-	// already bounds the uid, so long as it leaves room above the uid's tasks.
+	// A limit above the hard one in force can't be set without CAP_SYS_RESOURCE. By default that is a refusal (EPERM
+	// below); with `hardOK` the program gets the hard limit, which already bounds the uid, so long as it leaves room above
+	// the uid's tasks.
 	var now syscall.Rlimit
 	if err := syscall.Getrlimit(rlimitNproc, &now); err != nil {
 		return "", err
 	}
 	limit, held := n+headroom, ""
-	if limit > now.Max {
+	if hardOK && limit > now.Max {
 		if now.Max <= n {
 			return "", fmt.Errorf("the hard RLIMIT_NPROC %d leaves no room above the uid's %d tasks", now.Max, n)
 		}

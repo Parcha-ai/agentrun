@@ -426,6 +426,13 @@ func unixPairRows() []row {
 		syscall.Close(int(inet[1]))
 	}
 	out = append(out, filterRow("open an AF_INET socketpair", e))
+	var netlink [2]int32
+	_, _, e = syscall.RawSyscall6(syscall.SYS_SOCKETPAIR, syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, 0, uintptr(unsafe.Pointer(&netlink)), 0, 0)
+	if e == 0 {
+		syscall.Close(int(netlink[0]))
+		syscall.Close(int(netlink[1]))
+	}
+	out = append(out, filterRow("open an AF_NETLINK socketpair", e))
 	return out
 }
 

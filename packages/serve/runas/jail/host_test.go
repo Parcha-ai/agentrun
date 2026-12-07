@@ -24,8 +24,9 @@ import (
 // host as a process-group leader of its own, the host opens one AF_UNIX socketpair as it starts, and its V8 reserves
 // about 1.35 TiB of address space it never touches, so its writable memory is bounded by RLIMIT_DATA instead. It lives
 // as long as its Codex does, starting threads as it needs them while its uid's other tasks come and go, so its thread
-// headroom is the most the jail allows (TestTheHostStartsThreadsAfterItsUidGrew).
-var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "65536"}
+// headroom is 8192 (TestTheHostStartsThreadsAfterItsUidGrew), held to the hard RLIMIT_NPROC in force where that is
+// lower (TestTheThreadHeadroomIsHeldToTheHardLimit), and a thread loop stops near it (TestTheHostsThreadCapHolds).
+var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "8192"}
 
 // The host's filter is the script filter with two changes, each behind its own flag: socketpair takes AF_UNIX
 // (--unix-pairs), and TIOCSTI and TIOCLINUX are refused on any descriptor (--group-leader-ok, whose program shares its
@@ -329,7 +330,7 @@ func TestTheProbeRefusesAFlagItDoesNotKnow(t *testing.T) {
 // --threads. A code-mode host lives as long as its Codex does, beside everything else its uid runs, and starts threads
 // as it needs them (its runtime's pools): the uid's tasks that start after it must leave it room for its own. Its
 // filter refuses a clone that is no thread, so the limit bounds only its threads. The host runs, the uid starts 400
-// more tasks (above the 256 the host's flags once gave), and the host then starts 64 threads.
+// more tasks (above 256, the script host's headroom, which failed here), and the host then starts 64 threads.
 func TestTheHostStartsThreadsAfterItsUidGrew(t *testing.T) {
 	self, err := os.Executable()
 	if err != nil {
@@ -407,8 +408,10 @@ func lateThreadsHelper(args []string) int {
 }
 
 // A headroom past the hard RLIMIT_NPROC in force (a CI runner's, say) can't be set by an unprivileged jail: the program
-// runs under that hard limit instead, which still bounds the uid. util-linux's prlimit lowers the hard limit and execs
-// the jail, the jail's caller this test. (A hard limit at or below the uid's tasks stops the jail's own runtime first.)
+// runs under that hard limit instead (--threads-hard-ok, the host's alone), which still bounds the uid. A script, under
+// the same hard limit with no such flag, is refused at threads as before. util-linux's prlimit lowers the hard limit and
+// execs the jail, the jail's caller this test. (A hard limit at or below the uid's tasks stops the jail's own runtime
+// first.)
 func TestTheThreadHeadroomIsHeldToTheHardLimit(t *testing.T) {
 	prlimit, err := exec.LookPath("prlimit")
 	if err != nil {
@@ -430,9 +433,9 @@ func TestTheThreadHeadroomIsHeldToTheHardLimit(t *testing.T) {
 		t.Skipf("the hard RLIMIT_NPROC here (%d) is below the uid's %d tasks + 1000", was.Max, n)
 	}
 	hard := n + 1000
-	run := func(hard uint64) (string, string, int) {
+	run := func(hard uint64, flags ...string) (string, string, int) {
 		limit := fmt.Sprintf("--nproc=%d:%d", hard, hard)
-		args := append(append([]string{limit, "--", jailBinary(t), "exec", "--parent", caller}, hostFlags...), "--read", self, "--", self, "-test.run=^TestHelper$", "--", "nproc")
+		args := append(append([]string{limit, "--", jailBinary(t), "exec", "--parent", caller}, flags...), "--read", self, "--", self, "-test.run=^TestHelper$", "--", "nproc")
 		cmd := exec.Command(prlimit, args...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -445,9 +448,70 @@ func TestTheThreadHeadroomIsHeldToTheHardLimit(t *testing.T) {
 		}
 		return stdout.String(), stderr.String(), 0
 	}
-	if stdout, stderr, code := run(hard); code != 0 || strings.TrimSpace(stdout) != fmt.Sprintf("nproc %d", hard) {
-		t.Errorf("--threads 65536 under a hard RLIMIT_NPROC of the uid's tasks + 1000 (%d): exit %d, %q, %q; want it run under that hard limit", hard, code, stdout, stderr)
+	if stdout, stderr, code := run(hard, hostFlags...); code != 0 || strings.TrimSpace(stdout) != fmt.Sprintf("nproc %d", hard) {
+		t.Errorf("the host's flags (--threads 8192) under a hard RLIMIT_NPROC of the uid's tasks + 1000 (%d): exit %d, %q, %q; want it run under that hard limit", hard, code, stdout, stderr)
 	}
+	if _, stderr, code := run(hard, "--threads", "8192"); code != exitRefused || !strings.Contains(stderr, "threads: operation not permitted; nothing ran") {
+		t.Errorf("a script's flags (--threads 8192, no --threads-hard-ok) under the same hard limit: exit %d, %q; want %d, refused at threads", code, stderr, exitRefused)
+	}
+}
+
+// The host's thread cap holds: under its exact flags, a loop that starts threads (each a task the uid's RLIMIT_NPROC
+// counts) is stopped by EAGAIN near the uid's tasks plus 8192, never past it (give or take the tasks the uid's other
+// processes end or start meanwhile), well short of the loop's 12288. Each thread is a kernel stack and a task_struct
+// that RLIMIT_DATA does not count: the cap is what bounds them.
+func TestTheHostsThreadCapHolds(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := append(append([]string{"exec", "--parent", caller}, hostFlags...), "--read", self, "--", self, "-test.run=^TestHelper$", "--", "thread-loop", "12288")
+	cmd := exec.Command(jailBinary(t), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err = cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() == 0 {
+		t.Fatalf("the loop was not stopped: %v\n%s", err, lastLine(stdout.String()))
+	}
+	if !strings.Contains(stderr.String(), "errno=11") {
+		t.Errorf("not stopped by EAGAIN: %s", firstLine(stderr.String()))
+	}
+	started := strings.Count(stdout.String(), "\n")
+	if started > 8192+512 {
+		t.Errorf("%d threads started under the host's headroom of 8192", started)
+	}
+	if started < 64 {
+		t.Errorf("only %d threads started under the host's headroom of 8192: %s", started, firstLine(stderr.String()))
+	}
+	t.Logf("%d threads started under the host's flags, then: %s", started, firstLine(stderr.String()))
+}
+
+// lastLine is the last line of `s`.
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	return lines[len(lines)-1]
+}
+
+// threadLoopHelper is the `thread-loop N` helper: it starts up to N threads of its own, one at a time, each held, and
+// prints a line as each runs. A thread the kernel refuses ends it (the Go runtime's fatal error, errno=11).
+func threadLoopHelper(args []string) int {
+	n, err := strconv.Atoi(args[0])
+	if err != nil {
+		return 3
+	}
+	started := make(chan struct{})
+	for i := 1; i <= n; i++ {
+		go func() {
+			runtime.LockOSThread()
+			started <- struct{}{}
+			select {}
+		}()
+		<-started
+		fmt.Printf("%d\n", i)
+	}
+	return 0
 }
 
 // nprocHelper is the `nproc` helper: it prints its hard RLIMIT_NPROC.
