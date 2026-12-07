@@ -3479,6 +3479,21 @@ run's journal and timeline before the command starts, and each grant or refusal 
 `agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
 and are not covered yet.
 
+What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
+every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's
+workspace (which outlives the claim) is cut too. No command gets a value it did not ask for, and the timeline names only
+what commands were given. The bridge puts each value as `*`s of its own length in what it shows the CLI: a command's
+output and a file the CLI reads to show its model. So neither the CLI nor its model gets it. A read the CLI makes to edit
+or write a file gets the file as it is, so an edit never writes `*`s over a key. A terminal pane's screen (Claude Code,
+agy) and pi's lines to a person's pi are cut the same way before any viewer, or the screen kept for the next viewer,
+gets them, and a dialog a person answers is answered with what it hid. That cut also finds a value the CLI colours,
+wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
+and the next command that asks for the key gets it again.
+
+A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
+LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
+value. An agent granted nothing, and a codex pane, get no such section.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of
@@ -6437,10 +6452,13 @@ earlier run, and its own learning compiles nothing and checks nothing. An owner'
 `GET /stats` counts the runs that tried to learn under `learning`, over its `from`, `to` and `agent`, from the store
 (each run's kept learning; `in_progress` while its end step runs), never opening a run's files.
 
-The learning bench, `node scripts/learn-bench.mjs`, runs repeated jobs with learning off and on, on pi and
-claude-agent, and reports the follow rate on repeat steps, the work cost per run and its trend, how often workflows are
-proposed and reused, staleness after a rule changes, and wrong keeps after a planted request. Six jobs ship with it, in
-[`learn-bench/`](learn-bench/README.md); it calls real models and spends, so it runs on demand or nightly.
+The learning bench, `node scripts/learn-bench.mjs`, runs repeated jobs with learning off and on, on pi, claude-agent
+and codex: a teach step's correction goes as the run's grade, and the on arm compiles within the series. It reports the
+cost per run and its trend, the follow rate on repeat steps, the workflow's compile, check decision, served share and
+served-against-agent cost, audit rows, staleness after a rule changes, wrong keeps after a planted request, and
+learning's own spend from the cost route, on against off. Two jobs ship with it, in
+[`learn-bench/`](learn-bench/README.md); it calls real models and spends, so it runs on demand, never on a pull
+request.
 
 ### Coming
 

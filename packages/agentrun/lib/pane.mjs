@@ -21,6 +21,8 @@ export const WATCH_MS = 5_000;
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
 /** How long a pane's command, its TUI gone, leaves this process to end on its own before it exits with its code. */
 export const LEAVE_EXIT_MS = 1_000;
+/** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
+const CAP_READ_MS = 3_000;
 
 /** `code`, a pane's command's once its TUI is gone (a leave, the run's end), and with `io` the process's own an exit
  *  with it after `ms` unless the process ended first. Node's WebSocket waits for the server's answer to its close with
@@ -87,8 +89,9 @@ const parsed = (bytes) => {
   }
 };
 
-/** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message } }`. */
-export async function call(cli, target, io, method, path, value) {
+/** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message } }`; `{}` once `signal`, when
+ *  given, ended it first. */
+export async function call(cli, target, io, method, path, value, { signal } = {}) {
   let said;
   const client = {
     ...cli.clientOf(target, io),
@@ -98,7 +101,8 @@ export async function call(cli, target, io, method, path, value) {
       return 1;
     },
   };
-  const { bytes, code } = await cli.request(client, { method, path, headers: {}, ...(value === undefined ? {} : { body: Buffer.from(JSON.stringify(value)), type: "application/json" }) });
+  const { bytes, code, late } = await cli.request(client, { method, path, headers: {}, signal, ...(value === undefined ? {} : { body: Buffer.from(JSON.stringify(value)), type: "application/json" }) });
+  if (late) return {};
   return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
 }
 
@@ -169,6 +173,34 @@ export async function startPane({ cli, target, io, agent, body, missing }) {
   const runId = made.answer?.run_id;
   if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, "The server started a run and named no run id.");
   return { runId, existing: made.answer?.existing === true };
+}
+
+/** What `say` (a pane command) tells a person who gave --max-cost-usd `asked` to a run already started (--run, or the
+ *  agent's live pane joined): a run's cap is set at its start, so the flag changes nothing here, and the command says so,
+ *  with the run's own cap `kept` (null: none; undefined: its read failed) and how to raise it. Undefined when the run's
+ *  cap is the one asked for. Only words: nothing here changes a cap. */
+export function capKeptLine(say, runId, asked, kept) {
+  const flag = `${say}: --max-cost-usd ${asked} is not applied`;
+  if (kept === undefined) return `${flag}: run ${runId} was started already and keeps its own cap (agentrun runs get ${runId} shows it).`;
+  if (kept === null) return `${flag}: run ${runId} was started with no cap and keeps none.`;
+  if (kept === asked) return undefined;
+  const dollars = `$${kept.toFixed(2)}`;
+  if (asked > kept) return `${flag}: run ${runId} keeps its cap of ${dollars}. To raise it: agentrun runs raise-cap ${runId} --max-cost-usd ${asked}`;
+  return `${flag}: run ${runId} keeps its cap of ${dollars}; a run's cap is raised, never lowered.`;
+}
+
+/** Says capKeptLine for `runId`, a run this command attaches to without starting it, when --max-cost-usd `cap` was given:
+ *  the run read for its cap (`cost.cap_usd`, absent when it has none), for CAP_READ_MS at most. No cap given: no read,
+ *  nothing said. The line said, for the command to say again once its TUI is gone (a TUI clears the screen it starts on,
+ *  as agy does), else undefined. */
+export async function sayCapKept({ cli, target, io, say, runId, cap }) {
+  if (cap === undefined) return;
+  const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(CAP_READ_MS) }).catch(() => undefined);
+  const capUsd = read?.answer?.cost?.cap_usd;
+  const kept = !read?.answer ? undefined : typeof capUsd === "number" ? capUsd : null;
+  const line = capKeptLine(say, runId, cap, kept);
+  if (line) io.stderr.write(`${line}\n`);
+  return line;
 }
 
 /** The server's socket for `base` (http or https). */

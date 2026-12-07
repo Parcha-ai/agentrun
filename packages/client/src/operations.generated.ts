@@ -1874,19 +1874,6 @@ export type DiscoverNativeResponse = {
   }>;
 };
 
-/** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
-export type EnsureWorkspaceDiskResponse = {
-  on: boolean;
-  workspace_disk: {
-    disk_id: string;
-    pending: boolean;
-    folders: Array<string>;
-    desk: string;
-  } | null;
-  made: boolean;
-  created: Array<string>;
-};
-
 /** Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key}). */
 export type ForgetSignInResponse = {
   key: string;
@@ -2020,17 +2007,6 @@ export type GetSourceSyncResponse = {
       auth: string;
     }>;
   }>;
-};
-
-/** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
-export type GetWorkspaceDiskResponse = {
-  on: boolean;
-  workspace_disk: {
-    disk_id: string;
-    pending: boolean;
-    folders: Array<string>;
-    desk: string;
-  } | null;
 };
 
 /** List agents (GET /agents). */
@@ -3338,6 +3314,73 @@ export type ListFilesResponse = {
 
 /** Send a reserved file's bytes (PUT /files/{file_id}). */
 export type UploadFileResponse = File;
+
+/** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
+export interface ReadWorkspaceDiskFileParams {
+  download?: 0 | 1;
+}
+
+/** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+export type GetWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+    agents: Array<{
+      agent_id: string;
+      folder: string;
+      instructions: string;
+    }>;
+  } | null;
+};
+
+/** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
+export interface ListWorkspaceDiskFilesParams {
+  under?: string;
+}
+export type ListWorkspaceDiskFilesResponse = {
+  files: Array<{
+    path: string;
+    size_bytes: number;
+    modified_at: Timestamp;
+    content_type?: string | null;
+    unreadable?: true;
+  }>;
+  complete: boolean;
+  truncated: boolean;
+};
+
+/** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+export type EnsureWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+    agents: Array<{
+      agent_id: string;
+      folder: string;
+      instructions: string;
+    }>;
+  } | null;
+  made: boolean;
+  created: Array<string>;
+};
+
+/** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */
+export type WriteWorkspaceDiskFileBody = {
+  content: string;
+};
+export type WriteWorkspaceDiskFileResponse = {
+  path: string;
+  size_bytes: number;
+  modified_at: Timestamp;
+  content_type?: string | null;
+  unreadable?: true;
+};
 
 /** The keys each plan-billed harness recipe runs on, and which are saved: names only, never a value (GET /settings/harness-keys). */
 export type ListHarnessKeysResponse = {
@@ -8576,14 +8619,12 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   deleteAgentArchil: {"method":"DELETE","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   disconnectNative: {"method":"POST","path":"/agents/{agent_id}/native/disconnect","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   discoverNative: {"method":"POST","path":"/native/discover","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   forgetSignIn: {"method":"DELETE","path":"/agents/{agent_id}/sign-ins/{key}","pathParams":["agent_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getAgent: {"method":"GET","path":"/agents/{agent_id}","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":true},
   getAgentArchil: {"method":"GET","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getLearningLoop: {"method":"GET","path":"/agents/{agent_id}/learning/loop","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getNative: {"method":"GET","path":"/agents/{agent_id}/native","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSourceSync: {"method":"GET","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listAgents: {"method":"GET","path":"/agents","pathParams":[],"multiSegment":[],"query":["limit","cursor","archived"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningAudits: {"method":"GET","path":"/agents/{agent_id}/learning/audits","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listLearningPromotions: {"method":"GET","path":"/agents/{agent_id}/learning/promotions","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8632,6 +8673,11 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getFile: {"method":"GET","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listFiles: {"method":"GET","path":"/files","pathParams":[],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   uploadFile: {"method":"PUT","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  writeWorkspaceDiskFile: {"method":"PUT","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":{"required":true,"types":["application/json","application/octet-stream","*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHarnessKeys: {"method":"GET","path":"/settings/harness-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteHomeFile: {"method":"DELETE","path":"/agents/{agent_id}/home/files/{path}","pathParams":["agent_id","path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   listHomeFiles: {"method":"GET","path":"/agents/{agent_id}/home/files","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8835,8 +8881,6 @@ export function resources(call: Call) {
       disconnectNative: (agentId: string, options?: RequestOptions): Promise<DisconnectNativeResponse> => call("disconnectNative", [agentId], undefined, undefined, options),
       /** Discover existing native projects on this source machine without running a model (POST /native/discover). */
       discoverNative: (body: DiscoverNativeBody, options?: RequestOptions): Promise<DiscoverNativeResponse> => call("discoverNative", [], body, undefined, options),
-      /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
-      ensureWorkspaceDisk: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
       /** Forget one of the agent's saved sign-ins (DELETE /agents/{agent_id}/sign-ins/{key}). */
       forgetSignIn: (agentId: string, key: string, options?: RequestOptions): Promise<ForgetSignInResponse> => call("forgetSignIn", [agentId, key], undefined, undefined, options),
       /** One agent (GET /agents/{agent_id}). */
@@ -8849,8 +8893,6 @@ export function resources(call: Call) {
       getNative: (agentId: string, options?: RequestOptions): Promise<GetNativeResponse> => call("getNative", [agentId], undefined, undefined, options),
       /** Read source sync and managed Move readiness (GET /agents/{agent_id}/source). */
       getSourceSync: (agentId: string, options?: RequestOptions): Promise<GetSourceSyncResponse> => call("getSourceSync", [agentId], undefined, undefined, options),
-      /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
-      getWorkspaceDisk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** List agents (GET /agents). */
       list: (params?: ListAgentsParams, options?: RequestOptions): Promise<ListAgentsResponse> => call("listAgents", [], undefined, params, options),
       /** The audit ledger of the agent's serving learned workflows (GET /agents/{agent_id}/learning/audits). */
@@ -8955,6 +8997,18 @@ export function resources(call: Call) {
       list: (params?: ListFilesParams, options?: RequestOptions): Promise<ListFilesResponse> => call("listFiles", [], undefined, params, options),
       /** Send a reserved file's bytes (PUT /files/{file_id}). */
       upload: (fileId: string, body: RawBody, options?: BodyOptions): Promise<UploadFileResponse> => call("uploadFile", [fileId], body, undefined, options),
+    },
+    fs: {
+      /** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
+      cat: <S extends boolean = false>(path: string, params?: ReadWorkspaceDiskFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readWorkspaceDiskFile", [path], undefined, params, options),
+      /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+      disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
+      /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
+      ls: (params?: ListWorkspaceDiskFilesParams, options?: RequestOptions): Promise<ListWorkspaceDiskFilesResponse> => call("listWorkspaceDiskFiles", [], undefined, params, options),
+      /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+      setup: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
+      /** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */
+      write: (path: string, body: WriteWorkspaceDiskFileBody | RawBody, options?: BodyOptions): Promise<WriteWorkspaceDiskFileResponse> => call("writeWorkspaceDiskFile", [path], body, undefined, options),
     },
     harnessKeys: {
       /** The keys each plan-billed harness recipe runs on, and which are saved: names only, never a value (GET /settings/harness-keys). */

@@ -29,7 +29,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { composePaneInstructions, generatedSections } from "./pane-instructions.js";
@@ -126,6 +126,8 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 /** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
  *  open at its hold itself. */
 const PAID_SETTLE_MS = 10_000;
+/** How long a claim waits for the values granted to its agent (pane-secrets.ts prime) before it serves the pane anyway. */
+const PRIME_MS = 10_000;
 
 /** The run's workspace as a section source is told it: none where the run and its agent have none. */
 async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{ workspace?: string }> {
@@ -572,7 +574,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
-            const stoppedPrices = new Map<number, (streamedTokens: number) => number>();
+            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead) => number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
@@ -698,6 +700,15 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
                 })
               : undefined;
+            // Every value granted to the agent, cut from the start (pane-secrets.ts prime): one an earlier claim's command
+            // saved in the agent's workspace is shown to no one. Bounded, so a slow 1Password never holds the pane back.
+            if (secrets) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              clearTimeout(timer);
+              if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
+              else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+            }
             const common = {
               runId: claim.runId,
               ...(secrets ? { secrets } : {}),
